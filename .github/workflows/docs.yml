@@ -1,0 +1,45 @@
+name: Docs
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - docs-site/**
+      - .github/workflows/docs.yml
+  pull_request:
+    branches: [master]
+    paths:
+      - docs-site/**
+      - .github/workflows/docs.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build documentation site
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs-site
+    steps:
+      # TODO(maintainer): pin third-party actions to reviewed commit SHAs.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs-site/package-lock.json
+
+      - name: Install docs dependencies
+        run: npm ci
+
+      - name: Build VitePress site
+        run: npm run build
