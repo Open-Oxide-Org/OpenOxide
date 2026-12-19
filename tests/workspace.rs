@@ -62,7 +62,7 @@ async fn switching_workspaces_scopes_projects(app: Application) -> laravel::Resu
         .acting_as(&fresh(&owner).await?)
         .form([("name", "Client Co")])
         .await
-        .assert_redirect_to("/workspace");
+        .assert_redirect_to("/projects");
 
     app.get("/projects")
         .acting_as(&fresh(&owner).await?)
@@ -144,7 +144,7 @@ async fn personal_and_non_empty_workspaces_cannot_be_deleted(app: Application) -
     app.delete(format!("/workspaces/{}", extra.id))
         .acting_as(&owner)
         .await
-        .assert_redirect_to("/workspace");
+        .assert_redirect_to("/projects");
     assert!(Workspace::find(extra.id).await?.is_none());
 
     Ok(())
@@ -437,12 +437,17 @@ async fn shared_props_carry_the_photo_url_and_settings_on_demand(app: Applicatio
         .assert_redirect();
 
     let url = Workspace::find(team.id).await?.unwrap().photo_url().expect("photo url");
-    app.get("/workspace")
+    app.get("/workspace").acting_as(&owner).await.assert_not_found();
+
+    app.get("/projects")
         .acting_as(&owner)
         .await
         .assert_ok()
         .assert_inertia()
         .equals("auth.workspaces.active.photo_url", url.as_str())
+        .missing("workspaceSettings")
+        .reload_only(&["workspaceSettings"])
+        .await
         .has_count("workspaceSettings.members", 1);
 
     Ok(())

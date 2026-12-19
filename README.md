@@ -11,7 +11,7 @@ Deploy apps, Compose/Swarm stacks and databases to your own servers, and run DNS
 
 </div>
 
-OpenOxide is built on [Laravel for Rust](https://laravel.com/rust/docs) with an Inertia + React + TypeScript + Tailwind frontend. Repository: <https://github.com/ananddub/openoxide>
+OpenOxide is built on [Laravel for Rust](https://laravel.com/rust/docs) with an Inertia + React + TypeScript + Tailwind frontend. Repository: <https://github.com/Open-Oxide-Org/openoxide>
 
 | | |
 | --- | --- |
@@ -103,7 +103,7 @@ flowchart LR
 Installs OpenOxide on **Docker Swarm** by default (like Dokploy): installs Docker if missing, initializes Swarm, creates the `openoxide-swarm` and `openoxide-internal` overlay networks and deploys the `openoxide-panel` stack (a single panel service pinned to a manager, with SQLite in WAL mode on the `openoxide-storage` volume and stop-first updates):
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash
 ```
 
 Pass `--docker` for plain Docker Compose or `--binary` for the release binary as a systemd service (or set `OPENOXIDE_INSTALL_MODE=docker|binary`); Swarm always uses SQLite. A machine that already runs a Compose or systemd install is upgraded in place in that mode unless you pass `--swarm` (with `--migrate-from-compose` to move Compose data over). Use `PORT=9000` for another port and `OPENOXIDE_VERSION=v0.1.0` to pin a release. Re-running upgrades in place and keeps your `.env` and data. Open the printed URL (default `http://<your-ip>:8000`) and register the first account.
@@ -111,7 +111,7 @@ Pass `--docker` for plain Docker Compose or `--binary` for the release binary as
 ### From a checkout
 
 ```sh
-git clone https://github.com/ananddub/openoxide.git && cd openoxide
+git clone https://github.com/Open-Oxide-Org/openoxide.git && cd openoxide
 ./install.sh --docker          # Docker Compose; pulls the prebuilt image (never builds from source)
 docker compose up -d           # or skip the script: panel on http://localhost:8000
 ```
@@ -214,11 +214,11 @@ Tests live in `tests/` and in separate `*_test.rs` files, never inline in produc
 - The host enforces an exec allow-list (`docker`, `git`, `mkdir`, `test`, `tee`) with validated subcommands and upload roots.
 - The service runs as root, so the host token and the browser terminal give root on the server. The terminal is on by default; set `OPENOXIDE_AGENT_ALLOW_SHELL=false` to turn it off.
 - Remote operations use typed builders rather than interpolated shell strings.
-- Report vulnerabilities privately through [GitHub security advisories](https://github.com/ananddub/openoxide/security/advisories/new), not public issues.
+- Report vulnerabilities privately through [GitHub security advisories](https://github.com/Open-Oxide-Org/openoxide/security/advisories/new), not public issues.
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a PR run `cargo fmt`, `cargo clippy --all-targets`, `cargo test --workspace`, `npm run types:check` and `npm run check`. Keep handlers resource-oriented and SQL portable (schema builder and `#[model]` query builder).
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md) for private vulnerability reports, [SUPPORT.md](SUPPORT.md), the [ROADMAP](ROADMAP.md) and the [CHANGELOG](CHANGELOG.md). Before opening a PR run `cargo fmt`, `cargo clippy --all-targets`, `cargo test --workspace`, `npm run types:check` and `npm run check`. Keep handlers resource-oriented and SQL portable (schema builder and `#[model]` query builder).
 
 ## License
 

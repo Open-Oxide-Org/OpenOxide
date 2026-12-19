@@ -29,7 +29,6 @@ pub fn routes(route: &mut Router) {
     route.get("/system/updates", system_updates::index);
     route.post("/system/updates", system_updates::store);
     route.post("/system/update-checks", system_update_checks::store);
-    route.get("/workspace", workspaces::index);
     route.post("/workspaces", workspaces::store);
     route.patch("/workspaces/{id}", workspaces::update);
     route.delete("/workspaces/{id}", workspaces::destroy);

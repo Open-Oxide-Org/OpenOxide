@@ -22,7 +22,7 @@ export DOCKER_BUILDKIT=1
 niceness="${OPENOXIDE_NICE:-0}"
 throttle() { if [ "$niceness" -gt 0 ]; then nice -n "$niceness" "$@"; else "$@"; fi; }
 signing_key="${OPENOXIDE_RELEASE_SIGNING_KEY:-}"
-repo="ananddub/openoxide"
+repo="Open-Oxide-Org/openoxide"
 image="dubeyanand/openoxide"
 toolbox_image="dubeyanand/openoxide-toolbox"
 

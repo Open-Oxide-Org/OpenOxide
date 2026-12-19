@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in OpenOxide is not working
+labels: ['bug', 'needs-triage']
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Thanks for the report. For security vulnerabilities, do not use this form. See SECURITY.md.
+    - type: input
+      id: version
+      attributes:
+          label: OpenOxide version
+          description: Shown in the panel sidebar, e.g. v0.1.20
+      validations:
+          required: true
+    - type: dropdown
+      id: install_mode
+      attributes:
+          label: Install mode
+          options:
+              - Docker Swarm
+              - Docker Compose
+              - Binary (systemd)
+              - Dev container / from source
+      validations:
+          required: true
+    - type: textarea
+      id: description
+      attributes:
+          label: What happened?
+          description: Include what you expected instead.
+      validations:
+          required: true
+    - type: textarea
+      id: steps
+      attributes:
+          label: Steps to reproduce
+          placeholder: |
+              1. Go to ...
+              2. Click ...
+      validations:
+          required: true
+    - type: textarea
+      id: logs
+      attributes:
+          label: Logs
+          description: For example `docker compose logs` output. Remove secrets and tokens first.
+          render: shell
+    - type: textarea
+      id: environment
+      attributes:
+          label: Environment
+          description: Panel host OS, managed server OS, Docker version, browser (for UI bugs).

@@ -34,7 +34,6 @@ import {
     Tags,
     TriangleAlertIcon,
     User,
-    Users,
 } from 'lucide-react';
 import { type ComponentType, Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Toaster } from 'sonner';
@@ -120,7 +119,6 @@ const GROUPS: NavGroup[] = [
         title: 'Organize & Audit',
         items: [
             { label: 'Tags', href: '/tags', icon: Tags },
-            { label: 'Workspace', href: '/workspace', icon: Users },
             { label: 'Audit Log', href: '/audit-logs', icon: ClipboardList },
         ],
     },
@@ -145,7 +143,7 @@ function focusPageSearch() {
     document.querySelector<HTMLInputElement>(SEARCH_SELECTOR)?.focus();
 }
 
-const REPOSITORY = 'https://github.com/ananddub/openoxide';
+const REPOSITORY = 'https://github.com/Open-Oxide-Org/openoxide';
 
 const HELP_LINKS = [
     { label: 'Documentation', href: `${REPOSITORY}#readme`, icon: BookOpen },

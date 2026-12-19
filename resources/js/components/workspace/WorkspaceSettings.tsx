@@ -1,7 +1,8 @@
 import { router, useForm, usePage } from '@inertiajs/react';
-import { Camera, Check, Copy, Loader2, Lock, LogOut, Mail, MailCheck, Search, Trash2, UserPlus, X } from 'lucide-react';
-import { type ChangeEvent, type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { Camera, Check, Copy, Loader2, Lock, LogOut, Search, Trash2, X } from 'lucide-react';
+import { type ChangeEvent, type CSSProperties, type FormEvent, useEffect, useId, useRef, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
+import { cn } from '../../lib/utils';
 import { fullDate } from '../../lib/deployment-format';
 import { toast } from '../../lib/toast';
 import {
@@ -10,12 +11,14 @@ import {
     type WorkspaceInvitationView,
     type WorkspaceMemberView,
     type WorkspaceRole,
+    ROLE_LABEL,
     type WorkspaceSettingsData,
 } from '../../types/workspace';
 import { ConfirmDialog } from '../ListKit';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { SearchSelect } from '../ui/search-select';
+import { TabBar } from '../ui/tab-bar';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 import { WorkspaceBadge, WorkspaceRoleBadge } from './WorkspaceBadge';
 
@@ -41,35 +44,6 @@ const refresh = () => router.reload({ only: ['workspaceSettings'] });
 type SharedProps = {
     auth: { user: { id: number }; workspaces: SharedWorkspaces };
 };
-
-function Section({
-    title,
-    description,
-    action,
-    tone = 'default',
-    children,
-}: {
-    title: string;
-    description?: string;
-    action?: ReactNode;
-    tone?: 'default' | 'danger';
-    children: ReactNode;
-}) {
-    return (
-        <section className="flex flex-col gap-4 border-b border-border py-6 first:pt-0 last:border-b-0 last:pb-0">
-            <header className="flex items-start justify-between gap-4">
-                <div className="min-w-0">
-                    <h3 className={`text-[13px] font-semibold ${tone === 'danger' ? 'text-destructive' : ''}`}>
-                        {title}
-                    </h3>
-                    {description && <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{description}</p>}
-                </div>
-                {action}
-            </header>
-            {children}
-        </section>
-    );
-}
 
 function Identity({ canManage }: { canManage: boolean }) {
     const { active } = usePage<SharedProps>().props.auth.workspaces;
@@ -118,114 +92,60 @@ function Identity({ canManage }: { canManage: boolean }) {
             onFinish: () => setUploading(false),
         });
 
-    const dirty = canManage && !unchanged;
-    const photoHint = 'PNG, JPEG, GIF, WebP or BMP · up to 2 MB';
-
     return (
-        <Section
-            title="Workspace profile"
-            description="How this workspace appears in the switcher for everyone who belongs to it."
-        >
-            <form onSubmit={saveName} className="overflow-hidden rounded-xl border border-border bg-foreground/[0.015]">
-                <div className="flex items-start gap-6 p-5">
-                    <div className="flex shrink-0 flex-col items-center gap-2">
-                        {canManage ? (
-                            <button
+        <>
+            <section className="flex items-center gap-5">
+                <WorkspaceBadge
+                    name={active.name}
+                    id={active.id}
+                    photoUrl={active.photo_url}
+                    className={cn(
+                        'size-24 shrink-0 rounded-2xl text-4xl transition-opacity',
+                        active.photo_url
+                            ? 'drop-shadow-[0_0_1px_rgba(0,0,0,0.45)] drop-shadow-[0_2px_6px_rgba(0,0,0,0.18)] dark:drop-shadow-none'
+                            : 'shadow-sm',
+                        uploading && 'opacity-40',
+                    )}
+                />
+                <div className="flex min-w-0 flex-1 flex-col gap-3">
+                    <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                            <h2 className="truncate text-lg leading-tight font-semibold">{active.name}</h2>
+                            <WorkspaceRoleBadge role={active.role} />
+                        </div>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                            {canManage
+                                ? 'PNG, JPEG, GIF, WebP or BMP · up to 2 MB'
+                                : 'Only an owner or admin can change the photo.'}
+                        </p>
+                    </div>
+                    {canManage && (
+                        <div className="flex items-center gap-2">
+                            <Button
                                 type="button"
+                                variant="outline"
+                                size="sm"
                                 disabled={uploading}
                                 onClick={() => fileRef.current?.click()}
-                                aria-label={active.photo_url ? 'Change workspace photo' : 'Upload workspace photo'}
-                                className="group relative cursor-pointer rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-popover disabled:cursor-wait"
                             >
-                                <WorkspaceBadge
-                                    name={active.name}
-                                    id={active.id}
-                                    photoUrl={active.photo_url}
-                                    className={`size-[88px] rounded-2xl text-4xl ring-1 ring-foreground/10 transition-opacity ${uploading ? 'opacity-40' : ''}`}
-                                />
-                                <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-2xl bg-black/55 text-[11px] font-medium text-white opacity-0 backdrop-blur-[1px] transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
-                                    {uploading ? (
-                                        <Loader2 className="size-5 animate-spin" />
-                                    ) : (
-                                        <Camera className="size-5" />
-                                    )}
-                                    {uploading ? 'Uploading' : active.photo_url ? 'Change' : 'Upload'}
-                                </span>
-                            </button>
-                        ) : (
-                            <WorkspaceBadge
-                                name={active.name}
-                                id={active.id}
-                                photoUrl={active.photo_url}
-                                className="size-[88px] rounded-2xl text-4xl ring-1 ring-foreground/10"
-                            />
-                        )}
-                        {canManage && active.photo_url && (
-                            <button
-                                type="button"
-                                disabled={uploading}
-                                onClick={remove}
-                                className="cursor-pointer rounded text-xs text-muted-foreground transition-colors outline-none hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
-                            >
-                                Remove photo
-                            </button>
-                        )}
-                    </div>
-
-                    <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                        <label htmlFor={nameId} className="text-xs font-medium">
-                            Workspace name
-                        </label>
-                        <div className="relative">
-                            <Input
-                                id={nameId}
-                                value={data.name}
-                                onChange={(event) => setData('name', event.target.value)}
-                                disabled={!canManage}
-                                maxLength={80}
-                                aria-invalid={!!errors.name}
-                                className={`h-10 text-[13px] ${canManage ? '' : 'pr-9'}`}
-                            />
-                            {!canManage && (
-                                <Lock className="pointer-events-none absolute top-1/2 right-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                            )}
-                        </div>
-                        {errors.name ? (
-                            <p className="text-xs text-destructive">{errors.name}</p>
-                        ) : (
-                            <p className="text-xs leading-relaxed text-muted-foreground">
-                                {canManage
-                                    ? `Click the photo to replace it. ${photoHint}.`
-                                    : 'Only an owner or admin can edit the photo and name.'}
-                            </p>
-                        )}
-                    </div>
-                </div>
-
-                {canManage && (
-                    <div className="flex h-12 items-center justify-between gap-3 border-t border-border bg-foreground/[0.03] px-5">
-                        <p className="flex items-center gap-2 text-xs text-muted-foreground">
-                            {dirty && <span className="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />}
-                            {dirty ? 'You have unsaved changes.' : 'Changes apply to everyone immediately.'}
-                        </p>
-                        <div className="flex items-center gap-2">
-                            {dirty && (
+                                {uploading ? <Loader2 className="animate-spin" /> : <Camera />}
+                                {uploading ? 'Uploading…' : active.photo_url ? 'Change photo' : 'Upload photo'}
+                            </Button>
+                            {active.photo_url && (
                                 <Button
                                     type="button"
                                     variant="ghost"
                                     size="sm"
-                                    disabled={processing}
-                                    onClick={() => setData('name', active.name)}
+                                    disabled={uploading}
+                                    onClick={remove}
+                                    className="text-muted-foreground hover:text-destructive"
                                 >
-                                    Reset
+                                    Remove
                                 </Button>
                             )}
-                            <Button type="submit" size="sm" disabled={processing || !data.name.trim() || unchanged}>
-                                {processing ? 'Saving…' : 'Save changes'}
-                            </Button>
                         </div>
-                    </div>
-                )}
+                    )}
+                </div>
                 <input
                     ref={fileRef}
                     type="file"
@@ -234,14 +154,107 @@ function Identity({ canManage }: { canManage: boolean }) {
                     className="hidden"
                     aria-label="Workspace photo"
                 />
+            </section>
+
+            <form onSubmit={saveName} className="overflow-hidden rounded-xl border border-border bg-muted/30">
+                <div className="flex flex-col gap-2 p-5">
+                    <label htmlFor={nameId} className="text-[13px] font-semibold">
+                        Workspace name
+                    </label>
+                    <div className="relative">
+                        <Input
+                            id={nameId}
+                            value={data.name}
+                            onChange={(event) => setData('name', event.target.value)}
+                            disabled={!canManage}
+                            maxLength={80}
+                            aria-invalid={!!errors.name}
+                            className={cn('h-9 bg-background text-[13px]', !canManage && 'pr-9')}
+                        />
+                        {!canManage && (
+                            <Lock className="pointer-events-none absolute top-1/2 right-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                        )}
+                    </div>
+                    <p className={cn('text-xs', errors.name ? 'text-destructive' : 'text-muted-foreground')}>
+                        {errors.name ?? 'Shown in the workspace switcher to everyone who belongs to it.'}
+                    </p>
+                </div>
+                {canManage && (
+                    <div className="flex items-center justify-end gap-2 border-t border-border bg-muted/40 px-5 py-3">
+                        {!unchanged && (
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                disabled={processing}
+                                onClick={() => setData('name', active.name)}
+                            >
+                                Reset
+                            </Button>
+                        )}
+                        <Button type="submit" size="sm" disabled={processing || unchanged || !data.name.trim()}>
+                            {processing ? 'Saving…' : 'Save changes'}
+                        </Button>
+                    </div>
+                )}
             </form>
-        </Section>
+        </>
+    );
+}
+
+const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+
+const ACCESS_DETAIL: Record<WorkspaceRole, string> = {
+    owner: 'Full control, including deleting the workspace',
+    admin: 'Manages members, photo and settings',
+    member: 'Uses servers, projects and providers',
+};
+
+function Overview({ settings }: { settings: WorkspaceSettingsData }) {
+    const { active } = usePage<SharedProps>().props.auth.workspaces;
+    const rows: { label: string; value: string; hint?: string }[] = [
+        { label: 'Type', value: active.is_personal ? 'Personal' : 'Shared' },
+        {
+            label: 'Your access',
+            value: ROLE_LABEL[active.role],
+            hint: ACCESS_DETAIL[active.role],
+        },
+        {
+            label: 'Members',
+            value: plural(settings.members.length, 'member'),
+            hint: canManageWorkspace(active.role)
+                ? settings.invitations.length === 0
+                    ? 'No invitations pending'
+                    : `${plural(settings.invitations.length, 'invitation')} pending`
+                : undefined,
+        },
+        { label: 'Slug', value: active.slug },
+    ];
+
+    return (
+        <section className="flex flex-col gap-2">
+            <h3 className="text-xs font-medium text-muted-foreground">Overview</h3>
+            <dl className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-muted/30">
+                {rows.map(({ label, value, hint }) => (
+                    <div key={label} className="flex items-center justify-between gap-4 px-5 py-3">
+                        <dt className="text-[13px] text-muted-foreground">{label}</dt>
+                        <dd className="min-w-0 text-right">
+                            <p className="truncate text-[13px] font-medium">{value}</p>
+                            {hint && <p className="truncate text-xs text-muted-foreground">{hint}</p>}
+                        </dd>
+                    </div>
+                ))}
+            </dl>
+        </section>
     );
 }
 
 function InviteForm({ canGrantAdmin }: { canGrantAdmin: boolean }) {
     const emailId = useId();
-    const { data, setData, post, processing, reset, errors } = useForm({ email: '', role: 'member' });
+    const { data, setData, post, processing, reset, errors } = useForm({
+        email: '',
+        role: 'member',
+    });
     const roles = canGrantAdmin ? ROLE_OPTIONS : ROLE_OPTIONS.slice(0, 1);
 
     const submit = (event: FormEvent) => {
@@ -258,8 +271,8 @@ function InviteForm({ canGrantAdmin }: { canGrantAdmin: boolean }) {
     };
 
     return (
-        <form onSubmit={submit} className="flex flex-col gap-2 border-b border-border bg-foreground/[0.015] p-4">
-            <label htmlFor={emailId} className="text-xs font-medium">
+        <form onSubmit={submit} className="flex flex-col gap-2 rounded-xl border border-border bg-muted/30 p-4">
+            <label htmlFor={emailId} className="text-[13px] font-semibold">
                 Invite a teammate
             </label>
             <div className="flex items-center gap-2">
@@ -270,7 +283,7 @@ function InviteForm({ canGrantAdmin }: { canGrantAdmin: boolean }) {
                     onChange={(event) => setData('email', event.target.value)}
                     placeholder="teammate@example.com"
                     aria-invalid={!!errors.email}
-                    className="h-9 flex-1 text-[13px]"
+                    className="h-9 flex-1 bg-background text-[13px]"
                 />
                 <SearchSelect
                     aria-label="Invitation role"
@@ -280,18 +293,13 @@ function InviteForm({ canGrantAdmin }: { canGrantAdmin: boolean }) {
                     disabled={roles.length === 1}
                     className="w-32 shrink-0"
                 />
-                <Button type="submit" disabled={processing || !data.email.trim()} className="h-9 shrink-0 gap-1.5">
-                    <UserPlus className="size-3.5" />
+                <Button type="submit" disabled={processing || !data.email.trim()} className="h-9 shrink-0">
                     {processing ? 'Inviting…' : 'Invite'}
                 </Button>
             </div>
-            {errors.email ? (
-                <p className="text-xs text-destructive">{errors.email}</p>
-            ) : (
-                <p className="text-xs text-muted-foreground">
-                    Creates a link that works only for this email address and expires in 7 days.
-                </p>
-            )}
+            <p className={cn('text-xs', errors.email ? 'text-destructive' : 'text-muted-foreground')}>
+                {errors.email ?? 'Creates a link that works only for this email address and expires in 7 days.'}
+            </p>
         </form>
     );
 }
@@ -300,7 +308,7 @@ function MemberAvatar({ member }: { member: WorkspaceMemberView }) {
     return (
         <span
             aria-hidden="true"
-            className="flex size-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white ring-1 ring-foreground/10"
+            className="flex size-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white"
             style={{ backgroundColor: `hsl(${(member.user_id * 67) % 360} 45% 42%)` }}
         >
             {member.name.charAt(0).toUpperCase()}
@@ -325,7 +333,7 @@ function MemberRow({
         router.patch(`/workspace-members/${member.id}`, { role }, { preserveScroll: true, onSuccess: refresh });
 
     return (
-        <li className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-foreground/[0.02]">
+        <li className="flex items-center gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-muted/50">
             <MemberAvatar member={member} />
             <div className="min-w-0 flex-1">
                 <p className="flex items-center gap-2 text-[13px] font-medium">
@@ -391,22 +399,15 @@ function Members({
         manager && member.role !== 'owner' && member.user_id !== selfId && (owner || member.role === 'member');
 
     return (
-        <Section
-            title="Members"
-            description={
-                manager
-                    ? 'Invite people to this workspace and choose what they can do.'
-                    : 'People who have access to this workspace. Only an owner or admin can change this.'
-            }
-        >
-            <div className="overflow-hidden rounded-xl border border-border">
-                {manager && <InviteForm canGrantAdmin={owner} />}
-                <div className="flex h-11 items-center justify-between gap-3 border-b border-border px-4">
-                    <p className="text-xs font-medium text-muted-foreground">
-                        {members.length} {members.length === 1 ? 'person' : 'people'}
-                    </p>
+        <div className="flex flex-col gap-6">
+            {manager && <InviteForm canGrantAdmin={owner} />}
+            <div className="flex flex-col gap-2">
+                <div className="flex h-8 items-center justify-between gap-3">
+                    <h3 className="text-xs font-medium text-muted-foreground">
+                        {members.length} {members.length === 1 ? 'member' : 'members'}
+                    </h3>
                     {searchable && (
-                        <div className="relative w-56">
+                        <div className="relative w-48">
                             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
                             <Input
                                 value={query}
@@ -419,9 +420,9 @@ function Members({
                     )}
                 </div>
                 {visible.length === 0 ? (
-                    <p className="px-4 py-8 text-center text-xs text-muted-foreground">No members match “{query}”.</p>
+                    <p className="py-8 text-center text-xs text-muted-foreground">No members match “{query}”.</p>
                 ) : (
-                    <ul className="divide-y divide-border">
+                    <ul className="-mx-3 flex flex-col">
                         {visible.map((member) => (
                             <MemberRow
                                 key={member.id}
@@ -434,13 +435,11 @@ function Members({
                         ))}
                     </ul>
                 )}
-                {manager && members.length === 1 && (
-                    <p className="border-t border-border bg-foreground/[0.015] px-4 py-3 text-xs text-muted-foreground">
-                        You’re the only one here. Invite a teammate above to share servers and projects.
-                    </p>
+                {!manager && (
+                    <p className="pt-2 text-xs text-muted-foreground">Only an owner or admin can change members.</p>
                 )}
             </div>
-        </Section>
+        </div>
     );
 }
 
@@ -468,10 +467,7 @@ function InvitationRow({ invitation }: { invitation: WorkspaceInvitationView }) 
     };
 
     return (
-        <li className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-foreground/[0.02]">
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-full border border-dashed border-border bg-foreground/[0.03] text-muted-foreground">
-                <Mail className="size-4" />
-            </span>
+        <li className="flex items-center gap-3 rounded-xl border border-border bg-muted/30 px-4 py-3">
             <div className="min-w-0 flex-1">
                 <p className="truncate text-[13px] font-medium">{invitation.email}</p>
                 <p
@@ -482,7 +478,7 @@ function InvitationRow({ invitation }: { invitation: WorkspaceInvitationView }) 
                 </p>
             </div>
             <WorkspaceRoleBadge role={invitation.role} />
-            <Button variant="outline" size="sm" onClick={copy} className="w-28">
+            <Button variant="outline" size="sm" onClick={copy} className="w-[104px]">
                 {copied ? <Check className="text-emerald-500" /> : <Copy />}
                 {copied ? 'Copied' : 'Copy link'}
             </Button>
@@ -505,115 +501,153 @@ function InvitationRow({ invitation }: { invitation: WorkspaceInvitationView }) 
 }
 
 function Invitations({ invitations }: { invitations: WorkspaceInvitationView[] }) {
+    if (invitations.length === 0) {
+        return (
+            <p className="rounded-xl border border-dashed border-border py-12 text-center text-xs text-muted-foreground">
+                No pending invitations. Invites you send appear here until they’re accepted.
+            </p>
+        );
+    }
+
     return (
-        <Section
-            title="Pending invitations"
-            description="Share the link with the person; it only works for their email address."
-        >
-            <div className="overflow-hidden rounded-xl border border-border">
-                <div className="flex h-11 items-center border-b border-border px-4">
-                    <p className="text-xs font-medium text-muted-foreground">{invitations.length} pending</p>
-                </div>
-                {invitations.length === 0 ? (
-                    <div className="flex flex-col items-center gap-2 px-4 py-8 text-center">
-                        <span className="flex size-9 items-center justify-center rounded-full bg-foreground/[0.05] text-muted-foreground">
-                            <MailCheck className="size-4" />
-                        </span>
-                        <p className="text-xs text-muted-foreground">
-                            No pending invitations. Invites you send appear here until they’re accepted.
-                        </p>
-                    </div>
-                ) : (
-                    <ul className="divide-y divide-border">
-                        {invitations.map((invitation) => (
-                            <InvitationRow key={invitation.id} invitation={invitation} />
-                        ))}
-                    </ul>
-                )}
-            </div>
-        </Section>
+        <div className="flex flex-col gap-3">
+            <p className="text-xs text-muted-foreground">
+                Share the link with the person; it only works for their email address.
+            </p>
+            <ul className="flex flex-col gap-2">
+                {invitations.map((invitation) => (
+                    <InvitationRow key={invitation.id} invitation={invitation} />
+                ))}
+            </ul>
+        </div>
     );
 }
 
 function Skeleton() {
     return (
         <div className="flex animate-pulse flex-col gap-4" aria-busy="true">
-            <div className="h-24 rounded-xl bg-foreground/[0.05]" />
-            <div className="h-10 rounded-lg bg-foreground/[0.05]" />
-            <div className="h-40 rounded-xl bg-foreground/[0.05]" />
+            <div className="h-14 w-64 rounded-lg bg-foreground/[0.05]" />
+            <div className="h-9 rounded-lg bg-foreground/[0.05]" />
+            <div className="h-40 rounded-lg bg-foreground/[0.05]" />
         </div>
     );
 }
 
+type TabId = 'general' | 'members' | 'invitations';
+
 /** Photo, name, members, invitations and the danger zone of the active workspace. */
-export function WorkspaceSettingsPanel({ settings }: { settings?: WorkspaceSettingsData }) {
+export function WorkspaceSettingsPanel({
+    settings,
+    pinned = false,
+}: {
+    settings?: WorkspaceSettingsData;
+    /** Keeps the tabs fixed under a separator while only the tab content scrolls (used inside the sheet). */
+    pinned?: boolean;
+}) {
     const { auth } = usePage<SharedProps>().props;
     const { active } = auth.workspaces;
     const manager = canManageWorkspace(active.role);
     const owner = active.role === 'owner';
+    const [tab, setTab] = useState<TabId>('general');
+    const [shift, setShift] = useState(0);
     const [removing, setRemoving] = useState<WorkspaceMemberView | null>(null);
     const [deleting, setDeleting] = useState(false);
     const [leaving, setLeaving] = useState(false);
 
-    if (!settings) return <Skeleton />;
+    if (!settings)
+        return pinned ? (
+            <div className="p-6">
+                <Skeleton />
+            </div>
+        ) : (
+            <Skeleton />
+        );
     const { members, invitations } = settings;
     const self = members.find((member) => member.user_id === auth.user.id);
+    const tabs: { id: TabId; label: string; count?: number }[] = [
+        { id: 'general', label: 'General' },
+        { id: 'members', label: 'Members', count: members.length },
+        ...(manager
+            ? [
+                  {
+                      id: 'invitations' as const,
+                      label: 'Invitations',
+                      count: invitations.length,
+                  },
+              ]
+            : []),
+    ];
+    const current = tabs.some((t) => t.id === tab) ? tab : 'general';
+    const select = (id: TabId) => {
+        setShift(Math.sign(tabs.findIndex((t) => t.id === id) - tabs.findIndex((t) => t.id === current)));
+        setTab(id);
+    };
 
     return (
-        <div key={active.id}>
-            <Identity canManage={manager} />
+        <div key={active.id} className={cn('flex flex-col gap-6', pinned && 'min-h-0 flex-1 gap-0')}>
+            <div className={cn(pinned && 'shrink-0 border-b border-border px-6 pt-1 pb-3')}>
+                <TabBar tabs={tabs} current={current} onSelect={select} />
+            </div>
 
-            <Members members={members} manager={manager} owner={owner} selfId={auth.user.id} onRemove={setRemoving} />
-
-            {manager && <Invitations invitations={invitations} />}
-
-            {(!owner || !active.is_personal) && (
-                <Section
-                    tone="danger"
-                    title="Danger zone"
-                    description={
-                        owner ? 'Irreversible actions for this workspace.' : 'Actions that affect your own access.'
-                    }
+            <div className={cn(pinned && 'min-h-0 flex-1 overflow-y-auto px-6 py-6')}>
+                <div
+                    key={current}
+                    className="tab-panel-in flex flex-col gap-6"
+                    style={{ '--tab-shift': `${shift * 10}px` } as CSSProperties}
                 >
-                    <div className="flex items-center justify-between gap-6 rounded-xl border border-destructive/30 bg-destructive/[0.03] p-4">
-                        <div className="min-w-0">
-                            <p className="text-[13px] font-medium">
-                                {owner ? 'Delete this workspace' : 'Leave this workspace'}
-                            </p>
-                            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                                {owner
-                                    ? 'Permanently removes the workspace and its memberships. It must hold no servers or projects first.'
-                                    : 'You will lose access to this workspace’s servers and projects. An owner or admin can invite you back.'}
-                            </p>
-                        </div>
-                        {owner ? (
-                            <Button
-                                variant="destructive"
-                                size="sm"
-                                className="shrink-0"
-                                onClick={() => setDeleting(true)}
-                            >
-                                <Trash2 /> Delete workspace
-                            </Button>
-                        ) : (
-                            <Button
-                                variant="destructive"
-                                size="sm"
-                                className="shrink-0"
-                                onClick={() => setLeaving(true)}
-                            >
-                                <LogOut /> Leave workspace
-                            </Button>
-                        )}
-                    </div>
-                </Section>
-            )}
+                    {current === 'general' && (
+                        <>
+                            <Identity canManage={manager} />
+                            <Overview settings={settings} />
+                            {(!owner || !active.is_personal) && (
+                                <section className="flex flex-col gap-2">
+                                    <h3 className="text-xs font-medium text-destructive">Danger zone</h3>
+                                    <div className="flex items-center justify-between gap-6 rounded-xl border border-destructive/25 bg-destructive/[0.04] p-5">
+                                        <div className="min-w-0">
+                                            <p className="text-[13px] font-semibold">
+                                                {owner ? 'Delete workspace' : 'Leave workspace'}
+                                            </p>
+                                            <p className="mt-0.5 text-xs text-muted-foreground">
+                                                {owner
+                                                    ? 'Permanently removes the workspace and its memberships. It must hold no servers or projects first.'
+                                                    : 'You will lose access to its servers and projects until someone invites you back.'}
+                                            </p>
+                                        </div>
+                                        <Button
+                                            variant="outline"
+                                            size="sm"
+                                            className="shrink-0 border-destructive/40 bg-background text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                            onClick={() => (owner ? setDeleting(true) : setLeaving(true))}
+                                        >
+                                            {owner ? <Trash2 /> : <LogOut />}
+                                            {owner ? 'Delete' : 'Leave'}
+                                        </Button>
+                                    </div>
+                                </section>
+                            )}
+                        </>
+                    )}
+                    {current === 'members' && (
+                        <Members
+                            members={members}
+                            manager={manager}
+                            owner={owner}
+                            selfId={auth.user.id}
+                            onRemove={setRemoving}
+                        />
+                    )}
+                    {current === 'invitations' && <Invitations invitations={invitations} />}
+                </div>
+            </div>
 
             <ConfirmDialog
                 open={leaving}
                 onClose={() => setLeaving(false)}
                 onConfirm={() => {
-                    if (self) router.delete(`/workspace-members/${self.id}`, { onFinish: () => setLeaving(false) });
+                    if (self)
+                        router.delete(`/workspace-members/${self.id}`, {
+                            onFinish: () => setLeaving(false),
+                        });
                 }}
                 title="Leave workspace"
                 description={`You will lose access to "${active.name}" and everything in it.`}
@@ -673,20 +707,23 @@ export function WorkspaceSettingsSheet({
 
     return (
         <Sheet open={open} onOpenChange={onOpenChange}>
-            <SheetContent className="p-0 sm:data-[side=right]:w-[760px] sm:data-[side=right]:max-w-[calc(100vw-1.5rem)]">
-                <SheetHeader className="gap-1.5 px-8 pt-6 pb-5 pr-16">
-                    <SheetTitle className="flex items-center gap-2.5 text-base font-semibold tracking-tight">
-                        Workspace settings
-                        <WorkspaceRoleBadge role={role} />
-                    </SheetTitle>
-                    <SheetDescription className="truncate">
-                        Profile, people and access for{' '}
-                        <span className="font-medium text-foreground">{active.name}</span>.
-                    </SheetDescription>
+            <SheetContent className="p-0 sm:data-[side=right]:w-[620px] sm:data-[side=right]:max-w-[calc(100vw-1.5rem)]">
+                <SheetHeader className="flex-row items-center gap-3 border-b-0 px-6 pt-5 pb-3 pr-14">
+                    <WorkspaceBadge
+                        name={active.name}
+                        id={active.id}
+                        photoUrl={active.photo_url}
+                        className="size-9 rounded-lg bg-muted text-sm ring-1 ring-foreground/10"
+                    />
+                    <div className="min-w-0">
+                        <SheetTitle className="flex items-center gap-2 leading-tight">
+                            <span className="truncate">{active.name}</span>
+                            <WorkspaceRoleBadge role={role} />
+                        </SheetTitle>
+                        <SheetDescription className="mt-1 text-xs">Workspace settings</SheetDescription>
+                    </div>
                 </SheetHeader>
-                <div className="min-h-0 flex-1 overflow-y-auto px-8 py-7">
-                    <WorkspaceSettingsPanel settings={props.workspaceSettings ?? loaded} />
-                </div>
+                <WorkspaceSettingsPanel pinned settings={props.workspaceSettings ?? loaded} />
             </SheetContent>
         </Sheet>
     );

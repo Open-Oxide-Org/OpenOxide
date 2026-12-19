@@ -1,0 +1,88 @@
+# Changelog
+
+Notable changes per release. Dates are tag dates (UTC). Release assets and notes are on the [Releases page](https://github.com/Open-Oxide-Org/openoxide/releases). Entries are summarized from the tagged commit messages. Versions follow `v0.x.y` while the project is pre-1.0.
+
+## [v0.1.20] - 2026-12-19
+
+- feat: workspaces, swarm queue/realtime operations, snapshots cache, typed Traefik config
+
+## [v0.1.19] - 2026-12-17
+
+- fix: allow https form-action and img-src in CSP so external redirects and remote icons work
+
+## [v0.1.18] - 2026-12-17
+
+- fix: provision swarm local host over SSH via docker_gwbridge, speed up image builds with BuildKit cache
+
+## [v0.1.17] - 2026-12-17
+
+- fix: add timeouts for unreachable hosts and stalled transfers, harden swarm deploy and backups
+
+## [v0.1.16] - 2026-12-17
+
+- feat: Swarm overview page, Apache-2.0 license and new branding
+
+## [v0.1.15] - 2026-12-17
+
+- docs: update README and add architecture right-click demo GIF
+
+## [v0.1.14] - 2026-12-15
+
+- Merge of the `laravel-rust-app` branch for v0.1.14
+
+## [v0.1.13] - 2026-12-14
+
+- Merge of the `laravel-rust-app` branch for v0.1.13
+
+## [v0.1.12] - 2026-12-14
+
+- Merge of the `laravel-rust-app` branch for v0.1.12
+
+## [v0.1.11] - 2026-12-14
+
+- Stop publishing Traefik port 8080; harden installer local-host setup
+
+## [v0.1.10] - 2026-12-13
+
+- docs: add architecture screenshot and hide DNS providers nav item
+
+## [v0.1.9] - 2026-12-13
+
+- Auto-pull missing toolbox image and publish toolbox in release script
+
+## [v0.1.8] - 2026-12-13
+
+- chore: remove GitHub CI/CD workflows and ship pending fixes
+
+## [v0.1.7] - 2026-12-13
+
+- Fix notification unread badge color and destructive-foreground token
+
+## [v0.1.6] - 2026-12-13
+
+- Remove Agent from the Servers context menu
+
+## [v0.1.5] - 2026-12-12
+
+- Pin the OpenOxide release signing public key
+
+## [v0.1.4] - 2026-12-12
+
+- Restage host binaries on upgrade, per-container logs, denser variables sheet
+
+## [v0.1.3] - 2026-12-12
+
+- Move environment edit and delete actions into the environment picker
+
+## [v0.1.2] - 2026-12-12
+
+- Database backups over pipes, agent-host tool support, SSH key and service editing, UI polish
+
+## [v0.1.1] - 2026-12-11
+
+- UI polish (tooltips, deployments, infra) and separate deploy job queue
+
+## [v0.1.0] - 2026-12-10
+
+- Add release script, curl installer (binary/docker modes), and prebuilt-image compose
+
