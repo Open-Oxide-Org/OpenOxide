@@ -1,0 +1,77 @@
+name: Release Artifacts (Manual)
+
+# Builds and uploads unsigned Linux release artifacts + SHA-256 checksums for maintainer review.
+# Signed manifests (openoxide-release.jwt) and Docker Hub pushes remain maintainer-controlled via
+# scripts/release.sh so signing keys are never exposed in CI.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label to stamp into the artifact (e.g., v0.1.21-rc.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Build linux/x86_64 tarball + checksum
+    runs-on: ubuntu-latest
+    env:
+      OPENOXIDE_VERSION: ${{ inputs.version }}
+      CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+    steps:
+      # TODO(maintainer): pin third-party actions to reviewed commit SHAs.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99'
+          targets: x86_64-unknown-linux-musl, wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang musl-tools pkg-config cmake
+
+      - name: Build frontend
+        run: npm ci && npm run build
+
+      - name: Build host agent and WASM monitor
+        run: scripts/build-host.sh x86_64
+
+      - name: Build panel binary
+        run: cargo build --release --locked
+
+      - name: Package tarball and checksum
+        run: |
+          set -euo pipefail
+          name="openoxide-linux-x86_64"
+          stage="dist/${name}"
+          mkdir -p "$stage/storage/app" "$stage/storage/logs"
+          install -m 0755 target/release/openoxide-laravel "$stage/openoxide-laravel"
+          cp -r public resources database "$stage/"
+          cp -r storage/app/agent "$stage/storage/app/agent"
+          cp .env.example "$stage/.env.example"
+          printf '%s\n' "${OPENOXIDE_VERSION}" > "$stage/VERSION"
+          find "$stage" \( -name '.env' -o -name '.env.*' ! -name '.env.example' -o -name '*.sqlite*' \
+            -o -name '*.db' -o -name '*.pem' -o -name '*.key' -o -name 'id_ed25519*' -o -name 'id_rsa*' \) -type f -delete
+          tar -C dist -czf "dist/${name}.tar.gz" "$name"
+          (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openoxide-linux-x86_64-${{ inputs.version }}
+          path: |
+            dist/openoxide-linux-x86_64.tar.gz
+            dist/openoxide-linux-x86_64.tar.gz.sha256
+          retention-days: 14

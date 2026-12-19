@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="OpenOxide — A lightweight, Rust-powered, open-source self-hosted deployment platform.">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="320" rx="16" fill="url(#bg)"/>
+  <g opacity="0.08" stroke="#94A3B8" stroke-width="1">
+    <path d="M0 80 H1200 M0 160 H1200 M0 240 H1200"/>
+    <path d="M200 0 V320 M400 0 V320 M600 0 V320 M800 0 V320 M1000 0 V320"/>
+  </g>
+  <rect x="0" y="0" width="1200" height="5" fill="url(#accent)"/>
+  <g transform="translate(88, 96)">
+    <rect width="128" height="128" rx="28" fill="#0F172A" stroke="#334155" stroke-width="2"/>
+    <g transform="translate(22, 22) scale(3.5)" stroke="#F97316" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M12 3v6.5"/>
+      <path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>
+    </g>
+  </g>
+  <text x="256" y="148" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="72" font-weight="700" letter-spacing="-1.5">OpenOxide</text>
+  <text x="258" y="198" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="400">A lightweight, Rust-powered, open-source self-hosted deployment platform.</text>
+  <text x="258" y="236" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16">Docker Swarm  ·  Compose  ·  mTLS gRPC Agent + SSH Fallback  ·  Apache-2.0</text>
+</svg>
