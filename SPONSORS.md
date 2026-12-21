@@ -1,18 +1,17 @@
 # Sponsors
 
-Thank you to everyone considering supporting OpenOxide!
+OpenOxide is free and open source under the Apache License 2.0 and is maintained in spare time.
 
-## Current Sponsors
+You can support the project on [Buy Me a Coffee](https://buymeacoffee.com/openoxide).
 
-*No confirmed sponsors are listed yet.*
+GitHub Sponsors is **not set up yet** for [@ananddub](https://github.com/ananddub). `.github/FUNDING.yml` is prepared so it also appears under the Sponsor button once the maintainer enrolls.
 
-> **Policy:** No individual or company will be added to this list until their sponsorship is verified, confirmed, and approved by the primary maintainer.
+Other ways to help right now:
 
-## How to Become a Sponsor
+- Star the repository and share it.
+- Report bugs and test releases.
+- Contribute code or docs. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-OpenOxide is an independent, Apache 2.0–licensed open-source project. Sponsorship helps cover CI/CD runners, test infrastructure, documentation hosting, and sustained development time.
+## Current sponsors
 
-- See [FUNDING.md](FUNDING.md) for why we seek sponsorship, how funds are used, proposed monthly tiers (pending maintainer approval), and in-kind infrastructure opportunities.
-- **Support now:** [Buy Me a Coffee](https://buymeacoffee.com/openoxide)
-- GitHub Sponsors onboarding is **pending eligibility and approval** (see `.github/FUNDING.yml` for current status).
-- For corporate or in-kind infrastructure sponsorship inquiries, reach out via GitHub to Anand Kumar Dubey ([@ananddub](https://github.com/ananddub)) or Badal Kumar (project collaborator responsible for sponsorships and partnerships; see [MAINTAINERS.md](MAINTAINERS.md)).
+None yet.

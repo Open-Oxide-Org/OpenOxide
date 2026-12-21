@@ -5,7 +5,7 @@ pub struct Update {
     /// The signed manifest of the newest stable release.
     #[env(
         "OPENOXIDE_UPDATE_FEED",
-        default = "https://github.com/ananddub/openoxide/releases/latest/download/openoxide-release.jwt"
+        default = "https://github.com/Open-Oxide-Org/openoxide/releases/latest/download/openoxide-release.jwt"
     )]
     pub feed: String,
 

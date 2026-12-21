@@ -1,84 +1,33 @@
 # Security Policy
 
-Thank you for helping keep OpenOxide and its users safe. Because OpenOxide manages remote servers, containers, credentials, and deployment pipelines, we take security reports seriously.
+OpenOxide manages servers, SSH keys, certificates and secrets, so security reports are taken seriously.
 
-## Supported Versions
+## Supported versions
 
-OpenOxide is currently pre-1.0 (`0.x`). Security fixes are applied to the latest tagged release on the `master` branch only.
+OpenOxide is pre-1.0 and ships frequently. Only the latest stable release receives security fixes.
 
 | Version | Supported |
 | --- | --- |
-| Latest `0.1.x` release (`v0.1.20`+) | Yes |
-| Older `0.1.x` releases | No — please upgrade to the latest release |
-| Unreleased `master` branch | Best effort (not recommended for production use) |
+| [Latest release](https://github.com/open-Oxide-Org/OpenOxide/releases/latest) | Yes |
+| Older `0.1.x` releases | No. Upgrade to the latest release. |
 
-## Reporting a Vulnerability Privately
+## Reporting a vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues, pull requests, or discussions.**
+Please do **not** open a public issue, discussion or pull request for a vulnerability.
 
-Use GitHub's private vulnerability reporting feature:
+Report it privately through GitHub: <https://github.com/open-Oxide-Org/OpenOxide/security/advisories/new> (the repository's **Security** tab, then **Report a vulnerability**).
 
-- <https://github.com/ananddub/openoxide/security/advisories/new>
+Please include:
 
-### Official Security Contact
+- the affected version and install mode (Swarm, Docker Compose or binary)
+- a description of the issue and its impact
+- steps or a proof of concept to reproduce it
+- any suggested fix
 
-- **Primary security contact:** Anand Kumar Dubey (Primary Maintainer) — via [GitHub Private Vulnerability Reporting](https://github.com/ananddub/openoxide/security/advisories/new) or GitHub profile <https://github.com/ananddub>.
-- No dedicated `security@` email alias is currently verified/active. This document will be updated once one is provisioned.
+You can expect an acknowledgement of your report, and updates as it is investigated. This is a volunteer-maintained project, so no fixed response times are promised. Fixes are published as a new release and credited in the advisory unless you ask to stay anonymous.
 
-### What to Include in a Report
+## Scope
 
-To help us investigate safely and efficiently, please include:
+In scope: the panel, the `openoxide-host` agent (including its gRPC/mTLS channel, exec allow-list policy and WASM monitor guest sandbox), the installer and update mechanism (including release signature verification), authentication and API tokens, and secret handling.
 
-- OpenOxide version (panel and `openoxide-host` agent, if applicable)
-- Affected component or file path (e.g., panel HTTP route, `crates/host_runner`, `crates/os`, installer)
-- Deployment mode (Docker Swarm, Docker Compose, or binary/systemd)
-- Clear description of the vulnerability and potential impact
-- Minimal reproduction steps or a proof of concept (against a local test environment only)
-- Suggested remediation, if you have one
-
-> **Important:** Do **not** include live passwords, API tokens, SSH private keys, `APP_KEY` values, agent CA private keys, or unredacted customer/infrastructure details.
-
-## Responsible Disclosure Policy
-
-We ask security researchers to:
-
-- Give the maintainers a reasonable opportunity to investigate and prepare a fix before publicly disclosing details.
-- Avoid accessing, modifying, or disrupting systems or data that you do not own or have explicit permission to test.
-- Act in good faith to avoid privacy violations and service degradation.
-
-We commit to crediting reporters who wish to be acknowledged in release notes and security advisories once a fix is published.
-
-## Expected Response Process
-
-OpenOxide is maintained by a small volunteer/early-stage team. We do not promise guaranteed SLA response times that we cannot reliably sustain. On a best-effort basis:
-
-1. **Acknowledgment:** The maintainer will review new private advisories as soon as availability permits.
-2. **Triage:** We confirm whether the issue is reproducible, identify affected components and versions, and assess severity.
-3. **Coordination:** We communicate privately inside the GitHub Security Advisory thread regarding status, remediation plans, and disclosure timing.
-4. **Fix & Release:** Fixes are developed privately (using a temporary private fork when available), verified with tests, and shipped as a new tagged release.
-5. **Advisory Publication:** Once a patched release is available, we publish a GitHub Security Advisory summarizing the issue, affected versions, fixed version, and mitigation guidance.
-
-## Vulnerability Handling Workflow
-
-```text
-Private Advisory Submitted
-        │
-        ▼
-  Triage & Reproduce ──► (Not valid / out of scope) ──► Explain & close privately
-        │
-        ▼ (Confirmed)
-  Assess Severity & Affected Versions
-        │
-        ▼
-  Develop Patch Privately + Add Regression Test
-        │
-        ▼
-  Prepare Release (signed manifest & checksums)
-        │
-        ▼
-  Publish Patched Release + GitHub Security Advisory + Reporter Credit
-```
-
-## Security Architecture Notes
-
-For an overview of OpenOxide's trust boundaries, mTLS agent authentication, exec allow-list, and known hardening items, see [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY_AUDIT.md](docs/security-audit.md).
+Out of scope: vulnerabilities in third-party software OpenOxide manages or depends on (Docker, Traefik, upstream crates) that should be reported upstream, and issues that require an already-compromised panel admin account or host.

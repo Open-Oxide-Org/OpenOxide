@@ -1,167 +1,64 @@
 # Contributing to OpenOxide
 
-Thank you for your interest in contributing to OpenOxide! Every contribution — bug reports, documentation, tests, reviews, and code — helps make the project better.
+Thanks for helping. OpenOxide is a self-hosted PaaS written in Rust (Laravel for Rust, Axum, SQLite) with an Inertia + React + TypeScript + Tailwind frontend. See the [README](README.md) for the architecture.
 
-Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
+Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems privately, following [SECURITY.md](SECURITY.md), never in a public issue.
 
-## First-Time Contributor Guide
+## Where to start
 
-1. Look for issues labeled `good first issue` or `help wanted` on [GitHub Issues](https://github.com/ananddub/openoxide/issues).
-2. Comment on the issue before starting work so efforts are not duplicated.
-3. Fork the repository and create a branch off `master`.
-4. Make the smallest focused change that solves the problem, and add or update tests.
-5. Run the relevant checks locally (see [Testing Commands](#testing-commands)).
-6. Open a pull request against `master` using the PR template.
+- Browse [`good first issue`](https://github.com/open-Oxide-Org/OpenOxide/labels/good%20first%20issue) and [`help wanted`](https://github.com/open-Oxide-Org/OpenOxide/labels/help%20wanted).
+- For anything larger than a small fix, open an issue first so the approach can be agreed before you invest time. See the [ROADMAP](ROADMAP.md) for direction.
 
-> **New to Rust or Laravel for Rust?** Check the existing sibling files in `src/http/handlers/`, `src/models/`, and `tests/`, and read [DEVELOPMENT.md](DEVELOPMENT.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+## Local setup
 
-## Required Dependencies
-
-- **Rust** `1.99`+ (edition 2024; see [Cargo.toml](Cargo.toml)) with `rustfmt` and `clippy`
-- **Node.js** `>=22.18.0` (or `>=24.11.0` / `>=26.0.0`; see [package.json](package.json)) and **npm**
-- **Linux / WSL2 / Docker** recommended if working on `crates/host_runner` (uses Unix APIs such as `std::os::unix::process::CommandExt` and `libc::kill`)
-- **Optional for building the host agent:**
-  - `rustup target add x86_64-unknown-linux-musl wasm32-unknown-unknown`
-  - A C compiler / `musl-tools`
-- **Optional for containerized dev environment:** Docker and Docker Compose (`compose.dev.yml`)
-
-## Local Development Setup
-
-### Option A: Docker Dev Environment (recommended for cross-platform parity)
+Requirements: Rust 1.99 or newer (edition 2024), Node.js (`^22.18.0 || ^24.11.0 || >=26.0.0`, matching `package.json`) with npm, and Docker (for the dev container and for exercising deployments).
 
 ```sh
-docker compose -f compose.dev.yml up
+git clone https://github.com/open-Oxide-Org/OpenOxide.git && cd OpenOxide
+docker compose --env-file /dev/null -f compose.dev.yml up -d --build --wait --wait-timeout 900
 ```
 
-The panel runs with live reload (web server, queue worker, scheduler, and Vite) at `http://127.0.0.1:18000`, alongside local dev services (registry, MinIO, Vault, Mailpit). See [docker/dev/README.md](docker/dev/README.md) for details.
+The dev panel listens on `http://127.0.0.1:18000` and keeps `node_modules/`, `target/` and `storage/` in Docker volumes (see [docker/dev/README.md](docker/dev/README.md) for ports, logs and local SSH setup). Passing `--env-file /dev/null` prevents a local `.env` from leaking into the dev container. Run `npm install` on the host only if you want to run frontend checks or Vite outside Docker.
 
-### Option B: Native Host Setup
+The `laravel` CLI runs app commands (`laravel route:list`, `laravel migrate`). If it is not installed, use `cargo run -- <command>`. Building the static `openoxide-host` agent is described in the README under "Development & Building `openoxide-host`".
+
+## Checks before opening a PR
+
+Rust:
 
 ```sh
-git clone https://github.com/ananddub/openoxide.git
-cd openoxide
-cp .env.example .env
-npm ci
-```
-
-Configure `.env` for local SQLite development (see [Environment Configuration](#environment-configuration)), then run migrations and start the dev stack:
-
-```sh
-cargo run -- migrate
-npm run dev
-```
-
-For full details, see [DEVELOPMENT.md](DEVELOPMENT.md).
-
-## Environment Configuration
-
-Copy [.env.example](.env.example) to `.env`. **Important:** the current build compiles SQLite only (`features = ["database-sqlite", "s3", "reverb"]` in [Cargo.toml](Cargo.toml)), even though `.env.example` currently lists `postgres`. For local runs, set:
-
-```dotenv
-DB_CONNECTION=sqlite
-DATABASE_URL=sqlite://storage/database.sqlite
-```
-
-Never commit `.env`, SQLite files, private keys, SSH credentials, or tokens.
-
-## Build Commands
-
-```sh
-# Rust workspace build
-cargo build
-
-# Release panel binary
-cargo build --release --locked
-
-# Static openoxide-host agent + WASM monitor (Linux / musl target)
-scripts/build-host.sh x86_64    # or aarch64
-
-# Frontend production assets
-npm run build
-```
-
-## Testing Commands
-
-```sh
-# Rust tests (full workspace on Linux; filter by name, e.g. cargo test deployments)
-cargo test --workspace
-
-# Formatting and linting (Rust)
 cargo fmt --check
+cargo check --all-targets
+RUST_MIN_STACK=16777216 cargo test --workspace
 cargo clippy --all-targets
+```
 
-# Frontend checks
+Frontend:
+
+```sh
 npm run types:check
-npm run check
+npm run check          # npm run check:fix to auto-fix
 npm run build
 ```
 
-See [TESTING.md](TESTING.md) for test organization, fakes, and subsystem test guidelines.
+## Conventions
 
-## Coding Standards
+The full list lives in [AGENTS.md](AGENTS.md). The ones reviewers enforce most:
 
-- **Backend (Rust):**
-  - Format with `cargo fmt` (`max_width = 120` in `rustfmt.toml`) and keep `cargo clippy --all-targets` clean.
-  - Keep handlers lean and resource-oriented (`index`, `show`, `create`, `store`, `edit`, `update`, `destroy`). Put non-CRUD operations in a focused sub-resource handler module.
-  - Keep a model's factory and policy in the same file as the model.
-  - **Database portability:** Use the Laravel for Rust schema builder, `#[model]` query builder, or portable ANSI SQL — avoid database-specific syntax.
-  - **Typed builders:** Use typed builders in `crates/os` (`OsCli`, `sh!`/`ir!()`) and `crates/builder` instead of interpolated shell strings. If a needed builder method is missing, discuss adding it to the crate rather than using raw shell commands.
-  - **Typed enums/structs:** Model static values (providers, roles, statuses, log levels, middleware types) as typed enums/structs rather than raw strings.
-  - **Separate test files:** Never add inline `#[cfg(test)] mod tests { ... }` blocks inside production files. Place tests under `tests/` or dedicated `*_test.rs` files.
-- **Frontend (TypeScript / React):**
-  - TypeScript strict mode (`npm run types:check`).
-  - Format and lint with `npm run check` (`vp check`, 4-space indent, single quotes, 120 print width; auto-fix with `npm run check:fix`).
+- **Match existing patterns.** Look at sibling files first. Keep handlers lean and resource-oriented (`index`, `show`, `create`, `store`, `edit`, `update`, `destroy`).
+- **Typed builders, not shell strings.** Operations on remote servers, Docker, Git, systemd, files and builds go through `crates/os` and `crates/builder`. Do not add raw `sh -c` or string-interpolated commands. If a builder method is missing, add it to the crate or open an issue.
+- **Typed values.** Model static values (schemes, roles, statuses, providers, log levels) as enums or structs, not string literals.
+- **Database portability.** Use the schema builder, the `#[model]` query builder or portable ANSI SQL. No SQLite-only or Postgres-only syntax. Migrations are forward-only.
+- **Separate test files.** Never put inline test functions inside production files. Put tests under `tests/` or in dedicated `*_test.rs` files (loaded via `#[cfg(test)] #[path = "..._test.rs"] mod tests;`). Test app behavior with HTTP feature tests and subsystem fakes, not framework behavior.
+- **Comments** only for a non-obvious reason, never to narrate code.
+- **Releases are local.** There is no CI/CD release pipeline and PRs must not add one. Maintainers publish with `scripts/release.sh`.
 
-## Branch Naming Conventions
+## Pull requests
 
-Always branch from `master`:
+- Keep a PR to one logical change, branched from `master`.
+- Describe what changed and why. Include screenshots for UI changes.
+- Add or update tests, and run the checks above. Say so in the PR if something could not be run.
+- Update the README or `CHANGELOG.md` when behavior visible to users changes.
+- Do not commit secrets, `.env` files, or release keys.
 
-- `feat/<short-description>` — new features
-- `fix/<short-description>` — bug fixes
-- `docs/<short-description>` — documentation changes
-- `test/<short-description>` — test additions or improvements
-- `refactor/<short-description>` — non-behavioral refactoring
-- `chore/<short-description>` — tooling, dependencies, CI, or maintenance
-- `security/<short-description>` — security fixes (coordinate privately first via [SECURITY.md](SECURITY.md)!)
-
-## Commit Message Conventions
-
-Use [Conventional Commits](https://www.conventionalcommits.org/) style, matching recent history:
-
-```text
-<type>(<optional scope>): <concise imperative summary>
-```
-
-Common types: `feat`, `fix`, `docs`, `test`, `refactor`, `style`, `chore`, `security`.
-
-Example: `fix(webhooks): use constant-time comparison for GitLab token`
-
-## Pull Request Guidelines
-
-- Target the `master` branch.
-- Keep PRs small and focused on one logical change.
-- Fill out `.github/PULL_REQUEST_TEMPLATE.md` completely (description, related issue, testing completed, docs updates, security implications, breaking changes).
-- Do not mix unrelated formatting changes with functional edits.
-- Never commit secrets, real IP addresses, or unredacted logs.
-- All required CI checks must pass before merge.
-
-## Issue Reporting Process
-
-- **Bugs:** Use the **Bug Report** template (`.github/ISSUE_TEMPLATE/bug_report.yml`) with version, OS, deployment mode, steps to reproduce, and sanitized logs.
-- **Features:** Use the **Feature Request** template (`.github/ISSUE_TEMPLATE/feature_request.yml`).
-- **Documentation:** Use the **Documentation** template (`.github/ISSUE_TEMPLATE/documentation.yml`).
-- **Security issues:** **Never** open a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/ananddub/openoxide/security/advisories/new).
-
-## Documentation Contribution Process
-
-- Update root markdown docs (`README.md`, `ARCHITECTURE.md`, etc.) and matching pages in `docs-site/` when changing user-facing behavior, configuration, CLI commands, or APIs.
-- Only document features that are implemented and verified in the repository.
-- Test all documented commands before opening a PR.
-- Verify the docs site builds cleanly (`cd docs-site && npm ci && npm run build`).
-
-## Code Review Expectations
-
-- Reviews are conducted by the primary maintainer (and scoped collaborators where appropriate) on a best-effort basis; OpenOxide does not promise fixed turnaround SLAs.
-- Reviewers check correctness, security implications, adherence to typed-builder and database-portability conventions, test coverage, and scope.
-- Expect constructive, specific feedback. Respond to review comments with follow-up commits or clear explanations.
-- Maintainer approval is required before merging any pull request into `master`.
+By contributing you agree that your contributions are licensed under the [Apache License 2.0](LICENSE.md).

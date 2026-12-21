@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # OpenOxide installer.
-#   curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash                 # Docker Swarm (default)
-#   curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash -s -- --docker  # plain Docker Compose
-#   curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash -s -- --binary  # binary + systemd
+#   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash                 # Docker Swarm (default)
+#   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --docker  # plain Docker Compose
+#   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --binary  # binary + systemd
 #
 # Modes:
 #   (default)  Docker Swarm, same as --swarm. Installs Docker if missing (get.docker.com), initializes Swarm when this
@@ -35,7 +35,7 @@ set -Eeuo pipefail
 # shellcheck disable=SC2154  # rc is assigned inside the trap
 trap 'rc=$?; echo "error: install.sh failed (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 
-repo="ananddub/openoxide"
+repo="Open-Oxide-Org/openoxide"
 raw="https://raw.githubusercontent.com/${repo}/master"
 mode="${OPENOXIDE_INSTALL_MODE:-}"
 migrate_compose=0

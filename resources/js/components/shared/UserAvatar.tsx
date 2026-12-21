@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 const SIZES = {
     xs: { box: 'size-5', icon: 'size-3' },
     sm: { box: 'size-6', icon: 'size-3.5' },
+    md: { box: 'size-9', icon: 'size-4' },
     xl: { box: 'size-14', icon: 'size-6' },
 } as const;
 

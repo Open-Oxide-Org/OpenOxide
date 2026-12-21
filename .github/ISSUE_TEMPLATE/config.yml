@@ -1,11 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Security Vulnerability (Private Report)
-    url: https://github.com/ananddub/openoxide/security/advisories/new
-    about: Please report security vulnerabilities privately — never open a public issue.
-  - name: Support & Troubleshooting Guide
-    url: https://github.com/ananddub/openoxide/blob/master/SUPPORT.md
-    about: Check where to ask questions and how to prepare a sanitized report.
-  - name: GitHub Discussions
-    url: https://github.com/ananddub/openoxide/discussions
-    about: Ask questions, share ideas, and discuss the roadmap (once enabled by maintainer).
+    - name: Report a security vulnerability
+      url: https://github.com/Open-Oxide-Org/openoxide/security/advisories/new
+      about: Report vulnerabilities privately. Do not open a public issue.
+    - name: Read the docs
+      url: https://github.com/Open-Oxide-Org/openoxide#readme
+      about: Installation, configuration and update documentation.

@@ -1,4 +1,3 @@
-use laravel::inertia::{self, Page, props};
 use laravel::model::update;
 use laravel::prelude::*;
 use laravel::validation::invalid;
@@ -7,6 +6,7 @@ use serde::Serialize;
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::SaveWorkspace;
+use crate::http::handlers::projects;
 use crate::models::{InvitationStatus, User, Workspace, WorkspaceInvitation, WorkspaceMember, WorkspaceRole};
 
 #[derive(Serialize)]
@@ -27,7 +27,7 @@ struct InvitationView {
     expires_at: laravel::time::Timestamp,
 }
 
-/// What the settings sheet and page show: the active workspace's members and its open invitations.
+/// What the settings sheet shows: the active workspace's members and its open invitations.
 #[derive(Serialize)]
 pub struct WorkspaceSettings {
     members: Vec<MemberView>,
@@ -83,13 +83,6 @@ impl WorkspaceSettings {
     }
 }
 
-/// The active workspace's settings, for someone who opens the page directly.
-pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
-    let settings = WorkspaceSettings::load(&user).await?;
-
-    Ok(inertia::render("Workspace", props! { workspaceSettings => settings }))
-}
-
 pub async fn store(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<SaveWorkspace>,
@@ -107,7 +100,7 @@ pub async fn store(
     )
     .await;
 
-    Ok(redirect!(index).with("status", "Workspace created."))
+    Ok(redirect!(projects::index).with("status", "Workspace created."))
 }
 
 pub async fn update(
@@ -150,7 +143,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
 
     AuditRecorded::emit(&user, "workspace.deleted", "access", "workspace", Some(&name), None).await;
 
-    Ok(redirect!(index).with("status", "Workspace deleted."))
+    Ok(redirect!(projects::index).with("status", "Workspace deleted."))
 }
 
 pub(super) async fn managed(user: &User, id: u64) -> laravel::Result<(Workspace, WorkspaceRole)> {

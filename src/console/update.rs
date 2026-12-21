@@ -48,7 +48,8 @@ pub async fn manifest(
         console.error("Only stable vX.Y.Z releases are announced to panels.");
         return Ok(1);
     }
-    let base = base_url.unwrap_or_else(|| format!("https://github.com/ananddub/openoxide/releases/download/{version}"));
+    let base =
+        base_url.unwrap_or_else(|| format!("https://github.com/Open-Oxide-Org/openoxide/releases/download/{version}"));
     let mut artifacts = BTreeMap::new();
     for entry in artifact {
         let Some((arch, path)) = entry.split_once('=') else {

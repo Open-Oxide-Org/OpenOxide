@@ -1,133 +1,35 @@
 <div align="center">
 
-<img src="docs/assets/openoxide-banner.svg" alt="OpenOxide banner" width="100%" />
-
-<br />
-
 # OpenOxide
 
-**OpenOxide — A lightweight, Rust-powered, open-source self-hosted deployment platform.**
+**A self-hosted PaaS written in Rust.**
+Deploy apps, Compose/Swarm stacks and databases to your own servers, and run DNS, certificates, secrets, backups and alerts from one panel.
 
-Deploy applications, Compose/Swarm stacks, and databases to your own Linux servers, and manage DNS, TLS certificates, secrets, backups, notifications, and live infrastructure from a single panel.
-
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE.md)
-[![Latest Release](https://img.shields.io/github/v/release/ananddub/openoxide)](https://github.com/ananddub/openoxide/releases)
-[![GitHub Stars](https://img.shields.io/github/stars/ananddub/openoxide?style=flat)](https://github.com/ananddub/openoxide/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/ananddub/openoxide?style=flat)](https://github.com/ananddub/openoxide/network/members)
-[![CI](https://github.com/ananddub/openoxide/actions/workflows/ci.yml/badge.svg)](https://github.com/ananddub/openoxide/actions/workflows/ci.yml)
-
-[Repository](https://github.com/ananddub/openoxide) ·
-[Architecture](ARCHITECTURE.md) ·
-[Roadmap](ROADMAP.md) ·
-[Contributing](CONTRIBUTING.md) ·
-[Security](SECURITY.md) ·
-[Funding](FUNDING.md)
+![Rust](https://img.shields.io/badge/Rust-1.99-orange?logo=rust)
+![React](https://img.shields.io/badge/Inertia-React%20%2B%20TypeScript-61dafb?logo=react)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 </div>
 
-> **Project status:** OpenOxide is early-stage (`0.x`, currently `v0.1.20`). It is under active development and is not yet labeled production-ready. A hosted marketing website, public documentation domain, and community chat server are not yet live — links will be added here only once active and verified.
->
-> **CI badge note:** The CI badge targets `.github/workflows/ci.yml`, which is added in this branch and becomes active once merged to `master`.
+OpenOxide is built on [Laravel for Rust](https://laravel.com/rust/docs) with an Inertia + React + TypeScript + Tailwind frontend. Repository: <https://github.com/open-Oxide-Org/OpenOxide> | Docs: <https://docs.openoxide.in>
 
----
-
-## Overview
-
-OpenOxide is a self-hosted Platform as a Service (PaaS) built on [Laravel for Rust](https://laravel.com/rust/docs) with an Inertia v3 + React 19 + TypeScript + Tailwind frontend. It manages remote servers through a static Rust host agent (`openoxide-host`) communicating over mTLS gRPC (direct or dial-out tunnel on port `7443`), with SSH (`oxos` + `russh`) as bootstrap and fallback.
-
-## Supported Platforms
-
-| Component | Supported Platforms & Modes |
+| | |
 | --- | --- |
-| **Control panel (Docker Swarm / Compose)** | Linux (`x86_64` prebuilt image; `docker compose` / Swarm) |
-| **Control panel (binary + systemd)** | Linux with `systemd` (`x86_64` and `aarch64` tarballs when built for that arch) |
-| **Managed servers (`openoxide-host`)** | Linux with `systemd` (`x86_64` / `aarch64` static `musl` binary) |
-| **SSH fallback** | Linux servers reachable via SSH with Docker installed |
-| **Local development** | Linux, macOS, or Windows (use WSL2 / `compose.dev.yml` for `crates/host_runner`, which uses Unix APIs) |
+| **Single panel process** | Web server, queue worker, scheduler and Reverb (WebSocket) run together as one `serve:all` process in the production container. |
+| **Static Rust agent** | `openoxide-host` is a static `musl` binary (~5.8 MB for an `x86_64` `agent` profile build, depending on toolchain and target) that runs as a systemd service on each managed server. |
+| **NAT-friendly** | Hosts talk to the panel over mTLS gRPC, dialed directly or through an outbound tunnel. SSH is the bootstrap and fallback. |
+| **Typed, not stringly** | Remote operations go through typed builders (`crates/os`, `crates/builder`) instead of hand-written shell strings. |
 
-## Verified Key Features
+**Stack:** Rust 1.99 (edition 2024) with [Laravel for Rust](https://laravel.com/rust/docs) 0.4 and Axum, SQLite (the only driver compiled into this build), Inertia + React 19 + TypeScript + Tailwind, `@xyflow/react` for the topology canvas, CodeMirror for the editors, xterm.js for the terminal, Traefik on managed servers.
 
-Every feature listed below is implemented in this repository:
-
-| Area | Verified Capabilities |
-| --- | --- |
-| **Single-process panel** | Web server, queue worker, scheduler, and Reverb WebSocket server run together via `serve:all`. |
-| **Hybrid remote transport** | `ServerExecutor` routes commands over mTLS gRPC (direct or outbound NAT-friendly tunnel `:7443`) to `openoxide-host`, with SSH (`oxos` + `russh`) bootstrap and fallback. |
-| **Typed remote builders** | Remote OS, Docker, Git, rclone, archive, and systemd operations go through typed builders in `crates/os` and `crates/builder` instead of hand-assembled shell strings. |
-| **Applications & builders** | Source types including Git repositories and archive **Drop** uploads; 6 builders: Dockerfile, Nixpacks, Railpack, Heroku buildpacks, Paketo buildpacks, and static sites. Deploy logs, rollbacks, and webhooks for GitHub, GitLab, Gitea, and Bitbucket. |
-| **Stacks & orchestration** | Docker Compose and Docker Swarm stacks, Swarm overview, node management, join tokens, scaling, Raft role auto-heal, cached snapshots, and realtime Swarm operations. |
-| **Databases** | Managed PostgreSQL, MySQL, MariaDB, MongoDB, Redis, and libSQL services. |
-| **Workspaces & RBAC** | Multi-workspace support with member roles, invitations, workspace switching, photos, starring, and workspace-scoped unique names. |
-| **Projects & environments** | Group services into projects and environments with encrypted per-environment variables. |
-| **Templates, Git & registries** | One-click service templates, Git providers (including GitLab/Gitea OAuth and GitHub App manifest flow), container registries, and tags. |
-| **DNS management** | 7 verified providers: Cloudflare, Route 53, OVH, Porkbun, Hostinger, Infomaniak, and Spaceship (zones, records, sync, batch edits). |
-| **Web proxy & TLS** | Per-server Traefik management, typed Traefik configuration, `/infra` file browser/editor, and certificate management (issue, install, regenerate). |
-| **Secrets & SSH keys** | Encrypted secret storage (`laravel::crypt::Encrypted<T>`), Vault provider integration, and SSH key management. |
-| **Backups & schedules** | Service backups to S3-compatible destinations (with optional encryption and secret redaction), panel backup archives, and scoped cron schedules with run history and cancellation. |
-| **Observability & terminal** | Live server metrics, per-container stats, access-log analytics (with GeoIP), audit log with export and retention pruning, and browser PTY terminal (gRPC shell or SSH PTY fallback). |
-| **Notifications** | 12 channels: Slack, Telegram, Discord, Lark, SMTP, Resend, Gotify, ntfy, Mattermost, Pushover, Telnyx SMS, and custom webhooks. |
-| **API & signed updates** | `/api/v1` REST endpoints with SHA-256 hashed bearer tokens; Ed25519-signed release manifests verified against `deploy/release.pub` with external updater rollback. |
-
-## Screenshots
-
-Only verified screenshots captured from the repository are shown below. See the [screenshot checklist](docs/screenshots/CHECKLIST.md) for upcoming captures.
-
-![OpenOxide stack architecture topology canvas showing services, domains, volume backups, and schedules](docs/screenshots/architecture.png)
-*Stack architecture topology canvas showing services, domains, volume backups, and schedules.*
-
-![Right-click menu on the architecture canvas opening logs and a terminal](docs/screenshots/architecture-rightclick-demo.gif)
-*Right-clicking a service node on the topology canvas to open logs or a terminal.*
-
-## Quick Installation Guide
-
-### One-line install (Docker Swarm default)
-
-```sh
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash
-```
-
-Alternative modes:
-
-```sh
-# Plain Docker Compose
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash -s -- --docker
-
-# Release binary as a systemd service
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash -s -- --binary
-```
-
-Options can be passed as environment variables (e.g., `PORT=9000`, `OPENOXIDE_VERSION=v0.1.20`, `OPENOXIDE_INSTALL_MODE=swarm|docker|binary`). Re-running `install.sh` upgrades an existing installation in place and preserves `.env` and data. Open the printed URL (default `http://<your-ip>:8000`) to register the initial administrator account (registration closes automatically after the first account is created).
-
-### From a local checkout
-
-```sh
-git clone https://github.com/ananddub/openoxide.git
-cd openoxide
-./install.sh --docker          # pulls the prebuilt image (never builds from source)
-# or:
-docker compose up -d           # panel on http://localhost:8000
-```
-
-See [docs-site/](docs-site/) and [RELEASE.md](RELEASE.md) for configuration, updates, and rollback instructions.
-
-## Minimum System Requirements
-
-No formal benchmarked hardware minimums have been published yet. Baseline practical requirements for running the panel and development stack:
-
-- **Control panel (production container):** Linux host with Docker (`docker compose` or Swarm), persistent volume for SQLite + `storage/`, open TCP ports `8000` (panel HTTP/WebSocket) and `7443` (optional agent tunnel).
-- **Managed server:** Linux host with `systemd` (for `openoxide-host`), Docker Engine, and SSH access for initial bootstrap/fallback.
-- **Local development (from source):** Rust `1.99`+ (edition 2024), Node.js `>=22.18.0`, npm, and Docker/WSL2 if developing `crates/host_runner`.
-
-Reproducible baseline benchmarks are planned in [Month 1 of the Roadmap](ROADMAP.md).
-
-## Architecture Overview
+## Architecture
 
 ```mermaid
 flowchart LR
-    B[Browser] -- "HTTP / WebSocket" --> P
+    B[Browser] -- HTTP / WebSocket --> P
 
-    subgraph Panel["OpenOxide Panel (serve:all)"]
-        P[Axum + Inertia UI]
+    subgraph Panel["OpenOxide panel (serve:all, one container)"]
+        P[Web + Inertia UI]
         Q[Queue worker]
         S[Scheduler]
         R[Reverb]
@@ -141,7 +43,7 @@ flowchart LR
     X -- "mTLS gRPC (dial-out tunnel :7443)" --> H
     X -. "SSH (russh) bootstrap / fallback" .-> H
 
-    subgraph Server["Managed Server"]
+    subgraph Server["Managed server"]
         H["openoxide-host<br/>(systemd, static musl)"]
         T[Traefik proxy]
         D[Docker / Swarm]
@@ -151,73 +53,179 @@ flowchart LR
     end
 ```
 
-For detailed diagrams covering frontend/backend communication, remote agent transport, deployment flow, container/Swarm management, authentication, database interactions, backups/restore, and security trust boundaries, see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+| Path | Purpose |
+| --- | --- |
+| `src/` | Panel: handlers, models, jobs, services, routes |
+| `resources/js/` | Inertia React pages and components |
+| `crates/host_runner` | The `openoxide-host` agent |
+| `crates/agent_grpc` | gRPC protocol shared by panel and host |
+| `crates/wasm_monitor` | WASM guest modules pushed to hosts |
+| `crates/os` | Typed SSH/OS, Docker, Git and systemd builders (`russh`) |
+| `crates/builder` | Typed build and deploy plans |
+| `crates/dns` | DNS provider clients |
 
-## Technology Stack
+**Transports.** `ServerExecutor` (`src/services/server_executor.rs`) is the single place that decides how a command reaches a server. A live host carries `exec`, `exec_stream`, `upload` and `shell` over gRPC. A host behind NAT dials the panel's tunnel listener; a reachable host can be dialed through the server's `grpc_endpoint`. Otherwise the same calls run over SSH. Deployments, the Traefik proxy and the browser terminal all use it.
 
-- **Backend:** Rust `1.99`+ (edition `2024`), [Laravel for Rust](https://laravel.com/rust/docs) `0.4`, Axum `0.8`, Tonic/Prost gRPC, Tokio, `russh` `0.45`, `wasmi` `2.0.5`
-- **Database:** SQLite (only driver compiled into current builds; migrations are written portably for SQLite/Postgres)
-- **Frontend:** Inertia v3, React 19, TypeScript 5.9, Tailwind CSS v4, `vite-plus`, `@xyflow/react`, CodeMirror, xterm.js
-- **Host proxy & runtime:** Traefik, Docker Engine / Docker Swarm, `rclone` (backups)
+**Agent lifecycle.** "Setup Server" installs Docker, uploads the published binary (SHA-256 verified) and starts the `openoxide-host` service. Upgrades keep the previous binary as `*.prev` and roll back automatically if the new build does not start or reconnect; `laravel agent:rollback <server>` does it by hand. The server needs systemd.
 
-## Security Overview
+## Features
 
-- Panel and `openoxide-host` authenticate with mutual TLS (panel-managed CA in `agent-ca/`) plus constant-time `{server_id}.{secret}` bearer tokens.
-- `openoxide-host` enforces a shell-free exec allow-list of 17 programs (`docker`, `git`, `mkdir`, `test`, `tee`, `tar`, `unzip`, `rm`, `env`, `nixpacks`, `railpack`, `pack`, `rclone`, `openssl`, `install`, `dd`, `mv`) with subcommand/flag validation, path-prefix checks, symlink checks, and cleared environment variables.
-- Sensitive model columns use `laravel::crypt::Encrypted<T>`; API tokens store SHA-256 hashes only; releases are verified with Ed25519 signatures against `deploy/release.pub`.
-- Note: `openoxide-host` runs as root and the browser terminal defaults to enabled (`OPENOXIDE_AGENT_ALLOW_SHELL=true`); disable it when not required.
-- For vulnerability reporting, see **[SECURITY.md](SECURITY.md)**. For the full code audit and hardening recommendations, see **[docs/security-audit.md](docs/security-audit.md)**.
+| Area | What you get |
+| --- | --- |
+| **Applications** | 6 source types (including **Drop**, an uploaded archive) and 6 builders: Dockerfile, Nixpacks, Railpack, Heroku buildpacks, Paketo buildpacks, static sites. Deployments, logs, rollbacks, Git webhooks (GitHub, GitLab, Gitea, Bitbucket). |
+| **Stacks** | Compose and Swarm stacks for multi-service projects. |
+| **Databases** | PostgreSQL, MySQL, MariaDB, MongoDB, Redis, libSQL. |
+| **Templates, Git, registries** | One-click service templates, Git providers (with OAuth), container registries, tags. |
+| **DNS** | 7 providers: Cloudflare, Route 53, OVH, Porkbun, Hostinger, Infomaniak, Spaceship. Zones, records, sync, batch edits. |
+| **Web server & TLS** | Traefik proxy managed per server; certificates (issue, install, regenerate). |
+| **Secrets** | Vault providers for secret references, SSH key management. |
+| **S3 backups** | Service backups to S3-compatible destinations. |
+| **Schedules** | Scoped schedules with run history and cancellation. |
+| **Projects & environments** | Group services into projects with environments and per-environment variables. |
+| **Topology canvas** | Live architecture canvas of a stack's services, domains, volume backups and schedules. Right-click a node for Open, View Logs and Open Terminal; runtime icons are shown per service. |
+| **Traefik `/infra` editor** | Browse and edit Traefik configuration files on each server from the panel. |
+| **Analytics** | Per-service access-log analytics (with GeoIP) and live server metrics. |
+| **Servers** | One-click setup, live metrics, browser terminal (gRPC shell, SSH PTY fallback). |
+| **Notifications** | 12 channels: Slack, Telegram, Discord, Lark, SMTP, Resend, Gotify, ntfy, Mattermost, Pushover, Telnyx SMS, custom webhooks. |
+| **API** | `/api/v1` with bearer API tokens (deployments, deploy, cancel, schedules, run). |
+| **Audit log** | Recorded actions with configurable retention. |
 
-## Comparison with Existing Alternatives
+![OpenOxide stack architecture topology canvas showing services, domains, volume backups, and schedules](docs/screenshots/architecture.png)
+*Stack architecture canvas showing services, domains, volume backups, and schedules.*
 
-The table below lists **verifiable architectural facts** only. No speed, memory, or security superiority claims are made without reproducible benchmark evidence.
+![Right-click menu on the architecture canvas opening logs and a terminal](docs/screenshots/architecture-rightclick-demo.gif)
+*Right-clicking a service on the canvas to open its logs or a terminal.*
 
-| Attribute | OpenOxide | Coolify | Dokploy | CapRover |
-| --- | --- | --- | --- | --- |
-| **License** | Apache-2.0 | Apache-2.0 | Apache-2.0 (core) | Apache-2.0 |
-| **Primary backend language** | Rust | PHP (Laravel) | TypeScript / Node.js | TypeScript / Node.js |
-| **Default database** | SQLite | PostgreSQL | PostgreSQL | File-based config / Docker |
-| **Default reverse proxy** | Traefik | Traefik | Traefik | Nginx |
-| **Remote execution model** | `openoxide-host` (mTLS gRPC + tunnel) with SSH fallback | SSH | SSH / Docker Swarm | Docker Swarm |
-| **Project maturity** | Early-stage (`0.x`) | Mature open-source | Mature open-source | Mature open-source |
+## Quick Start
 
-*Note: External project attributes reflect their publicly documented architectures and may evolve over time.*
+### One-line install
 
-## Development Roadmap
+Installs OpenOxide on **Docker Swarm** by default (like Dokploy): installs Docker if missing, initializes Swarm, creates the `openoxide-swarm` and `openoxide-internal` overlay networks and deploys the `openoxide-panel` stack (a single panel service pinned to a manager, with SQLite in WAL mode on the `openoxide-storage` volume and stop-first updates):
 
-See **[ROADMAP.md](ROADMAP.md)** for the full six-month grant roadmap and proposed targets (explicitly separated from achieved results).
+```sh
+curl -sSL https://raw.githubusercontent.com/open-Oxide-Org/OpenOxide/master/install.sh | bash
+```
+
+Pass `--docker` for plain Docker Compose or `--binary` for the release binary as a systemd service (or set `OPENOXIDE_INSTALL_MODE=docker|binary`); Swarm always uses SQLite. A machine that already runs a Compose or systemd install is upgraded in place in that mode unless you pass `--swarm` (with `--migrate-from-compose` to move Compose data over). Use `PORT=9000` for another port and `OPENOXIDE_VERSION=v0.1.20` to pin a release. Re-running upgrades in place and keeps your `.env` and data. Open the printed URL (default `http://<your-ip>:8000`) and register the first account.
+
+### From a checkout
+
+```sh
+git clone https://github.com/open-Oxide-Org/OpenOxide.git && cd OpenOxide
+./install.sh --docker          # Docker Compose; pulls the prebuilt image (never builds from source)
+docker compose up -d           # or skip the script: panel on http://localhost:8000
+```
+
+### Publishing a release (no CI/CD)
+
+Releases are built and published from your machine with one command:
+
+```sh
+./scripts/release.sh vX.Y.Z                # GitHub Release (tarball + .sha256) and Docker Hub image
+./scripts/release.sh vX.Y.Z --no-docker    # GitHub Release only
+./scripts/release.sh vX.Y.Z --no-gh        # Docker Hub image only (tarball is still built in dist/)
+./scripts/release.sh vX.Y.Z --with-toolbox # Force rebuilding and pushing the toolbox image
+```
+
+It builds the frontend, the `openoxide-host` agent and the panel binary, writes `dist/openoxide-linux-<arch>.tar.gz` plus `.sha256`, uploads them with `gh release create` (or `gh release upload --clobber` when the tag exists), then builds and pushes `dubeyanand/openoxide:<version>` and `:latest`. Prerequisites: `gh auth login`, and `docker login` to Docker Hub.
+
+Key `.env` / Compose variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `8000` | Panel HTTP port |
+| `APP_URL` | `http://<host>:<PORT>` | Public URL. In production the panel only answers on this host; others get `400`. Edit it and re-run the installer to change. |
+| `REVERB_PORT` | `8080` | Internal realtime (WebSocket) port; proxied over `PORT` by the panel and not published separately in `compose.yml` |
+| `TUNNEL_PORT` | `7443` | Where NAT'd hosts dial in |
+| `OPENOXIDE_PUBLIC_URL` | empty | Set when hosts reach the panel through a different address |
+| `REVERB_APP_KEY` / `REVERB_APP_SECRET` | generated | Realtime credentials |
+
+- The container applies migrations on every start. The database is SQLite (the only driver compiled into this build).
+- Data (database, `storage/`, and the `agent-ca/` certificate authority) lives in the `openoxide_storage` volume. `docker compose down` keeps it; `docker compose down -v` deletes it.
+- Logs: `docker compose logs -f`. Stop: `docker compose stop`. Update: use the dashboard or re-run the installer. `docker compose pull && docker compose up -d` also works, except after a dashboard update, which pins a local `openoxide-managed` image that cannot be pulled; re-running the installer removes the pin.
+
+## Updates
+
+The sidebar shows the running version and an **Update** badge when a newer stable release is published. The panel admin (the first registered user, or `OPENOXIDE_CURRENT_HOST_OWNER_ID`) opens it, reads the changelog and clicks **Update Now**. The updater runs outside the panel (its own systemd unit, or a Docker sidecar), so it survives the restart. It verifies the release, backs up the database, migrates, checks health and rolls back if the new panel is not healthy. The panel is read-only until that check passes. Connected agents are then updated, each with its own result.
+
+- **Limits.** SQLite only. The updater does not rewrite `compose.yml`. `scripts/release.sh` builds only for the machine it runs on, so publish from x86_64: the panel image is single-architecture, and only the agent architectures the release ships are updated. An update cannot start while a deployment is running.
+
+### Maintainer setup (once)
+
+Releases are signed with a dedicated Ed25519 key. The `.sha256` files and git tags cannot stand in for it, and neither can the agent CA, which each panel generates for itself. Updates stay disabled until the public half is committed.
+
+1. Create the key outside the repository, then back it up offline. If it is lost, every install needs a manual upgrade to trust a new one.
+   ```sh
+   (umask 077 && mkdir -p ~/.config/openoxide && openssl genpkey -algorithm ed25519 -out ~/.config/openoxide/release.key)
+   ```
+2. Append the public half to `deploy/release.pub`. The file must hold exactly one key.
+   ```sh
+   openssl pkey -in ~/.config/openoxide/release.key -pubout >> deploy/release.pub
+   ```
+3. Commit `deploy/release.pub` and merge it, with this feature, into `master` **before** releasing: the key is compiled into the panel, and the installer downloads `compose.yml` from `master`.
+4. Publish a stable tag. `release.sh` stops before publishing anything if the key and `deploy/release.pub` do not match.
+   ```sh
+   OPENOXIDE_RELEASE_SIGNING_KEY=~/.config/openoxide/release.key ./scripts/release.sh vX.Y.Z
+   ```
+   `OPENOXIDE_RELEASE_NOTES=notes.md` sets the changelog and `OPENOXIDE_RELEASE_MIN_VERSION=vA.B.C` the oldest version that may update directly. Pre-release tags are never announced. Do not use `--no-docker` (Docker installs need the image) or `--no-gh` (panels read the manifest from the GitHub release).
+5. Upgrade each existing install once by re-running the installer. Panels older than this feature cannot update themselves. Later releases appear in the sidebar.
+
+To rotate the key, put the new public key in `deploy/release.pub` and publish one release signed with the **old** key, with `OPENOXIDE_UPDATE_PUBLIC_KEY=<old base64 body>` set. Sign later releases with the new key. A panel that skips that transition release needs a manual upgrade.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `OPENOXIDE_UPDATE_MODE` | detected | `binary`, `docker` or `off` |
+| `OPENOXIDE_UPDATE_FEED` | latest GitHub release | Signed release manifest URL |
+| `OPENOXIDE_UPDATE_PUBLIC_KEY` | `deploy/release.pub` | Trusted signing key |
+
+## Development & Building `openoxide-host`
+
+Live-reload dev container (web server, queue worker, scheduler, Vite):
+
+```sh
+docker compose -f compose.dev.yml up   # panel on http://127.0.0.1:18000
+```
+
+Build the static host agent and the WASM monitor (needs `rustup target add x86_64-unknown-linux-musl wasm32-unknown-unknown` and a C compiler):
+
+```sh
+scripts/build-host.sh [x86_64|aarch64] [--publish]
+```
+
+It stages the binaries in `storage/app/agent/`; the panel publishes a staged build the first time server setup needs it. To publish and roll out a release, use `scripts/release-host.sh [x86_64] [aarch64] [--rollout]`.
+
+Checks:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets
+cargo check --all-targets
+RUST_MIN_STACK=16777216 cargo test --workspace  # all Rust tests (filter: cargo test deployments)
+npm run types:check                             # TypeScript
+npm run check                                   # frontend lint/format (`npm run check:fix` to auto-fix)
+npm run build                                   # production frontend assets
+cargo run -- route:list                         # or `laravel route:list`
+```
+
+Tests live in `tests/` and in separate `*_test.rs` files (wired via `#[cfg(test)] #[path = "..._test.rs"] mod tests;`), never as inline test logic in production code. HTTP feature tests use subsystem fakes (`queue::fake`, `mail::fake`, ...).
+
+## Security (mTLS)
+
+- Panel and hosts authenticate with mTLS; the panel runs its own certificate authority (`agent-ca/` in the storage volume).
+- The host token is `{server_id}.{secret}`, compared in constant time. Rotate it with `laravel agent:token <server>`.
+- The host enforces an exec allow-list (`EXEC_ALLOWED_PROGRAMS` in `crates/agent_grpc/src/lib.rs`) covering 17 binaries: `docker`, `git`, `mkdir`, `test`, `tee`, `tar`, `unzip`, `rm`, `env`, `nixpacks`, `railpack`, `pack`, `rclone`, `openssl`, `install`, `dd`, and `mv`. No shell is invoked; `crates/host_runner/src/capabilities/exec.rs` restricts subcommands, flags, argument forms, writable path prefixes (rejecting symlinks on `install`/`dd`/`mv`), `env` wrappers (validating the wrapped program and blocking variables such as `LD_*`, `GIT_*`, `DOCKER_*`, `PATH`, `HOME`, `SHELL`, `BASH_ENV`, `ENV`, and `IFS`), and upload roots.
+- The service runs as root, so the host token and the browser terminal give root on the server. The terminal is on by default; set `OPENOXIDE_AGENT_ALLOW_SHELL=false` to turn it off.
+- Remote operations use typed builders rather than interpolated shell strings.
+- Report vulnerabilities privately through [GitHub security advisories](https://github.com/open-Oxide-Org/OpenOxide/security/advisories/new), not public issues.
 
 ## Contributing
 
-Contributions are welcome! Please read:
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md) for private vulnerability reports, [SUPPORT.md](SUPPORT.md), the [ROADMAP](ROADMAP.md) and the [CHANGELOG](CHANGELOG.md). Before opening a PR run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo check --all-targets`, `RUST_MIN_STACK=16777216 cargo test --workspace`, `npm run types:check`, `npm run check` and `npm run build`. Keep handlers resource-oriented and SQL portable (schema builder and `#[model]` query builder).
 
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Setup, coding standards, branch/commit conventions, and PR guidelines
-- **[DEVELOPMENT.md](DEVELOPMENT.md)** — Local environment (`compose.dev.yml` or native)
-- **[TESTING.md](TESTING.md)** — Running and writing tests
-- **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)** — Community standards
+## Support
 
-## Community
-
-- **GitHub Issues:** <https://github.com/ananddub/openoxide/issues>
-- **GitHub Discussions:** <https://github.com/ananddub/openoxide/discussions> *(pending enablement by maintainer)*
-- **Support Guide:** [SUPPORT.md](SUPPORT.md)
-- **Chat (Zulip):** *Not yet active.* Will be linked here once confirmed and launched.
-
-## Maintainer & Team
-
-- **Anand Kumar Dubey** ([@ananddub](https://github.com/ananddub)) — Primary Maintainer
-- **Badal Kumar** — Project Collaborator (growth, community, sponsorships, and partnerships)
-
-See [MAINTAINERS.md](MAINTAINERS.md), [GOVERNANCE.md](GOVERNANCE.md), and [CONTRIBUTORS.md](CONTRIBUTORS.md).
-
-## Sponsorship
-
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/openoxide)
-
-If OpenOxide is useful to you, you can support it today on **[Buy Me a Coffee](https://buymeacoffee.com/openoxide)**.
-
-OpenOxide has **no confirmed sponsors yet**. Proposed monthly sponsorship tiers, fund allocation plans, and GitHub Sponsors onboarding status are documented in **[FUNDING.md](FUNDING.md)** and **[SPONSORS.md](SPONSORS.md)**.
+If OpenOxide is useful to you, you can support it on [Buy Me a Coffee](https://buymeacoffee.com/openoxide).
 
 ## License
 
-Licensed under the **[Apache License 2.0](LICENSE.md)**. See [NOTICE](NOTICE) for attribution details.
+Released under the [Apache License 2.0](LICENSE.md). You are free to use, modify, distribute and self-host OpenOxide, including for commercial purposes, under the terms of that license.
