@@ -35,7 +35,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # The panel is a static musl binary, but the local-host executor shells out to sh, git, ssh, ssh-agent/ssh-add, tar and docker,
 # so the runtime is Alpine rather than `scratch`.
-FROM alpine:3.22
+FROM alpine:3.25
 # curl and the Compose plugin serve the health check and the dashboard updater; rclone uploads panel backups.
 RUN apk add --no-cache ca-certificates curl tzdata git openssh-client-default tar rclone docker-cli docker-cli-compose
 WORKDIR /app
