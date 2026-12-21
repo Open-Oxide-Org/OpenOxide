@@ -1,6 +1,8 @@
 # Sponsorship
 
-OpenOxide currently has **no confirmed sponsors**, and GitHub Sponsors onboarding is **pending eligibility, verification, and primary maintainer approval** (`.github/FUNDING.yml` remains commented out).
+OpenOxide currently has **no confirmed sponsors**, and GitHub Sponsors onboarding is **pending eligibility, verification, and primary maintainer approval**.
+
+**Support OpenOxide today:** [Buy Me a Coffee](https://buymeacoffee.com/openoxide)
 
 ## Proposed Recipient
 

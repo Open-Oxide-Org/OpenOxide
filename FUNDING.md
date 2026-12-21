@@ -1,6 +1,6 @@
 # Funding & Sponsorship
 
-> **Status notice:** OpenOxide's sponsorship program and GitHub Sponsors profile are **proposed and pending eligibility, onboarding, and primary maintainer approval**. No funding account is activated in `.github/FUNDING.yml` yet, and all proposed tiers/benefits below require maintainer approval before publication.
+> **Status notice:** OpenOxide's sponsorship program and GitHub Sponsors profile are **proposed and pending eligibility, onboarding, and primary maintainer approval**. The only active funding channel is **[Buy Me a Coffee](https://buymeacoffee.com/openoxide)** (enabled in `.github/FUNDING.yml`), and all proposed tiers/benefits below require maintainer approval before publication.
 
 ## Proposed Initial Recipient
 
@@ -37,7 +37,7 @@ Once sponsorship or grant funding begins:
 
 ## Individual Sponsorship Opportunities
 
-Individual developers and self-hosters who find OpenOxide useful can support ongoing maintenance once GitHub Sponsors onboarding is complete.
+Individual developers and self-hosters who find OpenOxide useful can support ongoing maintenance today via **[Buy Me a Coffee](https://buymeacoffee.com/openoxide)**, and via GitHub Sponsors once onboarding is complete.
 
 ## Corporate Sponsorship Opportunities
 
