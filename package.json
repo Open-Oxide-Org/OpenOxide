@@ -23,7 +23,7 @@
         "@codemirror/lint": "^6.9.8",
         "@codemirror/merge": "^6.13.0",
         "@codemirror/state": "^6.7.6",
-        "@codemirror/view": "^6.44.2",
+        "@codemirror/view": "^6.44.3",
         "@dagrejs/dagre": "^3.0.0",
         "@inertiajs/react": "^3.8.0",
         "@inertiajs/vite": "^3.8.0",
