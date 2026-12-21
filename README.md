@@ -11,12 +11,12 @@ Deploy apps, Compose/Swarm stacks and databases to your own servers, and run DNS
 
 </div>
 
-OpenOxide is built on [Laravel for Rust](https://laravel.com/rust/docs) with an Inertia + React + TypeScript + Tailwind frontend. Repository: <https://github.com/Open-Oxide-Org/openoxide>
+OpenOxide is built on [Laravel for Rust](https://laravel.com/rust/docs) with an Inertia + React + TypeScript + Tailwind frontend. Repository: <https://github.com/open-Oxide-Org/OpenOxide> | Docs: <https://docs.openoxide.in>
 
 | | |
 | --- | --- |
 | **Single panel process** | Web server, queue worker, scheduler and Reverb (WebSocket) run together as one `serve:all` process in the production container. |
-| **Static Rust agent** | `openoxide-host` is a static `musl` binary (5.8 MB for the x86_64 `agent` profile build, measured locally) that runs as a systemd service on each managed server. |
+| **Static Rust agent** | `openoxide-host` is a static `musl` binary (~5.8 MB for an `x86_64` `agent` profile build, depending on toolchain and target) that runs as a systemd service on each managed server. |
 | **NAT-friendly** | Hosts talk to the panel over mTLS gRPC, dialed directly or through an outbound tunnel. SSH is the bootstrap and fallback. |
 | **Typed, not stringly** | Remote operations go through typed builders (`crates/os`, `crates/builder`) instead of hand-written shell strings. |
 
@@ -103,15 +103,15 @@ flowchart LR
 Installs OpenOxide on **Docker Swarm** by default (like Dokploy): installs Docker if missing, initializes Swarm, creates the `openoxide-swarm` and `openoxide-internal` overlay networks and deploys the `openoxide-panel` stack (a single panel service pinned to a manager, with SQLite in WAL mode on the `openoxide-storage` volume and stop-first updates):
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/open-Oxide-Org/OpenOxide/master/install.sh | bash
 ```
 
-Pass `--docker` for plain Docker Compose or `--binary` for the release binary as a systemd service (or set `OPENOXIDE_INSTALL_MODE=docker|binary`); Swarm always uses SQLite. A machine that already runs a Compose or systemd install is upgraded in place in that mode unless you pass `--swarm` (with `--migrate-from-compose` to move Compose data over). Use `PORT=9000` for another port and `OPENOXIDE_VERSION=v0.1.0` to pin a release. Re-running upgrades in place and keeps your `.env` and data. Open the printed URL (default `http://<your-ip>:8000`) and register the first account.
+Pass `--docker` for plain Docker Compose or `--binary` for the release binary as a systemd service (or set `OPENOXIDE_INSTALL_MODE=docker|binary`); Swarm always uses SQLite. A machine that already runs a Compose or systemd install is upgraded in place in that mode unless you pass `--swarm` (with `--migrate-from-compose` to move Compose data over). Use `PORT=9000` for another port and `OPENOXIDE_VERSION=v0.1.20` to pin a release. Re-running upgrades in place and keeps your `.env` and data. Open the printed URL (default `http://<your-ip>:8000`) and register the first account.
 
 ### From a checkout
 
 ```sh
-git clone https://github.com/Open-Oxide-Org/openoxide.git && cd openoxide
+git clone https://github.com/open-Oxide-Org/OpenOxide.git && cd OpenOxide
 ./install.sh --docker          # Docker Compose; pulls the prebuilt image (never builds from source)
 docker compose up -d           # or skip the script: panel on http://localhost:8000
 ```
@@ -121,9 +121,10 @@ docker compose up -d           # or skip the script: panel on http://localhost:8
 Releases are built and published from your machine with one command:
 
 ```sh
-./scripts/release.sh v0.1.0              # GitHub Release (tarball + .sha256) and Docker Hub image
-./scripts/release.sh v0.1.0 --no-docker  # GitHub Release only
-./scripts/release.sh v0.1.0 --no-gh      # Docker Hub image only (tarball is still built in dist/)
+./scripts/release.sh vX.Y.Z                # GitHub Release (tarball + .sha256) and Docker Hub image
+./scripts/release.sh vX.Y.Z --no-docker    # GitHub Release only
+./scripts/release.sh vX.Y.Z --no-gh        # Docker Hub image only (tarball is still built in dist/)
+./scripts/release.sh vX.Y.Z --with-toolbox # Force rebuilding and pushing the toolbox image
 ```
 
 It builds the frontend, the `openoxide-host` agent and the panel binary, writes `dist/openoxide-linux-<arch>.tar.gz` plus `.sha256`, uploads them with `gh release create` (or `gh release upload --clobber` when the tag exists), then builds and pushes `dubeyanand/openoxide:<version>` and `:latest`. Prerequisites: `gh auth login`, and `docker login` to Docker Hub.
@@ -134,7 +135,7 @@ Key `.env` / Compose variables:
 | --- | --- | --- |
 | `PORT` | `8000` | Panel HTTP port |
 | `APP_URL` | `http://<host>:<PORT>` | Public URL. In production the panel only answers on this host; others get `400`. Edit it and re-run the installer to change. |
-| `REVERB_PORT` | `8080` | Realtime (WebSocket) port |
+| `REVERB_PORT` | `8080` | Internal realtime (WebSocket) port; proxied over `PORT` by the panel and not published separately in `compose.yml` |
 | `TUNNEL_PORT` | `7443` | Where NAT'd hosts dial in |
 | `OPENOXIDE_PUBLIC_URL` | empty | Set when hosts reach the panel through a different address |
 | `REVERB_APP_KEY` / `REVERB_APP_SECRET` | generated | Realtime credentials |
@@ -196,29 +197,30 @@ It stages the binaries in `storage/app/agent/`; the panel publishes a staged bui
 Checks:
 
 ```sh
-cargo test --workspace        # all Rust tests (filter: cargo test deployments)
+cargo fmt --check
 cargo clippy --all-targets
-cargo fmt
-npm run types:check           # TypeScript
-npm run check                 # frontend lint/format
-npm run build                 # production frontend assets
-cargo run -- route:list       # or `laravel route:list`
+cargo check --all-targets
+RUST_MIN_STACK=16777216 cargo test --workspace  # all Rust tests (filter: cargo test deployments)
+npm run types:check                             # TypeScript
+npm run check                                   # frontend lint/format (`npm run check:fix` to auto-fix)
+npm run build                                   # production frontend assets
+cargo run -- route:list                         # or `laravel route:list`
 ```
 
-Tests live in `tests/` and in separate `*_test.rs` files, never inline in production code. HTTP feature tests use subsystem fakes (`queue::fake`, `mail::fake`, ...).
+Tests live in `tests/` and in separate `*_test.rs` files (wired via `#[cfg(test)] #[path = "..._test.rs"] mod tests;`), never as inline test logic in production code. HTTP feature tests use subsystem fakes (`queue::fake`, `mail::fake`, ...).
 
 ## Security (mTLS)
 
 - Panel and hosts authenticate with mTLS; the panel runs its own certificate authority (`agent-ca/` in the storage volume).
 - The host token is `{server_id}.{secret}`, compared in constant time. Rotate it with `laravel agent:token <server>`.
-- The host enforces an exec allow-list (`docker`, `git`, `mkdir`, `test`, `tee`) with validated subcommands and upload roots.
+- The host enforces an exec allow-list (`EXEC_ALLOWED_PROGRAMS` in `crates/agent_grpc/src/lib.rs`) covering 17 binaries: `docker`, `git`, `mkdir`, `test`, `tee`, `tar`, `unzip`, `rm`, `env`, `nixpacks`, `railpack`, `pack`, `rclone`, `openssl`, `install`, `dd`, and `mv`. No shell is invoked; `crates/host_runner/src/capabilities/exec.rs` restricts subcommands, flags, argument forms, writable path prefixes (rejecting symlinks on `install`/`dd`/`mv`), `env` wrappers (validating the wrapped program and blocking variables such as `LD_*`, `GIT_*`, `DOCKER_*`, `PATH`, `HOME`, `SHELL`, `BASH_ENV`, `ENV`, and `IFS`), and upload roots.
 - The service runs as root, so the host token and the browser terminal give root on the server. The terminal is on by default; set `OPENOXIDE_AGENT_ALLOW_SHELL=false` to turn it off.
 - Remote operations use typed builders rather than interpolated shell strings.
-- Report vulnerabilities privately through [GitHub security advisories](https://github.com/Open-Oxide-Org/openoxide/security/advisories/new), not public issues.
+- Report vulnerabilities privately through [GitHub security advisories](https://github.com/open-Oxide-Org/OpenOxide/security/advisories/new), not public issues.
 
 ## Contributing
 
-Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md) for private vulnerability reports, [SUPPORT.md](SUPPORT.md), the [ROADMAP](ROADMAP.md) and the [CHANGELOG](CHANGELOG.md). Before opening a PR run `cargo fmt`, `cargo clippy --all-targets`, `cargo test --workspace`, `npm run types:check` and `npm run check`. Keep handlers resource-oriented and SQL portable (schema builder and `#[model]` query builder).
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md) for private vulnerability reports, [SUPPORT.md](SUPPORT.md), the [ROADMAP](ROADMAP.md) and the [CHANGELOG](CHANGELOG.md). Before opening a PR run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo check --all-targets`, `RUST_MIN_STACK=16777216 cargo test --workspace`, `npm run types:check`, `npm run check` and `npm run build`. Keep handlers resource-oriented and SQL portable (schema builder and `#[model]` query builder).
 
 ## License
 

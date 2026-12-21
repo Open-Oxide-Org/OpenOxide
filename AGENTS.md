@@ -18,10 +18,11 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 
 ## Commands
 
-- Run tests: `cargo test` (filter by name, e.g. `cargo test posts`)
+- Run tests: `RUST_MIN_STACK=16777216 cargo test --workspace` (filter by name, e.g. `cargo test posts`)
 - Run app commands: `laravel <command>` (e.g. `laravel route:list`, `laravel list`, `laravel migrate`), or `cargo run -- <command>` if the `laravel` CLI is not installed
 - Lint Rust: `cargo clippy --all-targets`
-- Format Rust: `cargo fmt`
+- Check Rust: `cargo check --all-targets`
+- Format Rust: `cargo fmt` (check only: `cargo fmt --check`)
 - Typecheck frontend: `npm run types:check`
 - Lint/format frontend: `npm run check` / `npm run check:fix`
 - Build frontend assets: `npm run build` (or `npm run build:ssr` for SSR)
@@ -34,9 +35,9 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - Write expressive, direct, idiomatic Rust. Favor clear domain names, short cohesive functions, and shallow structure over layers of indirection (no speculative repositories or abstract wrappers). Use comments sparingly—only for a non-obvious *why*, never to narrate what the code does.
 - Keep tests straightforward and focused on app behavior. Write HTTP feature tests (`app.get`, `app.post`, etc.) with subsystem fakes (`queue::fake`, `mail::fake`, etc.), and test jobs, listeners, and scheduled logic directly in their own test files. Verify changes with real tests rather than throwaway scripts, and do not test framework behavior itself.
 - **Database portability:** Never write database-specific SQL syntax (no Postgres-only or SQLite-only syntax, types, or functions). Always use the Laravel Rust schema builder, `#[model]` query builder, or portable ANSI SQL so switching between `sqlite` and `postgres` only requires `.env` + `Cargo.toml` driver changes.
-- **SSH-first infrastructure:** All remote server operations must go through the local `os` crate (`crates/os`, powered by `russh`) over SSH — do not introduce standalone remote agents or gRPC layers.
+- **Host execution transport:** Route all remote server operations through `ServerExecutor` (`src/services/server_executor.rs`), which uses the `openoxide-host` mTLS gRPC agent (`crates/host_runner`, `crates/agent_grpc`) when connected and falls back to SSH via `crates/os` (`russh`) for bootstrap and disconnected hosts. Do not bypass `ServerExecutor` or introduce ad-hoc remote transports.
 - **Always follow the typed builder pattern:** For OS, Docker, Git, systemd, file/dir, and build operations, always use the typed builders in `crates/os` (`OsCli`, `sh!`/`ir!()`, typed builders) and `crates/builder`. Never invent raw `cmd(...)`, `sh -c`, or string-interpolated shell commands as a shortcut; if a needed typed builder method is missing from `crates/os` or `crates/builder`, **stop and report the missing builder** instead of assuming or completing it with raw shell strings.
-- **Separate test files (never inline `#[cfg(test)]` in production files):** Never put test cases in the same file as production code. Keep production code in `src/` and all tests in separate test files (e.g. `tests/` integration/unit test files or dedicated `*_test.rs` files).
+- **Separate test files (never inline test code in production files):** Never put test functions in the same file as production code. Keep production code in `src/` and `crates/` and put all tests under `tests/` or in dedicated `*_test.rs` files (wired via `#[cfg(test)] #[path = "..._test.rs"] mod tests;`).
 - **Type-safe enums/structs for static values (never raw strings):** Never represent static values (entrypoints, schemes, cert resolvers, providers, roles, statuses, log levels, middleware types, etc.) as raw string literals; always model them with typed enums/structs and typed builders.
 
 ## Skills
