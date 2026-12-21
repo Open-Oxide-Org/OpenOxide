@@ -2,7 +2,9 @@
 
 OpenOxide is free and open source under the Apache License 2.0 and is maintained in spare time.
 
-**Support OpenOxide:** [Buy Me a Coffee](https://buymeacoffee.com/openoxide)
+**Support OpenOxide:**
+
+<a href="https://buymeacoffee.com/openoxide"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="50"></a>
 
 GitHub Sponsors is **not set up yet** for [@ananddub](https://github.com/ananddub). Once the maintainer enrolls, it will also appear under the repository's Sponsor button.
 
