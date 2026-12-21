@@ -8,6 +8,7 @@ Deploy apps, Compose/Swarm stacks and databases to your own servers, and run DNS
 ![Rust](https://img.shields.io/badge/Rust-1.99-orange?logo=rust)
 ![React](https://img.shields.io/badge/Inertia-React%20%2B%20TypeScript-61dafb?logo=react)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/openoxide)
 
 </div>
 
@@ -224,7 +225,9 @@ Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), th
 
 ## Support
 
-If OpenOxide is useful to you, you can support it on [Buy Me a Coffee](https://buymeacoffee.com/openoxide).
+If OpenOxide is useful to you, you can support it on Buy Me a Coffee:
+
+<a href="https://buymeacoffee.com/openoxide"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="50"></a>
 
 ## License
 
