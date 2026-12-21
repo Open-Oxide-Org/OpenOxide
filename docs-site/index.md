@@ -13,7 +13,7 @@ hero:
       link: /guide/installation
     - theme: alt
       text: View on GitHub
-      link: https://github.com/ananddub/openoxide
+      link: https://github.com/Open-Oxide-Org/openoxide
 
 features:
   - title: Single-process Rust panel

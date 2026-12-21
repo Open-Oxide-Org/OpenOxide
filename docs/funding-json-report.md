@@ -17,11 +17,11 @@ To publish a valid `funding.json` (used by `fundingjson.org` / FOSS directories)
 | `entity.webpageUrl.url` | **Missing** | Active, verified project or maintainer website URL |
 | `projects[0].guid` | Ready (draft) | `"openoxide"` |
 | `projects[0].name` | Ready | `"OpenOxide"` |
-| `projects[0].repositoryUrl.url` | Ready | `"https://github.com/ananddub/openoxide"` |
+| `projects[0].repositoryUrl.url` | Ready | `"https://github.com/Open-Oxide-Org/openoxide"` |
 | `projects[0].webpageUrl.url` | **Missing** | Active project webpage / docs URL |
 | `projects[0].licenses` | Ready | `["spdx:Apache-2.0"]` |
-| `channels` | **Missing** | Verified active GitHub Sponsors / payment channel URL (pending onboarding & approval) |
-| `plans` | Draft only | 7 proposed tiers in [FUNDING.md](../FUNDING.md) — require maintainer approval before publication |
+| `channels` | Partial | Buy Me a Coffee is active (<https://buymeacoffee.com/openoxide>); GitHub Sponsors pending maintainer enrollment |
+| `plans` | None | No sponsorship tiers are defined (see [SPONSORS.md](../SPONSORS.md)) |
 | `history` | Empty | No confirmed funding received yet |
 
 ## Required Actions Before Publishing `funding.json`

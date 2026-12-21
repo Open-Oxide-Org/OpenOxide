@@ -36,7 +36,7 @@
 - <Planned milestone items from ROADMAP.md>
 
 ### Feedback
-Share questions or feedback in GitHub Discussions: https://github.com/ananddub/openoxide/discussions
+Share questions or feedback in GitHub Discussions: https://github.com/Open-Oxide-Org/openoxide/discussions
 ```
 
 ### 2. Release Announcement Template
@@ -60,8 +60,8 @@ Share questions or feedback in GitHub Discussions: https://github.com/ananddub/o
 - SQLite only; prebuilt Docker Hub image is `x86_64`.
 
 ### Links
-- Release: https://github.com/ananddub/openoxide/releases/tag/vX.Y.Z
-- Changelog: https://github.com/ananddub/openoxide/blob/master/CHANGELOG.md
+- Release: https://github.com/Open-Oxide-Org/openoxide/releases/tag/vX.Y.Z
+- Changelog: https://github.com/Open-Oxide-Org/openoxide/blob/master/CHANGELOG.md
 ```
 
 ### 3. Contributor Spotlight Template
@@ -94,7 +94,7 @@ Interested in contributing? Check `CONTRIBUTING.md` and `good first issue` label
 We're grateful to <Confirmed Sponsor Name> for supporting OpenOxide as a <confirmed tier / in-kind partner>!
 Their support helps fund <specific verified use, e.g., Linux test servers / CI capacity / maintenance time>.
 
-Learn more about sponsoring OpenOxide: https://github.com/ananddub/openoxide/blob/master/FUNDING.md
+Learn more about sponsoring OpenOxide: https://github.com/Open-Oxide-Org/openoxide/blob/master/SPONSORS.md
 ```
 
 ## Public Project Milestones
@@ -108,8 +108,8 @@ Learn more about sponsoring OpenOxide: https://github.com/ananddub/openoxide/blo
 
 - **Short launch / update post:**
   > OpenOxide (`v0.1.20`) is an open-source (Apache-2.0), Rust-powered self-hosted deployment platform. It runs a single-process control panel with an mTLS gRPC host agent (`openoxide-host`) and SSH fallback for Docker, Swarm, Compose, databases, Traefik, DNS, and S3 backups. Early-stage (`0.x`) — feedback and contributors welcome!
-  > https://github.com/ananddub/openoxide
+  > https://github.com/Open-Oxide-Org/openoxide
 
 - **Contributor callout:**
   > Interested in Rust + DevOps open source? OpenOxide has Apache-2.0 repos for a control panel (`laravel-rust` + React 19), a static Linux agent (`openoxide-host`), typed SSH/Docker builders (`oxos`), and a WASM monitor. Check out `CONTRIBUTING.md` and `ARCHITECTURE.md` to jump in!
-  > https://github.com/ananddub/openoxide
+  > https://github.com/Open-Oxide-Org/openoxide

@@ -11,4 +11,4 @@ OpenOxide follows a transparent six-month milestone roadmap (proposed for grant 
 
 **Proposed 6-month targets (goals, not achieved results):** 100 cumulative installations, 30 monthly active users, 10 external contributors, 20 documented integration test scenarios, 10 technical guides, 2 community sessions, and 1 documented project release.
 
-See [ROADMAP.md](https://github.com/ananddub/openoxide/blob/master/ROADMAP.md) for the full checklist and current baseline.
+See [ROADMAP.md](https://github.com/Open-Oxide-Org/openoxide/blob/master/ROADMAP.md) for the full checklist and current baseline.

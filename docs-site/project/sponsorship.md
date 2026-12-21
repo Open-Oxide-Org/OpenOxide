@@ -1,22 +1,15 @@
 # Sponsorship
 
-OpenOxide currently has **no confirmed sponsors**, and GitHub Sponsors onboarding is **pending eligibility, verification, and primary maintainer approval**.
+OpenOxide is free and open source under the Apache License 2.0 and is maintained in spare time.
 
-**Support OpenOxide today:** [Buy Me a Coffee](https://buymeacoffee.com/openoxide)
+**Support OpenOxide:** [Buy Me a Coffee](https://buymeacoffee.com/openoxide)
 
-## Proposed Recipient
+GitHub Sponsors is **not set up yet** for [@ananddub](https://github.com/ananddub). Once the maintainer enrolls, it will also appear under the repository's Sponsor button.
 
-- **Anand Kumar Dubey** (`@ananddub`, Primary Maintainer) — initial proposed GitHub Sponsors recipient.
-- **Badal Kumar** — Project collaborator responsible for growth, community, sponsorships, and partnerships.
+Other ways to help:
 
-## Proposed Monthly Tiers (Pending Maintainer Approval)
+- Star the repository and share it.
+- Report bugs and test releases.
+- Contribute code or docs. See [CONTRIBUTING.md](https://github.com/Open-Oxide-Org/openoxide/blob/master/CONTRIBUTING.md).
 
-- Community Supporter: **USD 5**
-- Individual Sponsor: **USD 25**
-- Developer Sponsor: **USD 50**
-- Bronze Sponsor: **USD 100**
-- Silver Sponsor: **USD 250**
-- Gold Sponsor: **USD 500**
-- Strategic Partner: **USD 1,000+**
-
-See [FUNDING.md](https://github.com/ananddub/openoxide/blob/master/FUNDING.md) and [SPONSORS.md](https://github.com/ananddub/openoxide/blob/master/SPONSORS.md) for fund usage, infrastructure needs, in-kind sponsorship options, and transparency policies.
+See [SPONSORS.md](https://github.com/Open-Oxide-Org/openoxide/blob/master/SPONSORS.md) for current sponsors.

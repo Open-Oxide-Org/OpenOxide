@@ -10,7 +10,7 @@ The list below reflects commit author names recorded in the repository's Git his
 - **addynoven**
 - **Rana Dolui** (`Rana718`)
 - **NavneetBuild**
-- **Badal Yadav** (Badal Kumar) — Project collaborator (growth, community, sponsorships, and partnerships)
+- **Badal Yadav** (Badal Kumar)
 - **Das**
 
 *(Automated/tool committers are omitted from the human contributors list.)*

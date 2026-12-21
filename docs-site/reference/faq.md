@@ -16,7 +16,7 @@ When a server's transport mode is `Auto`, `ServerExecutor` falls back transparen
 We do **not** make performance or resource claims without reproducible benchmark evidence. Baseline benchmarks are planned in Month 1 of [Roadmap](/project/roadmap).
 
 ## Does OpenOxide have a public community chat?
-Not yet. A Zulip URL will be published only after hosting and community setup are confirmed. Use [GitHub Issues](https://github.com/ananddub/openoxide/issues) and GitHub Discussions (once enabled) in the meantime.
+Not yet. A Zulip URL will be published only after hosting and community setup are confirmed. Use [GitHub Issues](https://github.com/Open-Oxide-Org/openoxide/issues) and GitHub Discussions (once enabled) in the meantime.
 
 ## What license is OpenOxide released under?
 Apache License 2.0 (`LICENSE.md` and `NOTICE`).

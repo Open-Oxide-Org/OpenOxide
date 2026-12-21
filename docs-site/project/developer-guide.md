@@ -1,6 +1,6 @@
 # Developer Guide
 
-For full local setup instructions, see [DEVELOPMENT.md](https://github.com/ananddub/openoxide/blob/master/DEVELOPMENT.md) and [TESTING.md](https://github.com/ananddub/openoxide/blob/master/TESTING.md).
+For full local setup instructions, see [DEVELOPMENT.md](https://github.com/Open-Oxide-Org/openoxide/blob/master/DEVELOPMENT.md) and [TESTING.md](https://github.com/Open-Oxide-Org/openoxide/blob/master/TESTING.md).
 
 ## Quick Local Commands
 

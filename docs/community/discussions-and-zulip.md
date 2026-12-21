@@ -1,6 +1,6 @@
 # GitHub Discussions & Community Plan
 
-> **Status:** Draft categories and initial posts for manual setup once the maintainer enables GitHub Discussions on `ananddub/openoxide`.
+> **Status:** Draft categories and initial posts for manual setup once the maintainer enables GitHub Discussions on `Open-Oxide-Org/openoxide`.
 
 ## Recommended Categories
 
@@ -26,7 +26,7 @@ Welcome! OpenOxide is an Apache 2.0–licensed, Rust-powered, self-hosted deploy
 
 - Start here: `README.md`, `ARCHITECTURE.md`, and `ROADMAP.md`
 - Report bugs or submit PRs: Issues & `CONTRIBUTING.md`
-- Report security issues privately: <https://github.com/ananddub/openoxide/security/advisories/new>
+- Report security issues privately: <https://github.com/Open-Oxide-Org/openoxide/security/advisories/new>
 - Be kind and follow our `CODE_OF_CONDUCT.md`.
 
 ### 2. Introduce Yourself *(Contributor Introductions)*

@@ -11,7 +11,7 @@ export default defineConfig({
       { text: 'Operations', link: '/operations/server-management' },
       { text: 'Reference', link: '/reference/api' },
       { text: 'Project', link: '/project/architecture' },
-      { text: 'GitHub', link: 'https://github.com/ananddub/openoxide' },
+      { text: 'GitHub', link: 'https://github.com/Open-Oxide-Org/openoxide' },
     ],
     sidebar: [
       {
@@ -71,7 +71,7 @@ export default defineConfig({
         ],
       },
     ],
-    socialLinks: [{ icon: 'github', link: 'https://github.com/ananddub/openoxide' }],
+    socialLinks: [{ icon: 'github', link: 'https://github.com/Open-Oxide-Org/openoxide' }],
     search: { provider: 'local' },
   },
 });
