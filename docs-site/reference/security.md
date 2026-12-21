@@ -2,7 +2,7 @@
 
 ## Reporting Vulnerabilities
 
-Never open a public issue for security bugs. Report privately via [GitHub Security Advisories](https://github.com/ananddub/openoxide/security/advisories/new). See `SECURITY.md` in the repository root for our full disclosure policy and workflow.
+Never open a public issue for security bugs. Report privately via [GitHub Security Advisories](https://github.com/Open-Oxide-Org/openoxide/security/advisories/new). See `SECURITY.md` in the repository root for our full disclosure policy and workflow.
 
 ## Security Model Summary
 

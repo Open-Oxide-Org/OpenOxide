@@ -11,4 +11,4 @@ flowchart LR
     H --> D["Docker / Swarm & Traefik"]
 ```
 
-For the full set of **9 Mermaid diagrams** (frontend/backend, agent tunnel, deployment workflow, container/Swarm management, auth & RBAC, database ER diagram, backups/restore, and security trust boundaries), see **[ARCHITECTURE.md](https://github.com/ananddub/openoxide/blob/master/ARCHITECTURE.md)** in the repository root.
+For the full set of **9 Mermaid diagrams** (frontend/backend, agent tunnel, deployment workflow, container/Swarm management, auth & RBAC, database ER diagram, backups/restore, and security trust boundaries), see **[ARCHITECTURE.md](https://github.com/Open-Oxide-Org/openoxide/blob/master/ARCHITECTURE.md)** in the repository root.

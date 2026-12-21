@@ -5,12 +5,11 @@
 ## Project Summary
 
 - **Name:** OpenOxide
-- **Repository:** <https://github.com/ananddub/openoxide>
+- **Repository:** <https://github.com/Open-Oxide-Org/openoxide>
 - **License:** Apache License 2.0
 - **Tagline:** A lightweight, Rust-powered, open-source self-hosted deployment platform.
 - **Current version:** `v0.1.20` (pre-1.0 / `0.x`, active development)
 - **Primary maintainer:** Anand Kumar Dubey (`@ananddub`)
-- **Project collaborator (growth, community, sponsorships, partnerships):** Badal Kumar
 
 ## Problem & Technical Differentiators (Verified Facts)
 

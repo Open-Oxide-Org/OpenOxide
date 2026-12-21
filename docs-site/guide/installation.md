@@ -7,7 +7,7 @@ OpenOxide provides three installation modes via `install.sh`. Re-running the ins
 Initializes Docker Swarm if needed, creates the `openoxide-swarm` and `openoxide-internal` overlay networks, deploys the `openoxide-panel` stack with SQLite in WAL mode on the `openoxide-storage` volume, and configures the local host SSH key (skip with `OPENOXIDE_LOCAL_HOST=0`):
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash
 ```
 
 ## Docker Compose
@@ -15,13 +15,13 @@ curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh
 Pulls the prebuilt image (`dubeyanand/openoxide:latest`, never builds from source) and starts it with `docker compose up -d --no-build --wait`:
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash -s -- --docker
+curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --docker
 ```
 
 From a local checkout:
 
 ```sh
-git clone https://github.com/ananddub/openoxide.git
+git clone https://github.com/Open-Oxide-Org/openoxide.git
 cd openoxide
 ./install.sh --docker
 # or directly:
@@ -33,7 +33,7 @@ docker compose up -d
 Downloads the release tarball, verifies its SHA-256 checksum, installs to `/opt/openoxide`, and registers the `openoxide` systemd unit (requires `systemd`, `curl`, `tar`, and root/`sudo`):
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash -s -- --binary
+curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --binary
 ```
 
 ## Common Installer Environment Variables
@@ -41,7 +41,7 @@ curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh
 Pass environment variables **after** the pipe when using `curl ... | bash`:
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | PORT=9000 OPENOXIDE_VERSION=v0.1.20 bash
+curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | PORT=9000 OPENOXIDE_VERSION=v0.1.20 bash
 ```
 
 | Variable | Default | Purpose |

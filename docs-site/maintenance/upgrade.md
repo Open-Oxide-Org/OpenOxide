@@ -15,7 +15,7 @@ An external updater (separate systemd unit or Docker sidecar) verifies the Ed255
 Re-running `install.sh` upgrades in place while preserving `.env` and existing data:
 
 ```sh
-curl -sSL https://raw.githubusercontent.com/ananddub/openoxide/master/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash
 ```
 
 Existing Compose or binary installs remain in their current mode unless `--swarm` is explicitly passed (use `--migrate-from-compose` when moving data from Compose to Swarm).
