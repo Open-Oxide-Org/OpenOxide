@@ -212,6 +212,10 @@ See [MAINTAINERS.md](MAINTAINERS.md), [GOVERNANCE.md](GOVERNANCE.md), and [CONTR
 
 ## Sponsorship
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/openoxide)
+
+If OpenOxide is useful to you, you can support it today on **[Buy Me a Coffee](https://buymeacoffee.com/openoxide)**.
+
 OpenOxide has **no confirmed sponsors yet**. Proposed monthly sponsorship tiers, fund allocation plans, and GitHub Sponsors onboarding status are documented in **[FUNDING.md](FUNDING.md)** and **[SPONSORS.md](SPONSORS.md)**.
 
 ## License

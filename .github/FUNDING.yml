@@ -1,12 +1,15 @@
 # OpenOxide GitHub Funding Configuration
 #
-# STATUS: DRAFT — intentionally commented out until sponsorship accounts are
+# STATUS: Buy Me a Coffee is active. GitHub Sponsors stays commented out until
 # verified, eligible, onboarded, and explicitly approved by the primary maintainer.
 #
 # Proposed initial recipient (subject to GitHub Sponsors eligibility & onboarding):
 #   Anand Kumar Dubey (@ananddub)
 #
-# Once approved and active, uncomment ONLY verified entries:
+# Active channel:
+buy_me_a_coffee: openoxide
+
+# Once GitHub Sponsors is approved and active, uncomment:
 # github: [ananddub]
 #
 # See FUNDING.md and SPONSORS.md for proposed tiers and transparency policy.
