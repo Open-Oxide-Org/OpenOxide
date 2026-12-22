@@ -1,0 +1,65 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "version": "v1.0.0",
+  "entity": {
+    "type": "individual",
+    "role": "contributor",
+    "name": "Badal Kumar (OpenOxide Project Collaborator)",
+    "email": "raobadalyadav11@gmail.com",
+    "description": "Project collaborator supporting OpenOxide partnerships, sponsorship outreach and community development. This is a proposed grant application on behalf of the project; technical scope, funding authority and the authorized beneficiary must be confirmed by the maintainers before publication or submission.",
+    "webpageUrl": {
+      "url": "https://github.com/raobadalyadav"
+    }
+  },
+  "projects": [
+    {
+      "guid": "openoxide",
+      "name": "OpenOxide",
+      "description": "OpenOxide is an Apache-2.0 licensed self-hosted PaaS built with Rust, React and TypeScript, supporting application deployment, Docker Compose and Swarm, databases, remote server agents, DNS, Traefik, topology views, backups and notifications. Its proposed six-month roadmap includes visual CI/CD, complete VPS control, a plugin ecosystem, AI-assisted operations, sandboxed execution, MCP integration and authentication/RBAC. GitHub snapshot on 22 December 2026: 13 stars, 4 forks, 7 listed contributors, 98 commits, 21 releases and 15 open pull requests; latest release v0.1.20 (19 December 2026). These are repository activity metrics, not a count of active users. Website: https://www.openoxide.in. Documentation: https://docs.openoxide.in.",
+      "webpageUrl": {
+        "url": "https://github.com/Open-Oxide-Org/OpenOxide"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/Open-Oxide-Org/OpenOxide"
+      },
+      "licenses": [
+        "spdx:Apache-2.0"
+      ],
+      "tags": [
+        "devops",
+        "rust",
+        "self-hosted",
+        "paas",
+        "docker",
+        "developer-tools",
+        "infrastructure",
+        "ci-cd",
+        "security",
+        "open-source"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "grant-disbursement",
+        "type": "bank",
+        "description": "Proposed grant disbursement by bank transfer. Contact the project team to arrange payment to the maintainer-approved beneficiary privately after grant approval. No banking or tax identifiers are published here."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "six-month-development",
+        "status": "active",
+        "name": "OpenOxide six-month development and sustainability grant",
+        "description": "Request: INR 500,000 for six months of milestone-based development, maintenance, and community support, beginning upon grant approval. This plan follows the project's six-month platform roadmap. The funding scope prioritizes working core features and demonstrable prototypes for more complex capabilities, rather than promising production readiness for all planned features.\n\nProposed budget (INR):\n- Visual CI/CD: INR 75,000\n- VPS management: INR 70,000\n- Plugin ecosystem: INR 55,000\n- AI-powered features: INR 45,000\n- Sandbox development: INR 50,000\n- MCP integration: INR 45,000\n- Authentication and RBAC: INR 60,000\n- Infrastructure: INR 50,000\n- Security testing: INR 30,000\n- Documentation and community: INR 20,000\nTotal: INR 500,000.\n\nMilestones and acceptance criteria:\nMonths 1-2: Visual CI/CD and reliability. Deliver a demonstrable drag-and-drop workflow builder prototype with build/deploy/runtime stages, conditional execution and reusable template examples. Publish a public milestone tracker, regression tests and installation documentation.\nMonths 3-4: VPS and plugin foundations. Demonstrate multi-server management, resource monitoring, container/service operations and SSH workflows; scope firewall, storage, networking and WireGuard enhancements. Deliver documented plugin interfaces, sample integration and developer SDK/API foundations. Publish a progress report and community engagement.\nMonths 5-6: Security and advanced capability prototypes. Demonstrate scoped AI-assisted configuration and log-analysis workflows, with failure-remediation suggestions and human approval for operational actions. Prototype isolated execution for Git-based projects with resource/network limits and cleanup; evaluate ephemeral and AI coding agent environments. Prototype native MCP tools for deployment and diagnostics, external MCP integration and tool-level authorization. Improve multi-tenant resource separation and RBAC; scope SSO/OAuth2/OIDC and exportable audit trails. Carry out a scoped security assessment, remediate prioritized findings, publish milestone release notes, contributor documentation, a community demonstration and a final technical/financial report.\n\nSustainability and governance: Core grant-funded code will be publicly maintained under Apache-2.0, subject to maintainer approval. Report progress publicly and engage with FOSS United's community at least once each quarter through talks, demos or written updates. Disclose other confirmed funding and in-kind infrastructure credits; do not claim overlapping expenses. Accept milestone-based grant disbursement, with authorized beneficiary and payment arrangements confirmed privately before submission. All budget allocations and delivery commitments are proposed and require project maintainer confirmation.",
+        "amount": 500000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "grant-disbursement"
+        ]
+      }
+    ]
+  }
+}
