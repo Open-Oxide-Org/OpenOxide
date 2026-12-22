@@ -1,5 +1,4 @@
 {
-  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
   "version": "v1.1.1",
   "entity": {
     "type": "organisation",
@@ -170,6 +169,7 @@
           "email"
         ]
       }
-    ]
+    ],
+    "history": null
   }
 }
