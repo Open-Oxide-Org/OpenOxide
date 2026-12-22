@@ -1,12 +1,12 @@
 {
   "$schema": "https://fundingjson.org/schema/v1.1.1.json",
-  "version": "v1.0.0",
+  "version": "v1.1.1",
   "entity": {
     "type": "individual",
     "role": "contributor",
     "name": "Badal Kumar (OpenOxide Project Collaborator)",
     "email": "raobadalyadav11@gmail.com",
-    "description": "Project collaborator supporting OpenOxide partnerships, sponsorship outreach and community development. This is a proposed grant application on behalf of the project; technical scope, funding authority and the authorized beneficiary must be confirmed by the maintainers before publication or submission.",
+    "description": "OpenOxide project collaborator supporting partnerships, grants and community outreach. Funding arrangements and technical commitments are subject to project maintainer approval.",
     "webpageUrl": {
       "url": "https://github.com/raobadalyadav"
     }
@@ -15,7 +15,7 @@
     {
       "guid": "openoxide",
       "name": "OpenOxide",
-      "description": "OpenOxide is an Apache-2.0 licensed self-hosted PaaS built with Rust, React and TypeScript, supporting application deployment, Docker Compose and Swarm, databases, remote server agents, DNS, Traefik, topology views, backups and notifications. Its proposed six-month roadmap includes visual CI/CD, complete VPS control, a plugin ecosystem, AI-assisted operations, sandboxed execution, MCP integration and authentication/RBAC. GitHub snapshot on 22 December 2026: 13 stars, 4 forks, 7 listed contributors, 98 commits, 21 releases and 15 open pull requests; latest release v0.1.20 (19 December 2026). These are repository activity metrics, not a count of active users. Website: https://www.openoxide.in. Documentation: https://docs.openoxide.in.",
+      "description": "OpenOxide is an Apache-2.0 licensed, Rust-based self-hosted PaaS for deploying apps, databases and Docker stacks, with remote server management, DNS, backups and monitoring. The six-month roadmap covers visual CI/CD, VPS control, plugins, AI-assisted operations, isolated execution, MCP and RBAC. Website: https://www.openoxide.in. Docs: https://docs.openoxide.in.",
       "webpageUrl": {
         "url": "https://github.com/Open-Oxide-Org/OpenOxide"
       },
@@ -42,22 +42,131 @@
   "funding": {
     "channels": [
       {
-        "guid": "grant-disbursement",
-        "type": "bank",
-        "description": "Proposed grant disbursement by bank transfer. Contact the project team to arrange payment to the maintainer-approved beneficiary privately after grant approval. No banking or tax identifiers are published here."
+        "guid": "email",
+        "type": "other",
+        "address": "raobadalyadav11@gmail.com",
+        "description": "Contact the project collaborator to arrange grant disbursement with the maintainer-approved beneficiary. Payment details will be agreed privately."
       }
     ],
     "plans": [
       {
-        "guid": "six-month-development",
+        "guid": "visual-ci-cd",
         "status": "active",
-        "name": "OpenOxide six-month development and sustainability grant",
-        "description": "Request: INR 500,000 for six months of milestone-based development, maintenance, and community support, beginning upon grant approval. This plan follows the project's six-month platform roadmap. The funding scope prioritizes working core features and demonstrable prototypes for more complex capabilities, rather than promising production readiness for all planned features.\n\nProposed budget (INR):\n- Visual CI/CD: INR 75,000\n- VPS management: INR 70,000\n- Plugin ecosystem: INR 55,000\n- AI-powered features: INR 45,000\n- Sandbox development: INR 50,000\n- MCP integration: INR 45,000\n- Authentication and RBAC: INR 60,000\n- Infrastructure: INR 50,000\n- Security testing: INR 30,000\n- Documentation and community: INR 20,000\nTotal: INR 500,000.\n\nMilestones and acceptance criteria:\nMonths 1-2: Visual CI/CD and reliability. Deliver a demonstrable drag-and-drop workflow builder prototype with build/deploy/runtime stages, conditional execution and reusable template examples. Publish a public milestone tracker, regression tests and installation documentation.\nMonths 3-4: VPS and plugin foundations. Demonstrate multi-server management, resource monitoring, container/service operations and SSH workflows; scope firewall, storage, networking and WireGuard enhancements. Deliver documented plugin interfaces, sample integration and developer SDK/API foundations. Publish a progress report and community engagement.\nMonths 5-6: Security and advanced capability prototypes. Demonstrate scoped AI-assisted configuration and log-analysis workflows, with failure-remediation suggestions and human approval for operational actions. Prototype isolated execution for Git-based projects with resource/network limits and cleanup; evaluate ephemeral and AI coding agent environments. Prototype native MCP tools for deployment and diagnostics, external MCP integration and tool-level authorization. Improve multi-tenant resource separation and RBAC; scope SSO/OAuth2/OIDC and exportable audit trails. Carry out a scoped security assessment, remediate prioritized findings, publish milestone release notes, contributor documentation, a community demonstration and a final technical/financial report.\n\nSustainability and governance: Core grant-funded code will be publicly maintained under Apache-2.0, subject to maintainer approval. Report progress publicly and engage with FOSS United's community at least once each quarter through talks, demos or written updates. Disclose other confirmed funding and in-kind infrastructure credits; do not claim overlapping expenses. Accept milestone-based grant disbursement, with authorized beneficiary and payment arrangements confirmed privately before submission. All budget allocations and delivery commitments are proposed and require project maintainer confirmation.",
-        "amount": 500000,
+        "name": "Visual CI/CD workflows",
+        "description": "Months 1-2: deliver a visual pipeline prototype with drag-and-drop stages, conditional execution, reusable templates and documented build/deploy flows. Publish demo, tests and milestone progress.",
+        "amount": 75000,
         "currency": "INR",
         "frequency": "one-time",
         "channels": [
-          "grant-disbursement"
+          "email"
+        ]
+      },
+      {
+        "guid": "vps-management",
+        "status": "active",
+        "name": "VPS and infrastructure management",
+        "description": "Months 2-3: improve multi-server resource monitoring, container and service orchestration, and secure SSH workflows. Scope firewall, storage, networking and WireGuard enhancements; publish integration tests.",
+        "amount": 70000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
+        ]
+      },
+      {
+        "guid": "plugin-ecosystem",
+        "status": "active",
+        "name": "Plugin ecosystem and developer interfaces",
+        "description": "Months 3-4: deliver a documented plugin interface, sample integration, developer SDK/API foundations and an extensibility guide.",
+        "amount": 55000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
+        ]
+      },
+      {
+        "guid": "ai-operations",
+        "status": "active",
+        "name": "AI-assisted operations prototype",
+        "description": "Months 4-5: prototype AI-assisted deployment configuration, log analysis and remediation suggestions. Require human approval for operational changes; document limitations and test scenarios.",
+        "amount": 45000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
+        ]
+      },
+      {
+        "guid": "sandbox-execution",
+        "status": "active",
+        "name": "Sandboxed execution prototype",
+        "description": "Months 4-6: prototype isolated Git-based execution, resource and network limits and lifecycle cleanup. Evaluate ephemeral development and AI coding-agent environments; document security limitations.",
+        "amount": 50000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
+        ]
+      },
+      {
+        "guid": "mcp-integration",
+        "status": "active",
+        "name": "Model Context Protocol integration prototype",
+        "description": "Months 4-6: prototype native MCP deployment and diagnostic tools, evaluate external MCP connectivity, and demonstrate authenticated, tool-level access controls.",
+        "amount": 45000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
+        ]
+      },
+      {
+        "guid": "auth-rbac",
+        "status": "active",
+        "name": "Authentication and role-based access control",
+        "description": "Months 5-6: implement and test scoped role permissions, multi-tenant resource separation and auditability; scope SSO, OAuth2/OIDC and audit-log export.",
+        "amount": 60000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
+        ]
+      },
+      {
+        "guid": "infrastructure",
+        "status": "active",
+        "name": "Development and testing infrastructure",
+        "description": "Months 1-6: support demo and testing VPS instances, build infrastructure, storage and backups. Disclose any in-kind credits and avoid claiming costs already covered by other sponsors.",
+        "amount": 50000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
+        ]
+      },
+      {
+        "guid": "security-testing",
+        "status": "active",
+        "name": "Security and quality assurance",
+        "description": "Months 1-6: expand automated regression and integration testing, conduct a scoped security assessment, fix prioritized findings and publish a summary of security and reliability improvements.",
+        "amount": 30000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
+        ]
+      },
+      {
+        "guid": "docs-community",
+        "status": "active",
+        "name": "Documentation and community engagement",
+        "description": "Months 1-6: improve installation and contributor guides, publish progress updates, deliver at least one community engagement per quarter, and publish release notes and a final technical and financial grant report.",
+        "amount": 20000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "email"
         ]
       }
     ]
