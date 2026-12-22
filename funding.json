@@ -2,11 +2,12 @@
   "$schema": "https://fundingjson.org/schema/v1.1.1.json",
   "version": "v1.1.1",
   "entity": {
-    "type": "individual",
-    "role": "contributor",
-    "name": "Badal Kumar (OpenOxide Project Collaborator)",
+    "type": "organisation",
+    "role": "maintainer",
+    "name": "OpenOxide",
     "email": "raobadalyadav11@gmail.com",
-    "description": "OpenOxide project collaborator supporting partnerships, grants and community outreach. Funding arrangements and technical commitments are subject to project maintainer approval.",
+    "phone": "+91 7779810465",
+    "description": "OpenOxide is an open-source project maintained by the Open-Oxide-Org community. The team builds and maintains an Apache-2.0 licensed, Rust-based self-hosted platform for application deployment and infrastructure management. Funding supports development, security, infrastructure, documentation and community growth. Partnership and grant contact: Badal Kumar.",
     "webpageUrl": {
       "url": "https://www.openoxide.in"
     }
@@ -45,7 +46,7 @@
         "guid": "email",
         "type": "other",
         "address": "raobadalyadav11@gmail.com",
-        "description": "Contact the project collaborator to arrange grant disbursement with the maintainer-approved beneficiary. Payment details will be agreed privately."
+        "description": "Contact OpenOxide to arrange grant payments privately with the maintainer-approved beneficiary."
       }
     ],
     "plans": [
