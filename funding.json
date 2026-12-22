@@ -8,7 +8,7 @@
     "email": "raobadalyadav11@gmail.com",
     "description": "OpenOxide project collaborator supporting partnerships, grants and community outreach. Funding arrangements and technical commitments are subject to project maintainer approval.",
     "webpageUrl": {
-      "url": "https://github.com/raobadalyadav"
+      "url": "https://www.openoxide.in"
     }
   },
   "projects": [
@@ -17,7 +17,7 @@
       "name": "OpenOxide",
       "description": "OpenOxide is an Apache-2.0 licensed, Rust-based self-hosted PaaS for deploying apps, databases and Docker stacks, with remote server management, DNS, backups and monitoring. The six-month roadmap covers visual CI/CD, VPS control, plugins, AI-assisted operations, isolated execution, MCP and RBAC. Website: https://www.openoxide.in. Docs: https://docs.openoxide.in.",
       "webpageUrl": {
-        "url": "https://github.com/Open-Oxide-Org/OpenOxide"
+        "url": "https://www.openoxide.in"
       },
       "repositoryUrl": {
         "url": "https://github.com/Open-Oxide-Org/OpenOxide"
