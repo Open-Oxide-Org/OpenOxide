@@ -1,67 +1,67 @@
 name: Security
 
 on:
-  push:
-    branches: [master]
-  pull_request:
-    branches: [master]
-  schedule:
-    - cron: '0 6 * * 1'
+    push:
+        branches: [master]
+    pull_request:
+        branches: [master]
+    schedule:
+        - cron: '0 6 * * 1'
 
 permissions:
-  contents: read
+    contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  cargo-audit:
-    name: Cargo vulnerability audit
-    runs-on: ubuntu-latest
-    steps:
-      # TODO(maintainer): pin third-party actions to reviewed commit SHAs.
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+    cargo-audit:
+        name: Cargo vulnerability audit
+        runs-on: ubuntu-latest
+        steps:
+            # TODO(maintainer): pin third-party actions to reviewed commit SHAs.
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+            - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install cargo-audit
-        run: cargo install --locked cargo-audit
+            - name: Install cargo-audit
+              run: cargo install --locked cargo-audit
 
-      - name: Audit Cargo.lock
-        run: cargo audit
+            - name: Audit Cargo.lock
+              run: cargo audit
 
-  npm-audit:
-    name: npm vulnerability audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+    npm-audit:
+        name: npm vulnerability audit
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  cache: npm
 
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
+            - name: Audit production dependencies
+              run: npm audit --omit=dev --audit-level=high
 
-  secret-scan:
-    name: Secret scanning (gitleaks)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+    secret-scan:
+        name: Secret scanning (gitleaks)
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
 
-      - name: Install and run gitleaks
-        run: |
-          set -euo pipefail
-          GITLEAKS_VERSION="8.24.2"
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
-          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          /tmp/gitleaks detect --source . --no-banner --redact --verbose
+            - name: Install and run gitleaks
+              run: |
+                  set -euo pipefail
+                  GITLEAKS_VERSION="8.24.2"
+                  curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+                  tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+                  /tmp/gitleaks detect --source . --no-banner --redact --verbose

@@ -1,46 +1,46 @@
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    labels:
-      - dependencies
-      - backend
+    - package-ecosystem: cargo
+      directory: /
+      schedule:
+          interval: weekly
+      open-pull-requests-limit: 5
+      labels:
+          - dependencies
+          - backend
 
-  - package-ecosystem: npm
-    directory: /
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    labels:
-      - dependencies
-      - frontend
+    - package-ecosystem: npm
+      directory: /
+      schedule:
+          interval: weekly
+      open-pull-requests-limit: 5
+      labels:
+          - dependencies
+          - frontend
 
-  - package-ecosystem: npm
-    directory: /docs-site
-    schedule:
-      interval: monthly
-    open-pull-requests-limit: 3
-    labels:
-      - dependencies
-      - documentation
+    - package-ecosystem: npm
+      directory: /docs-site
+      schedule:
+          interval: monthly
+      open-pull-requests-limit: 3
+      labels:
+          - dependencies
+          - documentation
 
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: monthly
-    open-pull-requests-limit: 5
-    labels:
-      - dependencies
-      - infrastructure
+    - package-ecosystem: github-actions
+      directory: /
+      schedule:
+          interval: monthly
+      open-pull-requests-limit: 5
+      labels:
+          - dependencies
+          - infrastructure
 
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: monthly
-    open-pull-requests-limit: 3
-    labels:
-      - dependencies
-      - infrastructure
+    - package-ecosystem: docker
+      directory: /
+      schedule:
+          interval: monthly
+      open-pull-requests-limit: 3
+      labels:
+          - dependencies
+          - infrastructure
