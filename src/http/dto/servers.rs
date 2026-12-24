@@ -1,9 +1,21 @@
 use serde::Serialize;
 
-use crate::models::{Server, ServerMetric};
+use crate::models::{MetricRange, Server, ServerMetric, Service, ServiceKind, ServiceStatus};
+use crate::services::agent::history::ContainerSample;
+use crate::services::agent::types::Metrics;
 
 fn default_port() -> i32 {
     22
+}
+
+/// Options of `DELETE /servers/{server}`, read from the query string or the body.
+#[laravel::query]
+pub struct DeleteServer {
+    #[default]
+    pub force: bool,
+    /// Whether a forced removal also drops the node from its Swarm.
+    #[default = true]
+    pub remove_node: bool,
 }
 
 #[derive(Serialize)]
@@ -14,16 +26,73 @@ pub struct ServerListing {
     pub memory_percent: Option<f64>,
     pub mem_used: Option<i64>,
     pub mem_total: Option<i64>,
+    pub disk_percent: Option<f64>,
+    /// Bytes per second.
+    pub net_rx_rate: Option<f64>,
+    pub net_tx_rate: Option<f64>,
+}
+
+/// A server's newest usage reading.
+#[derive(Clone, Copy)]
+pub struct LatestUsage {
+    cpu_percent: f64,
+    mem_used: i64,
+    mem_total: i64,
+    disk_used: i64,
+    disk_total: i64,
+    net_rates: Option<(f64, f64)>,
+}
+
+impl From<Metrics> for LatestUsage {
+    fn from(live: Metrics) -> Self {
+        let bytes = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        Self {
+            cpu_percent: live.cpu_percent,
+            mem_used: bytes(live.mem_used),
+            mem_total: bytes(live.mem_total),
+            disk_used: bytes(live.disk_used),
+            disk_total: bytes(live.disk_total),
+            net_rates: None,
+        }
+    }
+}
+
+impl From<ServerMetric> for LatestUsage {
+    fn from(row: ServerMetric) -> Self {
+        Self {
+            cpu_percent: row.cpu_percent,
+            mem_used: row.mem_used,
+            mem_total: row.mem_total,
+            disk_used: row.disk_used,
+            disk_total: row.disk_total,
+            net_rates: Some((row.net_rx_rate, row.net_tx_rate)),
+        }
+    }
+}
+
+impl LatestUsage {
+    /// A live reading carries only traffic counters, so its rates come from the newest stored sample.
+    pub fn with_rates_of(self, stored: Option<Self>) -> Self {
+        Self {
+            net_rates: self.net_rates.or_else(|| stored.and_then(|usage| usage.net_rates)),
+            ..self
+        }
+    }
 }
 
 impl ServerListing {
-    pub fn new(server: Server, metric: Option<ServerMetric>) -> Self {
-        let memory = metric.as_ref().filter(|metric| metric.mem_total > 0);
+    pub fn new(server: Server, usage: Option<LatestUsage>) -> Self {
+        let memory = usage.filter(|usage| usage.mem_total > 0);
         Self {
-            cpu_percent: metric.as_ref().map(|metric| metric.cpu_percent),
-            memory_percent: memory.map(|metric| metric.mem_used as f64 / metric.mem_total as f64 * 100.0),
-            mem_used: memory.map(|metric| metric.mem_used),
-            mem_total: memory.map(|metric| metric.mem_total),
+            cpu_percent: usage.map(|usage| usage.cpu_percent),
+            memory_percent: memory.map(|usage| usage.mem_used as f64 / usage.mem_total as f64 * 100.0),
+            mem_used: memory.map(|usage| usage.mem_used),
+            mem_total: memory.map(|usage| usage.mem_total),
+            disk_percent: usage
+                .filter(|usage| usage.disk_total > 0)
+                .map(|usage| usage.disk_used as f64 / usage.disk_total as f64 * 100.0),
+            net_rx_rate: usage.and_then(|usage| usage.net_rates).map(|(rx, _)| rx),
+            net_tx_rate: usage.and_then(|usage| usage.net_rates).map(|(_, tx)| tx),
             server,
         }
     }
@@ -154,4 +223,52 @@ impl RunAgentCommand {
 #[derive(serde::Serialize)]
 pub struct LiveContainersResponse {
     pub containers: Vec<crate::services::containers::LiveContainer>,
+}
+
+/// An application of the panel that is deployed on the server being viewed.
+#[derive(Serialize)]
+pub struct ServerApplication {
+    pub id: u64,
+    pub name: String,
+    pub kind: ServiceKind,
+    pub status: ServiceStatus,
+    pub image: Option<String>,
+    pub domain: Option<String>,
+    pub project_id: u64,
+    pub project_name: Option<String>,
+}
+
+impl ServerApplication {
+    pub fn new(service: Service, project_name: Option<String>) -> Self {
+        Self {
+            id: service.id,
+            name: service.name,
+            kind: service.kind,
+            status: service.status,
+            image: service.image,
+            domain: service.domain,
+            project_id: service.project_id,
+            project_name,
+        }
+    }
+}
+
+#[laravel::query]
+pub struct MetricsQuery {
+    pub range: Option<MetricRange>,
+}
+
+#[derive(Serialize)]
+pub struct ContainerHistory {
+    pub name: String,
+    pub service_id: Option<u64>,
+    pub samples: Vec<ContainerSample>,
+}
+
+#[derive(Serialize)]
+pub struct ContainerHistoryResponse {
+    pub range: MetricRange,
+    /// `false` while the host that keeps the history cannot be asked.
+    pub available: bool,
+    pub containers: Vec<ContainerHistory>,
 }

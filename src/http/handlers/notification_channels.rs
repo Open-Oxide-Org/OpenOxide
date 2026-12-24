@@ -9,7 +9,7 @@ use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::notifications::{
     NotificationChannelView, StoreNotificationChannel, TestNotificationChannelInput, UpdateNotificationChannel,
 };
-use crate::models::{NotificationChannel, NotificationChannelPolicy, User, Workspace};
+use crate::models::{AuditChange, NotificationChannel, NotificationChannelPolicy, User, Workspace};
 use crate::services::notification_providers;
 use crate::services::notifications::{self, NotificationChannelConfig};
 
@@ -106,6 +106,7 @@ pub async fn update(
     let merged = prepare_config(kind, form.config, Some(&channel))?;
     let summary = notifications::build_summary(kind, &merged);
 
+    let before = channel.clone();
     update!(channel {
         name: name,
         kind: kind,
@@ -118,13 +119,14 @@ pub async fn update(
         clear_other_defaults(&channel).await?;
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "notification.channel_updated",
         "settings",
         "notification_channel",
         Some(&channel.name),
         None,
+        AuditChange::between(&before, &channel).await,
     )
     .await;
 

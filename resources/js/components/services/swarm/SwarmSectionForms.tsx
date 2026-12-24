@@ -370,16 +370,21 @@ export function PlacementForm({
 
 /** Shared by Update Config and Rollback Config. */
 export function UpdateConfigForm({
-    value = {},
+    value: saved,
+    defaults,
     onChange,
     section = 'update_config',
-    pinnedToVolume = false,
+    keepsLocalData = false,
 }: SectionProps<UpdateConfig> & {
     /** Server error prefix: `update_config` or `rollback_config`. */
     section?: 'update_config' | 'rollback_config';
-    /** The service keeps data on a volume, so two copies cannot run side by side. */
-    pinnedToVolume?: boolean;
+    /** What a deploy applies when the whole section is unset; Docker's own defaults fill a partial one. */
+    defaults?: UpdateConfig;
+    /** The service keeps data on its node, so two copies cannot run side by side. */
+    keepsLocalData?: boolean;
 }) {
+    const value = saved ?? {};
+    const unset = saved ? undefined : defaults;
     const set = (patch: Partial<UpdateConfig>) => onChange(compact({ ...value, ...patch }));
     return (
         <div className="flex flex-col gap-4">
@@ -430,7 +435,7 @@ export function UpdateConfigForm({
             <SegmentedField
                 label="Order"
                 path={`${section}.Order`}
-                hint="Unset uses stop-first."
+                hint={`Unset uses ${unset?.Order ?? 'stop-first'}.`}
                 clearable
                 value={value.Order as 'start-first' | 'stop-first' | undefined}
                 options={[
@@ -450,7 +455,7 @@ export function UpdateConfigForm({
             <SegmentedField
                 label="Failure action"
                 path={`${section}.FailureAction`}
-                hint="Unset uses pause."
+                hint={`Unset uses ${unset?.FailureAction ?? 'pause'}.`}
                 clearable
                 value={value.FailureAction as 'rollback' | 'pause' | 'continue' | undefined}
                 options={[
@@ -472,10 +477,10 @@ export function UpdateConfigForm({
                 ]}
                 onChange={(FailureAction) => set({ FailureAction })}
             />
-            {value.Order === 'start-first' && pinnedToVolume && (
+            {(value.Order ?? unset?.Order) === 'start-first' && keepsLocalData && (
                 <div className="sm:col-span-2">
                     <Notice>
-                        This service keeps data on a volume. Starting a second copy first can corrupt a database or fail
+                        This service keeps data on its node. Starting a second copy first can corrupt a database or fail
                         to mount. Prefer Stop first.
                     </Notice>
                 </div>
@@ -503,7 +508,7 @@ const MODE_OPTIONS: { id: keyof ModeSettings; label: string; hint: string }[] = 
     },
 ];
 
-export function ModeForm({ value, onChange }: SectionProps<ModeSettings>) {
+export function ModeForm({ value, onChange, isDatabase }: SectionProps<ModeSettings> & { isDatabase: boolean }) {
     const current = (Object.keys(value ?? {})[0] as keyof ModeSettings | undefined) ?? 'Replicated';
     const choose = (id: keyof ModeSettings) => {
         const next: ModeSettings =
@@ -518,8 +523,9 @@ export function ModeForm({ value, onChange }: SectionProps<ModeSettings>) {
                         key={option.id}
                         type="button"
                         aria-pressed={current === option.id}
+                        disabled={isDatabase && option.id !== 'Replicated'}
                         onClick={() => choose(option.id)}
-                        className={`cursor-pointer rounded-md border p-3 text-left transition-colors ${
+                        className={`cursor-pointer rounded-md border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                             current === option.id ? 'border-foreground/60 bg-accent' : 'border-border hover:bg-muted'
                         }`}
                     >
@@ -529,17 +535,27 @@ export function ModeForm({ value, onChange }: SectionProps<ModeSettings>) {
                 ))}
             </div>
             {current === 'Replicated' && (
-                <Field label="Replicas" path="mode.Replicated.Replicas" hint="Overrides the service's replica count.">
+                <Field
+                    label="Replicas"
+                    path="mode.Replicated.Replicas"
+                    hint="Tasks to keep running. Also changed by scaling."
+                >
                     <NumberStepper
                         label="Replicas"
                         min={0}
-                        max={1000}
+                        max={isDatabase ? 1 : 1000}
                         step={1}
-                        placeholder="0"
+                        placeholder="1"
                         value={value?.Replicated?.Replicas}
                         onChange={(Replicas) => onChange({ Replicated: compact({ Replicas }) ?? {} })}
                     />
                 </Field>
+            )}
+            {isDatabase && (
+                <Notice>
+                    A database keeps its files in one data directory, so it runs at most 1 replica. More would corrupt
+                    the data.
+                </Notice>
             )}
             {current === 'ReplicatedJob' && (
                 <FormGrid>

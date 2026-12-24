@@ -1,5 +1,5 @@
 use app::console::queue_swarm_syncs;
-use app::events::{SwarmAction, SwarmOperationChanged, SwarmSnapshotsChanged};
+use app::events::{ClusterSnapshot, SwarmAction, SwarmOperationChanged, SwarmSnapshotsChanged};
 use app::jobs::{RunSwarmOperation, SwarmOperation, SyncSwarm};
 use app::models::{Server, ServerStatus, ServerTransport, SwarmSnapshot, User};
 use app::services::swarm::{
@@ -545,6 +545,7 @@ fn swarm_node(id: &str, hostname: &str, addr: &str) -> SwarmNode {
         engine_version: String::new(),
         labels: Default::default(),
         current: false,
+        server_status: None,
     }
 }
 
@@ -1077,6 +1078,50 @@ async fn a_manual_refresh_queues_one_sync_for_the_users_own_servers_only(app: Ap
     }
 
     queue.assert_pushed_times::<SyncSwarm>(1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_workspace_does_not_list_the_nodes_of_another_workspaces_servers(_app: Application) -> laravel::Result<()> {
+    let (owner, _) = owner_and_stranger().await?;
+    let local = create!(Server {
+        user_id: owner.id,
+        is_local: Some(true),
+        name: "localhost",
+        host: "127.0.0.1",
+    })
+    .await?;
+    let other = app::models::Workspace::open(&owner, "Other", false).await?;
+    let hidden = create!(Server {
+        user_id: owner.id,
+        workspace_id: Some(other.id),
+        name: "other-workspace",
+        host: "10.0.0.9",
+    })
+    .await?;
+
+    assert!(swarm_snapshots::shows_in(&local, Some(other.id + 1)));
+    assert!(!swarm_snapshots::shows_in(&hidden, Some(other.id + 1)));
+    assert!(swarm_snapshots::shows_in(&hidden, Some(other.id)));
+
+    let snapshot = ClusterSnapshot {
+        server_id: local.id,
+        overview: Some(app::services::swarm::SwarmOverview {
+            nodes: vec![
+                swarm_node("n1", "localhost", "127.0.0.1"),
+                swarm_node("n2", "other", "10.0.0.9"),
+            ],
+            ..Default::default()
+        }),
+        error: None,
+        synced_at: None,
+        manager_reachable: true,
+    };
+    let shown = swarm_snapshots::conceal_nodes(snapshot, &[hidden]);
+    let nodes = shown.overview.expect("overview").nodes;
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].id, "n1");
 
     Ok(())
 }

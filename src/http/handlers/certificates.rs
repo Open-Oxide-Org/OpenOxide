@@ -14,7 +14,7 @@ use crate::http::dto::certificates::{
 };
 use crate::http::dto::pagination::{PageQuery, ResultList};
 use crate::jobs::RemoveCertificate;
-use crate::models::{Certificate, CertificatePolicy, CertificateRenewal, Server, User, Workspace};
+use crate::models::{AuditChange, Certificate, CertificatePolicy, CertificateRenewal, Server, User, Workspace};
 use crate::services::certificates::{Pair, PairError, check_pair, expiry, parse_domains, self_signed};
 use crate::services::local_server;
 
@@ -68,7 +68,7 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
             .order_by(Certificate::id.desc())
             .get(),
         Server::query()
-            .filter(crate::in_workspace!(Server, scope))
+            .filter(crate::workspace_servers!(scope))
             .order_by(Server::name.asc())
             .get(),
     )?;
@@ -237,6 +237,7 @@ pub async fn update(
         || private_key != *certificate.private_key_encrypted;
     let expires_at = expiry(&cert_data);
 
+    let before = certificate.clone();
     update!(certificate {
         server_id: server_id,
         name: &name,
@@ -252,13 +253,14 @@ pub async fn update(
         actions::certificates::queue_install(certificate.id).await?;
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "certificate.updated",
         "infrastructure",
         "certificate",
         Some(&name),
         None,
+        AuditChange::between(&before, &certificate).await,
     )
     .await;
 
@@ -320,6 +322,7 @@ pub async fn store_renewal(
     let cert_id = certificate.id;
     let cert_name = certificate.name.clone();
 
+    let before = certificate.clone();
     let renewal = db::transaction(async |_| {
         update!(certificate {
             certificate_data: cert_data,
@@ -342,13 +345,14 @@ pub async fn store_renewal(
     .await?;
     actions::certificates::queue_install(cert_id).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "certificate.renewed",
         "infrastructure",
         "certificate",
         Some(&cert_name),
         None,
+        AuditChange::between(&before, &certificate).await,
     )
     .await;
 

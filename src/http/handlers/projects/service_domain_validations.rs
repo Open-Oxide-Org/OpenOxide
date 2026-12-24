@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::http::dto::services::ValidateServiceDomain;
 use crate::models::{DnsProvider, DnsRecord, DnsZone, Server, ServerPolicy, Service, ServicePolicy, User};
+use crate::services::domain_diagnostics::{self, DomainCheck, Target};
 use crate::services::public_ip;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,6 +19,7 @@ pub struct DomainValidation {
     pub resolved_ips: Vec<String>,
     pub expected_ip: Option<String>,
     pub message: String,
+    pub checks: Vec<DomainCheck>,
 }
 
 /// Checks that a host's DNS records point at the server that will serve the domain.
@@ -41,7 +43,21 @@ pub async fn store(
     let resolved = resolve(&form.host).await;
     let proxied = proxied_records(user.id, &form.host).await?;
 
-    Ok(Json(assess(&form.host, &resolved, expected, &proxied)))
+    let mut validation = assess(&form.host, &resolved, expected, &proxied);
+    if form.https {
+        validation.checks = domain_diagnostics::diagnose(Target {
+            host: &form.host,
+            certificate_type: form.certificate_type,
+            custom_entrypoint: form.custom_entrypoint.as_deref().is_some_and(|name| !name.is_empty()),
+            server: server.as_ref(),
+            resolved: &resolved,
+            dns_valid: validation.valid,
+            cloudflare: !resolved.is_empty() && resolved.iter().all(is_cloudflare),
+        })
+        .await;
+    }
+
+    Ok(Json(validation))
 }
 
 /// The user's synced records that put `host` behind Cloudflare's proxy. A CNAME is followed
@@ -135,6 +151,7 @@ fn assess(host: &str, resolved: &[IpAddr], expected: Option<Ipv4Addr>, proxied: 
         resolved_ips,
         expected_ip,
         message,
+        checks: Vec::new(),
     }
 }
 

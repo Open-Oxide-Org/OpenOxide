@@ -15,7 +15,7 @@ use crate::http::dto::pagination::{ResultList, page_size};
 use crate::models::{Deployment, Project, Service, ServicePolicy, User, Workspace};
 use crate::services::log_files;
 
-async fn owned_by(user: &User) -> laravel::Result<db::Builder<Deployment>> {
+pub(crate) async fn owned_by(user: &User) -> laravel::Result<db::Builder<Deployment>> {
     let scope = Workspace::active(user).await?.scope();
 
     Ok(Deployment::query().has_where(

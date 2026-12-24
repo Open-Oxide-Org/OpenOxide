@@ -6,7 +6,7 @@ pub use lifecycle::{
     ImageHistoryBuilder, ImageImportBuilder, ImageLoadBuilder, ImagePushBuilder, ImageRmBuilder, ImageSaveBuilder,
     ImageTagBuilder,
 };
-pub use prune::ImagePrune;
+pub use prune::DockerImagePruneBuilder;
 pub use pull::PullBuilder;
 pub use query::ImageQuery;
 pub use resource::{ImageRemoveBuilder, ImageResource};
@@ -23,8 +23,8 @@ impl<'a> ImageHandle<'a> {
     pub fn pull(&self, image: impl Into<String>) -> PullBuilder<'_> {
         PullBuilder::new(self.0, image)
     }
-    pub fn prune(&self) -> ImagePrune<'_> {
-        ImagePrune::new(self.0)
+    pub fn prune(&self) -> DockerImagePruneBuilder<'_> {
+        DockerImagePruneBuilder::new(self.0)
     }
 
     pub fn push(&self, image: impl Into<String>) -> ImagePushBuilder<'_> {

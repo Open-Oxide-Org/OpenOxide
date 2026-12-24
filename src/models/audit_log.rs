@@ -1,7 +1,8 @@
+use laravel::db::Json;
 use laravel::model::{BelongsTo, create, model};
 use laravel::time::Timestamp;
 
-use crate::models::User;
+use crate::models::{AuditChange, User};
 
 #[model]
 pub struct AuditLog {
@@ -16,6 +17,8 @@ pub struct AuditLog {
     pub resource_name: Option<String>,
     pub ip_address: Option<String>,
     pub metadata: Option<String>,
+    /// What the action changed. `None` when the action does not record it, as on every older event.
+    pub changes: Option<Json<Vec<AuditChange>>>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 

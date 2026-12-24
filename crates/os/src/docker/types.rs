@@ -184,7 +184,6 @@ pub struct DockerVersionComponent {
 }
 
 pub type DockerInfo = serde_json::Map<String, serde_json::Value>;
-pub type DockerDiskUsage = serde_json::Map<String, serde_json::Value>;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]

@@ -165,7 +165,7 @@ async fn unanswered_commands_time_out(app: Application) -> laravel::Result<()> {
 #[laravel::test]
 async fn old_metrics_are_pruned(app: Application) -> laravel::Result<()> {
     let server = connected_server("monitor-prune@example.com", 3).await?;
-    for age in [30.days(), 1.hour()] {
+    for age in [30.days(), 10.minutes()] {
         create!(ServerMetric {
             server_id: server.id,
             cpu_percent: 1.0,
@@ -238,6 +238,7 @@ async fn the_agent_schedule_is_registered(app: Application) -> laravel::Result<(
         .assert_successful()
         .assert_output_contains("agent-heartbeat")
         .assert_output_contains("PruneServerMetrics")
+        .assert_output_contains("RollUpMetrics")
         .assert_output_contains("PruneAgentCommands")
         .assert_output_contains("ReconcileAgentVersions");
     Ok(())

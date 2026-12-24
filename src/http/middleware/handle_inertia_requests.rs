@@ -56,6 +56,8 @@ impl inertia::Middleware for HandleInertiaRequests {
                 None => Ok(None),
             }),
             status => request.session().ok().and_then(|session| session.get::<String>("status")),
+            // A server whose delete was refused, so the page can offer to force it.
+            blockedServer => request.session().ok().and_then(|session| session.get::<u64>("blocked_server")),
         })
     }
 

@@ -125,6 +125,7 @@ impl SetupServer {
             os_info: Some(probe.os_info),
             docker_version: probe.docker_version,
             last_checked_at: Some(laravel::now()),
+            check_failures: 0,
         })
         .await?;
 

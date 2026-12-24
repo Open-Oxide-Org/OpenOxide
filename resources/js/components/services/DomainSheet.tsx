@@ -20,6 +20,7 @@ import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import { parseComposeServiceNames, pastedCompose } from '../shared/compose';
 import { ServiceIcon } from '../shared/ServiceIcon';
+import { DotLabel, type DotTone } from '../servers/swarmShared';
 import { Button } from '../ui/button';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
@@ -54,11 +55,46 @@ function serverPublicIp(server: ServerItem | undefined): string | null {
     );
 }
 
+export interface DomainCheck {
+    kind: 'public_host' | 'https_entrypoint' | 'acme_email' | 'proxy' | 'cloudflare' | 'ports' | 'certificate';
+    status: 'ok' | 'warning' | 'failed';
+    message: string;
+}
+
+const CHECK_TONE: Record<DomainCheck['status'], DotTone> = {
+    ok: 'success',
+    warning: 'warning',
+    failed: 'danger',
+};
+
+export function failedCheck(validation: DomainValidation): DomainCheck | undefined {
+    return validation.checks?.find((check) => check.status === 'failed');
+}
+
+function TlsChecks({ checks }: { checks: DomainCheck[] }) {
+    return (
+        <ul aria-label="TLS diagnostics" className="flex flex-col gap-1.5">
+            {checks.map((check) => (
+                <li key={check.kind} className="text-[11px] leading-snug text-muted-foreground">
+                    <DotLabel
+                        tone={CHECK_TONE[check.status]}
+                        className="items-start [&>span:first-child]:mt-1 [&>span:last-child]:whitespace-normal [&>span:last-child]:break-words"
+                    >
+                        <span className="sr-only">{check.status}: </span>
+                        {check.message}
+                    </DotLabel>
+                </li>
+            ))}
+        </ul>
+    );
+}
+
 export interface DomainValidation {
     valid: boolean;
     resolved_ips: string[];
     expected_ip: string | null;
     message: string;
+    checks?: DomainCheck[];
 }
 
 export function deleteDomain(id: number, onSuccess?: () => void) {
@@ -256,6 +292,9 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                 body: JSON.stringify({
                     host: host.trim(),
                     server_id: service.server_id,
+                    https,
+                    certificate_type: certType,
+                    custom_entrypoint: useEntrypoint ? entrypoint.trim() : null,
                 }),
             });
             if (!response.ok) {
@@ -394,10 +433,14 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                         <IconButton label="Generate sslip.io domain" onClick={generateHost} disabled={!serverIp}>
                             <Dices className="size-4" />
                         </IconButton>
-                        <IconButton label="Validate DNS" onClick={validateHost} disabled={!host.trim() || validating}>
+                        <IconButton
+                            label={https ? 'Validate DNS and TLS' : 'Validate DNS'}
+                            onClick={validateHost}
+                            disabled={!host.trim() || validating}
+                        >
                             {validating ? (
                                 <Loader2 className="size-4 animate-spin" />
-                            ) : validation?.valid ? (
+                            ) : validation?.valid && !failedCheck(validation) ? (
                                 <CheckCircle2 className="size-4 text-emerald-600" />
                             ) : (
                                 <ShieldCheck className={cn('size-4', validation && 'text-amber-600')} />
@@ -481,8 +524,12 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                     label="HTTPS / TLS"
                     hint="Serve over TLS and redirect HTTP to HTTPS."
                     checked={https}
-                    onCheckedChange={setHttps}
+                    onCheckedChange={(checked) => {
+                        setHttps(checked);
+                        setValidation(null);
+                    }}
                 />
+                {https && !!validation?.checks?.length && <TlsChecks checks={validation.checks} />}
                 {https && (
                     <Field
                         label="Certificate Type"
@@ -497,7 +544,10 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                         <SearchSelect
                             aria-label="Certificate Type"
                             value={certType}
-                            onValueChange={setCertType}
+                            onValueChange={(value) => {
+                                setCertType(value);
+                                setValidation(null);
+                            }}
                             options={[
                                 {
                                     value: 'none',

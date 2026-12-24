@@ -10,11 +10,16 @@ use laravel::schedule::{self, Schedule};
 
 use crate::actions;
 use crate::jobs::{
-    CheckAgentHeartbeat, OptimizeDatabase, PruneAgentCommands, PruneAuditLogs, PruneDeployments, PruneOrphanLogs,
-    PruneQueueTables, PruneScheduleRuns, PruneServerMetrics, PruneServiceAnalytics, ReconcileAgentVersions,
-    SyncAccessLogs,
+    CheckAgentHeartbeat, OptimizeDatabase, ProbeServerHealth, PruneAgentCommands, PruneAuditLogs, PruneDeployments,
+    PruneOrphanLogs, PruneQueueTables, PruneScheduleRuns, PruneServerMetrics, PruneServiceAnalytics, PruneWorkflowRuns,
+    ReconcileAgentVersions, RollUpMetrics, RunServerCleanup, SyncAccessLogs,
 };
-use crate::models::{PanelBackup, Schedule as UserSchedule, Server, Service, ServiceBackup, ServiceDomain};
+use crate::models::server_cleanup::list_enabled_settings;
+use crate::models::{
+    PanelBackup, Schedule as UserSchedule, Server, ServerStatus, Service, ServiceBackup, ServiceDomain, Workflow,
+    WorkflowTriggerKind,
+};
+use crate::services::agent::is_live;
 use crate::services::swarm_snapshots;
 
 #[schedule::tasks]
@@ -26,9 +31,27 @@ fn schedule(schedule: &mut Schedule) {
         .without_overlapping()
         .on_one_runner();
     schedule
+        .call(queue_server_probes)
+        .every_minute()
+        .name("server-health")
+        .without_overlapping()
+        .on_one_runner();
+    schedule
         .call(queue_due_schedules)
         .every_minute()
         .name("user-schedules")
+        .without_overlapping()
+        .on_one_runner();
+    schedule
+        .call(queue_due_workflows)
+        .every_minute()
+        .name("workflows")
+        .without_overlapping()
+        .on_one_runner();
+    schedule
+        .call(resume_waiting_workflows)
+        .every_minute()
+        .name("workflow-wakeups")
         .without_overlapping()
         .on_one_runner();
     schedule
@@ -41,6 +64,12 @@ fn schedule(schedule: &mut Schedule) {
         .call(queue_due_panel_backup)
         .every_minute()
         .name("panel-backup")
+        .without_overlapping()
+        .on_one_runner();
+    schedule
+        .call(queue_due_server_cleanups)
+        .every_minute()
+        .name("server-cleanups")
         .without_overlapping()
         .on_one_runner();
     schedule
@@ -62,15 +91,30 @@ fn schedule(schedule: &mut Schedule) {
         .without_overlapping()
         .on_one_runner();
     schedule.job(PruneServiceAnalytics).daily().on_one_runner();
-    schedule.job(PruneServerMetrics).daily().on_one_runner();
+    schedule.job(RollUpMetrics).every_ten_minutes().on_one_runner();
+    schedule.job(PruneServerMetrics).hourly().on_one_runner();
     schedule.job(PruneAuditLogs).daily().on_one_runner();
     schedule.job(PruneDeployments).daily().on_one_runner();
     schedule.job(PruneScheduleRuns).daily().on_one_runner();
+    schedule.job(PruneWorkflowRuns).daily().on_one_runner();
     schedule.job(PruneOrphanLogs).daily().on_one_runner();
     schedule.job(PruneQueueTables).daily().on_one_runner();
     schedule.job(OptimizeDatabase).daily().on_one_runner();
     schedule.job(PruneAgentCommands).hourly().on_one_runner();
     schedule.job(ReconcileAgentVersions).hourly().on_one_runner();
+}
+
+/// One SSH health probe per set-up server whose agent is not reporting.
+pub async fn queue_server_probes() -> laravel::Result<()> {
+    let servers = Server::query()
+        .filter(Server::status.is_in([ServerStatus::Online, ServerStatus::Offline]))
+        .get()
+        .await?;
+    for server in servers.iter().filter(|server| !is_live(server)) {
+        ProbeServerHealth { server_id: server.id }.dispatch().await?;
+    }
+
+    Ok(())
 }
 
 pub async fn queue_due_schedules() -> laravel::Result<()> {
@@ -92,6 +136,35 @@ pub async fn queue_due_schedules() -> laravel::Result<()> {
     }
 
     Ok(())
+}
+
+/// Queues a run of each enabled workflow whose schedule trigger fires this minute.
+pub async fn queue_due_workflows() -> laravel::Result<()> {
+    let now = laravel::now().timestamp().as_second();
+    let enabled = Workflow::query().filter(Workflow::enabled.eq(true)).get().await?;
+
+    for workflow in enabled {
+        let workflow::WorkflowTrigger::Schedule { cron, timezone } = &workflow.trigger.0 else {
+            continue;
+        };
+        if !is_due_in(cron, timezone.as_deref().unwrap_or("UTC"), now) {
+            continue;
+        }
+        // One workflow still running (409) or failing to queue must not hold back the rest.
+        let queued =
+            actions::workflows::queue_run(&workflow, WorkflowTriggerKind::Schedule, serde_json::json!({})).await;
+        if let Err(error) = queued {
+            tracing::warn!(workflow_id = workflow.id, %error, "scheduled workflow run was not queued");
+        }
+    }
+
+    Ok(())
+}
+
+/// Queues the workflow runs whose delay has ended. The delay is stored on the run, so this also
+/// picks up runs that were waiting when the panel restarted.
+pub async fn resume_waiting_workflows() -> laravel::Result<()> {
+    actions::workflows::wake_due_runs().await.map(drop)
 }
 
 pub async fn queue_due_backups() -> laravel::Result<()> {
@@ -126,6 +199,21 @@ pub async fn queue_due_panel_backup() -> laravel::Result<()> {
         && let Err(error) = actions::backups::queue_panel(backup.id).await
     {
         tracing::warn!(%error, "scheduled panel backup was not queued");
+    }
+
+    Ok(())
+}
+
+pub async fn queue_due_server_cleanups() -> laravel::Result<()> {
+    let now = laravel::now().timestamp().as_second();
+    for settings in list_enabled_settings().await? {
+        if is_due(&settings.schedule, now) {
+            RunServerCleanup {
+                server_id: settings.server_id,
+            }
+            .dispatch()
+            .await?;
+        }
     }
 
     Ok(())

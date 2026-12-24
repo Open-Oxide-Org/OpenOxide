@@ -2,6 +2,7 @@ import { Link } from '@inertiajs/react';
 import { Folder } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { CARD_SURFACE, CardBody, CardFooter, CardHeader, CardMenu } from '../ListKit';
+import { isStatusUnknown } from '../shared/liveContainers';
 import { ServiceIcon, type ServiceIconSource } from '../shared/ServiceIcon';
 import { TagBadge } from '../shared/TagBadge';
 import type { TagItem } from '../shared/TagSelector';
@@ -10,6 +11,7 @@ export interface ProjectServiceSummary extends ServiceIconSource {
     id: number;
     name: string;
     status: 'idle' | 'building' | 'running' | 'failed' | 'stopped';
+    server_status?: 'pending' | 'online' | 'offline' | null;
 }
 
 export interface ProjectCardItem {
@@ -26,7 +28,8 @@ export interface ProjectCardItem {
 const STACK_LIMIT = 4;
 const STACK_CIRCLE = 'relative flex size-6 shrink-0 items-center justify-center rounded-full bg-muted ring-2 ring-card';
 
-const serviceSummary = ({ name, status }: ProjectServiceSummary) => `${name}: ${status}`;
+const serviceSummary = ({ name, status, server_status }: ProjectServiceSummary) =>
+    `${name}: ${isStatusUnknown(status, server_status, null) ? 'unknown (server offline)' : status}`;
 
 function ServiceStack({ href, services }: { href: string; services: ProjectServiceSummary[] }) {
     const shown = services.length > STACK_LIMIT ? services.slice(0, STACK_LIMIT - 1) : services;

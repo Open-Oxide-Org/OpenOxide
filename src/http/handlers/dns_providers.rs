@@ -11,7 +11,7 @@ use crate::actions;
 use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::dns::{SaveDnsProvider, TestDnsInput, TestSavedDnsInput, UpdateDnsProvider};
-use crate::models::{DnsProvider, DnsProviderPolicy, DnsZone, User, Workspace};
+use crate::models::{AuditChange, DnsProvider, DnsProviderPolicy, DnsZone, User, Workspace};
 use crate::services::dns::Dns;
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
@@ -126,6 +126,7 @@ pub async fn update(
         .unwrap_or_else(|| dns_provider.name.clone());
     let replaced = credentials(form.config_json.as_deref().unwrap_or("{}"));
 
+    let before = dns_provider.clone();
     if !replaced.is_empty() {
         let mut merged = credentials(&dns_provider.config);
         merged.extend(replaced);
@@ -143,13 +144,14 @@ pub async fn update(
     }
     update!(dns_provider { name: &name }).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "dns_provider.updated",
         "infrastructure",
         "dns_provider",
         Some(&dns_provider.name),
         None,
+        AuditChange::between(&before, &dns_provider).await,
     )
     .await;
 

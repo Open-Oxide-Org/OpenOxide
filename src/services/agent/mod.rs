@@ -1,10 +1,14 @@
 pub mod commands;
+pub mod database_metrics;
+pub mod enrollment;
 pub mod grpc;
+pub mod history;
 pub mod mtls;
 pub mod registry;
 pub mod releases;
 pub mod session;
 pub mod types;
+pub mod update;
 
 use std::time::Duration;
 

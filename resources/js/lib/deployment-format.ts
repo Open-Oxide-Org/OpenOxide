@@ -80,3 +80,8 @@ export function formatDuration(start?: string | null, end?: string | null): stri
     if (m < 60) return `${m}m ${secs % 60}s`;
     return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
+
+export function lastChecked(raw: string): string {
+    const when = formatWhen(raw);
+    return `last checked ${when === 'Just now' ? 'just now' : when}`;
+}

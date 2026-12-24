@@ -14,7 +14,7 @@ async fn registration_is_only_open_until_the_first_user_exists(app: Application)
             "password_confirmation": "password123",
         }))
         .await
-        .assert_redirect_to("/projects");
+        .assert_redirect_to("/overview");
     assert_eq!(User::query().count().await?, 1);
 
     app.get("/register").await.assert_redirect_to("/login");

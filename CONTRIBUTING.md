@@ -11,13 +11,7 @@ Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). Report s
 
 ## Local setup
 
-Requirements: Rust 1.99 or newer (edition 2024), Node.js with npm, and Docker (for the dev container and for exercising deployments).
-
-```sh
-git clone https://github.com/Open-Oxide-Org/openoxide.git && cd openoxide
-npm install
-docker compose -f compose.dev.yml up   # live-reload panel on http://127.0.0.1:18000
-```
+Follow [Run it locally](README.md#run-it-locally) in the README: `npm run setup && npm run dev` natively, or `npm run dev:docker` for the dev container. Docker is also needed to exercise deployments.
 
 The `laravel` CLI runs app commands (`laravel route:list`, `laravel migrate`). If it is not installed, use `cargo run -- <command>`. Building the static `openoxide-host` agent is described in the README under "Development & Building `openoxide-host`".
 

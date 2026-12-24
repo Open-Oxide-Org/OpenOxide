@@ -4,6 +4,12 @@ use crate::exec::CommandExecutor;
 use crate::exec::script::dsl::{ArgToken, CaptureSource, Command, ShellIR};
 use crate::exec::script::{IntoCommand, shell_single_quote};
 
+pub use docker::{
+    DiskUsageCategory, DockerBuildCachePruneBuilder, DockerContainerPruneBuilder, DockerDiskUsage,
+    DockerImagePruneBuilder, DockerNetworkPruneBuilder, DockerSystemDfBuilder, DockerSystemPruneBuilder,
+    DockerVolumePruneBuilder, parse_disk_usage_json, parse_disk_usage_table, parse_docker_size, parse_reclaimed_bytes,
+};
+
 pub mod utils {
     pub use crate::*;
     pub mod os {

@@ -1,5 +1,5 @@
-//! gRPC transport to `host_runner`: the panel is the client, whether it dials a reachable host
-//! or accepts the tunnel a host behind NAT dials out to us.
+//! gRPC transport to `host_runner`: the host dials the panel's tunnel, then the panel is the client
+//! on that connection.
 //!
 //! The `agent_commands` table stays the mailbox between processes: jobs, the scheduler and
 //! queue workers insert rows; whichever web process owns the live link dispatches them. Link
@@ -10,31 +10,37 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use agent_grpc::client::{Client, Incoming, connect_direct, connect_direct_mtls, read_hello};
+use agent_grpc::client::{Client, Incoming, read_hello};
 use agent_grpc::tls::TunnelAcceptor;
 use agent_grpc::v1::{
-    AgentInfoRequest, ExecTaskOutputKind, ExecTaskRequest, GetMetricsRequest, HeartbeatRequest, InvokeChunkKind,
-    InvokeRequest, ModuleChunk, ModuleInfo, ModuleSyncRequest, StreamStatsRequest,
+    AgentInfoRequest, AttachExecRequest, ExecTaskOutput, ExecTaskOutputKind, ExecTaskRequest, GetMetricsRequest,
+    HeartbeatRequest, InvokeChunkKind, InvokeRequest, ModuleChunk, RunScriptRequest, StreamStatsRequest,
 };
-use agent_grpc::{MAX_CHUNK_BYTES, v1::ModuleStatus};
+use agent_grpc::{
+    APPLY_UPDATE_CAPABILITY, Code, DETACHED_EXEC_CAPABILITY, MAX_CHUNK_BYTES, METRICS_HISTORY_CAPABILITY, Status,
+    v1::ModuleStatus,
+};
 
 use laravel::context::Context;
 use laravel::storage;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use super::commands::CommandKind;
 use super::mtls;
 use super::registry::{AgentRegistry, GrpcConn};
-use super::session::{Connection, Session};
-use super::types::{ContainerStat, Metrics, parse_size};
+use super::session::{Connection, Session, cancel_on_host};
+use super::types::{ContainerStat, Metrics, compose_project, parse_size};
 use crate::config::agent::Agent;
 use crate::config::timeouts::Timeouts;
 use crate::models::{AgentCommand, AgentCommandStatus, AgentModule, AgentStatus, Server};
 use crate::services::containers;
+use crate::services::server_executor::{SCRIPTS_UNSUPPORTED, is_link_error};
+use wasm_monitor::docker_stats::ContainerHealth;
 
 pub const KIND_INVOKE: &str = "invoke";
 pub const KIND_MODULE_PUSH: &str = "module_push";
@@ -50,6 +56,12 @@ const VIEWER_CHECK_EVERY: Duration = Duration::from_secs(3);
 /// The host sends a point every second; a stream this quiet is closed and reopened.
 const METRICS_QUIET_LIMIT: Duration = Duration::from_secs(10);
 const METRICS_RETRY_PAUSE: Duration = Duration::from_secs(5);
+/// How long to leave a failing `accept` alone.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// Connections that may be in their TLS or hello phase at once; the rest wait in the kernel's backlog.
+pub const MAX_PENDING_HANDSHAKES: usize = 64;
+/// How often a session checks that its server still exists and keeps the same token.
+const CREDENTIAL_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 /// `agent_commands.payload` for `invoke`.
 #[derive(Serialize, Deserialize)]
@@ -78,8 +90,7 @@ pub struct ModuleRollbackPayload {
 
 static TUNNEL_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Server-process tick: starts the tunnel listener once and (re)dials every directly reachable host
-/// that is not connected to this process.
+/// Server-process tick: starts the tunnel listener once.
 pub async fn maintain() -> laravel::Result<()> {
     let listen = laravel::config().section::<Agent>().tunnel_listen.clone();
     if let Some(addr) = listen.filter(|a| !a.trim().is_empty())
@@ -91,7 +102,7 @@ pub async fn maintain() -> laravel::Result<()> {
                 // Never fall back to a plaintext listener when mTLS is required.
                 TUNNEL_STARTED.store(false, Ordering::SeqCst);
                 tracing::error!(%error, "Could not load the agent CA; tunnel listener not started");
-                return dial_direct_hosts().await;
+                return Ok(());
             }
         };
         match TcpListener::bind(addr.trim()).await {
@@ -106,7 +117,7 @@ pub async fn maintain() -> laravel::Result<()> {
             }
         }
     }
-    dial_direct_hosts().await
+    Ok(())
 }
 
 /// Plaintext tunnel listener (mTLS disabled, or tests).
@@ -114,38 +125,53 @@ pub async fn serve_tunnels(listener: TcpListener) {
     serve_tunnels_with(listener, None).await
 }
 
-/// Accepts dial-out connections until the listener fails. Each tunnel runs in its own task. With an
+/// Accepts dial-out connections for as long as the process runs. Each tunnel runs in its own task. With an
 /// `acceptor`, a host must complete mutual TLS before it may even send its hello line, and the
 /// certificate it proved must belong to the server its token names.
 pub async fn serve_tunnels_with(listener: TcpListener, acceptor: Option<TunnelAcceptor>) {
+    let handshakes = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
     loop {
-        let Ok((stream, peer)) = listener.accept().await else {
-            return;
-        };
-        let acceptor = acceptor.clone();
-        let context = Context::current().expect("listener runs inside the application");
-        tokio::spawn(context.scope(async move {
-            let hello = match &acceptor {
-                None => read_hello(stream).await,
-                Some(acceptor) => match acceptor.accept(stream).await {
-                    Ok((tls, names)) => read_hello(tls).await.map(|mut hello| {
-                        hello.peer_names = names;
-                        hello
-                    }),
-                    Err(error) => {
-                        return tracing::warn!(%peer, %error, "Tunnel TLS handshake failed (missing, untrusted or expired client certificate?)");
-                    }
-                },
-            };
-            match hello {
-                Ok(hello) => accept_tunnel(hello, acceptor.is_some()).await,
-                Err(error) => tracing::warn!(%peer, %error, "Rejected malformed or timed-out tunnel hello"),
+        let permit = handshakes.clone().acquire_owned().await.expect("never closed");
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Out of descriptors, it fails again at once until something closes.
+                tracing::warn!(%error, "Could not accept a tunnel connection");
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+                continue;
             }
-        }));
+        };
+        agent_grpc::tune_tcp(&stream);
+        let context = Context::current().expect("listener runs inside the application");
+        tokio::spawn(context.scope(serve_link(stream, peer.to_string(), acceptor.clone(), permit)));
     }
 }
 
-async fn accept_tunnel(hello: Incoming, require_identity: bool) {
+/// Runs one dialed-in connection, whatever carries it, from TLS handshake to the end of its session.
+/// `permit` is held until the host has authenticated.
+pub async fn serve_link<S>(stream: S, peer: String, acceptor: Option<TunnelAcceptor>, permit: OwnedSemaphorePermit)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let hello = match &acceptor {
+        None => read_hello(stream).await,
+        Some(acceptor) => match acceptor.accept(stream).await {
+            Ok((tls, names)) => read_hello(tls).await.map(|mut hello| {
+                hello.peer_names = names;
+                hello
+            }),
+            Err(error) => {
+                return tracing::warn!(%peer, %error, "Tunnel TLS handshake failed (missing, untrusted or expired client certificate?)");
+            }
+        },
+    };
+    match hello {
+        Ok(hello) => accept_tunnel(hello, acceptor.is_some(), permit).await,
+        Err(error) => tracing::warn!(%peer, %error, "Rejected malformed or timed-out tunnel hello"),
+    }
+}
+
+async fn accept_tunnel(hello: Incoming, require_identity: bool, permit: OwnedSemaphorePermit) {
     let Some(server) = super::authenticate_token(&hello.token).await else {
         hello.reject("unauthorized").await;
         return;
@@ -158,66 +184,28 @@ async fn accept_tunnel(hello: Incoming, require_identity: bool) {
         hello.reject("certificate mismatch").await;
         return;
     }
+    drop(permit);
     let instance = hello.instance_id.clone();
-    match hello.accept().await {
-        Ok(client) => run_session(server, client, instance).await,
+    match hello.accept_severable().await {
+        Ok((client, cut)) => {
+            let Ok(registry) = laravel::resolve::<AgentRegistry>().await else {
+                return;
+            };
+            registry.track_link(server.id, cut);
+            run_session(server, client, instance).await
+        }
         Err(error) => tracing::warn!(%error, "Tunnel handshake failed"),
     }
-}
-
-/// Dials servers that have a `grpc_endpoint` and no live session in this process.
-async fn dial_direct_hosts() -> laravel::Result<()> {
-    let registry = laravel::resolve::<AgentRegistry>().await?;
-    let servers = Server::query()
-        .filter(Server::grpc_endpoint.is_not_null())
-        .get()
-        .await?;
-
-    for server in servers {
-        let Some(endpoint) = server.grpc_endpoint.clone().filter(|e| !e.trim().is_empty()) else {
-            continue;
-        };
-        if registry.is_connected(server.id) || !should_dial(&server) {
-            continue;
-        }
-        let Some(token) = super::bearer_token(&server) else {
-            continue;
-        };
-        let context = Context::current().expect("ticks run inside the application");
-        tokio::spawn(context.scope(async move {
-            let attempt = timeout(Duration::from_secs(15), dial(&endpoint, &token)).await;
-            match attempt {
-                Ok(Ok(client)) => run_session(server, client, format!("direct-{endpoint}")).await,
-                Ok(Err(error)) => tracing::debug!(%error, %endpoint, "Direct dial failed; SSH remains the fallback"),
-                Err(_) => tracing::debug!(%endpoint, "Direct dial timed out; SSH remains the fallback"),
-            }
-        }));
-    }
-    Ok(())
-}
-
-/// `https://` endpoints use mutual TLS when enabled; `http://` stays plaintext as the operator configured it.
-async fn dial(endpoint: &str, token: &str) -> Result<Client, String> {
-    if endpoint.starts_with("https://")
-        && let Some(client_mtls) = mtls::client_mtls()?
-    {
-        return connect_direct_mtls(endpoint, Some(token), &client_mtls)
-            .await
-            .map_err(|e| e.to_string());
-    }
-    connect_direct(endpoint, Some(token)).await.map_err(|e| e.to_string())
-}
-
-/// Servers pinned to SSH are left alone.
-fn should_dial(server: &Server) -> bool {
-    server.transport != crate::models::ServerTransport::Ssh
 }
 
 // ---- the session -----------------------------------------------------------------------------
 
 enum Event {
-    Output(u64, String),
+    /// Command id, text and the host's frame number (0 when it numbers none).
+    Output(u64, String, u64),
     Done(u64, i32, Option<String>),
+    /// The stream of a detached command broke; the command itself is still running.
+    Broken(u64),
     Beat,
     Metrics(Result<Metrics, String>),
     Stats(Vec<ContainerStat>),
@@ -247,6 +235,8 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
         info.instance_id.clone()
     };
 
+    // Taken before the server row is updated; a revocation during the handshake differs from it.
+    let credential = super::bearer_token(&server);
     let (replaced_tx, mut replaced) = oneshot::channel();
     let link = registry.register_grpc(
         server.id,
@@ -256,13 +246,17 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
         },
     );
 
+    let has = |wanted: &str| info.capabilities.iter().any(|capability| capability == wanted);
+    registry.record_updatable(server.id, has(APPLY_UPDATE_CAPABILITY));
     let connection = Connection {
         version: info.agent_version.clone(),
         arch: info.arch.clone(),
         instance_id,
         link,
+        keeps_history: has(METRICS_HISTORY_CAPABILITY),
+        detaches: has(DETACHED_EXEC_CAPABILITY),
     };
-    let mut session = Session::new(server, connection, registry);
+    let mut session = Session::new(server, connection, registry.clone());
     if let Err(error) = session.mark_connected().await {
         tracing::warn!(%error, "Could not record host_runner connection");
     }
@@ -271,13 +265,6 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
     spawn_heartbeat(client.clone(), events_tx.clone());
     // Their own tasks: a half-polled future here could hold a database connection that another
     // branch of the session loop is waiting for.
-    let context = Context::current().expect("sessions run inside the application");
-    let (sync_client, server_id) = (client.clone(), session.server_id());
-    let mut module_sync = tokio::spawn(context.scope(async move {
-        sync_modules(&sync_client, server_id).await;
-    }));
-    let mut syncing_modules = true;
-
     let live_containers =
         Context::current().map(|context| tokio::spawn(context.scope(containers::publish(session.server().clone()))));
 
@@ -301,15 +288,20 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
     let mut output_tick = interval(OUTPUT_FLUSH_EVERY);
     output_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    let mut credential_checked: Option<Instant> = None;
+
+    let mut revoked = false;
     loop {
         tokio::select! {
             Some(event) = events.recv() => match event {
-                Event::Output(id, text) => {
-                    let pending = session.output.entry(id).or_default();
-                    pending.push_str(&text);
-                    if pending.len() >= OUTPUT_FLUSH_BYTES {
+                Event::Output(id, text, seq) => {
+                    if session.record_output(id, &text, seq) >= OUTPUT_FLUSH_BYTES {
                         session.flush_output().await;
                     }
+                }
+                Event::Broken(id) => {
+                    session.flush_output().await;
+                    session.release(id).await;
                 }
                 Event::Done(id, exit, error) => session.finish_command(id, exit, error).await,
                 Event::Beat => {
@@ -320,7 +312,10 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
                     metrics_busy = false;
                     match result {
                         Ok(mut metrics) => {
-                            metrics.containers_running = running_containers;
+                            // Older hosts do not count containers; the usage samples do.
+                            if metrics.containers_running == 0 {
+                                metrics.containers_running = running_containers;
+                            }
                             session.heartbeat(metrics).await;
                         }
                         Err(error) => tracing::warn!(server_id = session.server_id(), %error, "Could not collect host metrics"),
@@ -329,6 +324,7 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
                 Event::Stats(containers) => {
                     running_containers = u32::try_from(containers.len()).unwrap_or(u32::MAX);
                     session.record_service_stats(&containers).await;
+                    session.record_container_history(&containers).await;
                 }
                 Event::Lost(reason) => {
                     tracing::info!(server = session.server_id(), %reason, "host_runner link lost");
@@ -336,15 +332,24 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
                 }
             },
             _ = &mut replaced => break,
-            _ = &mut module_sync, if syncing_modules => syncing_modules = false,
             _ = output_tick.tick() => session.flush_output().await,
             _ = tick.tick() => {
-                if !syncing_modules && !metrics_busy && metrics_due.elapsed() >= METRICS_EVERY {
+                // Another process (`agent:token`) revokes without reaching this registry.
+                if credential_checked.is_none_or(|at| at.elapsed() >= CREDENTIAL_CHECK_EVERY) {
+                    credential_checked = Some(Instant::now());
+                    if session.is_revoked(credential.as_deref()).await {
+                        registry.disconnect(session.server_id());
+                        revoked = true;
+                        break;
+                    }
+                }
+                if !metrics_busy && metrics_due.elapsed() >= METRICS_EVERY {
                     metrics_due = Instant::now();
                     metrics_busy = !streaming.load(Ordering::Relaxed);
                     spawn_collectors(client.clone(), events_tx.clone(), metrics_busy);
                 }
-                session.stop_cancelled().await;
+                session.stop_cancelled(&client).await;
+                adopt_detached(&mut session, &client, &events_tx).await;
                 dispatch_pending(&mut session, &client, &events_tx).await;
             }
         }
@@ -355,8 +360,8 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
     if let Some(stream) = live_metrics {
         stream.abort();
     }
-    module_sync.abort();
-    session.finish().await;
+    let revoked = revoked || session.is_revoked(credential.as_deref()).await;
+    session.finish(revoked).await;
 }
 
 fn spawn_heartbeat(mut client: Client, events: mpsc::Sender<Event>) {
@@ -489,12 +494,11 @@ fn metrics_from_point(p: &agent_grpc::v1::ServerMetricPoint) -> Metrics {
         uptime_seconds: p.uptime,
         net_rx: p.network_in as u64,
         net_tx: p.network_out as u64,
-        containers_running: 0,
+        containers_running: p.containers_running.unwrap_or(0),
     }
 }
 
-/// Parses one `docker stats --format {{json .}}` line. Compose containers are named
-/// `<project>-<service>-<n>`, and the panel names projects after service ids.
+/// Parses one `docker stats --format {{json .}}` line.
 pub fn parse_stats_line(line: &str) -> Option<ContainerStat> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     let name = v["Name"].as_str()?.to_string();
@@ -505,18 +509,28 @@ pub fn parse_stats_line(line: &str) -> Option<ContainerStat> {
         .parse::<f64>()
         .ok()?;
     let (used, limit) = v["MemUsage"].as_str()?.split_once('/')?;
-    let compose_project = name
-        .split('-')
-        .next()
-        .filter(|p| p.parse::<u64>().is_ok() && name.matches('-').count() >= 2)
-        .map(str::to_string);
+    let compose_project = compose_project(&name).map(str::to_string);
+    let (net_rx, net_tx) = byte_pair(&v["NetIO"]);
+    let (block_read, block_write) = byte_pair(&v["BlockIO"]);
     Some(ContainerStat {
         name,
         compose_project,
         cpu_percent: cpu.max(0.0),
         mem_used: parse_size(used)?,
         mem_limit: parse_size(limit)?,
+        net_rx,
+        net_tx,
+        block_read,
+        block_write,
+        health: v["Health"].as_str().and_then(ContainerHealth::parse),
+        restart_count: v["RestartCount"].as_u64(),
     })
+}
+
+/// A `12kB / 3MB` column; 0 for what is missing or unreadable.
+fn byte_pair(value: &serde_json::Value) -> (u64, u64) {
+    let (first, second) = value.as_str().and_then(|v| v.split_once('/')).unwrap_or_default();
+    (parse_size(first).unwrap_or(0), parse_size(second).unwrap_or(0))
 }
 
 // ---- mailbox dispatch ------------------------------------------------------------------------
@@ -536,20 +550,60 @@ async fn dispatch_pending(session: &mut Session, client: &Client, events: &mpsc:
         if !session.claim(id).await {
             continue;
         }
-        match start_command(&command, client, events).await {
+        match start_command(&command, client, events, session.detaches()).await {
             Ok(task) => {
                 tracing::debug!(id, "dispatched agent command over gRPC");
-                session.track(id, task);
+                session.track(id, task, host_command_id(&command));
             }
             Err(error) => session.finish_command(id, 1, Some(error)).await,
         }
     }
 }
 
+/// Rejoins the commands an earlier link left running on this host.
+async fn adopt_detached(session: &mut Session, client: &Client, events: &mpsc::Sender<Event>) {
+    if !session.detaches() {
+        return;
+    }
+    for command in session.detached_commands().await {
+        let id = command.id;
+        let (Some(command_id), Some(after_seq)) = (host_command_id(&command), session.adopt(&command).await) else {
+            continue;
+        };
+        if command.status == AgentCommandStatus::Cancelling {
+            cancel_on_host(client.clone(), command_id);
+            session.finish_command(id, 130, Some("Cancelled.".to_string())).await;
+            continue;
+        }
+        let (mut client, events) = (client.clone(), events.clone());
+        let request = AttachExecRequest {
+            command_id: command_id.clone(),
+            after_seq,
+        };
+        let task = tokio::spawn(async move {
+            let done = match client.attach_exec(request).await {
+                Ok(response) => relay(response.into_inner(), id, true, &events).await,
+                Err(status) if is_link_error(&status) => Event::Broken(id),
+                Err(status) => Event::Done(id, 1, Some(format!("Agent disconnected: {}", status.message()))),
+            };
+            let _ = events.send(done).await;
+        });
+        session.track(id, task.abort_handle(), Some(command_id));
+    }
+}
+
+/// What the host knows a command by: unique across database resets, so the host can refuse a second
+/// delivery. `None` for commands that are not processes.
+fn host_command_id(command: &AgentCommand) -> Option<String> {
+    let process = ![KIND_INVOKE, KIND_MODULE_PUSH, KIND_MODULE_ROLLBACK].contains(&command.kind.as_str());
+    process.then(|| format!("{}:{}", command.id, command.created_at))
+}
+
 async fn start_command(
     command: &AgentCommand,
     client: &Client,
     events: &mpsc::Sender<Event>,
+    detach: bool,
 ) -> Result<AbortHandle, String> {
     let id = command.id;
     let (mut client, events) = (client.clone(), events.clone());
@@ -573,7 +627,7 @@ async fn start_command(
             tokio::spawn(async move {
                 let done = match push_module(&mut client, &module, bytes).await {
                     Ok(detail) => {
-                        let _ = events.send(Event::Output(id, format!("{detail}\n"))).await;
+                        let _ = events.send(Event::Output(id, format!("{detail}\n"), 0)).await;
                         Event::Done(id, 0, None)
                     }
                     Err(error) => Event::Done(id, 1, Some(error)),
@@ -602,42 +656,83 @@ async fn start_command(
         _ => {
             let kind: CommandKind =
                 serde_json::from_str(&command.payload).map_err(|e| format!("Invalid command payload: {e}"))?;
-            let (program, args, stdin) = kind.invocation();
-            let request = ExecTaskRequest {
-                command: shell_join(&program, &args),
-                stdin: stdin.unwrap_or_default().into_bytes(),
-                timeout_seconds: laravel::config().section::<Timeouts>().deploy_command_secs(),
-                // Unique across database resets, so the host can refuse a second delivery.
-                command_id: format!("{id}:{}", command.created_at),
-                ..Default::default()
-            };
-            tokio::spawn(async move {
-                let done = run_exec(&mut client, id, request, &events).await;
-                let _ = events.send(done).await;
-            })
+            let command_id = host_command_id(command).unwrap_or_default();
+            let timeout_seconds = laravel::config().section::<Timeouts>().deploy_command_secs();
+            if let CommandKind::Script { script, stdin } = kind {
+                let request = RunScriptRequest {
+                    script,
+                    stdin: stdin.unwrap_or_default().into_bytes(),
+                    timeout_seconds,
+                    command_id,
+                    detach,
+                };
+                tokio::spawn(async move {
+                    let done = match client.run_script(request).await {
+                        Ok(response) => relay(response.into_inner(), id, detach, &events).await,
+                        Err(status) if status.code() == Code::Unimplemented => {
+                            Event::Done(id, 1, Some(SCRIPTS_UNSUPPORTED.to_string()))
+                        }
+                        Err(status) => failed_to_start(id, detach, &status),
+                    };
+                    let _ = events.send(done).await;
+                })
+            } else {
+                let (program, args, stdin) = kind.invocation();
+                let request = ExecTaskRequest {
+                    command: shell_join(&program, &args),
+                    stdin: stdin.unwrap_or_default().into_bytes(),
+                    timeout_seconds,
+                    command_id,
+                    detach,
+                    ..Default::default()
+                };
+                tokio::spawn(async move {
+                    let done = match client.exec_task(request).await {
+                        Ok(response) => relay(response.into_inner(), id, detach, &events).await,
+                        Err(status) => failed_to_start(id, detach, &status),
+                    };
+                    let _ = events.send(done).await;
+                })
+            }
         }
     };
     Ok(task.abort_handle())
 }
 
-async fn run_exec(client: &mut Client, id: u64, request: ExecTaskRequest, events: &mpsc::Sender<Event>) -> Event {
-    let mut stream = match client.exec_task(request).await {
-        Ok(r) => r.into_inner(),
-        Err(error) => return Event::Done(id, 1, Some(error.message().to_string())),
+/// A call lost with the link may still have reached the host, so a detached one is rejoined.
+fn failed_to_start(id: u64, detach: bool, status: &Status) -> Event {
+    if detach && is_link_error(status) {
+        Event::Broken(id)
+    } else {
+        Event::Done(id, 1, Some(status.message().to_string()))
+    }
+}
+
+/// Forwards a command's frames to the session until it ends or its stream breaks.
+async fn relay(
+    mut stream: agent_grpc::client::Streaming<ExecTaskOutput>,
+    id: u64,
+    detach: bool,
+    events: &mpsc::Sender<Event>,
+) -> Event {
+    let broken = |reason: &str| match detach {
+        true => Event::Broken(id),
+        false => Event::Done(id, 1, Some(reason.to_string())),
     };
     loop {
         match stream.message().await {
             Ok(Some(frame)) => match ExecTaskOutputKind::try_from(frame.kind) {
                 Ok(ExecTaskOutputKind::ExecTaskOutputStdout | ExecTaskOutputKind::ExecTaskOutputStderr) => {
                     let text = String::from_utf8_lossy(&frame.data).into_owned();
-                    let _ = events.send(Event::Output(id, text)).await;
+                    let _ = events.send(Event::Output(id, text, frame.seq)).await;
                 }
                 Ok(ExecTaskOutputKind::ExecTaskOutputExit) => return Event::Done(id, frame.exit_code, None),
                 Ok(ExecTaskOutputKind::ExecTaskOutputError) => return Event::Done(id, 1, Some(frame.error)),
                 _ => {}
             },
-            Ok(None) => return Event::Done(id, 1, Some("host_runner closed the stream early".into())),
-            Err(error) => return Event::Done(id, 1, Some(error.message().to_string())),
+            Ok(None) => return broken("host_runner closed the stream early"),
+            Err(status) if is_link_error(&status) => return broken(status.message()),
+            Err(status) => return Event::Done(id, 1, Some(status.message().to_string())),
         }
     }
 }
@@ -658,13 +753,13 @@ async fn run_invoke(client: &mut Client, id: u64, p: InvokePayload, events: &mps
         let text = String::from_utf8_lossy(&chunk.data).into_owned();
         match InvokeChunkKind::try_from(chunk.kind) {
             Ok(InvokeChunkKind::InvokeChunkResult) => {
-                let _ = events.send(Event::Output(id, text)).await;
+                let _ = events.send(Event::Output(id, text, 0)).await;
                 return Event::Done(id, 0, None);
             }
             Ok(InvokeChunkKind::InvokeChunkError) => return Event::Done(id, 1, Some(text)),
             Ok(InvokeChunkKind::InvokeChunkEvent) | Err(_) => {}
             Ok(_) => {
-                let _ = events.send(Event::Output(id, text)).await;
+                let _ = events.send(Event::Output(id, text, 0)).await;
             }
         }
     }
@@ -716,64 +811,6 @@ pub async fn push_module(client: &mut Client, module: &AgentModule, bytes: Vec<u
         Ok(format!("Loaded {} {} ({})", ack.name, ack.version, ack.sha256))
     } else {
         Err(format!("Host refused {}: {}", module.name, ack.detail))
-    }
-}
-
-/// The newest published version of every module name.
-pub async fn latest_modules() -> laravel::Result<Vec<AgentModule>> {
-    let mut all = AgentModule::query().order_by(AgentModule::id.desc()).get().await?;
-    let mut seen = std::collections::HashSet::new();
-    all.retain(|m| seen.insert(m.name.clone()));
-    Ok(all)
-}
-
-/// On connect: ask the host what it lacks and push exactly that.
-async fn sync_modules(client: &Client, server_id: u64) {
-    let desired = match latest_modules().await {
-        Ok(desired) => desired,
-        Err(error) => return tracing::warn!(server_id, %error, "Could not read published modules"),
-    };
-    if desired.is_empty() {
-        return;
-    }
-    let request = ModuleSyncRequest {
-        desired: desired
-            .iter()
-            .map(|m| ModuleInfo {
-                name: m.name.clone(),
-                sha256: m.sha256.clone(),
-                version: m.version.clone(),
-                size: m.size as u64,
-            })
-            .collect(),
-    };
-    let mut client = client.clone();
-    let needed = match timeout(RPC_TIMEOUT, client.module_sync(request)).await {
-        Ok(Ok(response)) => response.into_inner().needed,
-        Ok(Err(error)) => return tracing::warn!(server_id, %error, "Could not sync host modules"),
-        Err(_) => return tracing::warn!(server_id, "ModuleSync timed out"),
-    };
-    for module in desired.into_iter().filter(|m| needed.iter().any(|n| n.name == m.name)) {
-        let mut client = client.clone();
-        let is_monitor = module.name == "monitor";
-        let sync = async move {
-            let push = async {
-                let bytes = read_module(&module).await?;
-                push_module(&mut client, &module, bytes).await
-            };
-            match timeout(RPC_TIMEOUT, push).await {
-                Ok(Ok(detail)) => tracing::info!(server_id, %detail, "module synced"),
-                Ok(Err(error)) => tracing::warn!(server_id, %error, module = %module.name, "module sync failed"),
-                Err(_) => tracing::warn!(server_id, module = %module.name, "module sync timed out"),
-            }
-        };
-        if is_monitor {
-            sync.await;
-        } else {
-            // Resolve the disk inside the application context when syncing off the session loop.
-            let context = Context::current().expect("module sync runs inside the application");
-            tokio::spawn(context.scope(sync));
-        }
     }
 }
 

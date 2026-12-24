@@ -1,4 +1,7 @@
+use std::net::IpAddr;
+
 use laravel::auth::Auth;
+use laravel::hash::Password;
 use laravel::http::StatusCode;
 use laravel::inertia::{self, Inertia, props};
 use laravel::prelude::*;
@@ -8,7 +11,7 @@ use laravel::validation::ValidRequest;
 use crate::events::AuditRecorded;
 use crate::http::dto::auth::{LoginForm, RegisterForm};
 use crate::http::dto::errors::ApiError;
-use crate::http::handlers::projects;
+use crate::http::handlers::overview;
 use crate::models::User;
 
 #[laravel::auth::page(login)]
@@ -21,19 +24,31 @@ pub async fn show_login() -> laravel::Result<Response> {
 }
 
 pub async fn login(auth: Auth<User>, form: ValidRequest<LoginForm>) -> laravel::Result<Redirect> {
+    let ip = form.request().ip();
+    attempt(&auth, &form.email, &form.password, form.remember, ip).await?;
+
+    Ok(Redirect::intended(overview::show, ()))
+}
+
+/// Every password sign-in goes through here, so they share one limit on failed attempts.
+pub(super) async fn attempt(
+    auth: &Auth<User>,
+    email: &str,
+    password: &Password,
+    remember: bool,
+    ip: IpAddr,
+) -> laravel::Result<()> {
     let limit = Limit::per_minute(5);
-    let key = format!("login:{}|{}", form.email.to_lowercase(), form.request().ip());
+    let key = format!("login:{}|{ip}", email.to_lowercase());
 
     rate_limit::check(&key, limit).await??;
 
-    if let Err(error) = auth.attempt(&form.email, &form.password).remember(form.remember).await {
+    if let Err(error) = auth.attempt(email, password).remember(remember).await {
         rate_limit::hit(&key, limit).await?;
         return Err(error);
     }
 
-    rate_limit::clear(&key).await?;
-
-    Ok(Redirect::intended(projects::index, ()))
+    rate_limit::clear(&key).await
 }
 
 /// Public registration only bootstraps the first account.
@@ -64,7 +79,7 @@ pub async fn register(auth: Auth<User>, Valid(form): Valid<RegisterForm>) -> lar
 
     AuditRecorded::emit(&user, "auth.registered", "access", "user", Some(&user.email), None).await;
 
-    Ok(redirect!(projects::index))
+    Ok(redirect!(overview::show))
 }
 
 pub async fn logout(auth: Auth<User>, inertia: Inertia) -> laravel::Result<Redirect> {

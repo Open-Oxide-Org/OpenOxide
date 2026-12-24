@@ -1,4 +1,5 @@
-import { Head, router } from '@inertiajs/react';
+import { Head, Link, router } from '@inertiajs/react';
+import { useActiveWorkspaceKey } from '../hooks/useActiveWorkspaceKey';
 import {
     Box,
     Globe,
@@ -10,6 +11,7 @@ import {
     LogOut,
     RefreshCw,
     ShieldCheck,
+    TriangleAlert,
     Users,
 } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
@@ -38,13 +40,13 @@ import { SwarmArchitecture } from '../components/servers/SwarmArchitecture';
 import { NodeSheet } from '../components/servers/NodeSheet';
 import {
     JoinTokensSheet,
-    AVAILABILITY_TONE,
     DotLabel,
     NodeAvailability,
     NodeMenu,
     NodeRole,
     NodeStatus,
     PENDING_COPY,
+    nodeHealth,
     nodeTitle,
     labelText,
     useSwarmCluster,
@@ -52,6 +54,7 @@ import {
 } from '../components/servers/swarmShared';
 import { DropdownMenuItem } from '../components/ui/dropdown';
 import type {
+    ClusterProblem,
     ClusterSnapshot,
     JoinRequest,
     MoveRequest,
@@ -60,6 +63,7 @@ import type {
     SwarmNode,
 } from '../components/servers/swarmTypes';
 import { allOption, dotOption, iconOption } from '../components/shared/OptionIcons';
+import { formatWhen } from '../lib/deployment-format';
 import { Button } from '../components/ui/button';
 import { SearchSelect } from '../components/ui/search-select';
 import { CellTitle, DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../components/ui/table';
@@ -74,6 +78,7 @@ interface ServerItem {
     swarm_state?: string | null;
     swarm_node_id?: string | null;
     swarm_cluster_id?: string | null;
+    status?: 'pending' | 'online' | 'offline' | null;
 }
 
 const ACTION =
@@ -121,7 +126,53 @@ export function findNodeServer(servers: ServerItem[], node: SwarmNode, selectedS
     );
 }
 
-export default function Swarm({
+function ClusterProblems({ problems, servers }: { problems: ClusterProblem[]; servers: ServerItem[] }) {
+    return problems.map((problem) => {
+        const name = servers.find((item) => item.id === problem.serverId)?.name ?? 'this cluster';
+        const unreachable = problem.reason === 'unreachable';
+        const time = problem.readAt ?? problem.checkedAt;
+        return (
+            <div
+                key={problem.serverId}
+                role="status"
+                className="mb-3 flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2.5 text-xs text-muted-foreground"
+            >
+                <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+                <div className="min-w-0 space-y-1">
+                    <p className="font-medium text-foreground">
+                        {unreachable
+                            ? `No manager of the cluster behind ${name} is reachable`
+                            : `Could not refresh the cluster through ${name}`}
+                        {time && (
+                            <span className="font-normal text-muted-foreground" title={new Date(time).toLocaleString()}>
+                                {' · '}
+                                {problem.readAt ? 'last synced' : 'last checked'} {formatWhen(time)}
+                            </span>
+                        )}
+                    </p>
+                    <p>
+                        {unreachable ? (
+                            <>
+                                Node states are the last ones read and are shown as unknown. Node actions cannot reach
+                                the cluster until a manager is back online. An offline VPS can still be force-removed
+                                from the{' '}
+                                <Link href="/servers" className="underline underline-offset-2 hover:text-foreground">
+                                    server page
+                                </Link>
+                                .
+                            </>
+                        ) : (
+                            'Node states are the last ones read and are shown as unknown.'
+                        )}
+                    </p>
+                    {problem.error && <p className="font-mono text-[11px] break-words">{problem.error}</p>}
+                </div>
+            </div>
+        );
+    });
+}
+
+function SwarmPage({
     servers: serverProps,
     selectedServerId,
     allServers = false,
@@ -194,6 +245,49 @@ export default function Swarm({
                 (!q || `${item.name} ${item.host} standalone`.toLowerCase().includes(q)),
         );
     }, [allServers, servers, nodes, selectedServerId, search, role, availability]);
+    // Reachable servers whose cluster has no answering manager; `--force` on the host itself still works.
+    const stuck = useMemo(() => {
+        const unreachable = new Set(
+            cluster.problems
+                .filter((problem) => problem.reason === 'unreachable')
+                .map((problem) => servers.find((item) => item.id === problem.serverId)?.swarm_cluster_id),
+        );
+        return servers.filter(
+            (item) =>
+                item.swarm_role &&
+                item.status !== 'offline' &&
+                (['pending', 'error', 'locked'].includes(item.swarm_state ?? '') ||
+                    (item.swarm_cluster_id != null && unreachable.has(item.swarm_cluster_id))),
+        );
+    }, [servers, cluster.problems]);
+    const inOtherWorkspace = (item: ServerItem) =>
+        !servers.some((other) => other.swarm_role === 'manager' && other.swarm_cluster_id === item.swarm_cluster_id);
+    const askSelfLeave = ({ id, name }: ServerItem) => {
+        const item = servers.find((candidate) => candidate.id === id);
+        setManaging(null);
+        setPending({
+            kind: 'selfLeave',
+            server: { id, name },
+            otherWorkspace: item ? inOtherWorkspace(item) : false,
+        });
+    };
+    const selfLeaveFor = (node: SwarmNode) => {
+        const match = findNodeServer(servers, node, selectedServerId);
+        const item = stuck.find((candidate) => candidate.id === match?.id);
+        return item && (() => askSelfLeave(item));
+    };
+    const serverStuck = stuck.find((item) => item.id === server?.id);
+    // A server can sit in a cluster this workspace cannot see (it is a worker of another workspace's Swarm).
+    // Say so instead of hiding it, without listing anything about that cluster.
+    const elsewhere = useMemo(() => {
+        if (!allServers || !status) return [];
+        const inCluster = new Set<number>();
+        for (const node of nodes) {
+            const match = findNodeServer(servers, node, selectedServerId);
+            if (match) inCluster.add(match.id);
+        }
+        return servers.filter((item) => item.swarm_role && !inCluster.has(item.id) && !stuck.includes(item));
+    }, [allServers, status, servers, nodes, selectedServerId, stuck]);
     const pagination = usePagination(filtered, 'swarm-nodes');
     const filtering = role !== 'all' || availability !== 'all' || search !== '';
 
@@ -276,7 +370,7 @@ export default function Swarm({
                     Add server
                 </button>
             )}
-            {server && status && !status.active && (
+            {server && status && !status.active && !server.swarm_role && (
                 <button
                     type="button"
                     className={hasCluster ? OUTLINE_ACTION : PRIMARY_ACTION}
@@ -287,16 +381,29 @@ export default function Swarm({
                     Init Swarm
                 </button>
             )}
-            {server && status?.active && (
+            {serverStuck ? (
                 <button
                     type="button"
-                    className={OUTLINE_ACTION}
+                    className={`${OUTLINE_ACTION} text-destructive`}
                     disabled={working}
-                    onClick={() => setPending({ kind: 'leave' })}
+                    onClick={() => askSelfLeave(serverStuck)}
                 >
                     {working ? <Loader2 className="size-3.5 animate-spin" /> : <LogOut className="size-3.5" />}
-                    Remove from Swarm
+                    Leave cluster (force)
                 </button>
+            ) : (
+                server &&
+                status?.active && (
+                    <button
+                        type="button"
+                        className={OUTLINE_ACTION}
+                        disabled={working}
+                        onClick={() => setPending({ kind: 'leave' })}
+                    >
+                        {working ? <Loader2 className="size-3.5 animate-spin" /> : <LogOut className="size-3.5" />}
+                        Remove from Swarm
+                    </button>
+                )
             )}
         </>
     );
@@ -357,11 +464,60 @@ export default function Swarm({
                         )}
                     </Toolbar>
 
+                    {elsewhere.length > 0 && (
+                        <div
+                            role="note"
+                            className="mb-3 flex items-start gap-2.5 rounded-md border border-border bg-card px-3 py-2.5 text-xs text-muted-foreground"
+                        >
+                            <Layers className="mt-0.5 size-3.5 shrink-0" />
+                            <p>
+                                <span className="font-medium text-foreground">
+                                    {elsewhere.map((item) => item.name).join(', ')}
+                                </span>{' '}
+                                {elsewhere.length === 1 ? 'is' : 'are'} joined to a Swarm cluster in another workspace,
+                                so {elsewhere.length === 1 ? 'it is' : 'they are'} not listed here. Leave that cluster
+                                from its own workspace to use {elsewhere.length === 1 ? 'it' : 'them'} here.
+                            </p>
+                        </div>
+                    )}
+                    <ClusterProblems problems={cluster.problems} servers={servers} />
+                    {stuck
+                        .filter((item) => allServers || item.id === server?.id)
+                        .map((item) => (
+                            <div
+                                key={item.id}
+                                role="note"
+                                className="mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-border bg-card px-3 py-2.5 text-xs text-muted-foreground"
+                            >
+                                <p className="min-w-0">
+                                    <span className="font-medium text-foreground">{item.name}</span> is online but has
+                                    no reachable Swarm manager. It can still leave the cluster on its own.
+                                    {inOtherWorkspace(item) && ' Its cluster belongs to another workspace.'}
+                                </p>
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="text-destructive hover:text-destructive"
+                                    disabled={working}
+                                    onClick={() => askSelfLeave(item)}
+                                >
+                                    <LogOut className="size-3.5" />
+                                    Leave cluster (force)
+                                </Button>
+                            </div>
+                        ))}
                     <ListRegion>
                         {error ? (
                             <TableEmpty title="Could not read the Swarm" hint={error} />
                         ) : !status ? (
                             <TableEmpty title={loading ? 'Reading the Swarm…' : 'No data yet'} />
+                        ) : !status.active && serverStuck ? (
+                            <TableEmpty
+                                icon={<Layers className="size-8" />}
+                                title={`${serverStuck.name} is still a member of a Swarm`}
+                                hint="Its nodes cannot be listed while no manager answers."
+                            />
                         ) : !status.active && standalone.length === 0 ? (
                             <TableEmpty
                                 icon={<Layers className="size-8" />}
@@ -392,6 +548,7 @@ export default function Swarm({
                                 busy={busy}
                                 activity={activity}
                                 lastManager={lastManager}
+                                selfLeaveFor={selfLeaveFor}
                                 onSelectNode={setManaging}
                                 onUpdate={updateNode}
                                 onAsk={(kind, node) => setPending({ kind, node })}
@@ -429,6 +586,7 @@ export default function Swarm({
                                                     server={nodeServer(node)}
                                                     onAsk={setPending}
                                                     onManage={setManaging}
+                                                    onSelfLeave={selfLeaveFor(node)}
                                                 />
                                             )}
                                         </CardHeader>
@@ -441,15 +599,7 @@ export default function Swarm({
                                                 .join(' · ')}
                                         </CardBody>
                                         <CardFooter emptyLabel={node.current ? 'this server' : ''}>
-                                            <DotLabel
-                                                tone={
-                                                    node.status === 'ready'
-                                                        ? (AVAILABILITY_TONE[node.availability] ?? 'muted')
-                                                        : 'danger'
-                                                }
-                                            >
-                                                {capitalize(node.availability)} · {capitalize(node.status || 'unknown')}
-                                            </DotLabel>
+                                            <DotLabel tone={nodeHealth(node).tone}>{nodeHealth(node).label}</DotLabel>
                                         </CardFooter>
                                     </div>
                                 ))}
@@ -537,6 +687,7 @@ export default function Swarm({
                                                     server={nodeServer(node)}
                                                     onAsk={setPending}
                                                     onManage={setManaging}
+                                                    onSelfLeave={selfLeaveFor(node)}
                                                 />
                                             )}
                                         </Td>
@@ -581,6 +732,7 @@ export default function Swarm({
                 busy={managing !== null && busy === managing.id}
                 onClose={() => setManaging(null)}
                 onUpdate={updateNode}
+                onSelfLeave={managing ? selfLeaveFor(managing) : undefined}
                 onLeave={(item) => setPending({ kind: 'leave', server: item })}
             />
             {joinRequest && (
@@ -656,4 +808,8 @@ export default function Swarm({
             />
         </>
     );
+}
+
+export default function Swarm(props: Parameters<typeof SwarmPage>[0]) {
+    return <SwarmPage key={useActiveWorkspaceKey()} {...props} />;
 }

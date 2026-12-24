@@ -8,6 +8,12 @@ fn stats_map_to_services() {
         cpu_percent: cpu,
         mem_used: mem,
         mem_limit: 100,
+        net_rx: 0,
+        net_tx: 0,
+        block_read: 0,
+        block_write: 0,
+        health: None,
+        restart_count: None,
     };
     let totals = aggregate_service_stats(&[
         stat("openoxide-svc-4", None, 1.0, 10),

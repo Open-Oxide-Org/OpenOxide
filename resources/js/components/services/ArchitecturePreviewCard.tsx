@@ -33,6 +33,7 @@ import {
 } from './types';
 import { LogViewer } from './LogViewer';
 import { statusToneFor, TONE_DOT } from './serviceStatus';
+import { SERVER_OFFLINE_HINT } from '../shared/liveContainers';
 import { deploymentTone, TONE_STYLE } from '../../lib/deployment-format';
 
 export interface PreviewRow {
@@ -300,7 +301,10 @@ export function ArchitecturePreviewCard({
         {
             label: 'Status',
             value: (
-                <span className="flex w-fit items-center gap-2 text-[13px] font-semibold">
+                <span
+                    className="flex w-fit items-center gap-2 text-[13px] font-semibold"
+                    title={service.status === 'unknown' ? SERVER_OFFLINE_HINT : undefined}
+                >
                     <span className={cn('size-2 shrink-0 rounded-full', TONE_DOT[tone])} />
                     {(service.status || 'idle').toUpperCase()}
                 </span>

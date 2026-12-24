@@ -23,7 +23,7 @@ async fn container_shell_streams_over_the_docker_socket() {
         ..Default::default()
     };
     let socket = fake.serve(directory.path());
-    let mut h = start_host_with(true, |config| config.policy.unix_sockets = vec![socket]).await;
+    let mut h = start_host_with(true, |policy| policy.unix_sockets = vec![socket]).await;
 
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     tx.send(message(shell_message::Payload::Open(ShellOpen {

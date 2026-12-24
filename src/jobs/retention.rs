@@ -3,10 +3,15 @@ use laravel::queue::{Queueable, job};
 use laravel::time::{Timestamp, ToSpan};
 
 use crate::config::retention::Retention;
-use crate::models::{AuditLog, Deployment, DeploymentStatus, ScheduleRunRecord, Service};
+use crate::models::{
+    AuditLog, Deployment, DeploymentStatus, ScheduleRunRecord, Service, Workflow, WorkflowRun, WorkflowRunStatus,
+    WorkflowRunStep,
+};
 use crate::services::log_files;
 
 const PRUNE_CHUNK: u64 = 1000;
+/// How many runs of each workflow are kept, as for schedules.
+pub const KEPT_WORKFLOW_RUNS: u64 = 100;
 
 fn cutoff(days: u32) -> Option<Timestamp> {
     (days > 0).then(|| (laravel::now() - (i64::from(days) * 24).hours()).into())
@@ -118,6 +123,55 @@ impl PruneScheduleRuns {
                 .delete()
                 .await?;
         }
+    }
+}
+
+/// Deletes each workflow's runs beyond its newest [`KEPT_WORKFLOW_RUNS`], with their steps and log
+/// files. A queued, running or waiting run is never deleted, however old.
+#[derive(Queueable)]
+pub struct PruneWorkflowRuns;
+
+#[job(timeout = 5.minutes())]
+impl PruneWorkflowRuns {
+    async fn handle(self) -> laravel::Result<()> {
+        for workflow in Workflow::query().get().await? {
+            let Some(oldest_kept) = WorkflowRun::query()
+                .filter(WorkflowRun::workflow_id.eq(workflow.id))
+                .order_by(WorkflowRun::id.desc())
+                .offset(KEPT_WORKFLOW_RUNS - 1)
+                .first()
+                .await?
+            else {
+                continue;
+            };
+            loop {
+                let chunk = WorkflowRun::query()
+                    .filter(
+                        WorkflowRun::workflow_id.eq(workflow.id)
+                            & WorkflowRun::id.lt(oldest_kept.id)
+                            & WorkflowRun::status.is_in([
+                                WorkflowRunStatus::Succeeded,
+                                WorkflowRunStatus::Failed,
+                                WorkflowRunStatus::Cancelled,
+                            ]),
+                    )
+                    .order_by(WorkflowRun::id.asc())
+                    .limit(PRUNE_CHUNK)
+                    .get()
+                    .await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                let ids: Vec<u64> = chunk.iter().map(|run| run.id).collect();
+                log_files::delete_all(chunk.iter().filter_map(|run| run.log_path.clone()).collect()).await;
+                WorkflowRunStep::query()
+                    .filter(WorkflowRunStep::workflow_run_id.is_in(ids.clone()))
+                    .delete()
+                    .await?;
+                WorkflowRun::query().filter(WorkflowRun::id.is_in(ids)).delete().await?;
+            }
+        }
+        Ok(())
     }
 }
 

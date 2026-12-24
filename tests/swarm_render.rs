@@ -112,6 +112,33 @@ fn default_network_alias_and_dokploy_defaults() {
 }
 
 #[test]
+fn services_with_local_data_stop_the_old_task_first() {
+    let orders = |input: &RenderInput| {
+        let doc = parsed(&yaml(input, &SwarmSettings::default()));
+        let deploy = doc["services"]["app"]["deploy"].clone();
+        ["update_config", "rollback_config"].map(|section| deploy[section]["order"].as_str().unwrap().to_owned())
+    };
+    let mut mounted = input();
+    mounted.mounts = vec![Mount::Bind {
+        source: "/srv/data".into(),
+        target: "/data".into(),
+        read_only: false,
+    }];
+    assert_eq!(orders(&mounted), ["stop-first", "stop-first"]);
+
+    let mut database = input();
+    database.context.is_database = true;
+    assert_eq!(orders(&database), ["stop-first", "stop-first"]);
+
+    let mut configured = input();
+    configured.mounts = vec![Mount::Config {
+        docker_name: "conf".into(),
+        target: "/etc/app.conf".into(),
+    }];
+    assert_eq!(orders(&configured), ["start-first", "start-first"]);
+}
+
+#[test]
 fn explicit_update_config_replaces_defaults() {
     let out = yaml(
         &input(),

@@ -2,148 +2,19 @@ use std::os::unix::fs::PermissionsExt;
 mod common;
 use agent_grpc::v1::*;
 use common::*;
-use host_runner::modules::sha256_hex;
+use host_runner::hash::sha256_hex;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-fn chunks(name: &str, version: &str, wasm: &[u8], sha: &str) -> Vec<ModuleChunk> {
-    let mut v: Vec<ModuleChunk> = wasm
-        .chunks(agent_grpc::MAX_CHUNK_BYTES)
-        .map(|c| ModuleChunk {
-            data: c.to_vec(),
-            ..Default::default()
-        })
-        .collect();
-    v[0].name = name.into();
-    v[0].version = version.into();
-    v[0].sha256 = sha.into();
-    v[0].total_size = wasm.len() as u64;
-    v
-}
-
-async fn push(
-    c: &mut agent_grpc::AgentServiceClient<tonic::transport::Channel>,
-    name: &str,
-    version: &str,
-    wasm: &[u8],
-    sha: &str,
-) -> ModuleAck {
-    c.push_module(tokio_stream::iter(chunks(name, version, wasm, sha)))
-        .await
-        .unwrap()
-        .into_inner()
-}
-
-async fn run(c: &mut agent_grpc::AgentServiceClient<tonic::transport::Channel>, module: &str) -> RunModuleResponse {
-    c.run_module(RunModuleRequest {
-        module: module.into(),
-        op: "x".into(),
-        ..Default::default()
-    })
-    .await
-    .unwrap()
-    .into_inner()
-}
-
 #[tokio::test]
-async fn hot_swap_keeps_heartbeat_stream_alive() {
+async fn module_rpcs_are_refused_as_unsupported() {
     let mut h = start_host(false).await;
-    let (v1, v2) = (echo_guest("1"), echo_guest("2"));
-    assert_eq!(
-        push(&mut h.client, "echo", "1", &v1, &sha256_hex(&v1)).await.status,
-        ModuleStatus::Loaded as i32
-    );
-    assert_eq!(run(&mut h.client, "echo").await.output, "1");
-
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let mut hb = h.client.heartbeat(ReceiverStream::new(rx)).await.unwrap().into_inner();
-    tx.send(HeartbeatRequest { seq: 1 }).await.unwrap();
-    let first = hb.next().await.unwrap().unwrap();
-    assert_eq!((first.seq, first.instance_id.as_str()), (1, "test-instance"));
-    assert_eq!(first.modules[0].version, "1");
-
-    // Swap while the same connection (and heartbeat stream) stays open.
-    let ack = push(&mut h.client, "echo", "2", &v2, &sha256_hex(&v2)).await;
-    assert_eq!(ack.status, ModuleStatus::Loaded as i32, "{ack:?}");
-    assert_eq!(run(&mut h.client, "echo").await.output, "2");
-    tx.send(HeartbeatRequest { seq: 2 }).await.unwrap();
-    let second = hb.next().await.unwrap().unwrap();
-    assert_eq!((second.seq, second.instance_id.as_str()), (2, "test-instance"));
-    assert_eq!(second.modules[0].version, "2");
-
-    // Bad sha: verify_failed, v2 stays active.
-    let bad = push(&mut h.client, "echo", "3", &v1, &sha256_hex(b"other")).await;
-    assert_eq!(bad.status, ModuleStatus::VerifyFailed as i32);
-    assert_eq!(run(&mut h.client, "echo").await.output, "2");
-
-    // Rollback restores v1, heartbeat still alive.
-    let rb = h
-        .client
-        .rollback_module(RollbackModuleRequest { name: "echo".into() })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!((rb.status, rb.version.as_str()), (ModuleStatus::RolledBack as i32, "1"));
-    assert_eq!(run(&mut h.client, "echo").await.output, "1");
-    tx.send(HeartbeatRequest { seq: 3 }).await.unwrap();
-    assert_eq!(hb.next().await.unwrap().unwrap().seq, 3);
-
-    let sync = h
-        .client
-        .module_sync(ModuleSyncRequest {
-            desired: vec![ModuleInfo {
-                name: "echo".into(),
-                sha256: sha256_hex(&v2),
-                ..Default::default()
-            }],
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(sync.needed.len(), 1);
-}
-
-#[tokio::test]
-async fn run_module_reports_traps_over_grpc() {
-    let mut h = start_host(false).await;
-    for (name, wasm) in [("oom", oom_guest()), ("spin", spin_guest())] {
-        push(&mut h.client, name, "1", &wasm, &sha256_hex(&wasm)).await;
+    let run = h.client.run_module(RunModuleRequest::default()).await.unwrap_err();
+    let invoke = h.client.invoke(InvokeRequest::default()).await.unwrap_err();
+    let sync = h.client.module_sync(ModuleSyncRequest::default()).await.unwrap_err();
+    for status in [run, invoke, sync] {
+        assert_eq!(status.code(), tonic::Code::Unimplemented, "{status}");
     }
-    let oom = h
-        .client
-        .run_module(RunModuleRequest {
-            module: "oom".into(),
-            op: "x".into(),
-            mem_limit_bytes: 2 << 20,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(oom.trap, TrapKind::TrapOom as i32);
-    let spin = h
-        .client
-        .run_module(RunModuleRequest {
-            module: "spin".into(),
-            op: "x".into(),
-            timeout_ms: 150,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(spin.trap, TrapKind::TrapTimeout as i32);
-    assert_eq!(
-        h.client
-            .run_module(RunModuleRequest {
-                module: "nope".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::NotFound
-    );
 }
 
 #[tokio::test]
@@ -329,19 +200,8 @@ async fn upload_file_is_atomic_verified_and_rooted() {
 }
 
 #[tokio::test]
-async fn server_metrics_via_monitor_module() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/wasm32-unknown-unknown/wasm/wasm_monitor.wasm");
-    let Ok(wasm) = std::fs::read(&path) else {
-        return eprintln!("skipping: build wasm_monitor first");
-    };
+async fn server_metrics_come_from_the_native_sampler() {
     let mut h = start_host(false).await;
-    assert_eq!(
-        push(&mut h.client, "monitor", "0.1.0", &wasm, &sha256_hex(&wasm))
-            .await
-            .status,
-        ModuleStatus::Loaded as i32
-    );
     let r = h
         .client
         .get_server_metrics(GetMetricsRequest::default())
@@ -353,13 +213,6 @@ async fn server_metrics_via_monitor_module() {
         p.mem_total_gb > 0.0 && p.disk_total_gb > 0.0 && (0.0..=100.0).contains(&p.cpu),
         "{p:?}"
     );
-    let info = h
-        .client
-        .get_agent_info(AgentInfoRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(info.modules[0].name, "monitor");
 }
 
 #[tokio::test]
@@ -370,6 +223,7 @@ async fn container_stats_use_the_docker_socket_and_preserve_wire_format() {
     let socket = directory.path().join("docker.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
+        let mut readings = 0u64;
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -381,6 +235,7 @@ async fn container_stats_use_the_docker_socket_and_preserve_wire_format() {
                     break;
                 }
             }
+            let reading;
             let (status, body) = match first_line.split_whitespace().nth(1).unwrap() {
                 "/containers/json" | "/containers/json?all=true" => (
                     "200 OK",
@@ -390,16 +245,29 @@ async fn container_stats_use_the_docker_socket_and_preserve_wire_format() {
                     "200 OK",
                     r#"{"cpu_stats":{"cpu_usage":{"total_usage":120},"online_cpus":2,"system_cpu_usage":2000},"precpu_stats":{"cpu_usage":{"total_usage":100},"system_cpu_usage":1000},"memory_stats":{"usage":1000,"limit":2000,"stats":{"inactive_file":250}}}"#,
                 ),
-                "/containers/dead/stats?stream=false" => ("404 Not Found", "{}"),
+                // Each reading is 4% of two cores past the one before it.
+                "/containers/ab12/stats?stream=false&one-shot=true" => {
+                    readings += 1;
+                    reading = format!(
+                        r#"{{"cpu_stats":{{"cpu_usage":{{"total_usage":{}}},"online_cpus":2,"system_cpu_usage":{}}},"memory_stats":{{"usage":1000,"limit":2000,"stats":{{"inactive_file":250}}}}}}"#,
+                        100 + 20 * readings,
+                        1000 * readings
+                    );
+                    ("200 OK", reading.as_str())
+                }
+                "/containers/dead/stats?stream=false"
+                | "/containers/dead/stats?stream=false&one-shot=true"
+                | "/containers/dead/json" => ("404 Not Found", "{}"),
+                "/containers/ab12/json" => ("200 OK", r#"{"RestartCount":0}"#),
                 path => panic!("unexpected Docker API path {path}"),
             };
             let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             stream.get_mut().write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let mut host = start_host_with(false, |config| {
-        config.policy.unix_sockets = vec![directory.path().join("missing.sock"), socket.clone()];
-        config.policy.bin_dirs.clear();
+    let mut host = start_host_with(false, |policy| {
+        policy.unix_sockets = vec![directory.path().join("missing.sock"), socket.clone()];
+        policy.bin_dirs.clear();
     })
     .await;
     let assert_stats = |line: &str| {
@@ -417,39 +285,19 @@ async fn container_stats_use_the_docker_socket_and_preserve_wire_format() {
     assert_stats(&response.message().await.unwrap().unwrap().json_line);
     assert!(response.message().await.unwrap().is_none());
 
-    let artifact = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/wasm32-unknown-unknown/wasm/wasm_monitor.wasm");
-    if let Ok(guest) = std::fs::read(artifact) {
-        host.store.install("monitor", "1", &guest, &sha256_hex(&guest)).unwrap();
-        let reply = host
-            .client
-            .run_module(RunModuleRequest {
-                module: "monitor".into(),
-                op: "containers".into(),
-                args_json: serde_json::json!({ "socket": socket }).to_string(),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(reply.ok, "{reply:?}");
-        assert_eq!(reply.output.lines().count(), 1);
-        assert_stats(&reply.output);
+    // A later snapshot compares with the earlier reading instead of waiting for a second one.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let started = std::time::Instant::now();
+    let mut response = host
+        .client
+        .stream_container_stats(StreamStatsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_stats(&response.message().await.unwrap().unwrap().json_line);
+    assert!(response.message().await.unwrap().is_none());
+    assert!(started.elapsed() < std::time::Duration::from_millis(800));
 
-        let unavailable = host
-            .client
-            .run_module(RunModuleRequest {
-                module: "monitor".into(),
-                op: "containers".into(),
-                args_json: serde_json::json!({ "socket": directory.path().join("missing.sock") }).to_string(),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(!unavailable.ok);
-        assert!(unavailable.error.contains("missing.sock"), "{unavailable:?}");
-    }
     server.abort();
 }
 
@@ -462,7 +310,7 @@ async fn host_with_slow_docker() -> (TestHost, tempfile::TempDir) {
     std::fs::write(&docker, "#!/bin/sh\nsleep 1\necho ran >> \"$2\"\n").unwrap();
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = bin.path().to_path_buf();
-    let host = start_host_with(false, |config| config.policy.bin_dirs = vec![path]).await;
+    let host = start_host_with(false, |policy| policy.bin_dirs = vec![path]).await;
     (host, bin)
 }
 

@@ -1,6 +1,8 @@
 import { cn } from '../../lib/utils';
-import { countryColors, countryName, flag, share, type Ranked } from './analyticsFormat';
+import { countryName, flag, share, trafficLevel, type Ranked } from './analyticsFormat';
 import { GRATICULE, LAND, MAP_HEIGHT, MAP_WIDTH, POINTS } from './analyticsWorldMap';
+
+const OUTLINED = new Set(LAND.map(([code]) => code));
 
 export default function AnalyticsTrafficMap({
     countries,
@@ -15,9 +17,26 @@ export default function AnalyticsTrafficMap({
     onActive: (code: string | null) => void;
 }) {
     const traffic = new Map(countries.map((row) => [row.value, row]));
-    const colors = countryColors(countries);
+    const peak = Math.max(1, ...countries.map((row) => row.requests));
     const hovered = active ? traffic.get(active) : undefined;
     const hoveredPoint = active ? POINTS[active] : undefined;
+
+    const country = (row: Ranked) => ({
+        tabIndex: 0,
+        role: 'img',
+        'aria-label': `${countryName(row.value)}: ${row.requests} requests, ${share(row.requests, total)}`,
+        className: cn(
+            'cursor-pointer stroke-card outline-none transition-opacity duration-200 motion-reduce:transition-none',
+            trafficLevel(row.requests, peak).fill,
+            hovered && active !== row.value && 'opacity-40',
+        ),
+        strokeWidth: 0.8,
+        vectorEffect: 'non-scaling-stroke' as const,
+        onMouseEnter: () => onActive(row.value),
+        onMouseLeave: () => onActive(null),
+        onFocus: () => onActive(row.value),
+        onBlur: () => onActive(null),
+    });
 
     return (
         <div className="relative w-full" onMouseLeave={() => onActive(null)}>
@@ -33,39 +52,43 @@ export default function AnalyticsTrafficMap({
                     className="stroke-foreground/[0.06]"
                     vectorEffect="non-scaling-stroke"
                 />
-                {LAND.map(([code, d], index) => {
+                {LAND.map(([code, d], index) => (
+                    <path
+                        key={code || index}
+                        d={d}
+                        className="fill-muted-solid stroke-foreground/15"
+                        strokeWidth={0.6}
+                        vectorEffect="non-scaling-stroke"
+                    />
+                ))}
+                {LAND.map(([code, d]) => {
                     const row = traffic.get(code);
-                    return (
-                        <g key={code || index}>
-                            <path
-                                d={d}
-                                className="fill-muted-solid stroke-foreground/15"
-                                strokeWidth={0.6}
-                                vectorEffect="non-scaling-stroke"
-                            />
-                            {row && (
-                                <path
-                                    d={d}
-                                    tabIndex={0}
-                                    role="img"
-                                    aria-label={`${countryName(code)}: ${row.requests} requests, ${share(row.requests, total)}`}
-                                    className={cn(
-                                        'cursor-pointer outline-none transition-[fill-opacity]',
-                                        colors.get(code)?.fill,
-                                        active === code ? 'stroke-foreground' : 'stroke-card',
-                                    )}
-                                    fillOpacity={active === code ? 1 : 0.7}
-                                    strokeWidth={active === code ? 1.5 : 0.8}
-                                    vectorEffect="non-scaling-stroke"
-                                    onMouseEnter={() => onActive(code)}
-                                    onMouseLeave={() => onActive(null)}
-                                    onFocus={() => onActive(code)}
-                                    onBlur={() => onActive(null)}
-                                />
-                            )}
-                        </g>
-                    );
+                    return row && <path key={code} d={d} {...country(row)} />;
                 })}
+                {/* City states are too small for an outline at this scale. */}
+                {countries
+                    .filter((row) => !OUTLINED.has(row.value) && POINTS[row.value])
+                    .map((row) => (
+                        <circle
+                            key={row.value}
+                            cx={POINTS[row.value][0]}
+                            cy={POINTS[row.value][1]}
+                            r="6"
+                            {...country(row)}
+                        />
+                    ))}
+                {/* Drawn again last, so no neighbour covers its outline. */}
+                {hovered && (
+                    <path
+                        d={LAND.filter(([code]) => code === active)
+                            .map(([, d]) => d)
+                            .join('')}
+                        className="pointer-events-none fill-none stroke-foreground"
+                        strokeWidth={1.5}
+                        strokeLinejoin="round"
+                        vectorEffect="non-scaling-stroke"
+                    />
+                )}
             </svg>
             {hovered && hoveredPoint && (
                 <div
@@ -78,7 +101,10 @@ export default function AnalyticsTrafficMap({
                     }}
                 >
                     <div className="flex items-center gap-1.5 font-medium">
-                        <span className={cn('size-2 rounded-full', colors.get(hovered.value)?.bg)} />
+                        <span
+                            aria-hidden
+                            className={cn('size-2 rounded-xs', trafficLevel(hovered.requests, peak).bar)}
+                        />
                         {flag(hovered.value)} {countryName(hovered.value)}
                     </div>
                     <div className="mt-0.5 text-muted-foreground tabular-nums">

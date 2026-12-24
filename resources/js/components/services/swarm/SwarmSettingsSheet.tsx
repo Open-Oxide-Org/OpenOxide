@@ -39,9 +39,15 @@ interface SwarmSettingsSheetProps {
     nodeHostnames?: string[];
     /** Overlay networks the cluster already has, offered in the network picker. */
     knownNetworks?: string[];
-    /** The service stores data on a volume, so overlapping old and new tasks are risky. */
-    pinnedToVolume?: boolean;
+    /** What a deploy applies for a section left unset. */
+    defaults: SwarmSettings;
+    isDatabase: boolean;
+    /** The service stores data on its node, so overlapping old and new tasks are risky. */
+    keepsLocalData: boolean;
 }
+
+/** Sections where an empty value means none; left out, the service's own default would apply again. */
+const EMPTIED = new Set<keyof SwarmSettings>(['labels', 'healthcheck', 'resources', 'endpoint_spec']);
 
 function toYaml(settings: SwarmSettings) {
     return Object.keys(settings).length ? dump(settings, { lineWidth: 120, noRefs: true }) : '';
@@ -109,7 +115,9 @@ export function SwarmSettingsSheet({
     nodeLabels,
     nodeHostnames,
     knownNetworks,
-    pinnedToVolume,
+    defaults,
+    isDatabase,
+    keepsLocalData,
 }: SwarmSettingsSheetProps) {
     const [settings, setSettings] = useState<SwarmSettings>(value);
     const [raw, setRaw] = useState(() => toYaml(value));
@@ -129,7 +137,9 @@ export function SwarmSettingsSheet({
         <K extends keyof SwarmSettings>(key: K) =>
         (next: SwarmSettings[K] | undefined) => {
             const copy = { ...settings };
-            if (next === undefined) delete copy[key];
+            if (next === undefined && defaults[key] !== undefined && EMPTIED.has(key))
+                Object.assign(copy, { [key]: {} });
+            else if (next === undefined) delete copy[key];
             else copy[key] = next;
             setErrors((current) => withoutEditedFields(current, settings, copy));
             setSettings(copy);
@@ -184,7 +194,8 @@ export function SwarmSettingsSheet({
                 {section === 'update_config' && (
                     <UpdateConfigForm
                         value={settings.update_config}
-                        pinnedToVolume={pinnedToVolume}
+                        defaults={defaults.update_config}
+                        keepsLocalData={keepsLocalData}
                         onChange={set('update_config')}
                     />
                 )}
@@ -192,11 +203,14 @@ export function SwarmSettingsSheet({
                     <UpdateConfigForm
                         section="rollback_config"
                         value={settings.rollback_config}
-                        pinnedToVolume={pinnedToVolume}
+                        defaults={defaults.rollback_config}
+                        keepsLocalData={keepsLocalData}
                         onChange={set('rollback_config')}
                     />
                 )}
-                {section === 'mode' && <ModeForm value={settings.mode} onChange={set('mode')} />}
+                {section === 'mode' && (
+                    <ModeForm value={settings.mode} isDatabase={isDatabase} onChange={set('mode')} />
+                )}
                 {section === 'networks' && (
                     <NetworksForm
                         value={settings.networks}

@@ -2,14 +2,21 @@ import { FitAddon } from '@xterm/addon-fit';
 import { type ITheme, Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { Eraser, Maximize2, Minimize2, RotateCw, Terminal as TerminalIcon, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+    useCallback,
+    useEffect,
+    useRef,
+    useState,
+    type CSSProperties,
+    type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { Button } from './ui/button';
 import { SearchSelect } from './ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from './ui/sheet';
 import { ServiceIcon } from './shared/ServiceIcon';
 import { csrfToken } from '../lib/csrfToken';
 import { cn } from '../lib/utils';
-import { SlidingGroup } from './ListKit';
+import { ConfirmDialog, SlidingGroup } from './ListKit';
 
 export interface ServerTarget {
     id: number;
@@ -86,6 +93,54 @@ const STATUS = {
     },
 };
 
+const DEFAULT_WIDTH = 920;
+const MIN_WIDTH = 480;
+const WIDTH_KEY = 'terminal-sheet-width';
+// The sheet floats 0.75rem (12px) off the right edge; keep the same gap on the left.
+const VIEWPORT_GAP = 24;
+
+const clampWidth = (w: number) =>
+    Math.round(Math.min(Math.max(w, MIN_WIDTH), Math.max(MIN_WIDTH, window.innerWidth - VIEWPORT_GAP)));
+
+function storedWidth() {
+    const saved = Number(window.localStorage.getItem(WIDTH_KEY));
+    return saved > 0 ? clampWidth(saved) : DEFAULT_WIDTH;
+}
+
+function useResizableWidth() {
+    const [width, setWidth] = useState(storedWidth);
+    const [dragging, setDragging] = useState(false);
+    const widthRef = useRef(width);
+    widthRef.current = width;
+
+    const startDrag = useCallback((event: ReactPointerEvent) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        setDragging(true);
+
+        const onMove = (e: PointerEvent) => setWidth(clampWidth(window.innerWidth - VIEWPORT_GAP / 2 - e.clientX));
+        const stop = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', stop);
+            window.removeEventListener('pointercancel', stop);
+            document.body.style.userSelect = '';
+            setDragging(false);
+            window.localStorage.setItem(WIDTH_KEY, String(widthRef.current));
+        };
+        document.body.style.userSelect = 'none';
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', stop);
+        window.addEventListener('pointercancel', stop);
+    }, []);
+
+    const reset = useCallback(() => {
+        setWidth(DEFAULT_WIDTH);
+        window.localStorage.removeItem(WIDTH_KEY);
+    }, []);
+
+    return { width, dragging, startDrag, reset };
+}
+
 export function ServerTerminalModal({
     server,
     container,
@@ -96,9 +151,11 @@ export function ServerTerminalModal({
     onClose: () => void;
 }) {
     const key = server ? `${server.id}:${container?.id ?? 'host'}:${container?.composeService ?? ''}` : null;
-    const [shown, setShown] = useState<{ key: string; server: ServerTarget; container: ContainerTarget | null } | null>(
-        null,
-    );
+    const [shown, setShown] = useState<{
+        key: string;
+        server: ServerTarget;
+        container: ContainerTarget | null;
+    } | null>(null);
     // Keep the last target so the sheet content survives its slide-out after the caller clears it.
     if (server && key && shown?.key !== key) {
         setShown({ key, server, container: container ?? null });
@@ -112,29 +169,78 @@ export function ServerTerminalModal({
     }, []);
 
     const [expanded, setExpanded] = useState(false);
+    const { width, dragging, startDrag, reset } = useResizableWidth();
+    const [confirmClose, setConfirmClose] = useState(false);
+
+    // Closing drops the live shell, so every close path asks first; Escape belongs to the shell (vim, nano, …).
+    const requestClose = () => setConfirmClose(true);
 
     return (
-        <Sheet open={server !== null && ready} onOpenChange={(open) => !open && onClose()}>
-            <SheetContent
-                side="right"
-                showCloseButton={false}
-                className={cn(
-                    'w-full gap-0 overflow-hidden transition-[translate,opacity,max-width] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none',
-                    expanded ? 'sm:data-[side=right]:max-w-[calc(100vw-1.5rem)]' : 'sm:data-[side=right]:max-w-[920px]',
-                )}
+        <>
+            <Sheet
+                open={server !== null && ready}
+                onOpenChange={(open, details) => {
+                    if (open) return;
+                    if (details.reason === 'escape-key') return;
+                    requestClose();
+                }}
             >
-                {shown && (
-                    <TerminalSession
-                        key={shown.key}
-                        server={shown.server}
-                        container={shown.container}
-                        expanded={expanded}
-                        onToggleExpanded={() => setExpanded((v) => !v)}
-                        onClose={onClose}
-                    />
-                )}
-            </SheetContent>
-        </Sheet>
+                <SheetContent
+                    side="right"
+                    showCloseButton={false}
+                    style={{ '--terminal-w': `${width}px` } as CSSProperties}
+                    className={cn(
+                        'w-full gap-0 overflow-hidden transition-[translate,opacity,width] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none sm:data-[side=right]:max-w-[calc(100vw-1.5rem)]',
+                        expanded
+                            ? 'sm:data-[side=right]:w-[calc(100vw-1.5rem)]'
+                            : 'sm:data-[side=right]:w-(--terminal-w)',
+                        // Live width changes must not be eased; the slide animation returns once the drag ends.
+                        dragging && 'transition-none select-none',
+                    )}
+                >
+                    {!expanded && (
+                        <div
+                            role="separator"
+                            aria-orientation="vertical"
+                            aria-label="Resize terminal"
+                            title="Drag to resize · double-click to reset"
+                            onPointerDown={startDrag}
+                            onDoubleClick={reset}
+                            className="group absolute inset-y-0 left-0 z-20 hidden w-2 cursor-ew-resize touch-none sm:block"
+                        >
+                            <span
+                                className={cn(
+                                    'absolute inset-y-0 left-0 w-0.5 bg-transparent transition-colors group-hover:bg-border',
+                                    dragging && 'bg-primary group-hover:bg-primary',
+                                )}
+                            />
+                        </div>
+                    )}
+                    {shown && (
+                        <TerminalSession
+                            key={shown.key}
+                            server={shown.server}
+                            container={shown.container}
+                            expanded={expanded}
+                            onToggleExpanded={() => setExpanded((v) => !v)}
+                            onClose={requestClose}
+                        />
+                    )}
+                </SheetContent>
+            </Sheet>
+            <ConfirmDialog
+                open={confirmClose}
+                onClose={() => setConfirmClose(false)}
+                onConfirm={() => {
+                    setConfirmClose(false);
+                    onClose();
+                }}
+                title="Close terminal?"
+                description="Are you sure you want to close this terminal session? The shell will be disconnected."
+                confirmLabel="Close terminal"
+                tone="destructive"
+            />
+        </>
     );
 }
 
@@ -205,7 +311,8 @@ function TerminalSession({
         const settle = window.setTimeout(safeFit, 350);
         const sheet = surface.closest<HTMLElement>('[data-slot="sheet-content"]');
         const onSheetTransitionEnd = (event: TransitionEvent) => {
-            if (event.target === sheet && event.propertyName === 'max-width') safeFit();
+            if (event.target === sheet && (event.propertyName === 'width' || event.propertyName === 'max-width'))
+                safeFit();
         };
         sheet?.addEventListener('transitionend', onSheetTransitionEnd);
         term.focus();
@@ -376,7 +483,10 @@ function TerminalSession({
                         value={taskId}
                         onValueChange={setTaskId}
                         searchable
-                        options={swarmTasks.map((task) => ({ value: task.id, label: task.label }))}
+                        options={swarmTasks.map((task) => ({
+                            value: task.id,
+                            label: task.label,
+                        }))}
                     />
                 )}
                 {composeServices.length > 0 && (
@@ -393,7 +503,11 @@ function TerminalSession({
                             icon: (
                                 <ServiceIcon
                                     key={name}
-                                    service={{ kind: 'compose', name, image: container?.composeImages?.[name] }}
+                                    service={{
+                                        kind: 'compose',
+                                        name,
+                                        image: container?.composeImages?.[name],
+                                    }}
                                     className="size-4"
                                 />
                             ),

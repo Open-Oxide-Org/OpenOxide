@@ -71,7 +71,7 @@ async fn domain(service: &Service, service_name: Option<&str>) -> laravel::Resul
 async fn agent<T>(work: impl Future<Output = T>) -> laravel::Result<(T, Vec<String>)> {
     agent_answering(work, |payload| {
         if payload.contains(r#""ps""#) && payload.contains("json") {
-            r#"{"Name":"1-web-1","Service":"web"}"#
+            r#"{"Name":"1-web-1","Service":"web","State":"running"}"#
         } else {
             "running|0|"
         }

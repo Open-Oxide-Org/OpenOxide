@@ -6,7 +6,7 @@ use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::SaveWorkspacePhoto;
 use crate::http::handlers::workspaces::managed;
-use crate::models::User;
+use crate::models::{AuditChange, User};
 
 const DIRECTORY: &str = "workspace-photos";
 
@@ -31,16 +31,18 @@ pub async fn store(
 
     let path = form.photo.store(DIRECTORY).await?;
     let previous = workspace.photo_path.clone();
+    let before = workspace.clone();
     update!(workspace { photo_path: Some(path) }).await?;
     forget(previous).await;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "workspace.photo_updated",
         "access",
         "workspace",
         Some(&workspace.name),
         None,
+        AuditChange::between(&before, &workspace).await,
     )
     .await;
 
@@ -54,19 +56,21 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
     }
 
     let previous = workspace.photo_path.clone();
+    let before = workspace.clone();
     update!(workspace {
         photo_path: None::<String>
     })
     .await?;
     forget(previous).await;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "workspace.photo_removed",
         "access",
         "workspace",
         Some(&workspace.name),
         None,
+        AuditChange::between(&before, &workspace).await,
     )
     .await;
 

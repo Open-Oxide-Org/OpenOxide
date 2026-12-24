@@ -31,7 +31,7 @@ import {
     ViewToggle,
     useViewMode,
 } from '../ListKit';
-import { deleteDomain, type DomainValidation, DomainSheet } from './DomainSheet';
+import { deleteDomain, type DomainValidation, DomainSheet, failedCheck } from './DomainSheet';
 import { csrfToken } from '../../lib/csrfToken';
 import { cn } from '../../lib/utils';
 import { ListEmpty } from './SettingsSheet';
@@ -89,21 +89,24 @@ function DomainChips({ domain }: { domain: ServiceDomainItem }) {
 }
 
 function validationLabel(v: DomainValidation): string {
-    if (v.valid) return 'Valid';
+    if (v.valid) return failedCheck(v) ? 'TLS problem' : 'Valid';
     return v.resolved_ips.length === 0 ? 'Unresolved' : 'DNS mismatch';
 }
 
 function ValidationBadge({ validation }: { validation: DomainValidation }) {
-    const detail = validation.resolved_ips.length
+    const failed = failedCheck(validation);
+    const healthy = validation.valid && !failed;
+    const summary = validation.resolved_ips.length
         ? `${validation.message} Resolved: ${validation.resolved_ips.join(', ')}${validation.expected_ip ? ` · Expected: ${validation.expected_ip}` : ''}`
         : validation.message;
+    const detail = failed ? `${failed.message} ${summary}` : summary;
     return (
         <span
             role="status"
             title={detail}
             className={cn(
                 'inline-flex max-w-full shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium',
-                validation.valid
+                healthy
                     ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
                     : 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
             )}
@@ -273,7 +276,13 @@ export function DomainsTab({
                     'X-Requested-With': 'XMLHttpRequest',
                     'X-XSRF-TOKEN': csrfToken(),
                 },
-                body: JSON.stringify({ host: d.host, server_id: service.server_id }),
+                body: JSON.stringify({
+                    host: d.host,
+                    server_id: service.server_id,
+                    https: d.https,
+                    certificate_type: d.certificate_type || 'letsencrypt',
+                    custom_entrypoint: d.custom_entrypoint,
+                }),
             });
             const result: DomainValidation = response.ok
                 ? ((await response.json()) as DomainValidation)
@@ -290,7 +299,9 @@ export function DomainsTab({
             const detail = result.resolved_ips.length
                 ? ` Resolved: ${result.resolved_ips.join(', ')}${result.expected_ip ? ` · Expected: ${result.expected_ip}` : ''}`
                 : '';
-            if (result.valid) toast.success(`${d.host}: DNS is valid.${detail}`);
+            const failed = failedCheck(result);
+            if (failed) toast.error(`${d.host}: ${failed.message}`);
+            else if (result.valid) toast.success(`${d.host}: DNS is valid.${detail}`);
             else toast.error(`${result.message}${detail}`);
         } catch {
             toast.error('Could not validate the domain');

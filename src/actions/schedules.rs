@@ -8,7 +8,9 @@ use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::schedules::SaveSchedule;
 use crate::jobs::RunSchedule;
-use crate::models::{Project, Schedule, ScheduleRunRecord, ScheduleScope, ScheduleStatus, Server, Service, User};
+use crate::models::{
+    AuditChange, Project, Schedule, ScheduleRunRecord, ScheduleScope, ScheduleStatus, Server, Service, User,
+};
 use crate::services::local_server;
 use crate::services::log_files::{self, LogKind};
 
@@ -106,6 +108,26 @@ pub async fn create_script(
     .await;
 
     Ok(schedule)
+}
+
+/// Pauses or resumes a schedule.
+pub async fn set_enabled(user: &User, schedule: &mut Schedule, enabled: bool) -> laravel::Result<()> {
+    let before = schedule.clone();
+    update!(schedule { enabled: enabled }).await?;
+
+    let action = if enabled { "schedule.resumed" } else { "schedule.paused" };
+    AuditRecorded::emit_changed(
+        user,
+        action,
+        "deployments",
+        "schedule",
+        Some(&schedule.name),
+        None,
+        AuditChange::between(&before, schedule).await,
+    )
+    .await;
+
+    Ok(())
 }
 
 /// The container a saved schedule targets. Blank means the server itself.

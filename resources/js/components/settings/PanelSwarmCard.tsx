@@ -1,5 +1,4 @@
 import { useHttp } from '@inertiajs/react';
-import { Network } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { StatusBadge } from '../ui/table';
 
@@ -54,9 +53,8 @@ export function PanelSwarmCard({ enabled }: { enabled: boolean }) {
     const status = response?.status;
 
     return (
-        <section className="mt-6 rounded-xl border bg-card p-4">
+        <section className="rounded-xl border bg-card p-4">
             <div className="flex items-center gap-2">
-                <Network className="size-4 text-muted-foreground" />
                 <h3 className="text-sm font-medium text-foreground">Panel on Swarm</h3>
                 {status && (
                     <StatusBadge tone={status.replicas_running >= status.replicas_desired ? 'success' : 'warning'}>

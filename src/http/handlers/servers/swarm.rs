@@ -34,7 +34,12 @@ pub async fn show(
     user.authorize(ServerPolicy::view, &server).await?;
 
     let request = swarm_snapshots::request(server.id, false).await?;
-    let snapshot = swarm_snapshots::cached(&[server.id]).await?.into_iter().next();
+    let owned = Server::query().filter(Server::user_id.eq(server.user_id)).get().await?;
+    let snapshot = swarm_snapshots::cached(&[server.id])
+        .await?
+        .into_iter()
+        .next()
+        .map(|snapshot| swarm_snapshots::annotate(snapshot, &owned));
     let status = if snapshot.is_none() {
         StatusCode::ACCEPTED
     } else {

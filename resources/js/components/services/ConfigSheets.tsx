@@ -16,6 +16,7 @@ import { baseUpdatePayload, INPUT_CLS, type ServerItem, type ServiceDetail } fro
 import { copyText } from '../../lib/clipboard';
 import { databaseConnection } from '../../lib/databaseUrl';
 import { fetchServiceSecrets } from '../../lib/serviceSecrets';
+import { ShellEditor } from '../shared/ShellEditor';
 
 export function BuildSettingsSheet({
     service,
@@ -511,11 +512,12 @@ export function DatabaseCredentialsSheet({
                             />
                         </div>
                         <SheetField label="Command" hint="Run with sh -c. Empty uses the default sqld command.">
-                            <input
+                            <ShellEditor
+                                singleLine
+                                label="Command"
                                 value={command}
-                                onChange={(e) => setCommand(e.target.value)}
+                                onChange={setCommand}
                                 placeholder="sqld --db-path iku.db --http-listen-addr 0.0.0.0:8080 ..."
-                                className={cn(INPUT_CLS, 'font-mono')}
                             />
                         </SheetField>
                     </div>

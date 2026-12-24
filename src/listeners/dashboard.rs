@@ -86,7 +86,12 @@ async fn server_updated(event: Event<Updated<Server>>) {
     if event.changes.columns().any(|column| {
         !matches!(
             column,
-            "last_heartbeat_at" | "proxy_last_checked_at" | "swarm_checked_at" | "updated_at"
+            "last_heartbeat_at"
+                | "last_checked_at"
+                | "check_failures"
+                | "proxy_last_checked_at"
+                | "swarm_checked_at"
+                | "updated_at"
         )
     }) {
         DashboardInvalidated::new(event.model.user_id, DashboardScope::Servers, Some(event.model.id))

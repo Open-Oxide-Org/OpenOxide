@@ -13,6 +13,7 @@ import { BuildFields, useBuildForm } from './BuildFields';
 import { SettingsSheet, SheetField } from './SettingsSheet';
 import { baseUpdatePayload, type GitProviderItem, INPUT_CLS, type RegistryItem, type ServiceDetail } from './types';
 import { registryOption } from '../shared/ResourceIcons';
+import { ShellEditor } from '../shared/ShellEditor';
 
 type SourceOption = {
     id: string;
@@ -669,11 +670,12 @@ export function ComposeSourceSheet({
                     <>
                         <ComposeEditor value={composeYaml} onChange={setComposeYaml} fileName="docker-compose.yml" />
                         <SheetField label="Deploy command" className="shrink-0">
-                            <input
+                            <ShellEditor
+                                singleLine
+                                label="Deploy command"
                                 value={startCommand}
-                                onChange={(e) => setStartCommand(e.target.value)}
+                                onChange={setStartCommand}
                                 placeholder="Optional — docker compose up -d --build"
-                                className={cn(INPUT_CLS, 'font-mono')}
                             />
                         </SheetField>
                     </>

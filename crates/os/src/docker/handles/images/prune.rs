@@ -1,30 +1,27 @@
-use crate::docker::{DockerCli, DockerOutput, DockerResult, core::ArgBuilder, query::filter::ImageFilter};
+use crate::docker::{DockerCli, core::ArgBuilder, macros::impl_prune_builder, query::filter::ImageFilter};
 
-pub struct ImagePrune<'a> {
+pub struct DockerImagePruneBuilder<'a> {
     pub(crate) cli: &'a DockerCli,
     pub(crate) args: ArgBuilder,
+    until: Option<String>,
 }
 
-impl<'a> ImagePrune<'a> {
+impl<'a> DockerImagePruneBuilder<'a> {
     pub(crate) fn new(cli: &'a DockerCli) -> Self {
         Self {
             cli,
             args: ArgBuilder::cmd(&["image", "prune", "--force"]),
+            until: None,
         }
-    }
-    pub fn all(mut self) -> Self {
-        self.args.flag("--all");
-        self
     }
     pub fn filter(mut self, f: ImageFilter) -> Self {
         self.args.filter(f);
         self
     }
-    pub fn print(&self) -> String {
-        self.args.preview()
-    }
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        self.cli.execute(&self.args).await
+    /// Remove every unused image, not only dangling ones.
+    pub fn all(mut self, enabled: bool) -> Self {
+        self.args.flag_if("--all", enabled);
+        self
     }
 }
-crate::impl_builder_opts!(ImagePrune);
+impl_prune_builder!(DockerImagePruneBuilder, until);

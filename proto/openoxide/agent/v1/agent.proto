@@ -2,9 +2,8 @@ syntax = "proto3";
 
 package openoxide.agent.v1;
 
-// Host-side contract. The thin static host (`openoxide-host`) serves this; every
-// behaviour beyond the sandbox primitives (Shell PTY, allow-listed exec, upload)
-// is implemented by hot-swappable `.wasm` modules the panel pushes with PushModule.
+// Host-side contract of the static `openoxide-host`. The module RPCs below are retired: hosts answer
+// them with UNIMPLEMENTED and they stay only for wire compatibility.
 service AgentService {
   rpc GetAgentInfo(AgentInfoRequest) returns (AgentInfoResponse);
   rpc GetServerMetrics(GetMetricsRequest) returns (ServerMetricsResponse);
@@ -35,6 +34,65 @@ service AgentService {
   // Generic dispatch: runs `action` on any loaded module and streams its output.
   // New modules are reachable without changing or redeploying the host.
   rpc Invoke(InvokeRequest) returns (stream InvokeChunk);
+
+  // Lists or queries a database reachable from the host, with native drivers. Failures are
+  // statuses: PERMISSION_DENIED (read-only), INVALID_ARGUMENT, DEADLINE_EXCEEDED, UNAVAILABLE.
+  rpc DbStudio(DbStudioRequest) returns (DbStudioResponse);
+
+  // Usage history the host keeps on its own disk for seven days. Hosts that keep none answer
+  // UNIMPLEMENTED and leave the `metrics_history` capability out of GetAgentInfo.
+  rpc GetMetricsHistory(GetMetricsHistoryRequest) returns (GetMetricsHistoryResponse);
+
+  // Active or slowest queries of a database container on this host, asked on demand and never
+  // stored. The host discovers the credentials itself and redacts literal values from all text.
+  rpc DbInsights(DbInsightsRequest) returns (DbInsightsResponse);
+
+  // Rejoins a detached ExecTask or RunScript: replays buffered output after `after_seq`, then
+  // follows it. NOT_FOUND once the host no longer keeps the command.
+  rpc AttachExec(AttachExecRequest) returns (stream ExecTaskOutput);
+  // Kills a detached command; unknown ids are not an error.
+  rpc CancelExec(CancelExecRequest) returns (CancelExecResponse);
+  // Runs a `/bin/sh` script built by the panel. PERMISSION_DENIED unless the host allows shells.
+  rpc RunScript(RunScriptRequest) returns (stream ExecTaskOutput);
+  // Replaces the host binary: the header first, then raw chunks. The swap happens after the reply,
+  // and is undone unless the new build reaches the panel again.
+  rpc ApplyUpdate(stream UpdateMessage) returns (UpdateResult);
+}
+
+message AttachExecRequest {
+  string command_id = 1;
+  uint64 after_seq = 2;
+}
+
+message CancelExecRequest {
+  string command_id = 1;
+}
+
+message CancelExecResponse {}
+
+message RunScriptRequest {
+  string script = 1;
+  bytes stdin = 2;
+  uint32 timeout_seconds = 3;
+  // When set, the host runs each id at most once.
+  string command_id = 4;
+  bool detach = 5;
+}
+
+message UpdateHeader {
+  string sha256 = 1;
+  uint64 total_size = 2;
+}
+
+message UpdateMessage {
+  oneof message {
+    UpdateHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message UpdateResult {
+  string sha256 = 1;
 }
 
 message AgentInfoRequest {
@@ -88,6 +146,8 @@ message ExecTaskRequest {
   bytes stdin = 6;
   // When set, the host runs each id at most once.
   string command_id = 7;
+  // With a `command_id`: keep running when the stream drops, for `AttachExec` to rejoin.
+  bool detach = 8;
 }
 
 message ExecTaskOutput {
@@ -95,6 +155,8 @@ message ExecTaskOutput {
   bytes data = 2;
   int32 exit_code = 3;
   string error = 4;
+  // Position in a detached command's output, from 1; 0 otherwise.
+  uint64 seq = 5;
 }
 
 enum ExecTaskOutputKind {
@@ -125,6 +187,38 @@ message ServerMetricPoint {
   double network_out = 8;
   uint64 uptime = 9;
   double load1 = 10;
+  // Fields below are absent from older hosts.
+  double load5 = 11;
+  double load15 = 12;
+  CpuBreakdown cpu_breakdown = 13;
+  repeated double cpu_per_core = 14;
+  double mem_cache_gb = 15;
+  double swap_used_gb = 16;
+  double swap_total_gb = 17;
+  double disk_read_rate = 18;
+  double disk_write_rate = 19;
+  double disk_util = 20;
+  double net_rx_rate = 21;
+  double net_tx_rate = 22;
+  repeated Temperature temperatures = 23;
+  optional uint32 containers_running = 24;
+}
+
+// Shares of all CPU time in percent; `user` and `nice` exclude guest time.
+message CpuBreakdown {
+  double user = 1;
+  double system = 2;
+  double nice = 3;
+  double iowait = 4;
+  double irq = 5;
+  double softirq = 6;
+  double steal = 7;
+  double idle = 8;
+}
+
+message Temperature {
+  string sensor = 1;
+  double celsius = 2;
 }
 
 message HostInfo {
@@ -296,4 +390,207 @@ message InvokeChunk {
   TrapKind trap = 4;
   uint64 duration_ms = 5;
   string module_sha256 = 6;
+}
+
+// ---- database studio ---------------------------------------------------------
+
+enum DbStudioEngine {
+  DB_STUDIO_ENGINE_UNSPECIFIED = 0;
+  DB_STUDIO_ENGINE_POSTGRES = 1;
+  DB_STUDIO_ENGINE_MYSQL = 2;
+  DB_STUDIO_ENGINE_MARIADB = 3;
+  DB_STUDIO_ENGINE_MONGODB = 4;
+  DB_STUDIO_ENGINE_REDIS = 5;
+  DB_STUDIO_ENGINE_LIBSQL = 6;
+}
+
+// Where the host connects. Resolved by the panel; never sent to the browser.
+message DbStudioTarget {
+  DbStudioEngine engine = 1;
+  string host = 2;
+  uint32 port = 3;
+  optional string database = 4;
+  optional string user = 5;
+  optional string password = 6;
+}
+
+message DbStudioRequest {
+  DbStudioTarget target = 1;
+  oneof operation {
+    DbSchemaList schema = 2;
+    DbQuery query = 3;
+  }
+}
+
+message DbSchemaList {
+  string pattern = 1;
+  optional string cursor = 2;
+  uint32 limit = 3;
+}
+
+message DbQuery {
+  string query = 1;
+  bool read_only = 2;
+  uint32 limit = 3;
+  uint32 timeout_secs = 4;
+}
+
+message DbStudioResponse {
+  oneof result {
+    DbSchemaPage schema = 1;
+    DbQueryResult query = 2;
+  }
+}
+
+message DbSchemaPage {
+  optional string database = 1;
+  repeated DbSchemaItem items = 2;
+  optional string cursor = 3;
+  repeated string databases = 4;
+}
+
+message DbSchemaItem {
+  string name = 1;
+  optional string schema = 2;
+  optional int64 row_count = 3;
+  string type = 4;
+}
+
+message DbQueryResult {
+  repeated string columns = 1;
+  // One JSON array per row.
+  repeated string rows_json = 2;
+  bool truncated = 3;
+  optional uint64 affected_rows = 4;
+  uint64 elapsed_ms = 5;
+  optional string notice = 6;
+}
+
+// ---- metrics history ---------------------------------------------------------
+
+enum MetricsRange {
+  METRICS_RANGE_UNSPECIFIED = 0;
+  METRICS_RANGE_HOUR = 1;
+  METRICS_RANGE_HALF_DAY = 2;
+  METRICS_RANGE_DAY = 3;
+  METRICS_RANGE_WEEK = 4;
+}
+
+message GetMetricsHistoryRequest {
+  MetricsRange range = 1;
+  bool include_containers = 2;
+  bool include_databases = 3;
+}
+
+// Everything is ordered oldest first.
+message GetMetricsHistoryResponse {
+  repeated ServerHistoryPoint server_points = 1;
+  repeated ContainerSeries container_series = 2;
+  repeated DatabaseSeries database_series = 3;
+  // False from hosts that predate database metrics.
+  bool databases_supported = 4;
+}
+
+// Averages over the interval that ends at `timestamp`; sizes are bytes, rates bytes per second.
+message ServerHistoryPoint {
+  int64 timestamp = 1;
+  double cpu_percent = 2;
+  double cpu_max = 3;
+  uint64 mem_used = 4;
+  uint64 mem_used_max = 5;
+  uint64 mem_total = 6;
+  uint64 disk_used = 7;
+  uint64 disk_total = 8;
+  double load1 = 9;
+  // Cumulative counters since boot.
+  uint64 net_rx = 10;
+  uint64 net_tx = 11;
+  double net_rx_rate = 12;
+  double net_tx_rate = 13;
+  uint32 containers_running = 14;
+}
+
+message ContainerSeries {
+  string name = 1;
+  repeated ContainerHistoryPoint points = 2;
+}
+
+message ContainerHistoryPoint {
+  int64 timestamp = 1;
+  double cpu_percent = 2;
+  double cpu_max = 3;
+  uint64 mem_used = 4;
+  uint64 mem_max = 5;
+  uint64 mem_limit = 6;
+  double net_rx_rate = 7;
+  double net_tx_rate = 8;
+  double block_read_rate = 9;
+  double block_write_rate = 10;
+}
+
+// ---- database metrics --------------------------------------------------------
+
+enum DbMetricsStatus {
+  DB_METRICS_STATUS_UNSPECIFIED = 0;
+  DB_METRICS_STATUS_OK = 1;
+  DB_METRICS_STATUS_AUTH_FAILED = 2;
+  DB_METRICS_STATUS_UNREACHABLE = 3;
+  DB_METRICS_STATUS_UNSUPPORTED = 4;
+  DB_METRICS_STATUS_NOT_ENABLED = 5;
+  DB_METRICS_STATUS_NO_CREDENTIALS = 6;
+}
+
+message DatabaseSeries {
+  string name = 1;
+  DbStudioEngine engine = 2;
+  DbMetricsStatus status = 3;
+  repeated DatabaseHistoryPoint points = 4;
+}
+
+// A field is absent when the engine does not report it, or no rate can be told yet.
+message DatabaseHistoryPoint {
+  int64 timestamp = 1;
+  optional double connections = 2;
+  optional double connections_max = 3;
+  optional uint64 connection_limit = 4;
+  optional double ops_rate = 5;
+  optional double ops_max = 6;
+  optional double read_rate = 7;
+  optional double write_rate = 8;
+  optional double hit_ratio = 9;
+  optional uint64 size_bytes = 10;
+}
+
+enum DbInsightsView {
+  DB_INSIGHTS_VIEW_UNSPECIFIED = 0;
+  DB_INSIGHTS_VIEW_ACTIVE = 1;
+  DB_INSIGHTS_VIEW_TOP = 2;
+}
+
+message DbInsightsRequest {
+  string container = 1;
+  DbInsightsView view = 2;
+}
+
+message DbInsightsResponse {
+  DbMetricsStatus status = 1;
+  DbStudioEngine engine = 2;
+  repeated DbQueryEntry entries = 3;
+  string notice = 4;
+}
+
+message DbQueryEntry {
+  string id = 1;
+  string query = 2;
+  optional double duration_ms = 3;
+  optional uint64 calls = 4;
+  optional double mean_ms = 5;
+  optional double max_ms = 6;
+  optional double total_ms = 7;
+  optional uint64 rows = 8;
+  string user = 9;
+  string database = 10;
+  string state = 11;
+  // Unix seconds.
+  optional int64 at = 12;
 }

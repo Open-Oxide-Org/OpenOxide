@@ -36,7 +36,7 @@ pub struct StoreTraefikDirectoryInput {
 #[laravel::input]
 #[validate(authenticated)]
 pub struct ApplyProxyInput {
-    #[validate(max_length(254))]
+    #[validate(email, max_length(254))]
     pub acme_email: Option<String>,
     #[serde(default = "default_true")]
     pub https_enabled: bool,
@@ -51,7 +51,7 @@ pub struct ApplyProxyInput {
 #[laravel::input]
 #[validate(authenticated)]
 pub struct UpdateProxyConfigInput {
-    #[validate(max_length(254))]
+    #[validate(email, max_length(254))]
     pub acme_email: Sometimes<Option<String>>,
     pub https_enabled: Sometimes<bool>,
     pub http_redirect: Sometimes<bool>,

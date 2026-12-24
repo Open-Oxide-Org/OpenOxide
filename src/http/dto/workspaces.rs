@@ -1,3 +1,5 @@
+use laravel::hash::Password;
+
 use crate::models::WorkspaceRole;
 
 #[laravel::input]
@@ -20,6 +22,19 @@ pub struct InviteMember {
     #[validate(required, email, max_length(200))]
     pub email: String,
     pub role: WorkspaceRole,
+    /// Emails the link through this provider; without one the link is only shared by hand.
+    pub mail_provider_id: Option<u64>,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct CreateMemberAccount {
+    #[transform(lowercase)]
+    #[validate(required, email, max_length(200))]
+    pub email: String,
+    pub role: WorkspaceRole,
+    #[validate(required, password, confirmed)]
+    pub password: Password,
 }
 
 #[laravel::input]

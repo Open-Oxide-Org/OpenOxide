@@ -6,6 +6,7 @@ import { Checkbox } from '../ui/checkbox';
 import { SearchSelect } from '../ui/search-select';
 import { SheetField } from './SettingsSheet';
 import { INPUT_CLS, type ServiceDetail } from './types';
+import { ShellEditor } from '../shared/ShellEditor';
 
 type BuilderOption = {
     id: string;
@@ -42,7 +43,6 @@ export function useBuildForm(service: ServiceDetail, open: boolean) {
         buildCommand: service.build_command || '',
         installCommand: service.install_command || '',
         startCommand: service.start_command || '',
-        port: String(service.port || 3000),
     });
     const [values, setValues] = useState(initial);
 
@@ -67,7 +67,6 @@ export function useBuildForm(service: ServiceDetail, open: boolean) {
         install_command: values.installCommand || null,
         build_command: values.buildCommand || null,
         start_command: values.startCommand || null,
-        port: Number(values.port) > 0 ? Number(values.port) : service.port,
     });
 
     return { values, set, payload };
@@ -81,21 +80,27 @@ function TextField({
     value,
     onChange,
     placeholder,
+    shell = false,
 }: {
     label: string;
     hint?: string;
     value: string;
     onChange: (value: string) => void;
     placeholder: string;
+    shell?: boolean;
 }) {
     return (
         <SheetField label={label} hint={hint}>
-            <input
-                value={value}
-                onChange={(e) => onChange(e.target.value)}
-                placeholder={placeholder}
-                className={cn(INPUT_CLS, 'font-mono')}
-            />
+            {shell ? (
+                <ShellEditor singleLine label={label} value={value} onChange={onChange} placeholder={placeholder} />
+            ) : (
+                <input
+                    value={value}
+                    onChange={(e) => onChange(e.target.value)}
+                    placeholder={placeholder}
+                    className={cn(INPUT_CLS, 'font-mono')}
+                />
+            )}
         </SheetField>
     );
 }
@@ -157,19 +162,6 @@ export function BuildFields({ form }: { form: BuildForm }) {
                     </label>
                 </>
             )}
-            {!isStatic && (
-                <SheetField label="Port">
-                    <input
-                        type="number"
-                        min={1}
-                        max={65535}
-                        value={values.port}
-                        onChange={(e) => set('port', e.target.value)}
-                        placeholder="3000"
-                        className={cn(INPUT_CLS, 'font-mono')}
-                    />
-                </SheetField>
-            )}
             {buildType === 'PAKETO' && (
                 <p className="text-xs text-muted-foreground">Paketo detects everything from the repository.</p>
             )}
@@ -191,6 +183,7 @@ export function BuildFields({ form }: { form: BuildForm }) {
                             {hasInstall && (
                                 <TextField
                                     label="Install command"
+                                    shell
                                     value={values.installCommand}
                                     onChange={(v) => set('installCommand', v)}
                                     placeholder="npm install"
@@ -199,6 +192,7 @@ export function BuildFields({ form }: { form: BuildForm }) {
                             {hasBuild && (
                                 <TextField
                                     label="Build command"
+                                    shell
                                     value={values.buildCommand}
                                     onChange={(v) => set('buildCommand', v)}
                                     placeholder="npm run build"
@@ -207,6 +201,7 @@ export function BuildFields({ form }: { form: BuildForm }) {
                             {hasStart && (
                                 <TextField
                                     label="Start command"
+                                    shell
                                     value={values.startCommand}
                                     onChange={(v) => set('startCommand', v)}
                                     placeholder="npm start"

@@ -42,7 +42,12 @@ pub struct Agent {
     #[env("OPENOXIDE_TUNNEL_PUBLIC")]
     pub tunnel_public: Option<String>,
 
-    /// Require mutual TLS on the tunnel listener and for direct gRPC dials, and provision hosts with CA-signed certs.
+    /// Also accept tunnels as a WebSocket on the panel's web port (`/agent-tunnel`), and give newly installed
+    /// hosts that address as a fallback when the panel's public URL is `https://`. Needs mTLS.
+    #[env("OPENOXIDE_TUNNEL_WS", default = false)]
+    pub tunnel_ws: bool,
+
+    /// Require mutual TLS on the tunnel listener, and provision hosts with CA-signed certs.
     #[env("OPENOXIDE_AGENT_MTLS", default = true)]
     pub mtls: bool,
 

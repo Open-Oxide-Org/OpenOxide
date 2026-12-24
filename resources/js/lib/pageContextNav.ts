@@ -1,9 +1,19 @@
 import { type ComponentType, type ReactNode, useSyncExternalStore } from 'react';
 
+/** Sidebar groups a page can file its items under. */
+export const CONTEXT_GROUPS = [{ id: 'observability', label: 'Observability', defaultOpen: false }] as const;
+
+export type ContextGroupId = (typeof CONTEXT_GROUPS)[number]['id'];
+
 export interface SidebarContext {
     label: string;
     backHref: string;
-    items: { id: string; label: string; icon: ComponentType<{ className?: string; strokeWidth?: number }> }[];
+    items: {
+        id: string;
+        label: string;
+        icon: ComponentType<{ className?: string; strokeWidth?: number }>;
+        group?: ContextGroupId;
+    }[];
     active: string;
     onSelect: (id: string) => void;
 }

@@ -6,8 +6,8 @@ use laravel::{Application, inertia, model};
 use crate::actions::system_update;
 use crate::http::dto::errors::ApiError;
 use crate::http::middleware::{
-    EncryptHistoryOnHttps, HandleInertiaRequests, StrictTransportSecurity, cache_build_assets, compress_build_assets,
-    reverb_proxy, security_headers, update_hold, vite_proxy,
+    EncryptHistoryOnHttps, HandleInertiaRequests, StrictTransportSecurity, agent_tunnel, cache_build_assets,
+    compress_build_assets, remember_client_ip, reverb_proxy, security_headers, update_hold, vite_proxy,
 };
 use crate::models::User;
 use crate::routes;
@@ -66,6 +66,7 @@ pub fn configure() -> ApplicationBuilder {
             routing
                 .web(routes::web::routes)
                 .api(routes::api::routes)
+                .routes(routes::mcp::routes)
                 .channels(routes::channels::routes)
                 .health("/up");
         })
@@ -78,6 +79,8 @@ pub fn configure() -> ApplicationBuilder {
                     tracing::warn!(%error, "Ignoring OPENOXIDE_TRUST_PROXIES");
                 }
             }
+            middleware.append(remember_client_ip);
+            middleware.append(laravel::http::layer(axum::middleware::from_fn(agent_tunnel)));
             middleware.append(laravel::http::layer(compress_build_assets()));
             middleware.append(laravel::http::layer(axum::middleware::from_fn(cache_build_assets)));
             middleware.append(laravel::http::layer(axum::middleware::from_fn(security_headers)));

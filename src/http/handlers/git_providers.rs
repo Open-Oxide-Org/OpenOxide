@@ -15,7 +15,7 @@ use crate::http::dto::git_providers::{
     UpdateGitProvider,
 };
 use crate::http::handlers::{git_provider_oauth, servers};
-use crate::models::{GitProvider, GitProviderPolicy, Service, SshKey, User, Workspace};
+use crate::models::{AuditChange, GitProvider, GitProviderPolicy, Service, SshKey, User, Workspace};
 use crate::services::git::{self, is_github_base_url};
 use crate::services::git_listing::{self, Repository};
 use crate::services::git_oauth;
@@ -226,6 +226,7 @@ pub async fn update(
 
     let configured = is_configured(&provider_type, &existing);
 
+    let before = git_provider.clone();
     update!(git_provider {
         name: &name,
         provider_type: &provider_type,
@@ -238,7 +239,16 @@ pub async fn update(
     })
     .await?;
 
-    audit(&user, "git_provider.updated", &name).await;
+    AuditRecorded::emit_changed(
+        &user,
+        "git_provider.updated",
+        "infrastructure",
+        "git_provider",
+        Some(&name),
+        None,
+        AuditChange::between(&before, &git_provider).await,
+    )
+    .await;
 
     Ok(redirect!(index).with("status", "Git provider updated."))
 }

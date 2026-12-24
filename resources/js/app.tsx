@@ -3,6 +3,7 @@ import { createInertiaApp, router } from '@inertiajs/react';
 import { configureEcho } from '@laravel/echo-react';
 import { AppShell } from './components/AppShell';
 import { installTitleTooltips } from './components/ui/tooltip';
+import { RecoveringPusher } from './lib/echoRecovery';
 import { errorMessage } from './lib/errorMessage';
 import { reverbKey } from './lib/reverb';
 import { toast } from './lib/toast';
@@ -22,9 +23,14 @@ if (reverbKey) {
         wsPort: port,
         wssPort: port,
         forceTLS: secure,
-        enabledTransports: ['ws', 'wss'],
+        // Covers wss when `forceTLS` is set.
+        enabledTransports: ['ws'],
+        Pusher: RecoveringPusher,
     });
 }
+
+/** Pages that also open without an account, so they render outside the signed-in shell. */
+const STANDALONE_PAGES = new Set(['Welcome', 'Error', 'AcceptInvitation', 'InvitationClosed']);
 
 void createInertiaApp({
     serverHead: true,
@@ -32,11 +38,27 @@ void createInertiaApp({
         color: '#F53003',
     },
     layout: (name) => {
-        if (name.startsWith('auth/') || name === 'Welcome' || name === 'Error') {
+        if (name.startsWith('auth/') || STANDALONE_PAGES.has(name)) {
             return undefined;
         }
         return AppShell;
     },
+});
+
+// Prefetched pages embed shared props (active workspace, memberships), so any write may stale them all.
+const mutating = new Set<string>();
+router.on('before', (event) => {
+    const { id, method } = event.detail.visit as { id?: string; method: string };
+    if (method !== 'get') {
+        mutating.add(String(id));
+        router.flushAll();
+    }
+});
+router.on('finish', (event) => {
+    const visit = event.detail.visit as { id?: string };
+    if (mutating.delete(String(visit.id))) {
+        router.flushAll();
+    }
 });
 
 router.on('httpException', (event) => {

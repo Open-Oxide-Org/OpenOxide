@@ -8,7 +8,7 @@ use laravel::validation::invalid;
 use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::vault::{SaveVaultProvider, TestVaultInput, UpdateVaultProvider};
-use crate::models::{User, VaultProvider, VaultProviderPolicy, Workspace};
+use crate::models::{AuditChange, User, VaultProvider, VaultProviderPolicy, Workspace};
 use crate::services::vault;
 
 async fn used_by(user: &User, provider: &VaultProvider) -> laravel::Result<Option<String>> {
@@ -136,6 +136,7 @@ pub async fn update(
         .or(config_secret)
         .unwrap_or_else(|| vault_provider.auth_token.to_string());
 
+    let before = vault_provider.clone();
     update!(vault_provider {
         name: &name,
         provider_type: &provider_type,
@@ -148,13 +149,14 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "vault_provider.updated",
         "settings",
         "vault_provider",
         Some(&vault_provider.name),
         None,
+        AuditChange::between(&before, &vault_provider).await,
     )
     .await;
 

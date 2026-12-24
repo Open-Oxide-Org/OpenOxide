@@ -1,10 +1,12 @@
 use crate::docker::{DockerCli, DockerOutput, DockerResult, core::ArgBuilder};
 
 pub use network::{
-    NetworkConnectBuilder, NetworkCreate, NetworkDisconnectBuilder, NetworkPrune, NetworkQuery, NetworkRemoveBuilder,
-    NetworkResource, NetworkRmBuilder,
+    DockerNetworkPruneBuilder, NetworkConnectBuilder, NetworkCreate, NetworkDisconnectBuilder, NetworkQuery,
+    NetworkRemoveBuilder, NetworkResource, NetworkRmBuilder,
 };
-pub use volume::{VolumeCreate, VolumePrune, VolumeQuery, VolumeRemoveBuilder, VolumeResource, VolumeRmBuilder};
+pub use volume::{
+    DockerVolumePruneBuilder, VolumeCreate, VolumeQuery, VolumeRemoveBuilder, VolumeResource, VolumeRmBuilder,
+};
 
 pub struct NetworkHandle<'a>(pub(crate) &'a DockerCli);
 
@@ -15,8 +17,8 @@ impl<'a> NetworkHandle<'a> {
     pub fn create(&self, name: impl Into<String>) -> NetworkCreate<'_> {
         NetworkCreate::new(self.0, name)
     }
-    pub fn prune(&self) -> NetworkPrune<'_> {
-        NetworkPrune::new(self.0)
+    pub fn prune(&self) -> DockerNetworkPruneBuilder<'_> {
+        DockerNetworkPruneBuilder::new(self.0)
     }
     pub fn rm(&self, name: impl Into<String>) -> NetworkRmBuilder<'_> {
         NetworkRmBuilder::new(self.0, name)
@@ -83,8 +85,8 @@ impl<'a> VolumeHandle<'a> {
     pub fn create(&self, name: impl Into<String>) -> VolumeCreate<'_> {
         VolumeCreate::new(self.0, name)
     }
-    pub fn prune(&self) -> VolumePrune<'_> {
-        VolumePrune::new(self.0)
+    pub fn prune(&self) -> DockerVolumePruneBuilder<'_> {
+        DockerVolumePruneBuilder::new(self.0)
     }
     pub fn rm(&self, name: impl Into<String>) -> VolumeRmBuilder<'_> {
         VolumeRmBuilder::new(self.0, name)

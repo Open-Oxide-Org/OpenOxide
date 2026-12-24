@@ -2,9 +2,14 @@
     "private": true,
     "type": "module",
     "scripts": {
-        "dev": "concurrently --kill-others --names server,queue,scheduler,vite --prefix-colors blue,green,yellow,magenta \"npm run dev:server\" \"npm run dev:queue\" \"npm run dev:scheduler\" \"npm run dev:vite\"",
+        "setup": "bash scripts/dev-setup.sh",
+        "doctor": "bash scripts/dev-setup.sh --check",
+        "dev": "concurrently --kill-others --names app,vite --prefix-colors blue,magenta \"npm run dev:app\" \"npm run dev:vite\"",
+        "dev:app": "nodemon --watch src --watch crates --watch proto --watch wit --watch deploy --watch database/migrations --watch database/schema --watch build.rs --watch Cargo.toml --watch Cargo.lock --watch .env --ext rs,sql,toml,lock,env,proto,wit,service,pub --delay 300ms --signal SIGTERM --exec \"cargo run -- migrate && cargo run -- serve:all\"",
+        "dev:docker": "mkdir -p node_modules target storage public && touch .env && docker compose --env-file /dev/null -f compose.dev.yml up --build",
         "dev:server": "nodemon --watch src --watch database/migrations --watch database/schema --watch Cargo.toml --watch Cargo.lock --watch .env --ext rs,sql,toml,lock,env --delay 300ms --signal SIGTERM --exec \"cargo run -- migrate && cargo run\"",
         "dev:queue": "nodemon --watch src --watch database/migrations --watch database/schema --watch Cargo.toml --watch Cargo.lock --watch .env --ext rs,sql,toml,lock,env --delay 300ms --signal SIGTERM --exec \"cargo run --quiet -- queue:work --queue=deploys,default --concurrency=4\"",
+        "dev:workflows": "nodemon --watch src --watch database/migrations --watch database/schema --watch Cargo.toml --watch Cargo.lock --watch .env --ext rs,sql,toml,lock,env --delay 300ms --signal SIGTERM --exec \"cargo run --quiet -- queue:work --queue=workflows --concurrency=4\"",
         "dev:scheduler": "nodemon --watch src --watch database/migrations --watch database/schema --watch Cargo.toml --watch Cargo.lock --watch .env --ext rs,sql,toml,lock,env --delay 300ms --signal SIGTERM --exec \"cargo run --quiet -- schedule:work\"",
         "dev:vite": "vp dev",
         "build": "vp build",
@@ -16,6 +21,7 @@
     },
     "dependencies": {
         "@base-ui/react": "^1.9.0",
+        "@codemirror/autocomplete": "^6.20.4",
         "@codemirror/commands": "^6.11.2",
         "@codemirror/lang-yaml": "^6.1.3",
         "@codemirror/language": "^6.13.1",

@@ -58,6 +58,7 @@ pub async fn ensure(user: &User) -> laravel::Result<()> {
                     create!(Server {
                         user_id: user.id,
                         is_local: Some(true),
+                        proxy_acme_email: Server::usable_acme_email(&user.email),
                         name: "localhost",
                         host: host,
                         port: settings.current_host_port,

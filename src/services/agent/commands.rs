@@ -49,6 +49,12 @@ pub enum CommandKind {
         #[serde(default)]
         stdin: Option<String>,
     },
+    /// Panel-built script for `RunScript`; never accepted from a request.
+    Script {
+        script: String,
+        #[serde(default)]
+        stdin: Option<String>,
+    },
 }
 
 /// One program invocation: `(program, args, stdin)`.
@@ -66,6 +72,7 @@ impl CommandKind {
             Self::GitClone { .. } => "git_clone",
             Self::GitPull { .. } => "git_pull",
             Self::Exec { .. } => "exec",
+            Self::Script { .. } => "script",
         }
     }
 
@@ -116,6 +123,8 @@ impl CommandKind {
                 words("git", repository.arguments_for(repository.pull().argv()))
             }
             Self::Exec { program, args, stdin } => (program, args, stdin),
+            // The dispatcher sends these as `RunScript`; `ExecTask` would refuse the shell.
+            Self::Script { script, stdin } => ("sh".to_string(), vec!["-c".to_string(), script], stdin),
         }
     }
 }

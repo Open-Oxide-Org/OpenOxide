@@ -84,41 +84,67 @@ impl WorkspaceInvitation {
         self.status == InvitationStatus::Pending && !self.is_expired()
     }
 
+    /// Whether the invitation is addressed to `user`.
+    pub fn is_for(&self, user: &User) -> bool {
+        self.email.eq_ignore_ascii_case(&user.email)
+    }
+
+    pub async fn has_account(&self) -> laravel::Result<bool> {
+        User::query().filter(User::email.eq(&self.email)).exists().await
+    }
+
+    pub async fn by_token(token: &str) -> laravel::Result<Option<Self>> {
+        WorkspaceInvitation::query()
+            .filter(WorkspaceInvitation::token.eq(token))
+            .first()
+            .await
+    }
+
+    pub async fn open_by_token(token: &str) -> laravel::Result<Option<Self>> {
+        Ok(Self::by_token(token).await?.filter(Self::is_open))
+    }
+
+    /// The invitation for `email` that was neither accepted nor revoked, even if it has expired.
+    pub async fn pending_for(workspace_id: u64, email: &str) -> laravel::Result<Option<Self>> {
+        WorkspaceInvitation::query()
+            .filter(
+                WorkspaceInvitation::workspace_id.eq(workspace_id)
+                    & WorkspaceInvitation::email.eq(email)
+                    & WorkspaceInvitation::status.eq(InvitationStatus::Pending),
+            )
+            .first()
+            .await
+    }
+
     pub async fn issue(
         workspace: &Workspace,
         inviter: &User,
         email: &str,
         role: WorkspaceRole,
     ) -> laravel::Result<Self> {
-        let email = email.trim().to_lowercase();
-        let expires_at: Timestamp = laravel::now().plus(INVITATION_DAYS.days()).into();
-        let existing = WorkspaceInvitation::query()
-            .filter(
-                WorkspaceInvitation::workspace_id.eq(workspace.id)
-                    & WorkspaceInvitation::email.eq(&email)
-                    & WorkspaceInvitation::status.eq(InvitationStatus::Pending),
-            )
-            .first()
-            .await?;
-        if let Some(mut invitation) = existing {
-            update!(invitation {
-                role: role,
-                expires_at: expires_at,
-            })
-            .await?;
-            return Ok(invitation);
-        }
-
         create!(WorkspaceInvitation {
             workspace_id: workspace.id,
-            email: &email,
+            email: email,
             role: role,
             token: laravel::str::random(40),
             status: InvitationStatus::Pending,
             invited_by: inviter.id,
-            expires_at: expires_at,
+            expires_at: Self::next_expiry(),
         })
         .await
+    }
+
+    pub async fn renew(mut self) -> laravel::Result<Self> {
+        update!(self {
+            expires_at: Self::next_expiry(),
+        })
+        .await?;
+
+        Ok(self)
+    }
+
+    fn next_expiry() -> Timestamp {
+        laravel::now().plus(INVITATION_DAYS.days()).into()
     }
 
     /// Joins `user` to the workspace and makes it the one they are working in.
@@ -126,19 +152,11 @@ impl WorkspaceInvitation {
         let workspace = Workspace::find(self.workspace_id)
             .await?
             .ok_or_else(|| laravel::abort(404))?;
-        if workspace.role_of(user.id).await?.is_none() {
-            create!(WorkspaceMember {
-                workspace_id: workspace.id,
-                user_id: user.id,
-                role: self.role,
-            })
-            .await?;
-        }
         update!(self {
             status: InvitationStatus::Accepted,
         })
         .await?;
-        workspace.switch_to(user).await?;
+        workspace.join(user, self.role).await?;
 
         Ok(workspace)
     }
@@ -215,6 +233,20 @@ impl Workspace {
         Ok(workspace)
     }
 
+    /// Makes `user` a member, unless they are one already, and this the workspace they work in.
+    pub async fn join(&self, user: &User, role: WorkspaceRole) -> laravel::Result<()> {
+        if self.role_of(user.id).await?.is_none() {
+            create!(WorkspaceMember {
+                workspace_id: self.id,
+                user_id: user.id,
+                role: role,
+            })
+            .await?;
+        }
+
+        self.switch_to(user).await
+    }
+
     pub async fn switch_to(&self, user: &User) -> laravel::Result<()> {
         let mut user = user.clone();
         update!(user {
@@ -251,13 +283,16 @@ impl Workspace {
         Ok(ActiveWorkspace::new(user.id, workspace, role))
     }
 
+    pub async fn personal_of(user_id: u64) -> laravel::Result<Option<Workspace>> {
+        Workspace::query()
+            .filter(Workspace::owner_id.eq(user_id) & Workspace::is_personal.eq(true))
+            .first()
+            .await
+    }
+
     /// The installer's workspace, and everything set up in it, passes to the first account.
     pub async fn take_over_personal(user: &User) -> laravel::Result<()> {
-        let personal = Workspace::query()
-            .filter(Workspace::owner_id.eq(user.id) & Workspace::is_personal.eq(true))
-            .first()
-            .await?;
-        let Some(mut workspace) = personal else {
+        let Some(mut workspace) = Self::personal_of(user.id).await? else {
             Self::open_personal(user).await?;
             return Ok(());
         };
@@ -370,6 +405,7 @@ impl ActiveWorkspace {
         Scope {
             workspace_id: self.workspace.id,
             orphan_owner: if adopts { self.user_id } else { 0 },
+            viewer: self.user_id,
         }
     }
 
@@ -389,6 +425,8 @@ impl ActiveWorkspace {
 pub struct Scope {
     pub workspace_id: u64,
     pub orphan_owner: u64,
+    /// The user looking at the workspace; their own local server follows them into every workspace.
+    pub viewer: u64,
 }
 
 impl Scope {
@@ -397,6 +435,7 @@ impl Scope {
         Self {
             workspace_id: workspace_id.unwrap_or_default(),
             orphan_owner: user_id,
+            viewer: user_id,
         }
     }
 }
@@ -408,6 +447,16 @@ macro_rules! in_workspace {
         let scope: $crate::models::Scope = $scope;
         $model::workspace_id.eq(scope.workspace_id)
             | ($model::workspace_id.is_null() & $model::user_id.eq(scope.orphan_owner))
+    }};
+}
+
+/// A filter for the servers `$scope` can see: the workspace's own, plus the viewer's local server,
+/// which is the panel's host and stays available in every workspace they belong to.
+#[macro_export]
+macro_rules! workspace_servers {
+    ($scope:expr) => {{
+        let scope: $crate::models::Scope = $scope;
+        $crate::in_workspace!(Server, scope) | (Server::is_local.eq(Some(true)) & Server::user_id.eq(scope.viewer))
     }};
 }
 

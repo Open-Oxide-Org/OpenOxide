@@ -569,6 +569,17 @@ async fn update_agent(server_id: u64, root: &Path) -> laravel::Result<(AgentStat
     if server.agent_held_version.as_deref() == Some(release.version.as_str()) {
         return skipped("This build was rolled back on the host and is held.");
     }
+    if agent::update::available(server.id).await? {
+        let apply = agent::update::apply(&server, &release);
+        return Ok(match server_leases::holding(server.id, 900, apply).await? {
+            Some(Ok(())) => (AgentState::Updated, Some(release.version.clone())),
+            Some(Err(error)) => (AgentState::Failed, Some(error)),
+            None => (
+                AgentState::Failed,
+                Some("Another operation was running on the host.".into()),
+            ),
+        });
+    }
     let Some(key_id) = server.ssh_key_id else {
         return skipped("No SSH key is attached to install it with.");
     };

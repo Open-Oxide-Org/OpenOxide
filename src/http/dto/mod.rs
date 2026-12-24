@@ -29,10 +29,13 @@ macro_rules! unique_name_per_user {
     };
 }
 
+pub mod agent_enrollment;
 pub mod api_tokens;
 pub mod auth;
 pub mod certificates;
 pub mod connection_test;
+pub mod database_metrics;
+pub mod db_studio;
 pub mod deployments;
 pub mod destinations;
 pub mod dns;
@@ -41,12 +44,14 @@ pub mod errors;
 pub mod git_providers;
 pub mod infra;
 pub mod mail_providers;
+pub mod mcp;
 pub mod notifications;
 pub mod pagination;
 pub mod panel_backups;
 pub mod projects;
 pub mod registries;
 pub mod schedules;
+pub mod server_cleanups;
 pub mod servers;
 pub mod services;
 pub mod settings;
@@ -55,4 +60,5 @@ pub mod swarm;
 pub mod swarm_settings;
 pub mod tags;
 pub mod vault;
+pub mod workflows;
 pub mod workspaces;

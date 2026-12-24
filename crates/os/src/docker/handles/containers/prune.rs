@@ -1,26 +1,22 @@
-use crate::docker::{DockerCli, DockerOutput, DockerResult, core::ArgBuilder, query::filter::ContainerFilter};
+use crate::docker::{DockerCli, core::ArgBuilder, macros::impl_prune_builder, query::filter::ContainerFilter};
 
-pub struct ContainerPrune<'a> {
+pub struct DockerContainerPruneBuilder<'a> {
     pub(crate) cli: &'a DockerCli,
     pub(crate) args: ArgBuilder,
+    until: Option<String>,
 }
 
-impl<'a> ContainerPrune<'a> {
+impl<'a> DockerContainerPruneBuilder<'a> {
     pub(crate) fn new(cli: &'a DockerCli) -> Self {
         Self {
             cli,
             args: ArgBuilder::cmd(&["container", "prune", "--force"]),
+            until: None,
         }
     }
     pub fn filter(mut self, f: ContainerFilter) -> Self {
         self.args.filter(f);
         self
     }
-    pub fn print(&self) -> String {
-        self.args.preview()
-    }
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        self.cli.execute(&self.args).await
-    }
 }
-crate::impl_builder_opts!(ContainerPrune);
+impl_prune_builder!(DockerContainerPruneBuilder, until);

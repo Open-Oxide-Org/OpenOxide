@@ -338,6 +338,45 @@ async fn saving_traefik_yml_keeps_a_backup_and_survives_the_next_apply(app: Appl
     Ok(())
 }
 
+#[laravel::test]
+async fn apply_saves_the_acme_email_and_can_replace_the_saved_traefik_yml(app: Application) -> laravel::Result<()> {
+    let f = fixture("acme", false).await?;
+    let mut server = Server::find_or_fail(f.server.id).await?;
+    // Pinned to an agent that is gone, so apply stops after storing its settings.
+    update!(server {
+        transport: ServerTransport::Agent,
+        agent_status: AgentStatus::Disconnected,
+        proxy_config_yml: Some("api: {}"),
+    })
+    .await?;
+    let url = format!("/infra/servers/{}/apply", server.id);
+
+    app.post(&url)
+        .acting_as(&f.owner)
+        .json(json!({ "acme_email": "not-an-email" }))
+        .await
+        .assert_unprocessable();
+
+    app.post(&url)
+        .acting_as(&f.owner)
+        .json(json!({ "acme_email": "ops@example.com", "config_yml": "" }))
+        .await
+        .assert_redirect();
+    let saved = Server::find_or_fail(server.id).await?;
+    assert_eq!(saved.proxy_acme_email.as_deref(), Some("ops@example.com"));
+    assert!(saved.proxy_config_yml.is_none_or(|yml| yml.is_empty()));
+
+    app.post(&url)
+        .acting_as(&f.owner)
+        .json(json!({ "acme_email": null }))
+        .await
+        .assert_redirect();
+    let saved = Server::find_or_fail(server.id).await?;
+    assert_eq!(saved.proxy_acme_email.as_deref(), Some(f.owner.email.as_str()));
+
+    Ok(())
+}
+
 async fn answer_commands(server_id: u64) {
     loop {
         answer_next_command(server_id).await;

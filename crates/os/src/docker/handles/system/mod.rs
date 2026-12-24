@@ -1,12 +1,14 @@
 use crate::docker::{DockerCli, DockerResult, DockerVersion};
 
-pub use df::SystemDfBuilder;
+pub use build_cache_prune::DockerBuildCachePruneBuilder;
+pub use df::DockerSystemDfBuilder;
 pub use events::SystemEventsBuilder;
 pub use info::SystemInfoBuilder;
 pub use login::SystemLoginBuilder;
 pub use logout::SystemLogoutBuilder;
-pub use prune::SystemPruneBuilder;
+pub use prune::DockerSystemPruneBuilder;
 
+pub mod build_cache_prune;
 pub mod df;
 pub mod events;
 pub mod info;
@@ -25,16 +27,20 @@ impl<'a> SystemHandle<'a> {
         self.0.json(&["version", "--format", "{{json .}}"]).await
     }
 
-    pub fn df(&self) -> SystemDfBuilder<'a> {
-        SystemDfBuilder::new(self.0)
+    pub fn df(&self) -> DockerSystemDfBuilder<'a> {
+        DockerSystemDfBuilder::new(self.0)
     }
 
     pub fn events(&self) -> SystemEventsBuilder<'a> {
         SystemEventsBuilder::new(self.0)
     }
 
-    pub fn prune(&self) -> SystemPruneBuilder<'a> {
-        SystemPruneBuilder::new(self.0)
+    pub fn prune(&self) -> DockerSystemPruneBuilder<'a> {
+        DockerSystemPruneBuilder::new(self.0)
+    }
+
+    pub fn build_cache_prune(&self) -> DockerBuildCachePruneBuilder<'a> {
+        DockerBuildCachePruneBuilder::new(self.0)
     }
 
     pub fn login(&self) -> SystemLoginBuilder<'a> {

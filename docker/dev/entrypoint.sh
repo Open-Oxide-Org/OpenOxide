@@ -47,9 +47,10 @@ umask 022
 touch storage/database.sqlite
 cargo run --locked -- migrate --force
 
-exec node_modules/.bin/concurrently --kill-others --names server,queue,scheduler,vite,reverb \
+exec node_modules/.bin/concurrently --kill-others --names server,queue,workflows,scheduler,vite,reverb \
     "npm run dev:server -- --watch crates --watch build.rs --watch deploy --watch proto --watch wit --ext rs,sql,toml,lock,env,service,proto,wit" \
     "npm run dev:queue -- --watch crates --watch build.rs --watch deploy --watch proto --watch wit --ext rs,sql,toml,lock,env,service,proto,wit" \
+    "npm run dev:workflows -- --watch crates --watch build.rs --watch deploy --watch proto --watch wit --ext rs,sql,toml,lock,env,service,proto,wit" \
     "npm run dev:scheduler -- --watch crates --watch build.rs --watch deploy --watch proto --watch wit --ext rs,sql,toml,lock,env,service,proto,wit" \
     "npm run dev:vite -- --config docker/dev/vite.config.ts" \
     "./target/debug/openoxide-laravel reverb:start"

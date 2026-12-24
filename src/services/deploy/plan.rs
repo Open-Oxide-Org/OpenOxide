@@ -264,7 +264,8 @@ pub struct ContainerPlan {
     pub service_id: u64,
     pub image: String,
     pub env: BTreeMap<String, String>,
-    pub publish: Publish,
+    /// `None` binds no host port; the container is only reachable over its Docker networks.
+    pub publish: Option<Publish>,
     /// The proxy network, for containers domains can route to.
     pub network: Option<&'static str>,
     /// Host directory and the path it is mounted at.
@@ -541,11 +542,11 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                     name,
                     service_id: id,
                     env: parse_env_pairs(env_text),
-                    publish: Publish {
+                    publish: Some(Publish {
                         host_ip: Some("127.0.0.1"),
                         host: port,
                         container: port,
-                    },
+                    }),
                     network: Some(TRAEFIK_NETWORK),
                     mount: None,
                     entrypoint: None,
@@ -649,11 +650,11 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                     name,
                     service_id: id,
                     env,
-                    publish: Publish {
+                    publish: Some(Publish {
                         host_ip: Some("127.0.0.1"),
                         host: port,
                         container: container_port,
-                    },
+                    }),
                     network: Some(TRAEFIK_NETWORK),
                     mount: None,
                     entrypoint,
@@ -695,18 +696,14 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
             }
             env.extend(parse_env_pairs(env_text));
 
-            // Only an explicit external port exposes a database beyond the host itself.
+            // Only an explicit external port takes a host port; everything else uses the Docker network.
             let publish = match service.external_port {
-                Some(external) => Publish {
+                Some(external) => Some(Publish {
                     host_ip: None,
                     host: port_number(external)?,
                     container: engine.port(),
-                },
-                None => Publish {
-                    host_ip: Some("127.0.0.1"),
-                    host: port_number(service.port)?,
-                    container: engine.port(),
-                },
+                }),
+                None => None,
             };
             let data_dir = data_dir(id);
             let mut options = RuntimeOptions::default();
@@ -742,7 +739,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                     service_id: id,
                     env,
                     publish,
-                    network: None,
+                    network: Some(TRAEFIK_NETWORK),
                     mount: Some((data_dir.clone(), engine.data_path(&image).to_string())),
                     entrypoint,
                     command,

@@ -9,6 +9,7 @@ pub mod package_builder;
 pub mod remove;
 pub mod search;
 pub mod update;
+pub mod upgradable;
 pub mod upgrade;
 
 pub use clean::PackageCleanBuilder;
@@ -19,6 +20,7 @@ pub use package_builder::PackageBuilder;
 pub use remove::PackageRemoveBuilder;
 pub use search::PackageSearchBuilder;
 pub use update::PackageUpdateIndexBuilder;
+pub use upgradable::PackageListUpgradableBuilder;
 pub use upgrade::PackageUpgradeAllBuilder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +37,7 @@ pub enum PackageManager {
     Brew,
 }
 
-pub(crate) async fn detect_manager(executor: &CommandExecutor) -> PackageManager {
+pub async fn detect_manager(executor: &CommandExecutor) -> PackageManager {
     let os = crate::OsCli::new(executor);
     if os.has_command("apt-get").run().await.is_ok() {
         PackageManager::Apt
@@ -69,6 +71,9 @@ pub struct PackageCli<'a> {
 impl<'a> PackageCli<'a> {
     pub fn list_installed(&self) -> PackageListInstalledBuilder<'a> {
         PackageListInstalledBuilder::new(self.executor)
+    }
+    pub fn list_upgradable(&self) -> PackageListUpgradableBuilder<'a> {
+        PackageListUpgradableBuilder::new(self.executor)
     }
     pub fn search(&self, query: impl IntoCommand) -> PackageSearchBuilder<'a> {
         PackageSearchBuilder::new(self.executor, query)

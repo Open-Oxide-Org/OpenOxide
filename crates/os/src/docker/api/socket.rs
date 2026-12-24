@@ -1,8 +1,11 @@
 use super::super::DockerError;
+#[cfg(feature = "ssh")]
 use crate::ssh::RusshSession;
+#[cfg(feature = "ssh")]
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
+#[cfg(feature = "ssh")]
 use tokio::sync::OnceCell;
 
 /// A connection to the Engine API.
@@ -14,6 +17,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> DockerIo for T {}
 pub enum DockerSocket {
     Unix(String),
     /// A socket on an SSH host, reached through a `direct-streamlocal` channel per connection.
+    #[cfg(feature = "ssh")]
     Ssh {
         session: Arc<OnceCell<RusshSession>>,
         path: String,
@@ -27,6 +31,7 @@ impl DockerSocket {
                 .await
                 .map(|stream| Box::new(stream) as Box<dyn DockerIo>)
                 .map_err(|e| DockerError::Docker(format!("docker socket {path}: {e}"))),
+            #[cfg(feature = "ssh")]
             Self::Ssh { session, path } => {
                 let session = session
                     .get()
@@ -45,6 +50,7 @@ impl std::fmt::Debug for DockerSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unix(path) => f.debug_tuple("Unix").field(path).finish(),
+            #[cfg(feature = "ssh")]
             Self::Ssh { path, .. } => f.debug_struct("Ssh").field("path", path).finish_non_exhaustive(),
         }
     }

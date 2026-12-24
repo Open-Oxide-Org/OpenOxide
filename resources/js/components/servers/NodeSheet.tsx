@@ -8,7 +8,7 @@ import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
-import { nodeTitle } from './swarmShared';
+import { nodeTitle, unknownReason } from './swarmShared';
 import { labelChange, labelError, type NodeChange, type SwarmNode } from './swarmTypes';
 
 interface LabelRow {
@@ -39,6 +39,7 @@ export function NodeSheet({
     onClose,
     onUpdate,
     onLeave,
+    onSelfLeave,
 }: {
     node: SwarmNode | null;
     /** The registered OpenOxide server this node maps to. */
@@ -51,6 +52,8 @@ export function NodeSheet({
     onClose: () => void;
     onUpdate: (node: SwarmNode, change: NodeChange) => void;
     onLeave?: (server: { id: number; name: string }) => void;
+    /** Set when the node's server can only leave on its own, without a manager. */
+    onSelfLeave?: () => void;
 }) {
     const node = useRetained(current);
     const [rows, setRows] = useState<LabelRow[]>([]);
@@ -80,6 +83,9 @@ export function NodeSheet({
     };
 
     const cannotDemote = node?.role === 'manager' && lastManager;
+    const unreachable = node?.stale === 'unreachable';
+    const unknown = node ? unknownReason(node) : null;
+    const locked = busy || unreachable;
 
     return (
         <Sheet open={current !== null} onOpenChange={(open) => !open && onClose()}>
@@ -100,6 +106,16 @@ export function NodeSheet({
                 {node && (
                     <>
                         <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-6">
+                            {unknown && (
+                                <p
+                                    role="status"
+                                    className="rounded-md border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground"
+                                >
+                                    {unreachable
+                                        ? `No manager of this cluster is reachable, so changes cannot be applied. Bring a manager back online. ${onSelfLeave ? 'This node can still leave the cluster on its own.' : 'An offline server can still be force-removed from its server page.'}`
+                                        : `Status unknown (${unknown}). The values below are the last ones read.`}
+                                </p>
+                            )}
                             <FormGrid>
                                 <Field
                                     label="Availability"
@@ -109,7 +125,7 @@ export function NodeSheet({
                                         aria-label="Availability"
                                         value={node.availability}
                                         options={AVAILABILITY_OPTIONS}
-                                        disabled={busy}
+                                        disabled={locked}
                                         onValueChange={setAvailability}
                                     />
                                 </Field>
@@ -126,7 +142,7 @@ export function NodeSheet({
                                         aria-label="Role"
                                         value={node.role}
                                         options={ROLE_OPTIONS}
-                                        disabled={busy || cannotDemote}
+                                        disabled={locked || cannotDemote}
                                         onValueChange={setRole}
                                     />
                                 </Field>
@@ -177,22 +193,37 @@ export function NodeSheet({
                         </div>
 
                         <SheetFooter className="sm:justify-between">
-                            {server && onLeave && !(cannotDemote && hasWorkers) && (
+                            {onSelfLeave ? (
                                 <Button
                                     type="button"
                                     variant="outline"
                                     className="h-10 px-4 text-destructive hover:text-destructive"
                                     disabled={busy}
-                                    onClick={() => onLeave(server)}
+                                    onClick={onSelfLeave}
                                 >
                                     <LogOut className="size-3.5" />
-                                    Remove from Swarm
+                                    Leave cluster (force)
                                 </Button>
+                            ) : (
+                                server &&
+                                onLeave &&
+                                !(cannotDemote && hasWorkers) && (
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        className="h-10 px-4 text-destructive hover:text-destructive"
+                                        disabled={locked}
+                                        onClick={() => onLeave(server)}
+                                    >
+                                        <LogOut className="size-3.5" />
+                                        Remove from Swarm
+                                    </Button>
+                                )
                             )}
                             <Button
                                 type="button"
                                 className="h-10 px-5"
-                                disabled={busy || !change || errors.some(Boolean)}
+                                disabled={locked || !change || errors.some(Boolean)}
                                 onClick={() => change && onUpdate(node, change)}
                             >
                                 {busy && <Loader2 className="size-3.5 animate-spin" />}

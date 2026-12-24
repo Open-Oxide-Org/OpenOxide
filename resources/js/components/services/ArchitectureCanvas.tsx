@@ -340,7 +340,10 @@ const CROSS_VPS_COLOR = '#f59e0b';
 function DependencyNode({ data, selected }: NodeProps<Node<DependencyNodeData>>) {
     const cross = data.kind === 'cross_vps';
     const outgoing = data.direction === 'outgoing';
-    const statusLabel = data.status.charAt(0).toUpperCase() + data.status.slice(1);
+    const statusLabel =
+        data.status === 'unknown'
+            ? 'Unknown (server offline)'
+            : data.status.charAt(0).toUpperCase() + data.status.slice(1);
     return (
         <div className="relative w-[260px]">
             <div

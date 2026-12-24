@@ -20,7 +20,7 @@ import { cn } from '../../lib/utils';
 import { CARD_SURFACE, CardBody, CardFooter, CardHeader, ConfirmDialog } from '../ListKit';
 import { DockerIcon } from '../icons/BrandLogos';
 import { parseComposeServiceNames, pastedCompose } from '../shared/compose';
-import type { LiveContainer } from '../shared/liveContainers';
+import { isStatusUnknown, type LiveContainer, SERVER_OFFLINE_HINT } from '../shared/liveContainers';
 import { ServiceIcon } from '../shared/ServiceIcon';
 import {
     formatBytes,
@@ -46,6 +46,7 @@ export interface ServiceCardItem {
     name: string;
     kind: ServiceCardKind;
     status: string;
+    server_status?: string | null;
     has_active_deployment: boolean;
     cpu_limit: string | null;
     memory_limit: string | null;
@@ -449,7 +450,10 @@ export function ServiceCard({
     const stack = service.kind === 'compose' ? stackItems(declared, containers) : [];
 
     const flags = getStatusFlags(service.status);
-    const dotColor = getStatusDotColor(flags);
+    // Actions still follow the recorded status; only what the card claims changes.
+    const unknown = !isDeploying && isStatusUnknown(service.status, service.server_status, containers);
+    const statusKey = unknown ? 'unknown' : flags.statusKey || 'idle';
+    const dotColor = unknown ? 'bg-muted-foreground/40' : getStatusDotColor(flags);
 
     const srvServer = servers.find((s) => s.id === service.server_id);
     const isUnassigned = service.server_id === null;
@@ -607,7 +611,7 @@ export function ServiceCard({
                                 <ServiceSource service={service} />
                             )}
                         </div>
-                        {!flags.isStopped && (
+                        {!flags.isStopped && !unknown && (
                             <ServiceUsage serviceId={service.id} stats={stats} memoryLimit={service.memory_limit} />
                         )}
                     </CardBody>
@@ -615,12 +619,20 @@ export function ServiceCard({
                     <CardFooter at={service.updated_at ?? service.created_at}>
                         <span
                             role="img"
-                            title={flags.statusKey || 'idle'}
-                            aria-label={flags.statusKey || 'idle'}
+                            title={unknown ? SERVER_OFFLINE_HINT : statusKey}
+                            aria-label={statusKey}
                             className={cn('size-1.5 shrink-0 rounded-full', dotColor)}
                         />
                         <span className="truncate">
-                            <span className="font-medium text-foreground capitalize">{flags.statusKey || 'idle'}</span>{' '}
+                            {unknown ? (
+                                <Tooltip content={SERVER_OFFLINE_HINT}>
+                                    <span className="pointer-events-auto font-medium text-muted-foreground">
+                                        Unknown
+                                    </span>
+                                </Tooltip>
+                            ) : (
+                                <span className="font-medium text-foreground capitalize">{statusKey}</span>
+                            )}{' '}
                             ·{' '}
                             <span className={cn(isUnassigned && 'text-amber-700 dark:text-amber-400')}>
                                 <span title={typeof serverName === 'string' ? serverName : undefined}>

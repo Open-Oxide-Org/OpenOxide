@@ -1,16 +1,19 @@
 use std::time::Duration;
 
 use laravel::http::client;
-use lettre::message::Mailbox;
+use laravel::mail::Email;
+use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use serde_json::json;
+use serde_json::{Value, json};
 
+use crate::models::{MailProvider, MailProviderKind};
 use crate::services::notifications::NotificationChannelConfig;
 
 /// Lettre's own timeout does not cover a server that accepts the connection and never greets.
 const SMTP_LIMIT: Duration = Duration::from_secs(20);
+const RESEND_EMAILS: &str = "https://api.resend.com/emails";
 
 fn filled(value: &Option<String>) -> &str {
     value.as_deref().unwrap_or_default().trim()
@@ -111,11 +114,79 @@ pub async fn send_smtp(cfg: &NotificationChannelConfig, subject: &str, body: &st
         .body(body.to_string())
         .map_err(|e| format!("Could not build the email: {e}"))?;
 
+    deliver_smtp(cfg, message).await
+}
+
+async fn deliver_smtp(cfg: &NotificationChannelConfig, message: Message) -> Result<(), String> {
     tokio::time::timeout(SMTP_LIMIT, smtp_transport(cfg)?.send(message))
         .await
         .map_err(|_| "SMTP send failed: the server did not answer in time.".to_string())?
         .map(drop)
         .map_err(|e| format!("SMTP send failed: {e}"))
+}
+
+/// Sends a rendered email to one person through a provider someone set up in the panel. The
+/// provider's own To addresses are for its connection test and get nothing.
+pub async fn send_through(provider: &MailProvider, to: &str, email: &Email) -> Result<(), String> {
+    let from = sender(&provider.from_address, provider.from_name.as_deref())?;
+    let to = mailbox(to)?;
+    let (html, text) = (email.html().unwrap_or_default(), email.text().unwrap_or_default());
+
+    match provider.transport() {
+        MailProviderKind::Resend => {
+            let key = provider.api_key_encrypted.as_ref().map(|key| key.to_string());
+            let payload = json!({
+                "from": from.to_string(),
+                "to": [to.to_string()],
+                "subject": email.subject(),
+                "html": html,
+                "text": text,
+            });
+
+            post_resend(key.as_deref().unwrap_or_default(), &payload).await
+        }
+        MailProviderKind::Smtp => {
+            let message = Message::builder()
+                .from(from)
+                .to(to)
+                .subject(email.subject())
+                .multipart(MultiPart::alternative_plain_html(text.to_string(), html.to_string()))
+                .map_err(|e| format!("Could not build the email: {e}"))?;
+            let cfg = NotificationChannelConfig {
+                smtp_host: provider.smtp_host.clone(),
+                smtp_port: Some(provider.smtp_port),
+                encryption: Some(provider.encryption.clone()),
+                username: provider.username.clone(),
+                password: provider
+                    .password_encrypted
+                    .as_ref()
+                    .map(|password| password.to_string()),
+                ..Default::default()
+            };
+
+            deliver_smtp(&cfg, message).await
+        }
+    }
+}
+
+async fn post_resend(key: &str, payload: &Value) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("Resend API key is required.".to_string());
+    }
+    let response = client::post(RESEND_EMAILS)
+        .timeout(Duration::from_secs(10))
+        .header("Authorization", format!("Bearer {key}"))
+        .json(payload)
+        .await
+        .map_err(|e| format!("Resend API request failed: {e}"))?;
+
+    let status = response.status().as_u16();
+    if status == 200 || status == 201 {
+        return Ok(());
+    }
+
+    Err(format!("Resend returned HTTP {status}: {}", response.text()))
 }
 
 pub async fn probe_resend(api_key: &str, from_address: &str, to_addresses: Option<&str>) -> Result<String, String> {
@@ -127,24 +198,15 @@ pub async fn probe_resend(api_key: &str, from_address: &str, to_addresses: Optio
     if let Some(to_raw) = to_addresses.map(str::trim).filter(|s| !s.is_empty()) {
         let recipients: Vec<&str> = to_raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
         if !recipients.is_empty() {
-            let res = client::post("https://api.resend.com/emails")
-                .timeout(Duration::from_secs(10))
-                .header("Authorization", format!("Bearer {key}"))
-                .json(json!({
-                    "from": from_address.trim(),
-                    "to": recipients,
-                    "subject": "OpenOxide — Mail Connection Test",
-                    "text": "Your Resend mail provider is connected and working."
-                }))
-                .await
-                .map_err(|e| format!("Resend API request failed: {e}"))?;
+            let payload = json!({
+                "from": from_address.trim(),
+                "to": recipients,
+                "subject": "OpenOxide — Mail Connection Test",
+                "text": "Your Resend mail provider is connected and working."
+            });
+            post_resend(key, &payload).await?;
 
-            let status = res.status().as_u16();
-            if status == 200 || status == 201 {
-                return Ok(format!("Test email sent via Resend to {to_raw}."));
-            }
-            let body = res.text();
-            return Err(format!("Resend returned HTTP {status}: {body}"));
+            return Ok(format!("Test email sent via Resend to {to_raw}."));
         }
     }
 

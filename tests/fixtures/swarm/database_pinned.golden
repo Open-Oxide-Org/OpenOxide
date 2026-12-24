@@ -13,10 +13,10 @@ services:
       update_config:
         parallelism: 1
         failure_action: rollback
-        order: start-first
+        order: stop-first
       rollback_config:
         parallelism: 1
-        order: start-first
+        order: stop-first
     networks:
       openoxide-swarm:
         aliases:

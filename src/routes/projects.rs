@@ -2,10 +2,11 @@ use laravel::http::middleware::LimitUploads;
 use laravel::prelude::*;
 use laravel::routing::resource;
 
-use crate::http::handlers::{deployment_rollbacks, deployments, projects, templates};
+use crate::http::handlers::{deployment_rollbacks, deployments, overview, projects, templates};
 use crate::routes::{analytics_sync_limit, backup_limit, backup_listing_limit, deploy_limit};
 
 pub fn routes(route: &mut Router) {
+    route.get("/overview", overview::show);
     route.get("/templates", templates::index);
     route.get("/templates/{template_id}/files/{filename}", templates::show_file);
     route.get("/templates/{template_id}/logos/{filename}", templates::show_logo);
@@ -55,6 +56,17 @@ pub fn routes(route: &mut Router) {
     route.post("/services/{service}/stop", projects::services::stop);
     route.post("/services/{service}/restart", projects::services::restart);
     route.get("/services/{service}/logs", projects::services::logs);
+    route.get("/services/{service}/studio/targets", projects::db_studio::targets);
+    route.get("/services/{service}/studio/schema", projects::db_studio::schema);
+    route.post("/services/{service}/studio/query", projects::db_studio::query);
+    route.get(
+        "/services/{service}/database-metrics",
+        projects::service_database_metrics::index,
+    );
+    route.get(
+        "/services/{service}/database-queries",
+        projects::service_database_queries::index,
+    );
     route.get("/services/{service}/analytics", projects::service_analytics::show);
     route.patch("/services/{service}/analytics", projects::service_analytics::update);
     route

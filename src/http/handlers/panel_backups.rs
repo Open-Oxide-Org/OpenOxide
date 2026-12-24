@@ -7,7 +7,7 @@ use laravel::validation::InvalidInput;
 use crate::console::is_cron;
 use crate::events::AuditRecorded;
 use crate::http::dto::panel_backups::SavePanelBackup;
-use crate::models::{Destination, PanelBackup, User, Workspace};
+use crate::models::{AuditChange, Destination, PanelBackup, User, Workspace};
 
 /// The panel's data belongs to whoever owns the installation.
 pub async fn owner(user: &User) -> laravel::Result<()> {
@@ -33,6 +33,7 @@ pub async fn show(Authenticated(user): Authenticated<User>) -> laravel::Result<P
         props! {
             destinations => destinations,
             backup => backup,
+            panelOnSwarm => crate::actions::system_update::swarm_install(),
         },
     ))
 }
@@ -66,8 +67,9 @@ pub async fn update(
     }
     let prefix = form.prefix.as_deref().filter(|prefix| !prefix.is_empty());
 
-    match PanelBackup::query().first().await? {
+    let changes = match PanelBackup::query().first().await? {
         Some(mut backup) => {
+            let before = backup.clone();
             // The last object lives in the previous destination, so restore guidance must not point at the new one.
             let last_object_key = backup
                 .last_object_key
@@ -84,6 +86,7 @@ pub async fn update(
                 include_app_key: form.include_app_key,
             })
             .await?;
+            Some(AuditChange::between(&before, &backup).await)
         }
         None => {
             create!(PanelBackup {
@@ -96,16 +99,18 @@ pub async fn update(
                 include_app_key: form.include_app_key,
             })
             .await?;
+            None
         }
-    }
+    };
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "panel.backup_updated",
         "settings",
         "panel_backup",
         destination.as_ref().map(|d| d.name.as_str()),
         None,
+        changes.unwrap_or_default(),
     )
     .await;
 

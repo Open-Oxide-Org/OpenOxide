@@ -1,7 +1,6 @@
 use crate::exec::{ExecError, ExecResult, SshAuth, SshHostKey};
-use async_trait::async_trait;
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::*;
-use russh_keys::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -36,23 +35,27 @@ pub struct ServerHostKey {
 
 /// Render a public key in OpenSSH `known_hosts` key form (without the host
 /// token): `"<algorithm> <base64(wire-blob)>"`.
-fn openssh_key_form(key: &key::PublicKey) -> String {
-    use base64::Engine as _;
-    let blob = key.public_key_bytes();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
-    format!("{} {}", key.name(), encoded)
+fn openssh_key_form(key: &PublicKey) -> ExecResult<String> {
+    let mut key = key.clone();
+    key.set_comment("");
+    key.to_openssh()
+        .map_err(|e| ExecError::Ssh(format!("Failed to encode the server host key: {e}")))
 }
 
-#[async_trait]
 impl client::Handler for RusshHandler {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, server_public_key: &key::PublicKey) -> Result<bool, Self::Error> {
-        let actual = server_public_key.fingerprint();
+    async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        // No certificate algorithm is offered, so a certificate here was never asked for.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_key else {
+            return Ok(false);
+        };
+        let actual = normalize_fingerprint(&key.fingerprint(HashAlg::Sha256).to_string());
         if let Some(slot) = &self.observed {
+            let openssh_key = openssh_key_form(key).map_err(|_| russh::Error::CouldNotReadKey)?;
             *slot.lock().await = Some(ServerHostKey {
                 fingerprint: actual.clone(),
-                openssh_key: openssh_key_form(server_public_key),
+                openssh_key,
             });
         }
         match &self.pinned {
@@ -74,7 +77,7 @@ impl client::Handler for RusshHandler {
 
 /// Normalise a base64 SHA-256 host-key fingerprint for comparison: trim
 /// whitespace, drop an optional `SHA256:` prefix, and drop base64 padding.
-/// `PublicKey::fingerprint()` yields the raw `BASE64_NOPAD` digest, while the
+/// Pins are stored as the raw `BASE64_NOPAD` digest, while a
 /// stored pin may arrive with or without the prefix/padding depending on which
 /// tool captured it (mirrors the normalisation in `ssh::builder`).
 fn normalize_fingerprint(s: &str) -> String {
@@ -122,19 +125,18 @@ async fn connect_russh_inner(
     host_key: &SshHostKey,
     connect_timeout: Duration,
 ) -> ExecResult<RusshSession> {
-    let config = Arc::new(client::Config {
-        // Keep long-running sessions (log follows, deploys) alive through
-        // idle NAT/firewall timeouts and never drop them for inactivity.
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
-        inactivity_timeout: None,
-        // Larger flow-control window and packets: the 2 MiB / 32 KiB defaults
-        // cap single-channel throughput at window/RTT on high-latency links
-        // (uploads, image pulls, big command output).
-        window_size: 8 * 1024 * 1024,
-        maximum_packet_size: 65535,
-        ..Default::default()
-    });
+    // Keep long-running sessions (log follows, deploys) alive through
+    // idle NAT/firewall timeouts and never drop them for inactivity.
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    config.keepalive_max = 3;
+    config.inactivity_timeout = None;
+    // Larger flow-control window and packets: the 2 MiB / 32 KiB defaults
+    // cap single-channel throughput at window/RTT on high-latency links
+    // (uploads, image pulls, big command output).
+    config.window_size = 8 * 1024 * 1024;
+    config.maximum_packet_size = 65535;
+    let config = Arc::new(config);
     let pinned = match host_key {
         SshHostKey::InsecureAcceptAny => None,
         SshHostKey::PinnedSha256(fingerprint) => Some(fingerprint.clone()),
@@ -163,18 +165,18 @@ async fn connect_russh_inner(
     let authed = match auth {
         SshAuth::Password(password) => session.authenticate_password(username, password).await,
         SshAuth::KeyFile(path) => {
-            let key = russh_keys::load_secret_key(path, None)
+            let key = russh::keys::load_secret_key(path, None)
                 .map_err(|e| ExecError::Ssh(format!("Failed to load keyfile {path:?}: {e}")))?;
-            session.authenticate_publickey(username, Arc::new(key)).await
+            authenticate_key(&mut session, username, key).await
         }
         SshAuth::KeyPair {
             private_key,
             passphrase,
             ..
         } => {
-            let key = russh_keys::decode_secret_key(private_key, passphrase.as_deref())
+            let key = russh::keys::decode_secret_key(private_key, passphrase.as_deref())
                 .map_err(|e| ExecError::Ssh(format!("Failed to parse private key: {e}")))?;
-            session.authenticate_publickey(username, Arc::new(key)).await
+            authenticate_key(&mut session, username, key).await
         }
         SshAuth::Agent | SshAuth::AgentWithSocket(_) => {
             return Err(ExecError::Ssh("SSH agent auth is not supported in russh".into()));
@@ -182,11 +184,26 @@ async fn connect_russh_inner(
     }
     .map_err(|e| ExecError::Ssh(format!("SSH authentication failed for user {username}: {e}")))?;
 
-    if !authed {
+    if !authed.success() {
         return Err(ExecError::Ssh(format!("SSH authentication denied for user {username}")));
     }
 
     Ok(session)
+}
+
+async fn authenticate_key(
+    session: &mut RusshSession,
+    username: &str,
+    key: PrivateKey,
+) -> Result<client::AuthResult, russh::Error> {
+    // Only used for RSA keys, which modern servers refuse to accept with SHA-1.
+    let hash = session
+        .best_supported_rsa_hash()
+        .await?
+        .unwrap_or(Some(HashAlg::Sha256));
+    session
+        .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+        .await
 }
 
 /// Open a throwaway handshake (no authentication) purely to observe the

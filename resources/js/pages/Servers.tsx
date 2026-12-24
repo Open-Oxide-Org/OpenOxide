@@ -1,8 +1,10 @@
 import { RowMenu } from '../components/ListKit';
-import { Head, Link, router, useForm, useHttp } from '@inertiajs/react';
+import { useActiveWorkspaceKey } from '../hooks/useActiveWorkspaceKey';
+import { Head, Link, router, useForm, useHttp, usePage } from '@inertiajs/react';
 import { connectionTestFeedback } from '../lib/connectionTest';
 import { TestConnectionButton, TestConnectionIcon } from '../components/shared/TestConnectionButton';
 import { memoryPercent, useLiveServerMetrics } from '../hooks/useLiveServerMetrics';
+import { ForceRemoveDialog } from '../components/servers/ForceRemoveDialog';
 import { useRetained } from '../hooks/useRetained';
 import { toast } from '../lib/toast';
 import { CellTitle, DataTable, PaginationFooter, StatusBadge, Td, Th, Tr, usePagination } from '../components/ui/table';
@@ -28,8 +30,8 @@ import { cn } from '../lib/utils';
 import { OsLogo } from '../components/OsLogo';
 import { dockerLabel, ServerCard } from '../components/servers/ServerCard';
 import { SshKeySteps } from '../components/servers/SshKeyInstall';
-import { ServerDetailSheet } from '../components/servers/ServerDetailSheet';
 import { ServerTerminalModal } from '../components/lazy';
+import { fullDate, lastChecked } from '../lib/deployment-format';
 import type { AgentStatus } from '../types/agent';
 import { csrfToken } from '../lib/csrfToken';
 import { errorMessage } from '../lib/errorMessage';
@@ -95,6 +97,7 @@ interface Server {
     docker_version?: string | null;
     agent_version?: string | null;
     agent_status?: AgentStatus;
+    last_checked_at?: string | null;
     transport?: 'auto' | 'agent' | 'ssh';
     swarm_role?: 'manager' | 'worker' | null;
     swarm_state?: string | null;
@@ -106,7 +109,7 @@ interface Server {
     updated_at?: string;
 }
 
-export default function Servers({ servers: listed, sshKeys }: { servers: Server[]; sshKeys: SshKey[] }) {
+function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys: SshKey[] }) {
     const { metrics: liveMetrics, feeds: metricFeeds } = useLiveServerMetrics(
         listed.map((server) => server.id),
         true,
@@ -169,10 +172,29 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
         message: string;
     } | null>(null);
     const testHttp = useHttp();
-    // The id outlives `detailOpen` so the sidebar keeps its content while sliding out.
-    const [detailId, setDetailId] = useState<number | null>(null);
-    const [detailOpen, setDetailOpen] = useState(false);
-    const detailServer = servers.find((s) => s.id === detailId);
+
+    const [forceTarget, setForceTarget] = useState<Server | null>(null);
+    const requestDelete = (server: Server) =>
+        server.status === 'offline' ? setForceTarget(server) : setDeleteTarget(server);
+
+    // A refused delete offers to force it, whether it was asked for here or on the server page.
+    const { blockedServer } = usePage<{ blockedServer: number | null }>().props;
+    const offerForce = (id: number | null) => setForceTarget(listed.find((server) => server.id === id) ?? null);
+    useEffect(() => {
+        if (blockedServer) offerForce(blockedServer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    // The server page links here to re-run the setup of one server.
+    useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        const id = Number(params.get('setup'));
+        if (!id) return;
+        const target = listed.find((server) => server.id === id);
+        if (target) setSetupTarget(target);
+        window.history.replaceState(window.history.state, '', '/servers');
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     const { data, setData, post, patch, processing, reset, errors } = useForm({
         name: '',
@@ -224,16 +246,7 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
         setSheetOpen(true);
     };
 
-    const openDetail = (server: Server) => {
-        setDetailId(server.id);
-        setDetailOpen(true);
-    };
-
-    const leaveDetail = (action: (server: Server) => void) => () => {
-        if (!detailServer) return;
-        setDetailOpen(false);
-        action(detailServer);
-    };
+    const openDetail = (server: Server) => router.visit(`/servers/${server.id}`);
 
     const filtered = useMemo(() => {
         const q = search.trim().toLowerCase();
@@ -449,6 +462,10 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
     const confirmDelete = () => {
         if (!deleteTarget) return;
         router.delete(`/servers/${deleteTarget.id}`, {
+            onSuccess: (page) => {
+                const blocked = page.props.blockedServer;
+                if (typeof blocked === 'number') offerForce(blocked);
+            },
             onFinish: () => setDeleteTarget(null),
         });
     };
@@ -587,6 +604,14 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
                                                 Agent {server.agent_status ?? 'disconnected'}
                                             </span>
                                         )}
+                                        {server.last_checked_at && server.agent_status !== 'connected' && (
+                                            <span
+                                                className="text-[11px]/4 whitespace-nowrap text-muted-foreground"
+                                                title={fullDate(server.last_checked_at)}
+                                            >
+                                                {lastChecked(server.last_checked_at)}
+                                            </span>
+                                        )}
                                     </div>
                                 </Td>
                                 <Td className="max-lg:hidden">
@@ -616,7 +641,7 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
                                     <RowMenu
                                         label={server.name}
                                         onEdit={server.is_local ? undefined : () => openEdit(server)}
-                                        onDelete={server.is_local ? undefined : () => setDeleteTarget(server)}
+                                        onDelete={server.is_local ? undefined : () => requestDelete(server)}
                                     >
                                         <DropdownMenuItem
                                             onClick={() => testConnection(server.id)}
@@ -931,7 +956,7 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
                                 onClick={() => {
                                     const srv = shownMenu.server;
                                     setContextMenu(null);
-                                    setDeleteTarget(srv);
+                                    requestDelete(srv);
                                 }}
                                 className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-danger hover:bg-danger-bg"
                             >
@@ -950,6 +975,8 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
                 title="Delete Server"
                 description={`Are you sure you want to delete "${deleteTarget?.name}" (${deleteTarget?.host})?`}
             />
+
+            <ForceRemoveDialog server={forceTarget} onClose={() => setForceTarget(null)} />
 
             {/* Setup Live Logs Sidebar Sheet */}
             <Sheet
@@ -1011,14 +1038,6 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
                 </SheetContent>
             </Sheet>
 
-            <ServerDetailSheet
-                server={detailServer}
-                open={detailOpen}
-                onClose={() => setDetailOpen(false)}
-                onDelete={leaveDetail(setDeleteTarget)}
-                onSetup={leaveDetail(setSetupTarget)}
-            />
-
             <ConfirmDialog
                 open={!!setupTarget}
                 onClose={() => setSetupTarget(null)}
@@ -1035,4 +1054,8 @@ export default function Servers({ servers: listed, sshKeys }: { servers: Server[
             <ServerTerminalModal server={terminalServer} onClose={() => setTerminalServer(null)} />
         </>
     );
+}
+
+export default function Servers(props: Parameters<typeof ServersPage>[0]) {
+    return <ServersPage key={useActiveWorkspaceKey()} {...props} />;
 }

@@ -14,6 +14,14 @@ pub struct LoginForm {
     pub remember: bool,
 }
 
+/// The email comes from the invitation, never from the form.
+#[laravel::input]
+#[validate(anyone)]
+pub struct InvitationLoginForm {
+    #[validate(required)]
+    pub password: Password,
+}
+
 #[laravel::input]
 #[validate(anyone)]
 pub struct RegisterForm {

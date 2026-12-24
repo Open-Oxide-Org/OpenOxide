@@ -1,8 +1,11 @@
+import type { ChartRange } from '../servers/show/MetricCharts';
+import type { Timeline } from '../servers/show/chartGeometry';
+
 export const STATUS_CLASSES = [
-    { key: 'status_2xx', label: '2xx', name: 'Success', color: 'bg-emerald-500', fill: 'fill-emerald-500' },
-    { key: 'status_3xx', label: '3xx', name: 'Redirect', color: 'bg-sky-500', fill: 'fill-sky-500' },
-    { key: 'status_4xx', label: '4xx', name: 'Client error', color: 'bg-amber-500', fill: 'fill-amber-500' },
-    { key: 'status_5xx', label: '5xx', name: 'Server error', color: 'bg-red-500', fill: 'fill-red-500' },
+    { key: 'status_2xx', label: '2xx', name: 'Success', color: 'bg-success-solid', fill: 'fill-success-solid' },
+    { key: 'status_3xx', label: '3xx', name: 'Redirect', color: 'bg-info-solid', fill: 'fill-info-solid' },
+    { key: 'status_4xx', label: '4xx', name: 'Client error', color: 'bg-warning-solid', fill: 'fill-warning-solid' },
+    { key: 'status_5xx', label: '5xx', name: 'Server error', color: 'bg-danger-solid', fill: 'fill-danger-solid' },
 ] as const;
 
 export type StatusCounts = Record<(typeof STATUS_CLASSES)[number]['key'], number>;
@@ -10,6 +13,8 @@ export type StatusCounts = Record<(typeof STATUS_CLASSES)[number]['key'], number
 export interface Point extends StatusCounts {
     at: number;
     requests: number;
+    bytes_sent: number;
+    duration_ms: number;
 }
 
 export interface Ranked {
@@ -21,25 +26,57 @@ export interface Ranked {
 export const RANGES = ['1h', '24h', '7d', '30d'] as const;
 export type Range = (typeof RANGES)[number];
 
-// One per ranked country; the report returns at most ten.
-const COUNTRY_COLORS = [
-    { fill: 'fill-emerald-500 dark:fill-emerald-400', bg: 'bg-emerald-500 dark:bg-emerald-400' },
-    { fill: 'fill-blue-500 dark:fill-blue-400', bg: 'bg-blue-500 dark:bg-blue-400' },
-    { fill: 'fill-violet-500 dark:fill-violet-400', bg: 'bg-violet-500 dark:bg-violet-400' },
-    { fill: 'fill-amber-500 dark:fill-amber-400', bg: 'bg-amber-500 dark:bg-amber-400' },
-    { fill: 'fill-rose-500 dark:fill-rose-400', bg: 'bg-rose-500 dark:bg-rose-400' },
-    { fill: 'fill-cyan-500 dark:fill-cyan-400', bg: 'bg-cyan-500 dark:bg-cyan-400' },
-    { fill: 'fill-orange-500 dark:fill-orange-400', bg: 'bg-orange-500 dark:bg-orange-400' },
-    { fill: 'fill-fuchsia-500 dark:fill-fuchsia-400', bg: 'bg-fuchsia-500 dark:bg-fuchsia-400' },
-    { fill: 'fill-lime-500 dark:fill-lime-400', bg: 'bg-lime-500 dark:bg-lime-400' },
-    { fill: 'fill-indigo-500 dark:fill-indigo-400', bg: 'bg-indigo-500 dark:bg-indigo-400' },
+const HOUR = 3_600_000;
+
+export const CHART_RANGES: Record<Range, ChartRange> = {
+    '1h': { id: '1h', words: 'hour', ms: HOUR, tick: HOUR / 6 },
+    '24h': { id: '24h', words: '24 hours', ms: 24 * HOUR, tick: 4 * HOUR },
+    '7d': { id: '7d', words: '7 days', ms: 168 * HOUR, tick: 24 * HOUR },
+    '30d': { id: '30d', words: '30 days', ms: 720 * HOUR, tick: 120 * HOUR },
+};
+
+/** One slot per point; the newest is still filling. */
+export function trafficTimeline(series: Point[], stepSeconds: number): Timeline {
+    const start = (series[0]?.at ?? 0) * 1000;
+    const step = stepSeconds * 1000;
+    return {
+        start,
+        end: start + series.length * step,
+        step,
+        count: series.length,
+        slots: series.map((_, slot) => slot),
+        open: true,
+    };
+}
+
+export interface Report {
+    range: Range;
+    step_seconds: number;
+    live_visitors: number;
+    summary: StatusCounts & {
+        requests: number;
+        bytes_sent: number;
+        error_rate: number;
+        avg_latency_ms: number;
+    };
+    series: Point[];
+    countries: Ranked[];
+    regions: Ranked[];
+    paths: Ranked[];
+}
+
+/** Steps of the traffic map in the Monitoring charts' colors, from few requests to many. */
+export const TRAFFIC_LEVELS = [
+    { fill: 'fill-metric-disk-alt', bar: 'bg-metric-disk-alt' },
+    { fill: 'fill-metric-cpu', bar: 'bg-metric-cpu' },
+    { fill: 'fill-metric-memory', bar: 'bg-metric-memory' },
+    { fill: 'fill-metric-network', bar: 'bg-metric-network' },
 ] as const;
 
-export type CountryColor = (typeof COUNTRY_COLORS)[number];
-
-/** Colour by rank, so the map and the country list always agree. */
-export function countryColors(countries: Ranked[]): Map<string, CountryColor> {
-    return new Map(countries.map((row, rank) => [row.value, COUNTRY_COLORS[rank % COUNTRY_COLORS.length]]));
+/** Square-root steps, so one busy country does not leave all others in the lowest. */
+export function trafficLevel(requests: number, peak: number) {
+    const step = Math.round(Math.sqrt(requests / Math.max(1, peak)) * TRAFFIC_LEVELS.length);
+    return TRAFFIC_LEVELS[Math.min(TRAFFIC_LEVELS.length, Math.max(1, step)) - 1];
 }
 
 const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });

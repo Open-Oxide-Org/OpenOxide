@@ -1,6 +1,7 @@
 import { Minus, Plus, Trash2 } from 'lucide-react';
 import { createContext, type ReactNode, useContext } from 'react';
 import { cn } from '../../../lib/utils';
+import { SlidingGroup } from '../../ListKit';
 import { Button } from '../../ui/button';
 import { INPUT_SURFACE_CLS } from '../../ui/input';
 import { SearchSelect } from '../../ui/search-select';
@@ -303,9 +304,11 @@ export function SegmentedField<T extends string>({
                     onValueChange={(next) => onChange((next || undefined) as T | undefined)}
                 />
             ) : (
-                <div
+                <SlidingGroup
                     role="radiogroup"
                     aria-label={label}
+                    activeKey={value ?? ''}
+                    pillClassName="rounded bg-background shadow-sm"
                     className="grid h-9 w-full auto-cols-fr grid-flow-col gap-0.5 rounded-md border border-border bg-muted/40 p-0.5"
                 >
                     {options.map((option) => (
@@ -314,18 +317,19 @@ export function SegmentedField<T extends string>({
                             type="button"
                             role="radio"
                             aria-checked={option.value === value}
+                            data-active={option.value === value}
                             onClick={() => onChange(clearable && option.value === value ? undefined : option.value)}
                             className={cn(
-                                'cursor-pointer rounded px-3 text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
+                                'relative z-10 cursor-pointer rounded px-3 text-sm transition-colors duration-200 outline-none motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring/30',
                                 option.value === value
-                                    ? 'bg-background font-medium text-foreground shadow-sm'
+                                    ? 'font-medium text-foreground'
                                     : 'text-muted-foreground hover:text-foreground',
                             )}
                         >
                             {option.label}
                         </button>
                     ))}
-                </div>
+                </SlidingGroup>
             )}
         </Field>
     );

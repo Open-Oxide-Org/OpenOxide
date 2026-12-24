@@ -30,7 +30,13 @@ import { CreateServiceSheet, RESOURCE_PRESETS } from '../components/projects/Cre
 import { ServiceCard, type ServiceCardData } from '../components/projects/ServiceCard';
 import { ServerTerminalModal } from '../components/lazy';
 import { terminalTarget } from '../components/shared/compose';
-import { type LiveContainer, liveStatus, sumUsage, useLiveContainers } from '../components/shared/liveContainers';
+import {
+    isStatusUnknown,
+    type LiveContainer,
+    liveStatus,
+    sumUsage,
+    useLiveContainers,
+} from '../components/shared/liveContainers';
 import { statsFromService } from '../components/shared/serviceStats';
 import { useRetained } from '../hooks/useRetained';
 import { TemplateGallerySheet } from '../components/projects/TemplateGallerySheet';
@@ -61,6 +67,7 @@ import { GitSourceFields } from '../components/shared/GitSourceFields';
 import { DockerIcon } from '../components/icons/BrandLogos';
 import { registryOption, serverOption } from '../components/shared/ResourceIcons';
 import { iconOption } from '../components/shared/OptionIcons';
+import { ShellEditor } from '../components/shared/ShellEditor';
 
 type ServiceKind = 'app' | 'compose' | 'database';
 
@@ -73,6 +80,7 @@ interface EnvironmentItem {
 }
 
 interface ServiceItem {
+    server_status?: string | null;
     id: number;
     project_id: number;
     environment_id: number | null;
@@ -279,7 +287,10 @@ export default function ProjectShow({
 
     const liveServices = envServices.map((s) => ({
         ...s,
-        status: liveStatus(s.status, containersFor(s), s.has_active_deployment),
+        // An offline server's empty container list must not read as stopped; the card shows Unknown instead.
+        status: isStatusUnknown(s.status, s.server_status, containersFor(s))
+            ? s.status
+            : liveStatus(s.status, containersFor(s), s.has_active_deployment),
     }));
 
     const usageOf = (service: ServiceItem) => {
@@ -304,7 +315,8 @@ export default function ProjectShow({
                     : serverFilter !== 'all' && s.server_id !== Number(serverFilter)
             )
                 return false;
-            if (statusFilter !== 'all' && s.status.toLowerCase() !== statusFilter) return false;
+            const shown = isStatusUnknown(s.status, s.server_status, containersFor(s)) ? 'unknown' : s.status;
+            if (statusFilter !== 'all' && shown.toLowerCase() !== statusFilter) return false;
             return true;
         });
         return sortServices(matches, sort);
@@ -679,7 +691,6 @@ function EditServiceForm({
     const [customMem, setCustomMem] = useState(service.memory_limit ?? '');
     // Env values are not in the page props; until they load, `env_vars` is left out of the save.
     const { secrets, failed: secretsFailed } = useServiceSecrets(service.id, true);
-    const savedEnv = secrets?.env_vars ?? '';
     const [envRows, setEnvRows] = useState<EnvRow[]>([]);
 
     const updateEnvRows = (updater: (prev: EnvRow[]) => EnvRow[]) => {
@@ -935,17 +946,19 @@ function EditServiceForm({
                         </div>
                         <div className="grid grid-cols-2 gap-3">
                             <WizardField label="Build Command">
-                                <input
+                                <ShellEditor
+                                    singleLine
+                                    label="Build Command"
                                     value={form.data.build_command}
-                                    onChange={(e) => form.setData('build_command', e.target.value)}
-                                    className={cn(INPUT_CLS, 'font-mono')}
+                                    onChange={(value) => form.setData('build_command', value)}
                                 />
                             </WizardField>
                             <WizardField label="Start Command">
-                                <input
+                                <ShellEditor
+                                    singleLine
+                                    label="Start Command"
                                     value={form.data.start_command}
-                                    onChange={(e) => form.setData('start_command', e.target.value)}
-                                    className={cn(INPUT_CLS, 'font-mono')}
+                                    onChange={(value) => form.setData('start_command', value)}
                                 />
                             </WizardField>
                         </div>
@@ -1056,12 +1069,7 @@ function EditServiceForm({
                     }
                 >
                     {secrets ? (
-                        <EnvRowsCard
-                            rows={envRows}
-                            onRowsChange={updateEnvRows}
-                            fileName={`${service.name}.env`}
-                            isModified={serializeEnv(envRows) !== serializeEnv(parseEnv(savedEnv))}
-                        />
+                        <EnvRowsCard rows={envRows} onRowsChange={updateEnvRows} fileName={`${service.name}.env`} />
                     ) : (
                         <p className="text-xs text-muted-foreground">
                             {secretsFailed ? 'Could not load the environment variables.' : 'Loading…'}

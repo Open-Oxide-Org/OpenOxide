@@ -1,25 +1,34 @@
-//! tonic `AgentService` implementation backed by the sandbox + module store.
+//! tonic `AgentService` implementation: the host's allow-listed capabilities over gRPC.
 
+use crate::capabilities::container_info::InfoCache;
 use crate::capabilities::exec::{self, ExecRequest, Policy};
 use crate::capabilities::{docker, stats_stream};
+use crate::db_metrics;
+use crate::detached::{Job, Jobs};
+use crate::hash::sha256_file;
 use crate::metrics;
-use crate::modules::{InstallError, LoadedModule, ModuleStore, sha256_hex};
+use crate::metrics_store::MetricsStore;
 use crate::pty::{Pty, PtyEvent};
-use crate::sandbox::{Chunk, ChunkKind, RunRequest, Sandbox, Sink, TrapKind};
+use crate::update::{Layout, Supervisor};
 use agent_grpc::v1::*;
-use agent_grpc::{AgentService, EXEC_ALLOWED_PROGRAMS, MAX_CHUNK_BYTES, PROTOCOL_VERSION};
+use agent_grpc::{
+    APPLY_UPDATE_CAPABILITY, AgentService, DB_METRICS_CAPABILITY, DETACHED_EXEC_CAPABILITY, MAX_UPDATE_BYTES,
+    METRICS_HISTORY_CAPABILITY, PROTOCOL_VERSION,
+};
 use os::docker::handles::containers::{ContainerSocketExecStream, ExecEvent, ExecInput};
 use os::exec::{CommandExecutor, LocalExecutor};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
+use wasm_monitor::docker_stats::{Container, Reading};
 
 type Out<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
@@ -42,124 +51,243 @@ impl Default for HostConfig {
     }
 }
 
-pub struct HostService {
-    pub store: Arc<ModuleStore>,
-    pub sandbox: Arc<Sandbox>,
-    pub config: HostConfig,
-    seen_commands: Mutex<VecDeque<String>>,
-}
+/// The command ids this host has accepted.
+#[derive(Default)]
+struct SeenCommands(Mutex<VecDeque<CommandDigest>>);
 
-const REMEMBERED_COMMANDS: usize = 4096;
-
-impl HostService {
-    pub fn new(store: Arc<ModuleStore>, sandbox: Arc<Sandbox>, config: HostConfig) -> Self {
-        Self {
-            store,
-            sandbox,
-            config,
-            seen_commands: Mutex::default(),
-        }
-    }
-
+impl SeenCommands {
     /// Records a command id; `false` if it was already accepted.
     fn first_delivery(&self, id: &str) -> bool {
-        let mut seen = self.seen_commands.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.iter().any(|known| known == id) {
+        let id = digest(id);
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&id) {
             return false;
         }
         if seen.len() == REMEMBERED_COMMANDS {
             seen.pop_front();
         }
-        seen.push_back(id.to_string());
+        seen.push_back(id);
         true
     }
 
+    /// For a command that never started, so that sending it again runs it.
+    fn forget(&self, id: &str) {
+        let id = digest(id);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|known| *known != id);
+    }
+}
+
+pub struct HostService {
+    policy: Policy,
+    pub config: HostConfig,
+    seen_commands: Arc<SeenCommands>,
+    containers: Arc<InfoCache>,
+    state_listings: Arc<Semaphore>,
+    snapshot_listings: Arc<Semaphore>,
+    container_count: ContainerCount,
+    host_reading: HostReading,
+    metrics: Arc<OnceLock<Arc<MetricsStore>>>,
+    jobs: Arc<Jobs>,
+    updater: Option<Updater>,
+}
+
+struct Updater {
+    layout: Layout,
+    supervisor: Arc<dyn Supervisor>,
+    /// Held from the first byte until the swap is scheduled.
+    busy: tokio::sync::Mutex<()>,
+}
+
+const REMEMBERED_COMMANDS: usize = 4096;
+
+/// A command id is the caller's to size, so only its digest is kept.
+type CommandDigest = [u8; 32];
+
+fn digest(id: &str) -> CommandDigest {
+    <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes()).into()
+}
+
+impl HostService {
+    pub fn new(policy: Policy, config: HostConfig) -> Self {
+        Self {
+            policy,
+            config,
+            seen_commands: Arc::default(),
+            containers: Arc::default(),
+            state_listings: Arc::new(Semaphore::new(PARALLEL_STATE_LISTINGS)),
+            snapshot_listings: Arc::new(Semaphore::new(PARALLEL_SNAPSHOT_LISTINGS)),
+            container_count: ContainerCount::default(),
+            host_reading: HostReading::default(),
+            metrics: Arc::default(),
+            jobs: Arc::default(),
+            updater: None,
+        }
+    }
+
+    /// Accepts `ApplyUpdate` for the installation at `layout`.
+    pub fn with_updater(mut self, layout: Layout, supervisor: Arc<dyn Supervisor>) -> Self {
+        self.updater = Some(Updater {
+            layout,
+            supervisor,
+            busy: tokio::sync::Mutex::new(()),
+        });
+        self
+    }
+
+    /// Called once the panel accepts a link: tells a waiting update that this build works.
+    pub(crate) fn linked(&self) {
+        if let Some(updater) = &self.updater {
+            updater.layout.confirm(build_hash());
+        }
+    }
+
+    /// Runs `work` on its own thread and streams its output. A detached command keeps running when
+    /// the stream drops; otherwise a closed stream cancels it.
+    fn run_command(
+        &self,
+        command_id: String,
+        detach: bool,
+        work: impl FnOnce(&mut dyn exec::Sink) -> Result<i32, exec::ExecError> + Send + 'static,
+    ) -> Result<Out<ExecTaskOutput>, Status> {
+        if !command_id.is_empty() && !self.seen_commands.first_delivery(&command_id) {
+            return Err(Status::already_exists("command was already executed"));
+        }
+        let job = match detach && !command_id.is_empty() {
+            true => Some(
+                self.jobs
+                    .start(&command_id)
+                    .inspect_err(|_| self.seen_commands.forget(&command_id))?,
+            ),
+            false => None,
+        };
+        let (seen, jobs, started) = (self.seen_commands.clone(), self.jobs.clone(), command_id.clone());
+        let (tx, rx) = mpsc::channel(8);
+        let (done, finished) = oneshot::channel();
+        let (sink_tx, sink_job) = (tx.clone(), job.clone());
+        // A command may run for an hour: on the blocking pool a few would queue every other call.
+        std::thread::Builder::new()
+            .name("exec".into())
+            .spawn(move || {
+                let result = match sink_job.clone() {
+                    Some(job) => work(&mut JobSink { job, deadline: None }),
+                    None => work(&mut FrameSink {
+                        tx: sink_tx,
+                        deadline: None,
+                    }),
+                };
+                if matches!(result, Err(exec::ExecError::NotStarted(_))) {
+                    seen.forget(&started);
+                }
+                match sink_job {
+                    Some(job) => job.finish(closing_frame(result)),
+                    None => drop(done.send(result)),
+                }
+            })
+            .map_err(|e| {
+                self.seen_commands.forget(&command_id);
+                jobs.forget(&command_id);
+                Status::resource_exhausted(format!("exec: {e}"))
+            })?;
+        if let Some(job) = job {
+            return Ok(Box::pin(job.attach(0)));
+        }
+        tokio::spawn(async move {
+            let result = finished
+                .await
+                .unwrap_or_else(|e| Err(exec::ExecError::Spawn(e.to_string())));
+            let _ = tx.send(Ok(closing_frame(result))).await;
+        });
+        Ok(Box::pin(ReceiverStream::new(rx)))
+    }
+
+    /// Serves usage history from `metrics`; without it the panel keeps the history itself.
+    pub fn with_metrics(self, metrics: Option<Arc<MetricsStore>>) -> Self {
+        if let Some(store) = metrics {
+            let _ = self.metrics.set(store);
+        }
+        self
+    }
+
+    /// Like [`with_metrics`](Self::with_metrics), for a store that may only open later.
+    pub fn with_history(mut self, history: Arc<OnceLock<Arc<MetricsStore>>>) -> Self {
+        self.metrics = history;
+        self
+    }
+
     fn policy(&self) -> Policy {
-        self.sandbox.config.policy.clone()
-    }
-
-    async fn run_blocking(&self, module: Arc<LoadedModule>, req: RunRequest) -> crate::sandbox::RunOutcome {
-        run_in_sandbox(self.sandbox.clone(), module, req).await
-    }
-
-    async fn module_op(&self, module: &str, op: &str) -> Result<String, Status> {
-        module_op(&self.store, &self.sandbox, module, op).await
+        self.policy.clone()
     }
 }
 
-async fn run_in_sandbox(
-    sandbox: Arc<Sandbox>,
-    module: Arc<LoadedModule>,
-    req: RunRequest,
-) -> crate::sandbox::RunOutcome {
-    tokio::task::spawn_blocking(move || sandbox.run(&module.module, &req))
+/// An upload's temporary file. Removed on drop: a request that is cancelled, or cut off by a stop,
+/// never reaches its error path.
+struct Unfinished(Option<PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Guest modules are gone; older panels still call these and get a clear refusal.
+fn modules_unsupported() -> Status {
+    Status::unimplemented("openoxide-host no longer runs wasm modules")
+}
+
+const COUNT_CONTAINERS_EVERY: Duration = Duration::from_secs(10);
+
+/// One reading at a time, handed to everyone who asked before it finished: many callers then cost
+/// one Docker listing or one look at the host, and a hung Docker holds a single blocking thread.
+struct Shared<T>(tokio::sync::Mutex<Option<(Instant, T)>>);
+
+impl<T> Default for Shared<T> {
+    fn default() -> Self {
+        Self(tokio::sync::Mutex::new(None))
+    }
+}
+
+impl<T: Clone> Shared<T> {
+    async fn get(&self, read: impl Future<Output = T>) -> T {
+        let asked = Instant::now();
+        let mut last = self.0.lock().await;
+        if let Some((taken, value)) = &*last
+            && *taken >= asked
+        {
+            return value.clone();
+        }
+        let value = read.await;
+        *last = Some((Instant::now(), value.clone()));
+        value
+    }
+}
+
+type ContainerCount = Arc<Shared<Option<u32>>>;
+type HostReading = Shared<Result<(ServerMetricPoint, HostInfo), Status>>;
+
+/// `None` when Docker does not answer.
+async fn running_containers(policy: Policy, shared: ContainerCount) -> Option<u32> {
+    shared.get(count_containers(policy)).await
+}
+
+async fn count_containers(policy: Policy) -> Option<u32> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    tokio::task::spawn_blocking(move || docker::list(&policy, false, deadline, &|| false))
         .await
-        .expect("sandbox run never panics")
-}
-
-async fn module_op(store: &ModuleStore, sandbox: &Arc<Sandbox>, module: &str, op: &str) -> Result<String, Status> {
-    let m = store
-        .get(module)
-        .ok_or_else(|| Status::failed_precondition(format!("module `{module}` is not loaded")))?;
-    let req = RunRequest {
-        op: op.into(),
-        ..Default::default()
-    };
-    let out = run_in_sandbox(sandbox.clone(), m, req).await;
-    if out.ok {
-        Ok(out.output)
-    } else {
-        Err(Status::unavailable(format!("{module}.{op}: {}", out.error)))
-    }
-}
-
-const INVOKE_QUEUE: usize = 4;
-const MAX_INVOKE_PAYLOAD: usize = 4 << 20;
-
-fn trap_kind(t: TrapKind) -> agent_grpc::v1::TrapKind {
-    match t {
-        TrapKind::None => agent_grpc::v1::TrapKind::TrapNone,
-        TrapKind::Oom => agent_grpc::v1::TrapKind::TrapOom,
-        TrapKind::Timeout => agent_grpc::v1::TrapKind::TrapTimeout,
-        TrapKind::Panic => agent_grpc::v1::TrapKind::TrapPanic,
-    }
-}
-
-fn to_invoke_chunk(c: Chunk, sha: &str) -> InvokeChunk {
-    use InvokeChunkKind as K;
-    let kind = match c.kind {
-        ChunkKind::Data => K::InvokeChunkData,
-        ChunkKind::Stdout => K::InvokeChunkStdout,
-        ChunkKind::Stderr => K::InvokeChunkStderr,
-        ChunkKind::Event => K::InvokeChunkEvent,
-        ChunkKind::Result => K::InvokeChunkResult,
-        ChunkKind::Error => K::InvokeChunkError,
-    };
-    let terminal = matches!(c.kind, ChunkKind::Result | ChunkKind::Error);
-    InvokeChunk {
-        kind: kind as i32,
-        data: c.data,
-        name: c.name,
-        trap: trap_kind(c.trap) as i32,
-        duration_ms: c.duration.as_millis() as u64,
-        module_sha256: if terminal { sha.to_string() } else { String::new() },
-    }
-}
-
-fn info(m: &LoadedModule) -> ModuleInfo {
-    ModuleInfo {
-        name: m.name.clone(),
-        sha256: m.sha256.clone(),
-        version: m.version.clone(),
-        size: m.size,
-    }
+        .ok()?
+        .ok()
+        .map(|(_, containers)| u32::try_from(containers.len()).unwrap_or(u32::MAX))
 }
 
 fn run_exec(
     policy: &Policy,
     program: &str,
     args: Vec<String>,
-    stdin: Option<String>,
+    stdin: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Result<exec::ExecOutput, Status> {
     let req = ExecRequest {
@@ -177,12 +305,54 @@ fn run_exec(
     })
 }
 
+/// `docker ps` runs at once; the rest wait their turn without holding a blocking thread.
+const PARALLEL_STATE_LISTINGS: usize = 2;
+
+async fn list_states(policy: Policy, limit: Arc<Semaphore>) -> Result<exec::ExecOutput, Status> {
+    let permit = limit
+        .acquire_owned()
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run_exec(
+            &policy,
+            "docker",
+            ["ps", "-a", "--format", "{{json .}}"].map(String::from).into(),
+            None,
+            Duration::from_secs(15),
+        )
+    })
+    .await
+    .map_err(|e| Status::internal(e.to_string()))?
+}
+
+/// Snapshot listings at once. With the state listings and the shared count, a hung Docker leaves
+/// blocking threads free for history, uploads and `/proc`.
+const PARALLEL_SNAPSHOT_LISTINGS: usize = 3;
+
+/// Containers read at once, leaving blocking threads for other calls while some of these hang.
+const PARALLEL_SAMPLES: usize = 6;
+
+/// Whether any container could be read, and the last reason one could not.
+#[derive(Default)]
+struct SnapshotHealth {
+    answered: bool,
+    failure: Option<docker::DockerError>,
+}
+
+/// How long apart the two readings of a container without an earlier one are taken.
+const FIRST_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
+
 async fn stream_stats_snapshot(
     policy: &Arc<Policy>,
+    cache: &Arc<InfoCache>,
     ids: &[String],
+    listings: &Semaphore,
     tx: &mpsc::Sender<Result<StatsFrame, Status>>,
 ) -> Result<(), Status> {
     let deadline = Instant::now() + Duration::from_secs(20);
+    let permit = listings.acquire().await.map_err(|e| Status::internal(e.to_string()))?;
     let list_policy = policy.clone();
     let list_tx = tx.clone();
     let include_stopped = !ids.is_empty();
@@ -191,35 +361,105 @@ async fn stream_stats_snapshot(
     })
     .await
     .map_err(|e| Status::internal(e.to_string()))?
-    .map_err(Status::unavailable)?;
+    .map_err(docker_unavailable)?;
+    drop(permit);
     if include_stopped {
         containers.retain(|container| docker::selected(container, ids));
     }
 
-    // Docker samples CPU twice per request. Limit simultaneous sockets without serializing that wait.
+    // Containers seen recently are compared with that reading; the rest are read twice, sharing
+    // one wait, rather than letting Docker hold each request open for its own.
+    let mut health = SnapshotHealth::default();
+    let known = containers
+        .into_iter()
+        .map(|container| {
+            let previous = cache.previous_reading(&container.id);
+            (container, previous)
+        })
+        .collect();
+    let unmeasured = sample_containers(policy, cache, &socket, known, deadline, tx, &mut health).await?;
+    if !unmeasured.is_empty() {
+        tokio::select! {
+            () = tx.closed() => return Ok(()),
+            () = tokio::time::sleep(FIRST_SAMPLE_WINDOW) => {}
+        }
+        sample_containers(policy, cache, &socket, unmeasured, deadline, tx, &mut health).await?;
+    }
+    // Some failures only cost their own containers; nothing but failures means Docker is unwell,
+    // which an empty snapshot would hide.
+    match health.failure {
+        Some(error) if !health.answered => Err(docker_unavailable(error)),
+        _ => Ok(()),
+    }
+}
+
+/// Sends a line for each container that has an earlier reading, and returns the others with the
+/// reading just taken.
+async fn sample_containers(
+    policy: &Arc<Policy>,
+    cache: &Arc<InfoCache>,
+    socket: &str,
+    containers: Vec<(Container, Option<Reading>)>,
+    deadline: Instant,
+    tx: &mpsc::Sender<Result<StatsFrame, Status>>,
+    health: &mut SnapshotHealth,
+) -> Result<Vec<(Container, Option<Reading>)>, Status> {
     let mut containers = containers.into_iter();
     let mut pending = tokio::task::JoinSet::new();
+    let mut unmeasured = Vec::new();
     loop {
-        while pending.len() < 8 && !tx.is_closed() {
-            let Some(container) = containers.next() else { break };
-            let (policy, socket, tx) = (policy.clone(), socket.clone(), tx.clone());
-            pending.spawn_blocking(move || docker::stats(&policy, &socket, &container, deadline, &|| tx.is_closed()));
+        while pending.len() < PARALLEL_SAMPLES && !tx.is_closed() {
+            let Some((container, previous)) = containers.next() else {
+                break;
+            };
+            let (policy, cache, socket, tx) = (policy.clone(), cache.clone(), socket.to_string(), tx.clone());
+            pending.spawn_blocking(move || {
+                let cancelled = || tx.is_closed();
+                let details = cache.details(&policy, &socket, &container, deadline, &cancelled);
+                let sampled = docker::reading_line(
+                    &policy,
+                    &socket,
+                    &container,
+                    &details,
+                    previous.as_ref(),
+                    deadline,
+                    &cancelled,
+                )?;
+                Ok::<_, docker::DockerError>(sampled.map(|(reading, line)| {
+                    cache.remember_reading(&container.id, reading.clone());
+                    (container, reading, line)
+                }))
+            });
         }
         let Some(result) = pending.join_next().await else {
-            return Ok(());
+            return Ok(unmeasured);
         };
-        let line = result
-            .map_err(|e| Status::internal(e.to_string()))?
-            .map_err(Status::unavailable)?;
-        if let Some(line) = line {
-            let frame = StatsFrame {
-                json_line: format!("{line}\n"),
-            };
-            if tx.send(Ok(frame)).await.is_err() {
-                return Ok(());
+        let sampled = match result.map_err(|e| Status::internal(e.to_string()))? {
+            Ok(sampled) => sampled,
+            Err(error) => {
+                tracing::debug!(%error, "left a container out of the stats snapshot");
+                health.failure = Some(error);
+                continue;
             }
+        };
+        health.answered = true;
+        match sampled {
+            Some((_, _, Some(line))) => {
+                let frame = StatsFrame {
+                    json_line: format!("{line}\n"),
+                };
+                if tx.send(Ok(frame)).await.is_err() {
+                    return Ok(Vec::new());
+                }
+            }
+            Some((container, reading, None)) => unmeasured.push((container, Some(reading))),
+            None => {}
         }
     }
+}
+
+fn docker_unavailable(error: docker::DockerError) -> Status {
+    Status::unavailable(error.to_string())
 }
 
 fn parse_states(stdout: &[u8]) -> ContainerStatesResponse {
@@ -239,16 +479,6 @@ fn parse_states(stdout: &[u8]) -> ContainerStatesResponse {
     ContainerStatesResponse { containers }
 }
 
-fn ack(name: &str, version: &str, sha: &str, status: ModuleStatus, detail: impl Into<String>) -> ModuleAck {
-    ModuleAck {
-        name: name.into(),
-        version: version.into(),
-        sha256: sha.into(),
-        status: status as i32,
-        detail: detail.into(),
-    }
-}
-
 fn safe_destination(roots: &[PathBuf], dest: &str) -> Option<PathBuf> {
     let p = Path::new(dest);
     let clean = p.is_absolute() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
@@ -260,15 +490,62 @@ fn safe_destination(roots: &[PathBuf], dest: &str) -> Option<PathBuf> {
 pub fn build_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let version = env!("CARGO_PKG_VERSION");
-        match std::fs::read("/proc/self/exe") {
-            Ok(bytes) => {
-                let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
-                format!("{version}+{}", &sha256[..12])
-            }
-            Err(_) => version.to_string(),
+        match build_hash() {
+            "" => version.to_string(),
+            sha256 => format!("{version}+{}", &sha256[..12]),
         }
     });
     &VERSION
+}
+
+/// SHA-256 of the running binary; empty when it cannot be read.
+fn build_hash() -> &'static str {
+    static HASH: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| sha256_file(Path::new("/proc/self/exe")).unwrap_or_default());
+    &HASH
+}
+
+/// Two counter readings a moment apart, plus what the machine is. Each reads `/proc`, sensors and
+/// the disk on a blocking thread; the wait in between holds none, as Docker calls share them.
+async fn read_host() -> Result<(ServerMetricPoint, HostInfo), Status> {
+    let sampler = blocking(|| {
+        let mut sampler = metrics::Sampler::new(Path::new("/"));
+        sampler.sample().map(|_| sampler)
+    })
+    .await??;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    blocking(move || describe_host(sampler)).await?
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Status> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Status::internal(e.to_string()))
+}
+
+fn describe_host(mut sampler: metrics::Sampler) -> Result<(ServerMetricPoint, HostInfo), Status> {
+    let point = sampler.sample()?;
+    let host = HostInfo {
+        cpu_model: std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find(|l| l.starts_with("model name"))
+                    .and_then(|l| l.split_once(':'))
+                    .map(|(_, v)| v.trim().to_string())
+            })
+            .unwrap_or_default(),
+        cpu_cores: std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(1),
+        os: std::env::consts::OS.into(),
+        kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .into(),
+        arch: std::env::consts::ARCH.into(),
+    };
+    Ok((point, host))
 }
 
 #[tonic::async_trait]
@@ -276,6 +553,8 @@ impl AgentService for HostService {
     type WatchContainerStatesStream = Out<ContainerStatesResponse>;
     type ShellStream = Out<ShellMessage>;
     type ExecTaskStream = Out<ExecTaskOutput>;
+    type AttachExecStream = Out<ExecTaskOutput>;
+    type RunScriptStream = Out<ExecTaskOutput>;
     type StreamContainerStatsStream = Out<StatsFrame>;
     type StreamServerMetricsStream = Out<ServerMetricPoint>;
     type HeartbeatStream = Out<HeartbeatResponse>;
@@ -285,9 +564,14 @@ impl AgentService for HostService {
         Ok(Response::new(AgentInfoResponse {
             protocol_version: PROTOCOL_VERSION.into(),
             agent_version: build_version().into(),
-            capabilities: ["exec", "read_proc", "disk_usage", "pty", "emit_event", "log", "wasm"]
+            capabilities: ["exec", "read_proc", "disk_usage", "pty", "emit_event", "log"]
+                .into_iter()
+                .chain(self.metrics.get().is_some().then_some(METRICS_HISTORY_CAPABILITY))
+                .chain(self.metrics.get().is_some().then_some(DB_METRICS_CAPABILITY))
+                .chain([DETACHED_EXEC_CAPABILITY])
+                .chain(self.updater.is_some().then_some(APPLY_UPDATE_CAPABILITY))
                 .map(String::from)
-                .into(),
+                .collect(),
             max_upload_bytes: self.config.max_upload_bytes,
             upload_roots: self
                 .config
@@ -297,8 +581,8 @@ impl AgentService for HostService {
                 .collect(),
             arch: std::env::consts::ARCH.into(),
             instance_id: self.config.instance_id.clone(),
-            modules: self.store.list().iter().map(|m| info(m)).collect(),
-            module_mem_limit_bytes: self.sandbox.config.max_mem,
+            modules: Vec::new(),
+            module_mem_limit_bytes: 0,
         }))
     }
 
@@ -306,64 +590,106 @@ impl AgentService for HostService {
         &self,
         _: Request<GetMetricsRequest>,
     ) -> Result<Response<ServerMetricsResponse>, Status> {
-        let first = metrics::Counters::parse(&self.module_op("monitor", "collect").await?)?;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let second = metrics::Counters::parse(&self.module_op("monitor", "collect").await?)?;
-        let point = second.point(Some(&first));
-        let host = HostInfo {
-            cpu_model: std::fs::read_to_string("/proc/cpuinfo")
-                .ok()
-                .and_then(|t| {
-                    t.lines()
-                        .find(|l| l.starts_with("model name"))
-                        .and_then(|l| l.split_once(':'))
-                        .map(|(_, v)| v.trim().to_string())
-                })
-                .unwrap_or_default(),
-            cpu_cores: std::thread::available_parallelism()
-                .map(|n| n.get() as i32)
-                .unwrap_or(1),
-            os: std::env::consts::OS.into(),
-            kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .unwrap_or_default()
-                .trim()
-                .into(),
-            arch: std::env::consts::ARCH.into(),
-        };
+        let (mut point, host) = self.host_reading.get(read_host()).await?;
+        point.containers_running = running_containers(self.policy(), self.container_count.clone()).await;
         Ok(Response::new(ServerMetricsResponse {
             host: Some(host),
             metrics: vec![point],
         }))
     }
 
+    async fn get_metrics_history(
+        &self,
+        request: Request<GetMetricsHistoryRequest>,
+    ) -> Result<Response<GetMetricsHistoryResponse>, Status> {
+        let store = self
+            .metrics
+            .get()
+            .cloned()
+            .ok_or_else(|| Status::unimplemented("this host keeps no metrics history"))?;
+        let request = request.into_inner();
+        let range = match request.range() {
+            MetricsRange::Unspecified => return Err(Status::invalid_argument("unknown metrics range")),
+            range => range,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        tokio::task::spawn_blocking(move || {
+            let mut history = store.history(range, request.include_containers, now)?;
+            history.databases_supported = true;
+            if request.include_databases {
+                history.database_series = store.database_history(range, now)?;
+            }
+            Ok::<_, rusqlite::Error>(history)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map(Response::new)
+        .map_err(|e| Status::internal(format!("metrics history: {e}")))
+    }
+
+    async fn db_insights(&self, request: Request<DbInsightsRequest>) -> Result<Response<DbInsightsResponse>, Status> {
+        let request = request.into_inner();
+        let view = match request.view() {
+            DbInsightsView::Unspecified => return Err(Status::invalid_argument("unknown view")),
+            view => view,
+        };
+        let policy = self.policy();
+        let database = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (socket, containers) = docker::list(&policy, false, deadline, &|| false)?;
+            let named: Vec<_> = containers
+                .into_iter()
+                .filter(|container| docker::selected(container, std::slice::from_ref(&request.container)))
+                .collect();
+            // Only an exact name: an id prefix could pick another container.
+            Ok::<_, docker::DockerError>(
+                db_metrics::discovery::discover(&policy, &socket, &named, deadline)
+                    .into_iter()
+                    .find(|database| database.name == request.container),
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(docker_unavailable)?
+        .ok_or_else(|| Status::not_found("no such database container is running on this host"))?;
+        Ok(Response::new(db_metrics::insights::insights(&database, view).await))
+    }
+
     async fn stream_server_metrics(
         &self,
         _: Request<GetMetricsRequest>,
     ) -> Result<Response<Self::StreamServerMetricsStream>, Status> {
-        let (store, sandbox) = (self.store.clone(), self.sandbox.clone());
+        let (policy, shared) = (self.policy(), self.container_count.clone());
         let (tx, rx) = mpsc::channel(2);
         tokio::spawn(async move {
-            // The previous counters live here, so a tick is one read instead of two 250 ms apart.
-            let mut previous: Option<metrics::Counters> = None;
+            // The sampler holds the previous counters, so a tick is one read instead of two 250 ms apart.
+            let mut sampler = metrics::Sampler::new(Path::new("/"));
             let mut tick = tokio::time::interval(metrics::STREAM_EVERY);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut primed = false;
+            let (mut running, mut counted) = (None, None::<Instant>);
+            // Listing runs beside the ticks, so a slow Docker leaves the count stale, not the stream.
+            let mut counting = None::<JoinHandle<Option<u32>>>;
             loop {
                 tick.tick().await;
-                let sample = module_op(&store, &sandbox, "monitor", "collect")
-                    .await
-                    .and_then(|json| metrics::Counters::parse(&json));
+                if let Some(done) = counting.take_if(|counting| counting.is_finished()) {
+                    running = done.await.unwrap_or_default();
+                }
+                if counting.is_none() && counted.is_none_or(|at| at.elapsed() >= COUNT_CONTAINERS_EVERY) {
+                    counted = Some(Instant::now());
+                    counting = Some(tokio::spawn(running_containers(policy.clone(), shared.clone())));
+                }
+                // A few `/proc` reads: not worth queueing behind Docker calls in the blocking pool.
+                let item = sampler.sample().map(|mut point| {
+                    point.containers_running = running;
+                    point
+                });
                 // The first reading only primes the counters: it has no CPU figure to report.
-                let item = match sample {
-                    Ok(counters) => {
-                        let point = previous.is_some().then(|| counters.point(previous.as_ref()));
-                        previous = Some(counters);
-                        match point {
-                            Some(point) => Ok(point),
-                            None => continue,
-                        }
-                    }
-                    Err(status) => Err(status),
-                };
+                if item.is_ok() && !std::mem::replace(&mut primed, true) {
+                    continue;
+                }
                 if tx.send(item).await.is_err() {
                     break;
                 }
@@ -376,18 +702,7 @@ impl AgentService for HostService {
         &self,
         _: Request<GetMetricsRequest>,
     ) -> Result<Response<ContainerStatesResponse>, Status> {
-        let policy = self.policy();
-        let out = tokio::task::spawn_blocking(move || {
-            run_exec(
-                &policy,
-                "docker",
-                ["ps", "-a", "--format", "{{json .}}"].map(String::from).into(),
-                None,
-                Duration::from_secs(15),
-            )
-        })
-        .await
-        .map_err(|e| Status::internal(e.to_string()))??;
+        let out = list_states(self.policy(), self.state_listings.clone()).await?;
         Ok(Response::new(parse_states(&out.stdout)))
     }
 
@@ -396,34 +711,27 @@ impl AgentService for HostService {
         _: Request<WatchRequest>,
     ) -> Result<Response<Self::WatchContainerStatesStream>, Status> {
         let (tx, rx) = mpsc::channel(4);
-        let policy = self.policy();
+        let (policy, limit) = (self.policy(), self.state_listings.clone());
         tokio::spawn(async move {
             let mut last: Option<Vec<u8>> = None;
             loop {
-                let p = policy.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    run_exec(
-                        &p,
-                        "docker",
-                        ["ps", "-a", "--format", "{{json .}}"].map(String::from).into(),
-                        None,
-                        Duration::from_secs(15),
-                    )
-                })
-                .await;
-                match res {
-                    Ok(Ok(out)) if last.as_ref() != Some(&out.stdout) => {
+                let listed = tokio::select! {
+                    listed = list_states(policy.clone(), limit.clone()) => listed,
+                    () = tx.closed() => return,
+                };
+                match listed {
+                    Ok(out) if last.as_ref() != Some(&out.stdout) => {
                         let msg = parse_states(&out.stdout);
                         last = Some(out.stdout);
                         if tx.send(Ok(msg)).await.is_err() {
                             return;
                         }
                     }
-                    Ok(Err(e)) => {
+                    Ok(_) => {}
+                    Err(e) => {
                         let _ = tx.send(Err(e)).await;
                         return;
                     }
-                    _ => {}
                 }
                 tokio::select! { _ = tokio::time::sleep(Duration::from_secs(2)) => {}, _ = tx.closed() => return }
             }
@@ -455,7 +763,7 @@ impl AgentService for HostService {
         if !open.container.is_empty() {
             let exec = docker::exec_shell(&self.policy(), &open.container, shell, cols, rows)
                 .await
-                .map_err(Status::unavailable)?;
+                .map_err(docker_unavailable)?;
             return Ok(Response::new(container_shell(exec, inbound)));
         }
         let resolved = ["/usr/local/bin", "/usr/bin", "/bin"]
@@ -484,10 +792,20 @@ impl AgentService for HostService {
         });
         let pty_in = pty.clone();
         tokio::spawn(async move {
-            while let Some(Ok(msg)) = inbound.next().await {
+            loop {
+                let message = tokio::select! {
+                    message = inbound.next() => message,
+                    () = tx.closed() => break,
+                };
+                let Some(Ok(msg)) = message else { break };
                 match msg.payload {
                     Some(shell_message::Payload::Input(i)) => {
-                        if pty_in.write(&i.data).is_err() {
+                        // Waits while the program is not reading, but not past the client leaving.
+                        let written = tokio::select! {
+                            written = pty_in.write(i.data) => written,
+                            () = tx.closed() => break,
+                        };
+                        if written.is_err() {
                             break;
                         }
                     }
@@ -538,48 +856,97 @@ impl AgentService for HostService {
             },
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
-        let stdin = (!r.stdin.is_empty()).then(|| String::from_utf8_lossy(&r.stdin).into_owned());
-        let timeout = Duration::from_secs(if r.timeout_seconds == 0 {
-            60
-        } else {
-            r.timeout_seconds.min(3600)
-        } as u64);
-        if !r.command_id.is_empty() && !self.first_delivery(&r.command_id) {
-            return Err(Status::already_exists("command was already executed"));
-        }
+        let stdin = (!r.stdin.is_empty()).then_some(r.stdin);
+        let timeout = command_timeout(r.timeout_seconds);
         let policy = self.policy();
-        let (tx, rx) = mpsc::channel(8);
-        // The response stream closes when the panel cancels or disconnects.
-        tokio::spawn(async move {
-            let sink_tx = tx.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let req = ExecRequest {
-                    program,
-                    args,
-                    stdin,
-                    timeout_ms: None,
-                    stream: true,
-                    cwd: None,
-                };
-                let mut sink = FrameSink { tx: sink_tx };
-                exec::run_streaming(&policy, &req, timeout, &mut sink)
-            })
-            .await;
-            let frame = |kind: ExecTaskOutputKind, exit_code: i32, error: String| ExecTaskOutput {
-                kind: kind as i32,
-                data: vec![],
-                exit_code,
-                error,
-            };
-            use ExecTaskOutputKind as K;
-            let last = match res {
-                Ok(Ok(exit)) => frame(K::ExecTaskOutputExit, exit, String::new()),
-                Ok(Err(e)) => frame(K::ExecTaskOutputError, -1, e.to_string()),
-                Err(e) => frame(K::ExecTaskOutputError, -1, e.to_string()),
-            };
-            let _ = tx.send(Ok(last)).await;
+        let req = ExecRequest {
+            program,
+            args,
+            stdin,
+            timeout_ms: None,
+            stream: true,
+            cwd: None,
+        };
+        let frames = self.run_command(r.command_id, r.detach, move |sink| {
+            exec::run_streaming(&policy, &req, timeout, sink)
+        })?;
+        Ok(Response::new(frames))
+    }
+
+    async fn attach_exec(
+        &self,
+        request: Request<AttachExecRequest>,
+    ) -> Result<Response<Self::AttachExecStream>, Status> {
+        let r = request.into_inner();
+        let job = self
+            .jobs
+            .get(&r.command_id)
+            .ok_or_else(|| Status::not_found("this host keeps no such command"))?;
+        Ok(Response::new(Box::pin(job.attach(r.after_seq))))
+    }
+
+    async fn cancel_exec(&self, request: Request<CancelExecRequest>) -> Result<Response<CancelExecResponse>, Status> {
+        if let Some(job) = self.jobs.get(&request.into_inner().command_id) {
+            job.cancel();
+        }
+        Ok(Response::new(CancelExecResponse {}))
+    }
+
+    async fn run_script(&self, request: Request<RunScriptRequest>) -> Result<Response<Self::RunScriptStream>, Status> {
+        if !self.config.allow_shell {
+            return Err(Status::permission_denied("shell capability is disabled on this host"));
+        }
+        if self.policy.toolbox.is_some() {
+            return Err(Status::failed_precondition("scripts do not run in toolbox mode"));
+        }
+        let r = request.into_inner();
+        if r.script.is_empty() {
+            return Err(Status::invalid_argument("empty script"));
+        }
+        let timeout = command_timeout(r.timeout_seconds);
+        let frames = self.run_command(r.command_id, r.detach, move |sink| {
+            let stdin = (!r.stdin.is_empty()).then_some(r.stdin.as_slice());
+            exec::run_script(&r.script, stdin, timeout, sink)
+        })?;
+        Ok(Response::new(frames))
+    }
+
+    async fn apply_update(&self, request: Request<Streaming<UpdateMessage>>) -> Result<Response<UpdateResult>, Status> {
+        let Some(updater) = &self.updater else {
+            return Err(Status::failed_precondition("this host cannot replace its own binary"));
+        };
+        let _busy = updater
+            .busy
+            .try_lock()
+            .map_err(|_| Status::aborted("an update is already running"))?;
+        let mut chunks = request.into_inner();
+        let header = match chunks.next().await {
+            Some(Ok(UpdateMessage {
+                message: Some(update_message::Message::Header(header)),
+            })) => header,
+            _ => return Err(Status::invalid_argument("first ApplyUpdate message must be the header")),
+        };
+        if header.total_size == 0 || header.total_size > MAX_UPDATE_BYTES {
+            return Err(Status::resource_exhausted("update size is out of range"));
+        }
+        if header.sha256.len() != 64 || !header.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Status::invalid_argument("sha256 is required"));
+        }
+        let expected = header.sha256.to_ascii_lowercase();
+        let staged = updater.layout.staged();
+        let mut unfinished = Unfinished(Some(staged.clone()));
+        let data = chunks.map(|message| match message?.message {
+            Some(update_message::Message::Data(data)) => Ok(data),
+            _ => Err(Status::invalid_argument("expected data chunk")),
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        receive_file(data, &staged, header.total_size, &expected, 0o755).await?;
+        updater
+            .layout
+            .schedule(updater.supervisor.as_ref(), &expected)
+            .await
+            .map_err(Status::internal)?;
+        unfinished.0 = None;
+        Ok(Response::new(UpdateResult { sha256: expected }))
     }
 
     async fn stream_container_stats(
@@ -588,15 +955,17 @@ impl AgentService for HostService {
     ) -> Result<Response<Self::StreamContainerStatsStream>, Status> {
         let r = request.into_inner();
         let policy = Arc::new(self.policy());
+        let cache = self.containers.clone();
         let (tx, rx) = mpsc::channel(16);
+        let listings = self.snapshot_listings.clone();
         tokio::spawn(async move {
             let result = if r.stream {
                 let frame = |json_line| Ok(StatsFrame { json_line });
-                stats_stream::follow(policy, r.container_ids, tx.clone(), frame)
+                stats_stream::follow(policy, cache, r.container_ids, tx.clone(), frame)
                     .await
                     .map_err(Status::unavailable)
             } else {
-                stream_stats_snapshot(&policy, &r.container_ids, &tx).await
+                stream_stats_snapshot(&policy, &cache, &r.container_ids, &listings, &tx).await
             };
             if let Err(error) = result {
                 let _ = tx.send(Err(error)).await;
@@ -633,200 +1002,46 @@ impl AgentService for HostService {
             std::process::id(),
             UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let mut file = tokio::fs::File::create(&tmp)
+        let mut unfinished = Unfinished(Some(tmp.clone()));
+        let data = s.map(|message| match message?.message {
+            Some(file_upload_message::Message::Data(data)) => Ok(data),
+            _ => Err(Status::invalid_argument("expected data chunk")),
+        });
+        let written = receive_file(data, &tmp, header.total_size, &header.checksum_sha256, 0o644).await?;
+        tokio::fs::rename(&tmp, &dest)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
-        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-        let mut written = 0u64;
-        let result: Result<(), Status> = async {
-            while let Some(msg) = s.next().await {
-                let Some(file_upload_message::Message::Data(d)) = msg?.message else {
-                    return Err(Status::invalid_argument("expected data chunk"));
-                };
-                written += d.len() as u64;
-                if written > header.total_size {
-                    return Err(Status::invalid_argument("received more bytes than declared"));
-                }
-                sha2::Digest::update(&mut hasher, &d);
-                file.write_all(&d).await.map_err(|e| Status::internal(e.to_string()))?;
-            }
-            if written != header.total_size {
-                return Err(Status::data_loss("received fewer bytes than declared"));
-            }
-            let sum = hex::encode(sha2::Digest::finalize(hasher));
-            if !header.checksum_sha256.is_empty() && !header.checksum_sha256.eq_ignore_ascii_case(&sum) {
-                return Err(Status::data_loss("checksum mismatch"));
-            }
-            file.sync_all().await.map_err(|e| Status::internal(e.to_string()))?;
-            tokio::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
-            tokio::fs::rename(&tmp, &dest)
-                .await
-                .map_err(|e| Status::internal(e.to_string()))
-        }
-        .await;
-        if let Err(e) = result {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
+        unfinished.0 = None;
         Ok(Response::new(FileUploadResult {
             bytes_written: written,
             destination: dest.display().to_string(),
         }))
     }
 
-    async fn run_module(&self, request: Request<RunModuleRequest>) -> Result<Response<RunModuleResponse>, Status> {
-        let r = request.into_inner();
-        let m = self
-            .store
-            .get(&r.module)
-            .ok_or_else(|| Status::not_found(format!("module `{}` is not loaded", r.module)))?;
-        let sha = m.sha256.clone();
-        let out = self
-            .run_blocking(
-                m,
-                RunRequest {
-                    op: r.op,
-                    args_json: r.args_json,
-                    timeout_ms: r.timeout_ms,
-                    mem_limit_bytes: r.mem_limit_bytes,
-                },
-            )
-            .await;
-        let trap = match out.trap {
-            TrapKind::None => agent_grpc::v1::TrapKind::TrapNone,
-            TrapKind::Oom => agent_grpc::v1::TrapKind::TrapOom,
-            TrapKind::Timeout => agent_grpc::v1::TrapKind::TrapTimeout,
-            TrapKind::Panic => agent_grpc::v1::TrapKind::TrapPanic,
-        };
-        Ok(Response::new(RunModuleResponse {
-            ok: out.ok,
-            output: out.output,
-            error: out.error,
-            trap: trap as i32,
-            duration_ms: out.duration.as_millis() as u64,
-            module_sha256: sha,
-        }))
+    async fn run_module(&self, _: Request<RunModuleRequest>) -> Result<Response<RunModuleResponse>, Status> {
+        Err(modules_unsupported())
     }
 
-    async fn push_module(&self, request: Request<Streaming<ModuleChunk>>) -> Result<Response<ModuleAck>, Status> {
-        let mut s = request.into_inner();
-        let Some(first) = s.next().await.transpose()? else {
-            return Err(Status::invalid_argument("empty stream"));
-        };
-        let (name, version, sha, total) = (
-            first.name.clone(),
-            first.version.clone(),
-            first.sha256.clone(),
-            first.total_size,
-        );
-        let reject = |detail: &str| {
-            Ok(Response::new(ack(
-                &name,
-                &version,
-                &sha,
-                ModuleStatus::Rejected,
-                detail,
-            )))
-        };
-        if total as usize > crate::modules::MAX_MODULE_BYTES {
-            return reject("module too large");
-        }
-        let mut bytes = Vec::with_capacity(total as usize);
-        let mut chunk = Some(first);
-        while let Some(c) = chunk.take() {
-            if c.data.len() > MAX_CHUNK_BYTES {
-                return reject("chunk exceeds 64 KiB");
-            }
-            bytes.extend_from_slice(&c.data);
-            if bytes.len() as u64 > total {
-                return reject("received more bytes than declared");
-            }
-            chunk = s.next().await.transpose()?;
-        }
-        if bytes.len() as u64 != total {
-            return reject("received fewer bytes than declared");
-        }
-        let store = self.store.clone();
-        let (n, v, h) = (name.clone(), version.clone(), sha.clone());
-        // Compilation happens off the async threads so heartbeats keep flowing.
-        let res = tokio::task::spawn_blocking(move || store.install(&n, &v, &bytes, &h))
+    async fn push_module(&self, _: Request<Streaming<ModuleChunk>>) -> Result<Response<ModuleAck>, Status> {
+        Err(modules_unsupported())
+    }
+
+    async fn rollback_module(&self, _: Request<RollbackModuleRequest>) -> Result<Response<ModuleAck>, Status> {
+        Err(modules_unsupported())
+    }
+
+    async fn module_sync(&self, _: Request<ModuleSyncRequest>) -> Result<Response<ModuleSyncResponse>, Status> {
+        Err(modules_unsupported())
+    }
+
+    async fn invoke(&self, _: Request<InvokeRequest>) -> Result<Response<Self::InvokeStream>, Status> {
+        Err(modules_unsupported())
+    }
+
+    async fn db_studio(&self, request: Request<DbStudioRequest>) -> Result<Response<DbStudioResponse>, Status> {
+        crate::db_studio::wire::serve(request.into_inner())
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(match res {
-            Ok(m) => ack(&name, &version, &m.sha256, ModuleStatus::Loaded, "active"),
-            Err(e @ (InstallError::ShaMismatch { .. } | InstallError::Invalid(_))) => {
-                ack(&name, &version, &sha, ModuleStatus::VerifyFailed, e.to_string())
-            }
-            Err(e) => ack(&name, &version, &sha, ModuleStatus::Rejected, e.to_string()),
-        }))
-    }
-
-    async fn rollback_module(&self, request: Request<RollbackModuleRequest>) -> Result<Response<ModuleAck>, Status> {
-        let name = request.into_inner().name;
-        let store = self.store.clone();
-        let n = name.clone();
-        let res = tokio::task::spawn_blocking(move || store.rollback(&n))
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(match res {
-            Ok(m) => ack(
-                &name,
-                &m.version,
-                &m.sha256,
-                ModuleStatus::RolledBack,
-                "restored previous version",
-            ),
-            Err(e) => ack(&name, "", "", ModuleStatus::Rejected, e.to_string()),
-        }))
-    }
-
-    async fn module_sync(&self, request: Request<ModuleSyncRequest>) -> Result<Response<ModuleSyncResponse>, Status> {
-        let loaded = self.store.list();
-        let needed = request
-            .into_inner()
-            .desired
-            .into_iter()
-            .filter(|d| {
-                !loaded
-                    .iter()
-                    .any(|m| m.name == d.name && m.sha256.eq_ignore_ascii_case(&d.sha256))
-            })
-            .collect();
-        Ok(Response::new(ModuleSyncResponse {
-            needed,
-            loaded: loaded.iter().map(|m| info(m)).collect(),
-        }))
-    }
-
-    async fn invoke(&self, request: Request<InvokeRequest>) -> Result<Response<Self::InvokeStream>, Status> {
-        let r = request.into_inner();
-        if r.action.is_empty() || r.action.len() > 128 || r.payload.len() > MAX_INVOKE_PAYLOAD {
-            return Err(Status::invalid_argument("empty/oversized action or payload"));
-        }
-        let module = self
-            .store
-            .get(&r.module)
-            .ok_or_else(|| Status::not_found(format!("module `{}` is not loaded", r.module)))?;
-        let sha = module.sha256.clone();
-        let sandbox = self.sandbox.clone();
-        // Small on purpose: a slow consumer stalls the guest instead of buffering its output.
-        let (tx, rx) = mpsc::channel::<Chunk>(INVOKE_QUEUE);
-        let out_tx = tx.clone();
-        let req = RunRequest {
-            op: r.action,
-            args_json: String::from_utf8_lossy(&r.payload).into_owned(),
-            timeout_ms: r.timeout_ms,
-            mem_limit_bytes: r.mem_limit_bytes,
-        };
-        tokio::task::spawn_blocking(move || {
-            let outcome = sandbox.run_stream(&module.module, &req, Sink::new(tx));
-            // Dropped consumer: nobody is left to read the verdict.
-            let _ = out_tx.blocking_send(Chunk::terminal(&outcome));
-        });
-        let stream = ReceiverStream::new(rx).map(move |c| Ok(to_invoke_chunk(c, &sha)));
-        Ok(Response::new(Box::pin(stream)))
+            .map(Response::new)
     }
 
     async fn heartbeat(
@@ -835,7 +1050,7 @@ impl AgentService for HostService {
     ) -> Result<Response<Self::HeartbeatStream>, Status> {
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(16);
-        let (store, instance) = (self.store.clone(), self.config.instance_id.clone());
+        let instance = self.config.instance_id.clone();
         tokio::spawn(async move {
             while let Some(Ok(hb)) = inbound.next().await {
                 let resp = HeartbeatResponse {
@@ -845,7 +1060,7 @@ impl AgentService for HostService {
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0),
                     instance_id: instance.clone(),
-                    modules: store.list().iter().map(|m| info(m)).collect(),
+                    modules: Vec::new(),
                 };
                 if tx.send(Ok(resp)).await.is_err() {
                     break;
@@ -856,13 +1071,104 @@ impl AgentService for HostService {
     }
 }
 
+/// Writes exactly `total_size` bytes to `path`, rejecting a digest other than `sha256` when one is
+/// given. The caller removes the file on failure.
+async fn receive_file(
+    mut chunks: impl Stream<Item = Result<Vec<u8>, Status>> + Unpin,
+    path: &Path,
+    total_size: u64,
+    sha256: &str,
+    mode: u32,
+) -> Result<u64, Status> {
+    let failed = |e: std::io::Error| Status::internal(e.to_string());
+    let mut file = tokio::fs::File::create(path).await.map_err(failed)?;
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut written = 0u64;
+    while let Some(data) = chunks.next().await {
+        let data = data?;
+        written += data.len() as u64;
+        if written > total_size {
+            return Err(Status::invalid_argument("received more bytes than declared"));
+        }
+        sha2::Digest::update(&mut hasher, &data);
+        file.write_all(&data).await.map_err(failed)?;
+    }
+    if written != total_size {
+        return Err(Status::data_loss("received fewer bytes than declared"));
+    }
+    let sum = hex::encode(sha2::Digest::finalize(hasher));
+    if !sha256.is_empty() && !sha256.eq_ignore_ascii_case(&sum) {
+        return Err(Status::data_loss("checksum mismatch"));
+    }
+    file.sync_all().await.map_err(failed)?;
+    tokio::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+        .await
+        .map_err(failed)?;
+    Ok(written)
+}
+
+/// At most an hour; a minute when the caller names none.
+fn command_timeout(seconds: u32) -> Duration {
+    Duration::from_secs(u64::from(if seconds == 0 { 60 } else { seconds.min(3600) }))
+}
+
+fn closing_frame(result: Result<i32, exec::ExecError>) -> ExecTaskOutput {
+    let (kind, exit_code, error) = match result {
+        Ok(exit) => (ExecTaskOutputKind::ExecTaskOutputExit, exit, String::new()),
+        Err(error) => (ExecTaskOutputKind::ExecTaskOutputError, -1, error.to_string()),
+    };
+    ExecTaskOutput {
+        kind: kind as i32,
+        data: vec![],
+        exit_code,
+        error,
+        seq: 0,
+    }
+}
+
+fn output_frame(pipe: exec::Pipe, data: &[u8]) -> ExecTaskOutput {
+    let kind = match pipe {
+        exec::Pipe::Stdout => ExecTaskOutputKind::ExecTaskOutputStdout,
+        exec::Pipe::Stderr => ExecTaskOutputKind::ExecTaskOutputStderr,
+    };
+    ExecTaskOutput {
+        kind: kind as i32,
+        data: data.to_vec(),
+        exit_code: 0,
+        error: String::new(),
+        seq: 0,
+    }
+}
+
+/// Fills a detached command's buffer; only an explicit cancel stops it early.
+struct JobSink {
+    job: Arc<Job>,
+    deadline: Option<Instant>,
+}
+
+impl exec::Sink for JobSink {
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
+
+    fn chunk(&mut self, pipe: exec::Pipe, data: &[u8]) -> bool {
+        self.job.push(output_frame(pipe, data), self.deadline)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.job.is_cancelled()
+    }
+}
+
+const SHELL_CLEANUP: Duration = Duration::from_secs(10);
+
 /// Carries a `Shell` stream over a Docker exec; the process is stopped when the client goes away.
 fn container_shell(exec: ContainerSocketExecStream, mut inbound: Streaming<ShellMessage>) -> Out<ShellMessage> {
     let (input, requests) = mpsc::channel(64);
     let (events, mut outputs) = mpsc::channel(64);
     let (tx, rx) = mpsc::channel::<Result<ShellMessage, Status>>(64);
 
-    tokio::spawn(exec.bridge(requests, events, CommandExecutor::Local(LocalExecutor::new())));
+    let mut bridge = tokio::spawn(exec.bridge(requests, events, CommandExecutor::Local(LocalExecutor::new())));
     tokio::spawn(async move {
         loop {
             let event = tokio::select! {
@@ -877,6 +1183,11 @@ fn container_shell(exec: ContainerSocketExecStream, mut inbound: Streaming<Shell
             if tx.send(Ok(ShellMessage { payload: Some(payload) })).await.is_err() {
                 break;
             }
+        }
+        drop((tx, outputs));
+        // The bridge stops the process over the Engine API, which may never answer.
+        if tokio::time::timeout(SHELL_CLEANUP, &mut bridge).await.is_err() {
+            bridge.abort();
         }
     });
     tokio::spawn(async move {
@@ -943,31 +1254,33 @@ fn split_words(s: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
-pub fn sha_of(bytes: &[u8]) -> String {
-    sha256_hex(bytes)
-}
-
-pub const ALLOWED: [&str; 17] = EXEC_ALLOWED_PROGRAMS;
-
 /// Forwards output frames to the panel as the process writes them; a closed response stream
 /// (panel cancelled or disconnected) cancels the command.
 struct FrameSink {
     tx: mpsc::Sender<Result<ExecTaskOutput, Status>>,
+    deadline: Option<Instant>,
 }
 
 impl exec::Sink for FrameSink {
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
+
     fn chunk(&mut self, pipe: exec::Pipe, data: &[u8]) -> bool {
-        let kind = match pipe {
-            exec::Pipe::Stdout => ExecTaskOutputKind::ExecTaskOutputStdout,
-            exec::Pipe::Stderr => ExecTaskOutputKind::ExecTaskOutputStderr,
-        };
-        let frame = ExecTaskOutput {
-            kind: kind as i32,
-            data: data.to_vec(),
-            exit_code: 0,
-            error: String::new(),
-        };
-        self.tx.blocking_send(Ok(frame)).is_ok()
+        let frame = output_frame(pipe, data);
+        // Not `blocking_send`: a caller that stops reading must not hold the command past its time.
+        let mut message = Ok(frame);
+        loop {
+            match self.tx.try_send(message) {
+                Ok(()) => return true,
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                Err(mpsc::error::TrySendError::Full(unsent)) => message = unsent,
+            }
+            if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn cancelled(&self) -> bool {

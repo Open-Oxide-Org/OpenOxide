@@ -7,8 +7,7 @@ use std::time::Duration;
 use app::models::Server;
 use app::services::agent::grpc;
 use host_runner::capabilities::exec::Policy;
-use host_runner::modules::ModuleStore;
-use host_runner::sandbox::{Sandbox, SandboxConfig};
+use host_runner::metrics_store::MetricsStore;
 use host_runner::service::{HostConfig, HostService};
 use host_runner::tunnel::{self, TunnelConfig, TunnelMtls};
 use laravel::context::Context;
@@ -52,31 +51,62 @@ pub fn spawn_host_with(
     config: HostConfig,
     mtls: Option<TunnelMtls>,
 ) -> oneshot::Sender<()> {
-    let dir = tempfile::tempdir().unwrap();
-    let sandbox = Sandbox::new(SandboxConfig {
-        policy: Policy::default(),
-        ..Default::default()
-    })
-    .unwrap();
-    let store = ModuleStore::open(dir.path().join("modules"), sandbox.clone()).unwrap();
-    let svc = Arc::new(HostService::new(
-        store,
-        sandbox,
-        HostConfig {
-            instance_id: instance.to_string(),
-            ..config
-        },
-    ));
+    spawn(panel_addr, token, instance, config, mtls, None)
+}
+
+/// Like [`spawn_host`], for a host that keeps its own metrics history in `metrics`.
+pub fn spawn_host_with_history(
+    panel_addr: String,
+    token: String,
+    instance: &str,
+    metrics: Arc<MetricsStore>,
+) -> oneshot::Sender<()> {
+    spawn(panel_addr, token, instance, HostConfig::default(), None, Some(metrics))
+}
+
+fn spawn(
+    panel_addr: String,
+    token: String,
+    instance: &str,
+    config: HostConfig,
+    mtls: Option<TunnelMtls>,
+    metrics: Option<Arc<MetricsStore>>,
+) -> oneshot::Sender<()> {
+    let config = HostConfig {
+        instance_id: instance.to_string(),
+        ..config
+    };
+    let svc = Arc::new(HostService::new(Policy::default(), config).with_metrics(metrics));
     let (power_off, powered) = oneshot::channel::<()>();
     let cfg = TunnelConfig {
-        panel_addr,
+        endpoint: panel_addr.parse().expect("a tunnel endpoint"),
+        fallbacks: Vec::new(),
         token,
         instance_id: instance.to_string(),
         tls: mtls.is_some(),
         mtls,
     };
+    power(cfg, svc, power_off, powered)
+}
+
+/// A host with an explicit tunnel configuration, for fallback lists.
+pub fn spawn_tunnel(cfg: TunnelConfig) -> oneshot::Sender<()> {
+    let config = HostConfig {
+        instance_id: cfg.instance_id.clone(),
+        ..HostConfig::default()
+    };
+    let (power_off, powered) = oneshot::channel::<()>();
+    let svc = Arc::new(HostService::new(Policy::default(), config));
+    power(cfg, svc, power_off, powered)
+}
+
+fn power(
+    cfg: TunnelConfig,
+    svc: Arc<HostService>,
+    power_off: oneshot::Sender<()>,
+    powered: oneshot::Receiver<()>,
+) -> oneshot::Sender<()> {
     std::thread::spawn(move || {
-        let _keep = dir;
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(tunnel::run(cfg, svc, async {
             let _ = powered.await;
@@ -103,4 +133,38 @@ pub async fn mtls_tunnel_listener(acceptor: agent_grpc::tls::TunnelAcceptor) -> 
     let context = Context::current().expect("tests run inside the application");
     tokio::spawn(context.scope(grpc::serve_tunnels_with(listener, Some(acceptor))));
     address
+}
+
+/// Serves the whole application on a real socket, which a WebSocket upgrade needs.
+pub async fn serve_panel(app: &laravel::testing::prelude::Application) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let router = app.clone().into_router();
+    let context = Context::current().expect("tests run inside the application");
+    tokio::spawn(context.scope(async move { axum::serve(listener, router).await }));
+    address
+}
+
+/// A panel with the WebSocket tunnel switched on, keeping its CA out of the repository.
+pub fn ws_tunnel_app() -> laravel::testing::prelude::Application {
+    static CA_DIR: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| tempfile::tempdir().unwrap().keep().to_string_lossy().into_owned());
+    app::testing::configure()
+        .with_envs([
+            ("OPENOXIDE_TUNNEL_WS", "on"),
+            ("OPENOXIDE_AGENT_CA_DIR", CA_DIR.as_str()),
+        ])
+        .create()
+}
+
+/// What the installer puts on `server`: the panel's CA and this host's certificate.
+pub fn issued_identity(server: &Server) -> TunnelMtls {
+    let certs = app::services::agent::mtls::issue_agent_certs(server)
+        .unwrap()
+        .expect("mTLS is on");
+    TunnelMtls {
+        ca_pem: certs.ca_cert,
+        identity: Some((certs.cert, certs.key)),
+        server_name: None,
+    }
 }

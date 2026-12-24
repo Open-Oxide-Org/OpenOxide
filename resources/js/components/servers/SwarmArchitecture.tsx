@@ -31,6 +31,7 @@ import {
     RotateCcw,
     ShieldCheck,
     Trash2,
+    LogOut,
     type LucideIcon,
 } from 'lucide-react';
 import {
@@ -49,7 +50,7 @@ import { CardMenu } from '../ListKit';
 import { DropdownMenuItem } from '../ui/dropdown';
 import { Tooltip } from '../ui/tooltip';
 import { OsLogo } from '../OsLogo';
-import { AVAILABILITY_TONE, nodeTitle, type DotTone } from './swarmShared';
+import { nodeHealth, nodeTitle, unknownReason, type DotTone } from './swarmShared';
 import type { Pending } from './swarmShared';
 import type { JoinRequest, MoveRequest, NodeChange, StandaloneServer, SwarmNode, SwarmOverview } from './swarmTypes';
 
@@ -77,6 +78,7 @@ interface GraphActions {
     reject: (id: string, reason: string) => void;
     init: (server: StandaloneServer) => void;
     join: (server: StandaloneServer) => void;
+    selfLeaveFor: (node: SwarmNode) => (() => void) | undefined;
 }
 const ActionsContext = createContext<GraphActions | null>(null);
 const EDGE_COLOR = 'color-mix(in srgb, var(--foreground) 45%, transparent)';
@@ -111,6 +113,7 @@ interface ClusterData extends Record<string, unknown> {
     reachable: number;
     serverKey: string;
     name: string;
+    unreachable: boolean;
 }
 
 interface MemberData extends Record<string, unknown> {
@@ -122,10 +125,6 @@ type Tier = 'manager' | 'worker';
 
 interface StandaloneData extends Record<string, unknown> {
     server: StandaloneServer;
-}
-
-function nodeTone(node: SwarmNode): DotTone {
-    return node.status === 'ready' ? (AVAILABILITY_TONE[node.availability] ?? 'muted') : 'danger';
 }
 
 interface Hint {
@@ -185,7 +184,14 @@ function ClusterNode({ id, data, selected }: NodeProps<Node<ClusterData>>) {
                 </div>
             </div>
             <div className="mt-2 text-xs text-muted-foreground">
-                {data.total} nodes · {data.reachable}/{data.quorum} quorum
+                {data.unreachable ? (
+                    <span className="flex items-center gap-1.5">
+                        <span aria-hidden className={cn('size-2 rounded-full', DOT.warning)} />
+                        No manager reachable
+                    </span>
+                ) : (
+                    `${data.total} nodes · ${data.reachable}/${data.quorum} quorum`
+                )}
             </div>
             <RoleHandle id="bottom" position={Position.Bottom} />
         </div>
@@ -214,13 +220,20 @@ const MORE = 'nodrag nopan absolute top-2 right-2 [&_button]:size-6 [&_button]:c
 function MemberMenu({ node, server, actions }: { node: SwarmNode; server?: StandaloneServer; actions: GraphActions }) {
     const manager = node.role === 'manager';
     const protectedNode = manager && actions.soleManagers.has(node.id);
-    const locked = actions.busy === node.id;
+    const unreachable = node.stale === 'unreachable';
+    const locked = actions.busy === node.id || unreachable;
     const item = 'gap-2 text-xs';
+    const selfLeave = actions.selfLeaveFor(node);
     return (
         <CardMenu label={nodeTitle(node, server)} className={MORE}>
             <DropdownMenuItem className={item} onClick={() => actions.edit(node)}>
                 <Pencil className="size-3.5" /> Edit details
             </DropdownMenuItem>
+            {selfLeave && (
+                <DropdownMenuItem variant="destructive" className={item} onClick={selfLeave}>
+                    <LogOut className="size-3.5" /> Leave cluster (force)
+                </DropdownMenuItem>
+            )}
             <DropdownMenuItem
                 variant="destructive"
                 className={item}
@@ -229,7 +242,7 @@ function MemberMenu({ node, server, actions }: { node: SwarmNode; server?: Stand
                     protectedNode ? actions.reject(node.id, reason(node, 'remove')) : actions.ask('remove', node)
                 }
             >
-                <Trash2 className="size-3.5" /> Remove
+                <Trash2 className="size-3.5" /> {unreachable ? 'Remove (no manager reachable)' : 'Remove'}
             </DropdownMenuItem>
         </CardMenu>
     );
@@ -247,10 +260,12 @@ function MemberNode({ id, data }: NodeProps<Node<MemberData>>) {
     const failed = actions?.errorId === id;
     const activity = actions?.activity[node.id] ?? (server && actions?.activity[`server:${server.id}`]) ?? undefined;
     const labelCount = Object.keys(node.labels ?? {}).length;
+    const health = nodeHealth(node);
+    const unknown = unknownReason(node);
     const details = [
         node.leader ? 'Leader' : capitalize(node.role),
-        node.status === 'down' && 'Offline',
-        node.reachability && capitalize(node.reachability),
+        unknown ? `Unknown (${unknown})` : node.status === 'down' && 'Offline',
+        !unknown && node.reachability && capitalize(node.reachability),
         labelCount > 0 && `${labelCount} ${labelCount === 1 ? 'label' : 'labels'}`,
     ].filter(Boolean);
     return (
@@ -281,9 +296,9 @@ function MemberNode({ id, data }: NodeProps<Node<MemberData>>) {
                         {node.engine_version && ` · ${node.engine_version}`}
                     </div>
                 </div>
-                <Tooltip content={`${capitalize(node.availability)} · ${capitalize(node.status || 'unknown')}`}>
+                <Tooltip content={health.label}>
                     <span className="-m-1.5 mr-5 shrink-0 self-start p-1.5">
-                        <span className={cn('block size-2 rounded-full', DOT[nodeTone(node)])} />
+                        <span className={cn('block size-2 rounded-full', DOT[health.tone])} />
                     </span>
                 </Tooltip>
             </div>
@@ -461,7 +476,8 @@ function buildGraph(
                 managers: multiple ? managers.length : overview.status.managers || managers.length,
                 quorum: Math.floor(managers.length / 2) + 1,
                 total: multiple ? group.length : overview.status.nodes || group.length,
-                reachable: managers.filter((node) => node.status === 'ready').length,
+                reachable: managers.filter((node) => node.status === 'ready' && !unknownReason(node)).length,
+                unreachable: group.some((node) => node.stale === 'unreachable'),
                 serverKey: key,
                 name: (leader && nodeServer(leader)?.name) || leader?.hostname || 'cluster',
             } satisfies ClusterData,
@@ -676,6 +692,7 @@ function Canvas({
     onJoin,
     onMove,
     onInit,
+    selfLeaveFor,
 }: SwarmArchitectureProps) {
     const [saved, setSaved] = useState<SavedLayout>(loadSaved);
     const computed = useMemo(
@@ -846,6 +863,7 @@ function Canvas({
             reject,
             init: onInit,
             join: (server) => onJoin({ server }),
+            selfLeaveFor,
         }),
         [
             errorId,
@@ -860,6 +878,7 @@ function Canvas({
             reject,
             onInit,
             onJoin,
+            selfLeaveFor,
         ],
     );
 
@@ -961,6 +980,7 @@ interface SwarmArchitectureProps {
     onJoin: (request: JoinRequest) => void;
     onMove: (request: MoveRequest) => void;
     onInit: (server: StandaloneServer) => void;
+    selfLeaveFor: (node: SwarmNode) => (() => void) | undefined;
 }
 
 export function SwarmArchitecture(props: SwarmArchitectureProps) {

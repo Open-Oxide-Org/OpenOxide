@@ -41,6 +41,8 @@ pub struct Point {
     pub status_4xx: i64,
     pub status_5xx: i64,
     pub bytes_sent: i64,
+    /// Sum of response times, so the chart can average each point.
+    pub duration_ms: i64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -117,7 +119,6 @@ pub async fn build(service_id: u64, range: Range) -> laravel::Result<Report> {
         })
         .collect();
     let mut summary = Summary::default();
-    let mut duration_ms = 0;
 
     let buckets = ServiceTrafficBucket::query()
         .filter(ServiceTrafficBucket::service_id.eq(service_id) & ServiceTrafficBucket::bucket.ge(since))
@@ -135,8 +136,9 @@ pub async fn build(service_id: u64, range: Range) -> laravel::Result<Report> {
         point.status_4xx += bucket.status_4xx;
         point.status_5xx += bucket.status_5xx;
         point.bytes_sent += bucket.bytes_sent;
-        duration_ms += bucket.total_duration_ms;
+        point.duration_ms += bucket.total_duration_ms;
     }
+    let mut duration_ms = 0;
     for point in &series {
         summary.requests += point.requests;
         summary.status_2xx += point.status_2xx;
@@ -144,6 +146,7 @@ pub async fn build(service_id: u64, range: Range) -> laravel::Result<Report> {
         summary.status_4xx += point.status_4xx;
         summary.status_5xx += point.status_5xx;
         summary.bytes_sent += point.bytes_sent;
+        duration_ms += point.duration_ms;
     }
     if summary.requests > 0 {
         let requests = summary.requests as f64;

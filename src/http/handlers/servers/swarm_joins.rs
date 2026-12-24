@@ -29,7 +29,7 @@ pub async fn store(
         return Err(invalid("A server cannot join its own Swarm.".to_string()));
     }
     let manager = Server::query()
-        .filter(Server::id.eq(input.manager_server_id) & crate::in_workspace!(Server, scope))
+        .filter(Server::id.eq(input.manager_server_id) & crate::workspace_servers!(scope))
         .first()
         .await?
         .ok_or_else(|| invalid("Selected manager server was not found.".to_string()))?;

@@ -15,10 +15,9 @@ use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::swarm_settings::ScaleService;
 use crate::http::handlers::projects::services::load_authorized_service;
-use crate::models::{Deployment, DeploymentStatus, Service, ServiceKind, ServicePolicy, User};
-use crate::services::deploy::swarm::SwarmSettings;
+use crate::models::{AuditChange, Deployment, DeploymentStatus, Service, ServiceKind, ServicePolicy, User};
 use crate::services::deploy::swarm::rollout::wait_replicas;
-use crate::services::deploy::swarm::settings::MAX_REPLICAS;
+use crate::services::deploy::swarm::settings::{DATABASE_REPLICAS, MAX_DATABASE_REPLICAS, MAX_REPLICAS, ModeKind};
 use crate::services::deploy::swarm::stack_name;
 
 /// How long the request waits for the new tasks before answering that they are still converging.
@@ -29,7 +28,14 @@ pub async fn store(
     service: Service,
     Valid(form): Valid<ScaleService>,
 ) -> laravel::Result<Json<Value>> {
-    let mut service = Service::query().with(Service::project).find_or_fail(service.id).await?;
+    let converged = scale(&user, service.id, form.replicas).await?;
+
+    Ok(Json(json!({ "replicas": form.replicas, "converged": converged })))
+}
+
+/// Scales a Swarm service in place and reports whether the new tasks were up before the wait ended.
+pub(crate) async fn scale(user: &User, service_id: u64, replicas: u64) -> laravel::Result<bool> {
+    let mut service = Service::query().with(Service::project).find_or_fail(service_id).await?;
     user.authorize(ServicePolicy::update, &service).await?;
     if !service.on_swarm() {
         return Err(ApiError::response(
@@ -38,16 +44,16 @@ pub async fn store(
             "Only Swarm services are scaled this way.",
         ));
     }
-    if form.replicas > MAX_REPLICAS {
+    if replicas > MAX_REPLICAS {
         invalid!(replicas => format!("Use at most {MAX_REPLICAS} replicas."));
     }
-    if service.kind == ServiceKind::Database && form.replicas > 1 {
-        invalid!(replicas => "A database runs a single replica.");
+    if service.kind == ServiceKind::Database && replicas > MAX_DATABASE_REPLICAS {
+        invalid!(replicas => DATABASE_REPLICAS);
     }
-    let mut settings = service
+    let settings = service
         .swarm()
         .map_err(|error| ApiError::response(StatusCode::CONFLICT, "invalid_swarm_settings", error))?;
-    if settings.mode_kind() != crate::services::deploy::swarm::settings::ModeKind::Replicated {
+    if settings.mode_kind() != ModeKind::Replicated {
         return Err(ApiError::response(
             StatusCode::CONFLICT,
             "not_replicated",
@@ -56,7 +62,7 @@ pub async fn store(
     }
 
     // Everything the request can be refused for is checked before the host is reached.
-    let (_, executor) = load_authorized_service(&user, service.id, ServicePolicy::update).await?;
+    let (_, executor) = load_authorized_service(user, service.id, ServicePolicy::update).await?;
     let busy = || {
         ApiError::response(
             StatusCode::CONFLICT,
@@ -64,7 +70,6 @@ pub async fn store(
             "Another operation on this service is in progress.",
         )
     };
-    let replicas = form.replicas;
     let name = format!("{}_app", stack_name(service.id as i64));
     let converged = cache::lock(&actions::deployments::operation_lock(service.id), 2.minutes())?
         .get(async || {
@@ -95,30 +100,21 @@ pub async fn store(
         .await?
         .ok_or_else(busy)?;
 
-    keep_replicas(&mut settings, replicas);
+    let before = service.clone();
     update!(service {
         replicas: replicas as i32,
-        swarm_settings: Some(settings.to_json()),
     })
     .await?;
-    AuditRecorded::emit(
-        &user,
+    AuditRecorded::emit_changed(
+        user,
         "service.scaled",
         "deployments",
         "service",
         Some(&service.name),
         None,
+        AuditChange::between(&before, &service).await,
     )
     .await;
 
-    Ok(Json(json!({ "replicas": replicas, "converged": converged })))
-}
-
-/// An explicit `Replicated.Replicas` would override the service's count at the next deploy.
-fn keep_replicas(settings: &mut SwarmSettings, replicas: u64) {
-    if let Some(replicated) = settings.mode.as_mut().and_then(|mode| mode.replicated.as_mut())
-        && replicated.replicas.is_some()
-    {
-        replicated.replicas = Some(replicas);
-    }
+    Ok(converged)
 }

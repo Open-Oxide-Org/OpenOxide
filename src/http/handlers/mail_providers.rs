@@ -7,7 +7,7 @@ use laravel::prelude::*;
 use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::mail_providers::{StoreMailProvider, TestMailProviderInput, UpdateMailProvider};
-use crate::models::{MailProvider, MailProviderPolicy, User, Workspace};
+use crate::models::{AuditChange, MailProvider, MailProviderPolicy, User, Workspace};
 use crate::services::mail::{self, MailProbe};
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
@@ -76,6 +76,7 @@ pub async fn update(
     let name = form.name.as_str();
     let password_encrypted = form.password.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
+    let before = provider.clone();
     update!(provider {
         name: name,
         kind: &form.kind,
@@ -103,13 +104,14 @@ pub async fn update(
         .await?;
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "mail_provider.updated",
         "settings",
         "mail_provider",
         Some(&provider.name),
         None,
+        AuditChange::between(&before, &provider).await,
     )
     .await;
 

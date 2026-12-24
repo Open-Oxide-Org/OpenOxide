@@ -236,8 +236,11 @@ function SourceIcon({ service, className }: { service: ServiceIconSource; classN
         );
     }
 
-    // A stack made only of stock images has no product icon of its own.
-    const Fallback = composeImageNames(service.compose_yaml).map(brandForName).find(Boolean);
+    // A stack made only of stock images has no product icon of its own, and a compatible database
+    // without one is drawn as the engine it speaks.
+    const Fallback =
+        composeImageNames(service.compose_yaml).map(brandForName).find(Boolean) ??
+        brandForName(service.db_kind?.toLowerCase());
     if (Fallback) {
         const Logo = LOGOS[Fallback];
         return <Logo className={size} />;

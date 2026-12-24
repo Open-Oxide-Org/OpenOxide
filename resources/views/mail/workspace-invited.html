@@ -1,0 +1,14 @@
+{% extends "laravel::mail.message" %}
+{% import "laravel::mail.components" as mail %}
+
+{% block content %}
+    <h1>Join {{ workspace }}</h1>
+    <p>{{ inviter }} invited you to work in the {{ workspace }} workspace on {{ panel }}.</p>
+
+    {{ mail.button("View invitation", url) }}
+
+    <p>
+        The link works only for {{ email }} and expires on {{ expires }}. If you did not expect
+        this invitation, you can ignore this email.
+    </p>
+{% endblock %}

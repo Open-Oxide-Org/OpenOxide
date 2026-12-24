@@ -15,8 +15,8 @@ use crate::http::dto::services::{
 use crate::http::handlers::projects::services as service_handlers;
 use crate::jobs::SyncRoutes;
 use crate::models::{
-    CertificateType, Destination, DestinationPolicy, ProxyStatus, Schedule, SchedulePolicy, Server, Service,
-    ServiceBackup, ServiceDomain, ServiceKind, ServiceMount, ServicePolicy, ServicePort, ServiceRedirect,
+    AuditChange, CertificateType, Destination, DestinationPolicy, ProxyStatus, Schedule, SchedulePolicy, Server,
+    Service, ServiceBackup, ServiceDomain, ServiceKind, ServiceMount, ServicePolicy, ServicePort, ServiceRedirect,
     ServiceSecurity, User,
 };
 use crate::services::deploy::{is_file_name, is_volume_name};
@@ -202,6 +202,7 @@ pub async fn update_domain(
     let routing = domain_routing(&form)?;
     ensure_route_free(&service, &host, &routing.path, Some(domain.id)).await?;
 
+    let before = domain.clone();
     update!(domain {
         host: &host,
         path: &routing.path,
@@ -218,13 +219,14 @@ pub async fn update_domain(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.domain_updated",
         "deployments",
         "service_domain",
         Some(&host),
         None,
+        AuditChange::between(&before, &domain).await,
     )
     .await;
 
@@ -363,6 +365,7 @@ pub async fn update_security(
         Some(password) => hash::make(password).await?.into_string(),
         None => security.password_hash.clone(),
     };
+    let before = security.clone();
     update!(security {
         username: &form.username,
         password_hash: &password_hash,
@@ -370,13 +373,14 @@ pub async fn update_security(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.security_updated",
         "deployments",
         "service",
         Some(&service.name),
         Some(&form.username),
+        AuditChange::between(&before, &security).await,
     )
     .await;
 
@@ -459,6 +463,7 @@ pub async fn update_port(
     validate_port(&form)?;
     let service_id = port.service_id;
 
+    let before = port.clone();
     update!(port {
         published_port: form.published_port,
         target_port: form.target_port,
@@ -467,13 +472,14 @@ pub async fn update_port(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.port_updated",
         "deployments",
         "service_port",
         Some(&format!("{}:{}", form.published_port, form.target_port)),
         None,
+        AuditChange::between(&before, &port).await,
     )
     .await;
 
@@ -546,6 +552,7 @@ pub async fn update_mount(
     let service_id = mount.service_id;
     let target = form.target.clone();
 
+    let before = mount.clone();
     update!(mount {
         mount_type: &form.mount_type,
         source: &form.source,
@@ -555,13 +562,14 @@ pub async fn update_mount(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.mount_updated",
         "deployments",
         "service_mount",
         Some(&target),
         None,
+        AuditChange::between(&before, &mount).await,
     )
     .await;
 
@@ -627,6 +635,7 @@ pub async fn update_redirect(
     let service_id = redirect_row.service_id;
     let regex = form.regex.clone();
 
+    let before = redirect_row.clone();
     update!(redirect_row {
         regex: &regex,
         replacement: &form.replacement,
@@ -635,13 +644,14 @@ pub async fn update_redirect(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.redirect_updated",
         "deployments",
         "service_redirect",
         Some(&regex),
         None,
+        AuditChange::between(&before, &redirect_row).await,
     )
     .await;
 
@@ -774,6 +784,7 @@ pub async fn update_backup(
     let fields = backup_fields(&user, &service, &form).await?;
     let service_id = backup.service_id;
 
+    let before = backup.clone();
     update!(backup {
         destination_id: form.destination_id,
         name: &form.name,
@@ -798,13 +809,14 @@ pub async fn update_backup(
         .await?;
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.backup_updated",
         "deployments",
         "service_backup",
         Some(&form.name),
         None,
+        AuditChange::between(&before, &backup).await,
     )
     .await;
 
@@ -820,7 +832,24 @@ pub async fn update_backup_enabled(
     load_service_for_update(&user, backup.service_id).await?;
     let service_id = backup.service_id;
 
+    let before = backup.clone();
     update!(backup { enabled: form.enabled }).await?;
+
+    let action = if form.enabled {
+        "service.backup_resumed"
+    } else {
+        "service.backup_paused"
+    };
+    AuditRecorded::emit_changed(
+        &user,
+        action,
+        "deployments",
+        "service_backup",
+        Some(&backup.name),
+        None,
+        AuditChange::between(&before, &backup).await,
+    )
+    .await;
 
     let status = if form.enabled {
         "Backup enabled."
@@ -924,6 +953,7 @@ pub async fn update_schedule(
 
     let shell_type = form.shell_type.unwrap_or(schedule.shell_type);
 
+    let before = schedule.clone();
     update!(schedule {
         name: &form.name,
         cron_expression: &form.cron_expression,
@@ -937,13 +967,14 @@ pub async fn update_schedule(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "schedule.updated",
         "deployments",
         "schedule",
         Some(&form.name),
         Some(&form.cron_expression),
+        AuditChange::between(&before, &schedule).await,
     )
     .await;
 
@@ -959,7 +990,7 @@ pub async fn update_schedule_enabled(
     let service = load_service_for_update(&user, service.id).await?;
     ensure_belongs_to(&schedule, &service)?;
     user.authorize(SchedulePolicy::update, &schedule).await?;
-    update!(schedule { enabled: form.enabled }).await?;
+    actions::schedules::set_enabled(&user, &mut schedule, form.enabled).await?;
 
     let status = if form.enabled {
         "Schedule enabled."

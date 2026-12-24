@@ -3,7 +3,12 @@
 #   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash                 # Docker Swarm (default)
 #   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --docker  # plain Docker Compose
 #   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --binary  # binary + systemd
+#   curl -sSL .../install.sh | OPENOXIDE_JOIN_TOKEN=oxj_... bash -s -- --agent https://panel.example.com  # join a panel
 #
+#   --agent <panel-url>
+#              Installs only `openoxide-host` on this machine and enrolls it with a one-time join token from the panel
+#              (OPENOXIDE_JOIN_TOKEN). The panel needs no SSH access. Plain http:// is refused except on loopback,
+#              because the reply carries this server's private key; OPENOXIDE_ALLOW_INSECURE_ENROLL=1 overrides.
 # Modes:
 #   (default)  Docker Swarm, same as --swarm. Installs Docker if missing (get.docker.com), initializes Swarm when this
 #              host is not in one, creates the `openoxide-swarm` and `openoxide-internal` overlay networks and the
@@ -39,15 +44,19 @@ repo="Open-Oxide-Org/openoxide"
 raw="https://raw.githubusercontent.com/${repo}/master"
 mode="${OPENOXIDE_INSTALL_MODE:-}"
 migrate_compose=0
+panel_url=""
 
-for arg in "$@"; do
+while [ $# -gt 0 ]; do
+    arg="$1"
+    shift
     case "$arg" in
+        --agent) mode=agent; panel_url="${1:-}"; [ $# -eq 0 ] || shift ;;
         --docker) mode=docker ;;
         --binary) mode=binary ;;
         --swarm) mode=swarm ;;
         --sqlite) ;;
         --migrate-from-compose) migrate_compose=1 ;;
-        -h|--help) sed -n '2,31p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true; exit 0 ;;
+        -h|--help) sed -n '2,37p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true; exit 0 ;;
         *) echo "unknown argument: $arg (use --swarm, --docker or --binary)" >&2; exit 2 ;;
     esac
 done
@@ -55,6 +64,77 @@ done
 die() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required: $2"; }
 random() { openssl rand -hex "$1" 2>/dev/null || head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
+# Enrolls this machine as a server of an existing panel. DESTDIR stages the files under another root
+# and leaves systemd alone, for packaging and tests.
+install_agent() {
+    local dest="${DESTDIR:-}" sudo="" arch
+    [ "$(uname -s)" = Linux ] || die "the host agent supports Linux only"
+    need curl "install curl"; need base64 "install coreutils"; need sha256sum "install coreutils"
+    [ -n "${OPENOXIDE_JOIN_TOKEN:-}" ] || die "set OPENOXIDE_JOIN_TOKEN to a join token from the panel"
+    case "$OPENOXIDE_JOIN_TOKEN" in *[!A-Za-z0-9_]*) die "the join token has unexpected characters" ;; esac
+    panel_url="${panel_url%/}"
+    case "$panel_url" in
+        https://*|http://127.0.0.1:*|http://localhost:*) ;;
+        http://*) [ "${OPENOXIDE_ALLOW_INSECURE_ENROLL:-0}" = 1 ] \
+            || die "refusing to enroll over plain http (the reply carries a private key); use https or set OPENOXIDE_ALLOW_INSECURE_ENROLL=1" ;;
+        *) die "usage: install.sh --agent https://panel.example.com" ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64) arch=x86_64 ;;
+        aarch64|arm64) arch=aarch64 ;;
+        *) die "unsupported architecture: $(uname -m)" ;;
+    esac
+    if [ -z "$dest" ]; then
+        command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "the host agent needs systemd"
+        if [ "$(id -u)" -ne 0 ]; then need sudo "run as root or install sudo"; sudo="sudo"; fi
+    fi
+
+    local tmp; tmp="$(mktemp -d)"
+    # shellcheck disable=SC2064  # expand now: tmp is local and gone by the time the trap runs
+    trap "rm -rf '$tmp'" EXIT
+    umask 077
+    echo "==> Enrolling with $panel_url"
+    # The token travels on stdin so it never shows in the process list.
+    printf '{"token":"%s","arch":"%s"}' "$OPENOXIDE_JOIN_TOKEN" "$arch" \
+        | curl -fsS -H 'Content-Type: application/json' -H 'Accept: application/json' --data-binary @- \
+            "$panel_url/api/v1/agent/enroll" -o "$tmp/bundle" \
+        || die "enrollment failed: the token may be expired or already used; create a new one in the panel"
+    bundle_value() { sed -n "s/^$1=//p" "$tmp/bundle"; }
+    local part
+    for part in ENV UNIT CA CERT KEY; do bundle_value "$part" | base64 -d > "$tmp/$part"; done
+    [ -s "$tmp/ENV" ] && [ -s "$tmp/UNIT" ] || die "the panel sent an incomplete reply"
+
+    echo "==> Downloading openoxide-host"
+    printf 'header = "Authorization: Bearer %s"\n' "$(bundle_value AGENT_TOKEN)" \
+        | curl -fsS -K - "$panel_url/api/v1/agent/binary?arch=$arch" -o "$tmp/openoxide-host" \
+        || die "could not download openoxide-host; create a new join token and retry"
+    echo "$(bundle_value SHA256)  $tmp/openoxide-host" | sha256sum -c - >/dev/null || die "sha256 verification failed"
+
+    echo "==> Installing"
+    $sudo mkdir -p "$dest/usr/local/bin" "$dest/etc/openoxide/certs" "$dest/etc/systemd/system" \
+        "$dest/var/lib/openoxide" "$dest/opt/openoxide"
+    $sudo install -m 600 "$tmp/ENV" "$dest/etc/openoxide/agent.env"
+    if [ -s "$tmp/CERT" ]; then
+        $sudo install -m 644 "$tmp/CA" "$dest/etc/openoxide/certs/ca.crt"
+        $sudo install -m 600 "$tmp/CERT" "$dest/etc/openoxide/certs/agent.crt"
+        $sudo install -m 600 "$tmp/KEY" "$dest/etc/openoxide/certs/agent.key"
+    fi
+    $sudo install -m 644 "$tmp/UNIT" "$dest/etc/systemd/system/openoxide-host.service"
+    $sudo install -m 755 "$tmp/openoxide-host" "$dest/usr/local/bin/openoxide-host.new"
+    $sudo mv -f "$dest/usr/local/bin/openoxide-host.new" "$dest/usr/local/bin/openoxide-host"
+    if [ -z "$dest" ]; then
+        $sudo systemctl daemon-reload
+        $sudo systemctl enable openoxide-host
+        $sudo systemctl restart openoxide-host
+    fi
+    echo "openoxide-host is installed; it shows as connected in the panel shortly."
+}
+
+if [ "$mode" = agent ]; then
+    install_agent
+    exit 0
+fi
 
 # A checkout means this script sits next to compose.yml (never true when piped into bash).
 src_dir=""
@@ -530,10 +610,10 @@ install_docker() {
             die "port $p is already in use; free it or set PORT=... (web) / TUNNEL_PORT=... (host tunnel)"
         fi
     done
-    # The local Host's server setup runs Traefik (80, 443) and the host agent (50051) here.
+    # The local Host's server setup runs Traefik (80, 443) here.
     if [ "${OPENOXIDE_LOCAL_HOST:-1}" != 0 ]; then
         for p in "$port" "$tunnel"; do
-            case "$p" in 80|443|50051) echo "warning: port $p is needed by the local Host (Traefik / agent); choose another one." >&2 ;; esac
+            case "$p" in 80|443) echo "warning: port $p is needed by the local Host (Traefik); choose another one." >&2 ;; esac
         done
         if [ -z "$("${d[@]}" ps -q --filter name=openoxide-traefik)" ]; then
             for p in 80 443; do
@@ -831,6 +911,7 @@ REVERB_PORT=8080
 REVERB_SCHEME=http
 REVERB_SERVER_HOST=127.0.0.1
 REVERB_SERVER_PORT=8080
+REVERB_INTERNAL_URL=http://127.0.0.1:8080
 OPENOXIDE_TUNNEL_LISTEN=0.0.0.0:7443
 ENV
         echo "Created $dir/.env (APP_URL=$(url_of "$host" "$port"))."

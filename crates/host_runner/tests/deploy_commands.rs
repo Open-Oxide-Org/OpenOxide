@@ -29,7 +29,7 @@ impl AgentTransport for Host {
         let Some(policy) = &self.policy else {
             return Ok(0);
         };
-        let stdin = (!request.stdin.is_empty()).then(|| String::from_utf8(request.stdin).unwrap());
+        let stdin = (!request.stdin.is_empty()).then_some(request.stdin);
         let out = run(
             policy,
             &exec_request(&request.program, request.args, stdin),
@@ -49,7 +49,7 @@ impl Host {
     }
 }
 
-fn exec_request(program: &str, args: Vec<String>, stdin: Option<String>) -> ExecRequest {
+fn exec_request(program: &str, args: Vec<String>, stdin: Option<Vec<u8>>) -> ExecRequest {
     ExecRequest {
         program: program.into(),
         args,

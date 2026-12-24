@@ -60,6 +60,47 @@ async fn only_the_panel_machine_dials_the_tunnel_over_loopback(_app: Application
     Ok(())
 }
 
+fn app_behind_a_proxy() -> Application {
+    app::testing::configure()
+        .with_envs([
+            ("OPENOXIDE_PUBLIC_URL", "https://panel.example.com"),
+            ("OPENOXIDE_TUNNEL_LISTEN", "0.0.0.0:7443"),
+            ("OPENOXIDE_TUNNEL_PUBLIC", "tunnel.example.com:443"),
+            ("OPENOXIDE_CURRENT_HOST", "203.0.113.10"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = app_behind_a_proxy)]
+async fn an_explicit_public_tunnel_address_never_applies_to_the_panel_machine(
+    _app: Application,
+) -> laravel::Result<()> {
+    let cases = [
+        ("host.docker.internal", false, "127.0.0.1:7443"),
+        ("203.0.113.10", true, "127.0.0.1:7443"),
+        // Marked local once, then repointed at another machine.
+        ("198.51.100.7", true, "tunnel.example.com:443"),
+        ("198.51.100.8", false, "tunnel.example.com:443"),
+    ];
+    for (host, is_local, expected) in cases {
+        // A user can have only one local server.
+        let user = User::factory().create().await?;
+        let server = create!(Server {
+            user_id: user.id,
+            is_local: Some(is_local),
+            name: host,
+            host: host,
+        })
+        .await?;
+        assert_eq!(
+            releases::tunnel_address_for(&server).as_deref(),
+            Some(expected),
+            "{host}"
+        );
+    }
+    Ok(())
+}
+
 #[laravel::test(app = app_as_installed)]
 async fn the_installer_sets_up_the_owners_host_and_retries_until_it_connects(_app: Application) -> laravel::Result<()> {
     let queue = queue::fake();
@@ -106,7 +147,7 @@ async fn the_first_account_takes_over_the_host_set_up_at_install(app: Applicatio
             "password_confirmation": "password123",
         }))
         .await;
-    registered.assert_redirect_to("/projects");
+    registered.assert_redirect_to("/overview");
     let owner = User::query().first_or_fail().await?;
     assert_eq!((owner.id, owner.email.as_str()), (1, "first@example.com"));
     assert_eq!(User::query().count().await?, 1);
@@ -125,7 +166,7 @@ async fn the_first_account_takes_over_the_host_set_up_at_install(app: Applicatio
     app.post("/login")
         .json(serde_json::json!({ "email": "first@example.com", "password": "password123" }))
         .await
-        .assert_redirect_to("/projects");
+        .assert_redirect_to("/overview");
     Ok(())
 }
 
@@ -240,5 +281,51 @@ async fn only_non_root_logins_run_ssh_commands_through_sudo(_app: Application) -
         };
         assert_eq!(remote.uses_sudo(), sudo, "{username}");
     }
+    Ok(())
+}
+
+fn app_with_websocket_tunnel() -> Application {
+    app::testing::configure()
+        .with_envs([
+            ("OPENOXIDE_PUBLIC_URL", "https://panel.example.com/"),
+            ("OPENOXIDE_TUNNEL_LISTEN", "0.0.0.0:7443"),
+            ("OPENOXIDE_TUNNEL_WS", "on"),
+            ("OPENOXIDE_CURRENT_HOST", "203.0.113.10"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = app_with_websocket_tunnel)]
+async fn only_other_machines_fall_back_to_the_web_port(_app: Application) -> laravel::Result<()> {
+    let fallback = "wss://panel.example.com/agent-tunnel";
+    let cases = [
+        ("host.docker.internal", false, None),
+        ("203.0.113.10", true, None),
+        ("198.51.100.8", false, Some(fallback)),
+    ];
+    for (host, is_local, expected) in cases {
+        let user = User::factory().create().await?;
+        let server = create!(Server {
+            user_id: user.id,
+            is_local: Some(is_local),
+            name: host,
+            host: host,
+        })
+        .await?;
+        assert_eq!(releases::tunnel_fallback_for(&server).as_deref(), expected, "{host}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = app_behind_a_proxy)]
+async fn no_host_gets_a_web_port_fallback_unless_switched_on(_app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let server = create!(Server {
+        user_id: user.id,
+        name: "remote",
+        host: "198.51.100.9",
+    })
+    .await?;
+    assert_eq!(releases::tunnel_fallback_for(&server), None);
     Ok(())
 }

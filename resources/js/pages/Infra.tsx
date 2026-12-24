@@ -1,4 +1,5 @@
 import { MergeView } from '@codemirror/merge';
+import { useActiveWorkspaceKey } from '../hooks/useActiveWorkspaceKey';
 import { EditorState } from '@codemirror/state';
 import { EditorView, lineNumbers } from '@codemirror/view';
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
@@ -25,11 +26,22 @@ import {
     Rocket,
     ScrollText,
     Server as ServerIcon,
+    ShieldCheck,
     Trash2,
     TriangleAlert,
     X,
 } from 'lucide-react';
-import { type ReactNode, type WheelEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    type FormEvent,
+    type ReactNode,
+    type WheelEvent,
+    useCallback,
+    useEffect,
+    useId,
+    useMemo,
+    useRef,
+    useState,
+} from 'react';
 import { toast } from '../lib/toast';
 import { copyText } from '../lib/clipboard';
 import { SectionHeader } from '../components/ListKit';
@@ -44,7 +56,10 @@ import {
     DropdownMenuSeparator,
     DropdownMenuTrigger,
 } from '../components/ui/dropdown';
+import { Input } from '../components/ui/input';
 import { SearchSelect } from '../components/ui/search-select';
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../components/ui/sheet';
+import { Switch } from '../components/ui/switch';
 import { codeExtensions } from '../lib/codemirror';
 import { ServerOptionIcon } from '../components/OsLogo';
 
@@ -65,6 +80,15 @@ interface ServerItem {
     proxy_acme_email: string | null;
     proxy_https_enabled: boolean;
     proxy_http_redirect: boolean;
+    proxy_config_yml: string | null;
+}
+
+interface ProxySettings {
+    acme_email: string | null;
+    https_enabled: boolean;
+    http_redirect: boolean;
+    /** Sent empty, the saved traefik.yml is replaced by the generated one. */
+    config_yml?: '';
 }
 
 interface TraefikFileTreeNode {
@@ -449,7 +473,7 @@ function ConfirmDialog({ request, onClose }: { request: ConfirmRequest | null; o
     return (
         <DialogPrimitive.Root open={request !== null} onOpenChange={(open) => !open && onClose()}>
             <DialogPrimitive.Portal>
-                <DialogPrimitive.Backdrop className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px]" />
+                <DialogPrimitive.Backdrop forceRender className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px]" />
                 <DialogPrimitive.Popup className="fixed top-1/2 left-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border border-border bg-card text-foreground shadow-2xl">
                     <div className="px-6 py-5">
                         <DialogPrimitive.Title className="text-base font-bold tracking-tight">
@@ -484,6 +508,137 @@ function ConfirmDialog({ request, onClose }: { request: ConfirmRequest | null; o
                 </DialogPrimitive.Popup>
             </DialogPrimitive.Portal>
         </DialogPrimitive.Root>
+    );
+}
+
+function ProxySettingsSheet({
+    server,
+    applying,
+    unsavedNote,
+    onApply,
+    onClose,
+}: {
+    server: ServerItem;
+    applying: boolean;
+    unsavedNote: string;
+    onApply: (settings: ProxySettings, onError: (message: string) => void) => void;
+    onClose: () => void;
+}) {
+    const [email, setEmail] = useState(server.proxy_acme_email ?? '');
+    const [https, setHttps] = useState(server.proxy_https_enabled);
+    const [redirect, setRedirect] = useState(server.proxy_http_redirect);
+    const [replaceChoice, setReplaceChoice] = useState<boolean | null>(null);
+    const [error, setError] = useState<string | null>(null);
+    const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
+    const emailId = useId();
+    const hintId = useId();
+
+    const saved = server.proxy_config_yml?.trim() ?? '';
+    const lacksResolver = saved !== '' && !saved.includes('certificatesResolvers');
+    // A saved file without a resolver can never issue certificates, so replacing it is preselected.
+    const replace = saved !== '' && (replaceChoice ?? (lacksResolver && https));
+
+    const submit = (event: FormEvent) => {
+        event.preventDefault();
+        setError(null);
+        const source = replace
+            ? 'regenerated from these settings'
+            : 'rewritten from the last saved version, or the default template if none was saved here';
+        setConfirmRequest({
+            title: 'Apply Traefik?',
+            message: `Apply Traefik on ${server.name}? The container is recreated and traefik.yml is ${source}. The old file is kept as traefik.yml.bak.${unsavedNote}`,
+            confirmLabel: 'Apply',
+            onConfirm: () =>
+                onApply(
+                    {
+                        acme_email: email.trim() || null,
+                        https_enabled: https,
+                        http_redirect: redirect,
+                        ...(replace ? { config_yml: '' as const } : {}),
+                    },
+                    setError,
+                ),
+        });
+    };
+
+    return (
+        <Sheet open onOpenChange={(open) => !open && onClose()}>
+            <SheetContent className="p-0 data-[side=right]:w-[calc(100%-1.5rem)] sm:data-[side=right]:w-[430px]">
+                <SheetHeader>
+                    <SheetTitle>Proxy / TLS Settings</SheetTitle>
+                    <SheetDescription className="break-words">Traefik on {server.name}</SheetDescription>
+                </SheetHeader>
+                <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+                    <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-5">
+                        <div className="flex flex-col gap-1.5">
+                            <label htmlFor={emailId} className="text-[13px] font-medium">
+                                Let&apos;s Encrypt Email
+                            </label>
+                            <Input
+                                id={emailId}
+                                type="email"
+                                maxLength={254}
+                                autoComplete="email"
+                                placeholder="you@example.com"
+                                value={email}
+                                onChange={(event) => setEmail(event.target.value)}
+                                aria-describedby={hintId}
+                                aria-invalid={error !== null}
+                            />
+                            <p id={hintId} className="text-xs text-muted-foreground">
+                                {email.trim()
+                                    ? 'Used for certificate expiry and account notices.'
+                                    : "Required to issue Let's Encrypt certificates. Left empty, the server owner's login email is used."}
+                            </p>
+                            {error && (
+                                <p role="alert" className="text-xs text-rose-700 dark:text-rose-400">
+                                    {error}
+                                </p>
+                            )}
+                        </div>
+                        <div className="flex items-center justify-between gap-3 text-[13px] font-medium">
+                            HTTPS Enabled
+                            <Switch checked={https} onCheckedChange={setHttps} aria-label="HTTPS Enabled" />
+                        </div>
+                        <div className="flex items-center justify-between gap-3 text-[13px] font-medium">
+                            Redirect HTTP to HTTPS
+                            <Switch
+                                checked={https && redirect}
+                                onCheckedChange={setRedirect}
+                                disabled={!https}
+                                aria-label="Redirect HTTP to HTTPS"
+                            />
+                        </div>
+                        {saved !== '' && (
+                            <div className="rounded-lg border border-border bg-muted/30 p-3">
+                                <label className="flex cursor-pointer items-start gap-2.5 text-[13px] font-medium">
+                                    <Checkbox
+                                        checked={replace}
+                                        onCheckedChange={(checked) => setReplaceChoice(checked === true)}
+                                        className="mt-0.5"
+                                    />
+                                    Replace the saved traefik.yml
+                                </label>
+                                <p className="mt-1.5 text-xs text-muted-foreground">
+                                    {replace
+                                        ? 'Your edits are replaced by the generated file. A copy is kept as traefik.yml.bak.'
+                                        : lacksResolver
+                                          ? "The saved file is applied as is. It has no certificate resolver, so Let's Encrypt will not work."
+                                          : 'The saved file is applied as is, so the settings above do not change it.'}
+                                </p>
+                            </div>
+                        )}
+                    </div>
+                    <SheetFooter>
+                        <Button type="submit" size="sm" disabled={applying}>
+                            {applying && <RefreshCw className="size-3.5 animate-spin" />}
+                            Save &amp; Apply
+                        </Button>
+                    </SheetFooter>
+                </form>
+                <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />
+            </SheetContent>
+        </Sheet>
     );
 }
 
@@ -798,7 +953,7 @@ function configHint(path: string): string {
     return 'Traefik only watches dynamic/ for dynamic config, so this file is not loaded on its own.';
 }
 
-export default function Infra({
+function InfraPage({
     servers,
     selectedServerId,
     hostDir,
@@ -830,6 +985,7 @@ export default function Infra({
     const [isExpanded, setIsExpanded] = useState(false);
     const [isDiffOpen, setIsDiffOpen] = useState(false);
     const [isLogsOpen, setIsLogsOpen] = useState(false);
+    const [isSettingsOpen, setIsSettingsOpen] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [pendingAction, setPendingAction] = useState<'restart' | 'apply' | null>(null);
     const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
@@ -1032,14 +1188,14 @@ export default function Infra({
     }, [selectedServer?.id]);
 
     useEffect(() => {
-        if (!isExpanded || isDiffOpen || isLogsOpen) return;
+        if (!isExpanded || isDiffOpen || isLogsOpen || isSettingsOpen) return;
         const leave = (event: KeyboardEvent) => {
             // The editor and the new-file input claim Esc for themselves first.
             if (event.key === 'Escape' && !event.defaultPrevented) setIsExpanded(false);
         };
         window.addEventListener('keydown', leave);
         return () => window.removeEventListener('keydown', leave);
-    }, [isExpanded, isDiffOpen, isLogsOpen]);
+    }, [isExpanded, isDiffOpen, isLogsOpen, isSettingsOpen]);
 
     const handleSelectFile = (path: string) => {
         if (selectedServer) openFile(selectedServer.id, path);
@@ -1186,20 +1342,29 @@ export default function Infra({
         });
     };
 
-    const submitProxyAction = (action: 'restart' | 'apply', selectedServer: ServerItem) => {
+    const submitProxyAction = (
+        action: 'restart' | 'apply',
+        selectedServer: ServerItem,
+        settings?: ProxySettings,
+        onError?: (message: string) => void,
+    ) => {
         const data =
             action === 'apply'
                 ? {
-                      acme_email: selectedServer.proxy_acme_email,
-                      https_enabled: selectedServer.proxy_https_enabled,
-                      http_redirect: selectedServer.proxy_http_redirect,
+                      ...(settings ?? {
+                          acme_email: selectedServer.proxy_acme_email,
+                          https_enabled: selectedServer.proxy_https_enabled,
+                          http_redirect: selectedServer.proxy_http_redirect,
+                      }),
                   }
                 : {};
         setPendingAction(action);
         router.post(`/infra/servers/${selectedServer.id}/${action}`, data, {
             preserveScroll: true,
             preserveState: true,
+            onError: (errors) => onError?.(firstError(errors, 'Failed to apply the proxy settings.')),
             onSuccess: (page) => {
+                if (settings) setIsSettingsOpen(false);
                 // The handler redirects either way and reports failure in the flashed status.
                 const { status } = page.props;
                 if (typeof status === 'string' && /failed/i.test(status)) return;
@@ -1214,6 +1379,8 @@ export default function Infra({
             onFinish: () => setPendingAction(null),
         });
     };
+
+    const needsAcmeEmail = !!selectedServer?.proxy_https_enabled && !selectedServer.proxy_acme_email;
 
     const tabLabels = useMemo(
         () =>
@@ -1537,6 +1704,24 @@ export default function Infra({
                                             type="button"
                                             variant="ghost"
                                             size="icon"
+                                            onClick={() => setIsSettingsOpen(true)}
+                                            aria-label="Proxy / TLS settings"
+                                            title={
+                                                needsAcmeEmail
+                                                    ? "Proxy / TLS settings: Let's Encrypt email is missing"
+                                                    : 'Proxy / TLS settings'
+                                            }
+                                            className="relative size-7 rounded-md text-muted-foreground hover:text-foreground"
+                                        >
+                                            <ShieldCheck className="size-3.5" />
+                                            {needsAcmeEmail && (
+                                                <span className="absolute top-1 right-1 size-1.5 rounded-full bg-amber-500" />
+                                            )}
+                                        </Button>
+                                        <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon"
                                             onClick={() => runProxyAction('apply')}
                                             disabled={pendingAction !== null || isSaving}
                                             aria-label="Apply and recreate Traefik container"
@@ -1559,7 +1744,7 @@ export default function Infra({
                                             title="Save file (⌘S)"
                                             className={
                                                 isDirty
-                                                    ? 'size-7 rounded-md border border-border bg-muted/60 text-foreground hover:bg-muted'
+                                                    ? 'size-7 rounded-md border-transparent bg-emerald-600 text-white hover:bg-emerald-700 hover:text-white dark:hover:bg-emerald-700'
                                                     : 'size-7 rounded-md text-muted-foreground hover:text-foreground'
                                             }
                                         >
@@ -1650,6 +1835,18 @@ export default function Infra({
 
                     <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />
 
+                    {isSettingsOpen && (
+                        <ProxySettingsSheet
+                            server={selectedServer}
+                            applying={pendingAction !== null}
+                            unsavedNote={hasUnsaved ? ' Unsaved editor changes are not included.' : ''}
+                            onApply={(settings, onError) =>
+                                submitProxyAction('apply', selectedServer, settings, onError)
+                            }
+                            onClose={() => setIsSettingsOpen(false)}
+                        />
+                    )}
+
                     {isDiffOpen && file?.state === 'ready' && (
                         <TraefikDiffModal
                             onClose={() => setIsDiffOpen(false)}
@@ -1669,4 +1866,8 @@ export default function Infra({
             )}
         </div>
     );
+}
+
+export default function Infra(props: Parameters<typeof InfraPage>[0]) {
+    return <InfraPage key={useActiveWorkspaceKey()} {...props} />;
 }

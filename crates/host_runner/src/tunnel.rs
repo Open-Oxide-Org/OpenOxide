@@ -1,7 +1,7 @@
 //! Outbound dial-out tunnel for hosts the panel cannot reach (NAT, Vagrant, private VMs).
 //!
-//! The host opens a TCP (optionally TLS) connection to the panel, authenticates with one
-//! hello line, then *serves* gRPC on that single connection while the panel acts as the HTTP/2
+//! The host opens a TCP (optionally TLS) connection to the panel, or a WebSocket carrying mTLS for
+//! networks that only let HTTPS out, authenticates with one hello line, then *serves* gRPC on that single connection while the panel acts as the HTTP/2
 //! client. Every RPC (including `Invoke` and `PushModule`) works exactly as on a direct
 //! connection. When the link drops the host redials with exponential backoff and jitter.
 
@@ -17,14 +17,24 @@ use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 use tonic::transport::server::Connected;
 
+mod endpoint;
+#[cfg(feature = "tls")]
+mod websocket;
+
+pub use endpoint::{PanelEndpoint, WsUrl};
+
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Stays under the panel's 45 s stale cutoff with jitter, so a healthy host is not "recovered" over SSH.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A link that stayed up this long counts as healthy and resets the backoff.
 const HEALTHY_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct TunnelConfig {
-    /// `host:port` of the panel's tunnel listener.
-    pub panel_addr: String,
+    /// Where to dial first.
+    pub endpoint: PanelEndpoint,
+    /// Tried in order when `endpoint` cannot be linked; each redial starts over at `endpoint`.
+    pub fallbacks: Vec<PanelEndpoint>,
     pub token: String,
     pub instance_id: String,
     pub tls: bool,
@@ -40,7 +50,7 @@ pub struct TunnelMtls {
     pub ca_pem: String,
     /// This host's CA-signed `(certificate, key)` presented as the client certificate.
     pub identity: Option<(String, String)>,
-    /// Name to verify on the panel's certificate; defaults to the host in `panel_addr`.
+    /// Name to verify on the panel's certificate; defaults to the host of the endpoint dialed.
     pub server_name: Option<String>,
 }
 
@@ -122,20 +132,61 @@ impl<T> Connected for Tracked<T> {
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-async fn dial(cfg: &TunnelConfig) -> Result<Box<dyn Io>, String> {
-    let tcp = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&cfg.panel_addr))
+async fn connect(cfg: &TunnelConfig, endpoint: &PanelEndpoint) -> Result<Box<dyn Io>, String> {
+    match endpoint {
+        PanelEndpoint::Tcp(address) => {
+            let tcp = tcp_connect(address).await?;
+            Ok(if cfg.tls {
+                Box::new(tls_wrap(tcp, host_of(address), cfg.mtls.as_ref()).await?)
+            } else {
+                Box::new(tcp)
+            })
+        }
+        PanelEndpoint::WebSocket(url) => connect_websocket(cfg, url).await,
+    }
+}
+
+async fn tcp_connect(address: &str) -> Result<TcpStream, String> {
+    let tcp = TcpStream::connect(address)
         .await
-        .map_err(|_| "dial timed out".to_string())?
-        .map_err(|e| format!("dial {}: {e}", cfg.panel_addr))?;
+        .map_err(|e| format!("dial {address}: {e}"))?;
     agent_grpc::tune_tcp(&tcp);
-    let mut io: Box<dyn Io> = if cfg.tls {
-        Box::new(tls_wrap(tcp, &cfg.panel_addr, cfg.mtls.as_ref()).await?)
-    } else {
-        Box::new(tcp)
-    };
+    Ok(tcp)
+}
+
+fn host_of(address: &str) -> &str {
+    address
+        .rsplit_once(':')
+        .map_or(address, |(host, _)| host)
+        .trim_matches(['[', ']'])
+}
+
+/// A proxy terminates the outer TLS, so the link is only dialed when the inner layer pins the panel
+/// and proves this host.
+#[cfg(feature = "tls")]
+async fn connect_websocket(cfg: &TunnelConfig, url: &WsUrl) -> Result<Box<dyn Io>, String> {
+    let mtls = cfg
+        .mtls
+        .as_ref()
+        .filter(|mtls| cfg.tls && mtls.identity.is_some())
+        .ok_or("a WebSocket tunnel needs mutual TLS inside it (OPENOXIDE_TUNNEL_TLS, CA and client certificate)")?;
+    let socket = websocket::connect(url).await?;
+    Ok(Box::new(tls_wrap(socket, url.host(), Some(mtls)).await?))
+}
+
+#[cfg(not(feature = "tls"))]
+async fn connect_websocket(_: &TunnelConfig, _: &WsUrl) -> Result<Box<dyn Io>, String> {
+    Err("this build has no TLS support (enable the `tls` feature)".into())
+}
+
+async fn dial(cfg: &TunnelConfig, endpoint: &PanelEndpoint) -> Result<Box<dyn Io>, String> {
+    let mut io = tokio::time::timeout(DIAL_TIMEOUT, connect(cfg, endpoint))
+        .await
+        .map_err(|_| "dial timed out".to_string())??;
     io.write_all(tunnel_hello(&cfg.instance_id, &cfg.token).as_bytes())
         .await
         .map_err(|e| e.to_string())?;
+    io.flush().await.map_err(|e| e.to_string())?;
     // Read the ack byte-by-byte so no HTTP/2 bytes are swallowed by a buffer.
     let mut line = Vec::with_capacity(8);
     let mut byte = [0u8; 1];
@@ -171,30 +222,43 @@ impl<T: AsyncRead + Unpin + ?Sized> ReadOne for T {
 }
 
 #[cfg(feature = "tls")]
-async fn tls_wrap(
-    tcp: TcpStream,
-    addr: &str,
+async fn tls_wrap<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    host: &str,
     mtls: Option<&TunnelMtls>,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+) -> Result<tokio_rustls::client::TlsStream<S>, String> {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h).trim_matches(['[', ']']);
     let host = mtls.and_then(|m| m.server_name.as_deref()).unwrap_or(host);
-    let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
     let config = match mtls {
         Some(m) => agent_grpc::tls::client_config(
             m.ca_pem.as_bytes(),
             m.identity.as_ref().map(|(c, k)| (c.as_bytes(), k.as_bytes())),
         )?,
-        None => tokio_rustls::rustls::ClientConfig::builder()
-            .with_root_certificates(tokio_rustls::rustls::RootCertStore::from_iter(
-                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            ))
-            .with_no_client_auth(),
+        None => public_roots(),
     };
+    handshake(stream, host, config).await
+}
+
+#[cfg(feature = "tls")]
+fn public_roots() -> tokio_rustls::rustls::ClientConfig {
+    tokio_rustls::rustls::ClientConfig::builder()
+        .with_root_certificates(tokio_rustls::rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+        .with_no_client_auth()
+}
+
+#[cfg(feature = "tls")]
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    host: &str,
+    config: tokio_rustls::rustls::ClientConfig,
+) -> Result<tokio_rustls::client::TlsStream<S>, String> {
+    let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
     tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(name, tcp)
+        .connect(name, stream)
         .await
-        .map_err(|e| format!("tls handshake with {addr} (verifying name {host}) failed: {e}"))
+        .map_err(|e| format!("tls handshake (verifying name {host}) failed: {e}"))
 }
 
 #[cfg(not(feature = "tls"))]
@@ -202,10 +266,23 @@ async fn tls_wrap(_: TcpStream, _: &str, _: Option<&TunnelMtls>) -> Result<TcpSt
     Err("this build has no TLS support (enable the `tls` feature)".into())
 }
 
+/// The first endpoint, in order, that accepts this host.
+async fn dial_any(cfg: &TunnelConfig) -> Result<(Box<dyn Io>, &PanelEndpoint), String> {
+    let mut failures = Vec::new();
+    for endpoint in std::iter::once(&cfg.endpoint).chain(&cfg.fallbacks) {
+        match dial(cfg, endpoint).await {
+            Ok(io) => return Ok((io, endpoint)),
+            Err(error) => failures.push(format!("{endpoint}: {error}")),
+        }
+    }
+    Err(failures.join("; "))
+}
+
 /// Serves `svc` over one freshly dialed link until it drops. Returns how long it stayed up.
 async fn serve_link(cfg: &TunnelConfig, svc: Arc<HostService>) -> Result<Duration, String> {
-    let io = dial(cfg).await?;
-    tracing::info!(panel = %cfg.panel_addr, "tunnel established");
+    let (io, endpoint) = dial_any(cfg).await?;
+    tracing::info!(panel = %endpoint, "tunnel established");
+    svc.linked();
     let started = Instant::now();
     let (alive_tx, alive_rx) = oneshot::channel::<()>();
     let incoming = tokio_stream::once(Ok::<_, std::io::Error>(Tracked {
@@ -227,7 +304,7 @@ async fn serve_link(cfg: &TunnelConfig, svc: Arc<HostService>) -> Result<Duratio
 
 /// Redials forever; stops when `shutdown` resolves.
 pub async fn run(cfg: TunnelConfig, svc: Arc<HostService>, shutdown: impl Future<Output = ()>) {
-    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
+    let mut backoff = Backoff::new(Duration::from_secs(1), MAX_BACKOFF);
     tokio::pin!(shutdown);
     loop {
         let attempt = serve_link(&cfg, svc.clone());

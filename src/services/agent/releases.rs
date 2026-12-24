@@ -1,13 +1,15 @@
-//! Published `openoxide-host` builds and `.wasm` modules, plus the auto-publish check that lets
+//! Published `openoxide-host` builds, plus the auto-publish check that lets
 //! server setup use a staged build (`scripts/build-host.sh`) without a manual publish step.
 
 use std::path::{Path, PathBuf};
 
+use agent_grpc::ws::AGENT_TUNNEL_PATH;
 use laravel::model::create;
 use laravel::storage;
 use sha2::{Digest, Sha256};
 
 use crate::config::agent::Agent;
+use crate::config::servers::Servers;
 use crate::models::{AgentModule, AgentRelease, Server};
 
 /// Directory `scripts/build-host.sh` stages builds in.
@@ -15,8 +17,6 @@ const STAGING_DIR: &str = "storage/app/agent";
 const DEFAULT_VERSION: &str = "0.1.0";
 /// Length of the content hash in a version label; `openoxide-host` reports the same.
 const BUILD_HASH_LEN: usize = 12;
-/// Modules published together with every staged host build.
-const STAGED_MODULES: [(&str, &str); 1] = [("monitor", "wasm_monitor")];
 
 pub const HOST_BINARY: &str = "openoxide-host";
 
@@ -75,21 +75,44 @@ pub fn tunnel_address() -> Option<String> {
     Some(format!("{}:{port}", host_of(&public_url())?))
 }
 
-/// Like [`tunnel_address`], but the panel's own machine dials loopback: its public address often
-/// does not route back to itself (cloud NAT, home routers, firewalls).
+/// Like [`tunnel_address`], but the panel's own machine always dials loopback: its public address
+/// often does not route back to itself (cloud NAT, home routers, firewalls), and an explicit one may
+/// name a proxy the panel needs this agent to repair.
 pub fn tunnel_address_for(server: &Server) -> Option<String> {
     let section = laravel::config().section::<Agent>().clone();
     let listens_on_loopback = section.tunnel_listen.as_deref().is_some_and(|listen| {
         let host = listen.trim().rsplit_once(':').map_or("", |(host, _)| host);
         matches!(host, "0.0.0.0" | "[::]" | "127.0.0.1" | "localhost")
     });
-    let same_machine = ["host.docker.internal", "localhost", "127.0.0.1", "::1"]
-        .iter()
-        .any(|host| server.host.trim().eq_ignore_ascii_case(host));
-    if explicit_tunnel(&section).is_none() && same_machine && listens_on_loopback {
+    if is_panel_machine(server) && listens_on_loopback {
         return published_tunnel_port(&section).map(|port| format!("127.0.0.1:{port}"));
     }
     tunnel_address()
+}
+
+fn is_panel_machine(server: &Server) -> bool {
+    ["host.docker.internal", "localhost", "127.0.0.1", "::1"]
+        .iter()
+        .any(|host| server.host.trim().eq_ignore_ascii_case(host))
+        || (server.is_local == Some(true)
+            && laravel::config()
+                .section::<Servers>()
+                .current_host()
+                .is_some_and(|host| server.host.trim().eq_ignore_ascii_case(host)))
+}
+
+/// The WebSocket route on the panel's web port, which a host tries when the tunnel port is unreachable.
+/// Never for the panel's own machine, which must not depend on the proxy it may have to repair.
+pub fn tunnel_fallback_for(server: &Server) -> Option<String> {
+    let section = laravel::config().section::<Agent>().clone();
+    if !section.tunnel_ws || !section.mtls || is_panel_machine(server) {
+        return None;
+    }
+    let url = public_url();
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next().filter(|authority| !authority.is_empty())?;
+    (scheme.eq_ignore_ascii_case("https") && !is_loopback_url(&url))
+        .then(|| format!("wss://{authority}{AGENT_TUNNEL_PATH}"))
 }
 
 fn explicit_tunnel(section: &Agent) -> Option<String> {
@@ -238,16 +261,6 @@ pub fn find_staged_host(root: &Path, arch: &str) -> Option<StagedHost> {
     Some(StagedHost { binary, version })
 }
 
-fn find_staged_module(root: &Path, file: &str, built: &str) -> Option<PathBuf> {
-    [
-        root.join(STAGING_DIR).join("modules").join(format!("{file}.wasm")),
-        root.join("target/wasm32-unknown-unknown/wasm")
-            .join(format!("{built}.wasm")),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-}
-
 /// The auto-publish check run before every install: publishes a staged build never published before.
 /// A build that was published once is left alone, so a stale staging directory cannot downgrade hosts.
 pub async fn publish_staged(root: &Path, arch: &str) -> laravel::Result<Option<AgentRelease>> {
@@ -269,36 +282,7 @@ pub async fn publish_staged(root: &Path, arch: &str) -> laravel::Result<Option<A
         Some(release)
     };
 
-    publish_staged_modules(root, &staged.version, false).await?;
     Ok(release)
-}
-
-/// Publishes staged `.wasm` modules whose content changed. `promote` also brings back a build that was
-/// published earlier, which only an explicit publish may do.
-pub async fn publish_staged_modules(root: &Path, version: &str, promote: bool) -> laravel::Result<Vec<AgentModule>> {
-    let mut published = Vec::new();
-    for (name, built) in STAGED_MODULES {
-        let Some(path) = find_staged_module(root, name, built) else {
-            continue;
-        };
-        let bytes = tokio::fs::read(path).await?;
-        if !bytes.starts_with(b"\0asm") {
-            continue;
-        }
-        let sha256 = hex_digest(&bytes);
-        let is_latest = latest_module(name).await?.is_some_and(|module| module.sha256 == sha256);
-        let known = AgentModule::query()
-            .filter(AgentModule::name.eq(name))
-            .filter(AgentModule::sha256.eq(sha256.as_str()))
-            .first()
-            .await?
-            .is_some();
-        if is_latest || (known && !promote) {
-            continue;
-        }
-        published.push(publish_module(name, version, bytes).await?);
-    }
-    Ok(published)
 }
 
 #[cfg(test)]

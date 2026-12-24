@@ -4,8 +4,11 @@ mod dashboard;
 mod deployment_finished;
 mod deployment_log;
 mod swarm;
+mod workflow;
 
-pub use agent::{AgentRecovered, AgentStale, AgentStatusChanged, ContainersSampled, ServerMetricsUpdated};
+pub use agent::{
+    AgentRecovered, AgentStale, AgentStatusChanged, ContainersSampled, ServerMetricsUpdated, ServerReachable,
+};
 pub use audit_log::AuditRecorded;
 pub use dashboard::{DashboardInvalidated, DashboardScope};
 pub use deployment_finished::DeploymentFinished;
@@ -14,3 +17,4 @@ pub use swarm::{
     ClusterSnapshot, SwarmAction, SwarmFailureCode, SwarmOperationChanged, SwarmPhase, SwarmServerState,
     SwarmSnapshotsChanged,
 };
+pub use workflow::{BackupFailed, GitPushed, ServiceDown, StepSnapshot, WorkflowRunChanged};

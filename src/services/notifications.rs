@@ -39,7 +39,7 @@ fn enabled() -> bool {
 
 /// Per-channel event toggles. Channels saved before toggles existed carry none and receive every event.
 #[laravel::input]
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NotificationEvents {
     #[serde(default = "enabled")]
     pub app_deploy: bool,
@@ -86,7 +86,7 @@ impl NotificationEvents {
 }
 
 #[laravel::input]
-#[derive(Clone, Debug, Default, Serialize, laravel::db::Json)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, laravel::db::Json)]
 pub struct CustomHeader {
     pub key: String,
     pub value: Option<String>,
@@ -103,7 +103,7 @@ pub struct Alert<'a> {
 }
 
 #[laravel::input]
-#[derive(Clone, Debug, Default, Serialize, laravel::db::Json)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, laravel::db::Json)]
 pub struct NotificationChannelConfig {
     // Resend / SMTP
     pub api_key: Option<String>,

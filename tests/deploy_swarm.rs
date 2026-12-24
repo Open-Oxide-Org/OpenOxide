@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use app::jobs::DeployService;
 use app::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, DeployMode, Deployment, DeploymentStatus, Project, Server,
-    ServerTransport, Service, ServiceKind, User,
+    ServerTransport, Service, ServiceKind, ServiceMount, User,
 };
 use app::services::deploy::replica_lines;
 use app::services::deploy::swarm::distribute::{Distribution, decide, digest_for, spreads_across_nodes};
@@ -19,6 +19,7 @@ use serde_json::json;
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 struct Fixture {
+    user: User,
     service: Service,
     server: Server,
     deployment: Deployment,
@@ -76,6 +77,7 @@ async fn fixture(tag: &str, kind: ServiceKind) -> laravel::Result<Fixture> {
     .await?;
 
     Ok(Fixture {
+        user,
         service,
         server,
         deployment,
@@ -129,7 +131,8 @@ fn engine(outcome: Outcome, state: &Mutex<bool>) -> impl Fn(&str) -> (i32, Strin
             };
             let service = json!([{
                 "ID": "svc1", "Version": { "Index": 5 },
-                "Spec": { "Name": "s", "TaskTemplate": {
+                "PreviousSpec": { "Name": "s" },
+                "Spec": { "Name": "s", "Mode": { "Replicated": { "Replicas": 2 } }, "TaskTemplate": {
                     "ForceUpdate": 0,
                     "ContainerSpec": { "Image": format!("nginx:1.27@{DIGEST}") },
                 } },
@@ -159,6 +162,64 @@ fn engine(outcome: Outcome, state: &Mutex<bool>) -> impl Fn(&str) -> (i32, Strin
     }
 }
 
+/// Answers the agent commands of one request.
+async fn while_answering<T>(
+    f: &Fixture,
+    outcome: Outcome,
+    request: impl Future<Output = T>,
+) -> laravel::Result<(T, Vec<String>)> {
+    let state = Mutex::new(true);
+    let reply = engine(outcome, &state);
+    let answering = async {
+        loop {
+            answer_pending(f, &reply).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    };
+    let answered = tokio::select! {
+        answered = request => answered,
+        failed = answering => return failed,
+    };
+    Ok((answered, payloads(f).await?))
+}
+
+async fn answer_pending(f: &Fixture, reply: &impl Fn(&str) -> (i32, String)) -> laravel::Result<()> {
+    let pending = AgentCommand::query()
+        .filter(AgentCommand::server_id.eq(f.server.id))
+        .filter(AgentCommand::status.eq(AgentCommandStatus::Pending))
+        .get()
+        .await?;
+    for mut command in pending {
+        let (exit_code, output) = reply(&command.payload);
+        let status = if exit_code == 0 {
+            AgentCommandStatus::Succeeded
+        } else {
+            AgentCommandStatus::Failed
+        };
+        let log_path = LogKind::AgentCommand.path(command.id);
+        log_files::write(&log_path, &output).await?;
+        update!(command {
+            status: status,
+            exit_code: Some(exit_code),
+            log_path: Some(log_path.as_str()),
+            finished_at: Some(laravel::now()),
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn payloads(f: &Fixture) -> laravel::Result<Vec<String>> {
+    Ok(AgentCommand::query()
+        .filter(AgentCommand::server_id.eq(f.server.id))
+        .order_by(AgentCommand::id.asc())
+        .get()
+        .await?
+        .into_iter()
+        .map(|command| command.payload)
+        .collect())
+}
+
 async fn run(f: &Fixture, outcome: Outcome) -> laravel::Result<Vec<String>> {
     let state = Mutex::new(false);
     let reply = engine(outcome, &state);
@@ -167,28 +228,7 @@ async fn run(f: &Fixture, outcome: Outcome) -> laravel::Result<Vec<String>> {
     };
     let answering = async {
         loop {
-            let pending = AgentCommand::query()
-                .filter(AgentCommand::server_id.eq(f.server.id))
-                .filter(AgentCommand::status.eq(AgentCommandStatus::Pending))
-                .get()
-                .await?;
-            for mut command in pending {
-                let (exit_code, output) = reply(&command.payload);
-                let status = if exit_code == 0 {
-                    AgentCommandStatus::Succeeded
-                } else {
-                    AgentCommandStatus::Failed
-                };
-                let log_path = LogKind::AgentCommand.path(command.id);
-                log_files::write(&log_path, &output).await?;
-                update!(command {
-                    status: status,
-                    exit_code: Some(exit_code),
-                    log_path: Some(log_path.as_str()),
-                    finished_at: Some(laravel::now()),
-                })
-                .await?;
-            }
+            answer_pending(f, &reply).await?;
             let deployment = Deployment::query().find_or_fail(f.deployment.id).await?;
             if matches!(
                 deployment.status,
@@ -203,14 +243,7 @@ async fn run(f: &Fixture, outcome: Outcome) -> laravel::Result<Vec<String>> {
     result?;
     answered?;
 
-    Ok(AgentCommand::query()
-        .filter(AgentCommand::server_id.eq(f.server.id))
-        .order_by(AgentCommand::id.asc())
-        .get()
-        .await?
-        .into_iter()
-        .map(|command| command.payload)
-        .collect())
+    payloads(f).await
 }
 
 fn used(commands: &[String], needles: &[&str]) -> bool {
@@ -389,5 +422,91 @@ async fn a_source_built_image_on_several_replicas_is_refused_before_anything_is_
         "{commands:#?}"
     );
     assert!(!used(&commands, &[r#""stack""#, r#""deploy""#]));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_database_is_pinned_to_the_node_its_first_deploy_put_its_data_on(_app: Application) -> laravel::Result<()> {
+    let f = fixture("pinned", ServiceKind::Database).await?;
+    let mut service = Service::find_or_fail(f.service.id).await?;
+    update!(service {
+        source_type: None::<String>,
+        image: Some("redis:7"),
+        db_kind: Some("REDIS"),
+        replicas: 1,
+    })
+    .await?;
+    run(&f, Outcome::Converges).await?;
+
+    let logs = Deployment::find_or_fail(f.deployment.id).await?.logs().await;
+    let service = Service::find_or_fail(f.service.id).await?;
+    assert_eq!(service.swarm_last_update_state.as_deref(), Some("completed"), "{logs}");
+    assert_eq!(service.swarm().unwrap().pinned_node.as_deref(), Some("manager-1"));
+    assert_eq!(service.replicas, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_service_placed_by_its_own_constraints_is_not_pinned(_app: Application) -> laravel::Result<()> {
+    let f = fixture("constrained", ServiceKind::App).await?;
+    create!(ServiceMount {
+        service_id: f.service.id,
+        mount_type: "volume",
+        source: "data",
+        target: "/data",
+        read_only: false,
+    })
+    .await?;
+    let mut service = Service::find_or_fail(f.service.id).await?;
+    update!(service {
+        swarm_settings: Some(json!({ "placement": { "Constraints": ["node.hostname==worker-1"] } }).to_string()),
+    })
+    .await?;
+    run(&f, Outcome::Converges).await?;
+
+    let service = Service::find_or_fail(f.service.id).await?;
+    assert_eq!(service.swarm_last_update_state.as_deref(), Some("completed"));
+    assert_eq!(service.swarm().unwrap().pinned_node, None);
+    Ok(())
+}
+
+#[laravel::test]
+async fn scaling_and_rolling_back_leave_the_service_with_the_count_docker_runs(
+    app: Application,
+) -> laravel::Result<()> {
+    let f = fixture("replicas", ServiceKind::App).await?;
+    let mut deployment = Deployment::find_or_fail(f.deployment.id).await?;
+    update!(deployment {
+        status: DeploymentStatus::Succeeded
+    })
+    .await?;
+    let mut service = Service::find_or_fail(f.service.id).await?;
+    update!(service { replicas: 5 }).await?;
+    let url = format!("/services/{}", service.id);
+
+    let rollback = async {
+        app.post(format!("{url}/swarm/rollbacks"))
+            .acting_as(&f.user)
+            .json(json!({}))
+            .await
+    };
+    let (rolled_back, _) = while_answering(&f, Outcome::RollsBack, rollback).await?;
+    rolled_back.assert_ok();
+    // The fake cluster's spec holds two replicas.
+    assert_eq!(Service::find_or_fail(service.id).await?.replicas, 2);
+
+    update!(service { replicas: 1 }).await?;
+    let scale = async {
+        app.post(format!("{url}/scalings"))
+            .acting_as(&f.user)
+            .json(json!({ "replicas": 2 }))
+            .await
+    };
+    let (scaled, commands) = while_answering(&f, Outcome::Converges, scale).await?;
+    scaled.assert_ok();
+    assert!(used(&commands, &["scale", "_app=2"]), "{commands:#?}");
+    let service = Service::find_or_fail(service.id).await?;
+    assert_eq!(service.replicas, 2);
+    assert_eq!(service.desired_replicas(), 2);
     Ok(())
 }

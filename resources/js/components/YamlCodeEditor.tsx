@@ -1,10 +1,11 @@
+import type { CompletionSource } from '@codemirror/autocomplete';
 import { diagnosticCount } from '@codemirror/lint';
-import { Prec } from '@codemirror/state';
-import { type EditorView, keymap, type ViewUpdate } from '@codemirror/view';
+import { EditorState, Prec, Transaction } from '@codemirror/state';
+import { EditorView, keymap, type ViewUpdate } from '@codemirror/view';
 import CodeMirror from '@uiw/react-codemirror';
 import { CircleCheck, CircleX, Lock } from 'lucide-react';
 import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type CodeLanguage, codeExtensions, yamlLint } from '../lib/codemirror';
+import { type CodeLanguage, codeExtensions, type TemplateVariable, yamlLint } from '../lib/codemirror';
 import { cn } from '../lib/utils';
 
 export type { CodeLanguage };
@@ -19,10 +20,38 @@ interface YamlCodeEditorProps {
     placeholder?: string;
     language?: CodeLanguage;
     lint?: boolean;
+    /** Line numbers and fold gutter; off for compact form fields. */
+    lineNumbers?: boolean;
+    /** Wraps long lines instead of scrolling sideways. */
+    wrap?: boolean;
+    /** One line only: Enter does nothing and pasted line breaks become spaces. */
+    singleLine?: boolean;
     className?: string;
+    /** Offered after typing `{{`. */
+    templateVariables?: TemplateVariable[];
+    /** Extra suggestions; keep it stable, a new one reconfigures the editor. */
+    completions?: CompletionSource;
     /** Shows the IDE status bar, with this content on its left. */
     status?: ReactNode;
 }
+
+const singleLineOnly = [
+    Prec.high(keymap.of([{ key: 'Enter', run: () => true }])),
+    EditorState.transactionFilter.of((transaction) => {
+        if (!transaction.docChanged || transaction.newDoc.lines <= 1) return transaction;
+        const changes: { from: number; to: number; insert: string }[] = [];
+        transaction.changes.iterChanges((from, to, _fromB, _toB, inserted) =>
+            changes.push({ from, to, insert: inserted.toString().replace(/\r?\n/g, ' ') }),
+        );
+        if (changes.length !== 1) return [];
+        const [{ from, insert }] = changes;
+        return {
+            changes,
+            selection: { anchor: from + insert.length },
+            userEvent: transaction.annotation(Transaction.userEvent),
+        };
+    }),
+];
 
 /** Undo history lives as long as the instance, so give it a `key` per document. */
 export function YamlCodeEditor({
@@ -34,7 +63,12 @@ export function YamlCodeEditor({
     placeholder,
     language = 'yaml',
     lint = true,
+    lineNumbers = true,
+    wrap = false,
+    singleLine = false,
     className,
+    templateVariables,
+    completions,
     status,
 }: YamlCodeEditorProps) {
     const hasStatusBar = status !== undefined;
@@ -116,7 +150,9 @@ export function YamlCodeEditor({
 
     const extensions = useMemo(
         () => [
-            ...codeExtensions(language),
+            ...codeExtensions(language, templateVariables, completions),
+            wrap ? EditorView.lineWrapping : [],
+            singleLine ? singleLineOnly : [],
             linting ? yamlLint : [],
             Prec.high(
                 keymap.of([
@@ -131,7 +167,7 @@ export function YamlCodeEditor({
                 ]),
             ),
         ],
-        [language, linting],
+        [language, linting, wrap, singleLine, templateVariables, completions],
     );
 
     return (
@@ -167,6 +203,7 @@ export function YamlCodeEditor({
                     placeholder={placeholder}
                     extensions={extensions}
                     theme="none"
+                    basicSetup={lineNumbers ? undefined : { lineNumbers: false, foldGutter: false }}
                     height="100%"
                     className="absolute inset-0"
                 />

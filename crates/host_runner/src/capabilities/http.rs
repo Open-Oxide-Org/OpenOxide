@@ -7,12 +7,41 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const MAX_BODY_BYTES: usize = 1 << 20;
 const MAX_HEAD_BYTES: usize = 32 * 1024;
+/// Cancellation is checked between reads. A quiet connection is woken less and less often, up to
+/// `IDLE_SLICE`, which bounds how late a cancellation is noticed.
+const FIRST_SLICE: Duration = Duration::from_millis(100);
+const IDLE_SLICE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, thiserror::Error)]
+pub enum HttpError {
+    #[error("timeout")]
+    Timeout,
+    #[error("cancelled")]
+    Cancelled,
+    /// The request is not one the policy lets out.
+    #[error("{0}")]
+    Refused(String),
+    #[error("{context}: {source}")]
+    Io { context: String, source: std::io::Error },
+    /// The peer hung up before the reply was complete.
+    #[error("connection closed {0}")]
+    Truncated(&'static str),
+    #[error("{0}")]
+    Malformed(&'static str),
+}
+
+fn io_error(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> HttpError {
+    let context = context.into();
+    move |source| HttpError::Io { context, source }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct HttpRequest {
@@ -49,11 +78,19 @@ enum Conn {
 }
 
 impl Conn {
-    fn set_timeout(&self, d: Duration) {
+    fn set_read_timeout(&self, d: Duration) {
         let d = Some(d.max(Duration::from_millis(1)));
         let _ = match self {
-            Conn::Unix(s) => s.set_read_timeout(d).and(s.set_write_timeout(d)),
-            Conn::Tcp(s) => s.set_read_timeout(d).and(s.set_write_timeout(d)),
+            Conn::Unix(s) => s.set_read_timeout(d),
+            Conn::Tcp(s) => s.set_read_timeout(d),
+        };
+    }
+
+    fn set_write_timeout(&self, d: Duration) {
+        let d = Some(d.max(Duration::from_millis(1)));
+        let _ = match self {
+            Conn::Unix(s) => s.set_write_timeout(d),
+            Conn::Tcp(s) => s.set_write_timeout(d),
         };
     }
 }
@@ -77,30 +114,96 @@ impl Write for Conn {
     }
 }
 
-fn connect(policy: &Policy, req: &HttpRequest, budget: Duration) -> Result<(Conn, String), String> {
+/// `UnixStream::connect` waits forever once a server that stopped accepting has a full backlog, so
+/// the socket connects without blocking and asks again until the deadline.
+pub(super) fn connect_unix(
+    path: &Path,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<UnixStream, HttpError> {
+    let context = path.display().to_string();
+    let failed = |source| HttpError::Io {
+        context: context.clone(),
+        source,
+    };
+    // SAFETY: a zeroed `sockaddr_un` is valid, and the path is checked to fit with its terminator.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as _;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= address.sun_path.len() {
+        return Err(failed(std::io::ErrorKind::InvalidInput.into()));
+    }
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as _;
+    }
+    // SAFETY: a new descriptor, owned by `OwnedFd` at once.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(failed(std::io::Error::last_os_error()));
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    let length = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    let mut pause = Duration::from_millis(5);
+    // SAFETY: `address` outlives each call and `length` is its size.
+    while unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), length) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ) {
+            return Err(failed(error));
+        }
+        if cancelled() {
+            return Err(HttpError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(HttpError::Timeout);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(FIRST_SLICE);
+    }
+    let stream = UnixStream::from(socket);
+    stream.set_nonblocking(false).map_err(failed)?;
+    Ok(stream)
+}
+
+fn connect(
+    policy: &Policy,
+    req: &HttpRequest,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Conn, String), HttpError> {
     match (&req.socket, &req.host) {
         (Some(sock), None) => {
             let p = Path::new(sock);
             if !policy.unix_sockets.iter().any(|allowed| allowed == p) {
-                return Err(format!("socket `{sock}` is not allow-listed"));
+                return Err(HttpError::Refused(format!("socket `{sock}` is not allow-listed")));
             }
-            Ok((
-                Conn::Unix(UnixStream::connect(p).map_err(|e| format!("{sock}: {e}"))?),
-                "localhost".into(),
-            ))
+            Ok((Conn::Unix(connect_unix(p, deadline, cancelled)?), "localhost".into()))
         }
         (None, Some(host)) => {
             let addr = host
                 .to_socket_addrs()
-                .map_err(|e| format!("{host}: {e}"))?
+                .map_err(io_error(host.as_str()))?
                 .find(|a| a.ip().is_loopback())
-                .ok_or_else(|| format!("host `{host}` is not a loopback address"))?;
+                .ok_or_else(|| HttpError::Refused(format!("host `{host}` is not a loopback address")))?;
+            let budget = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
             Ok((
-                Conn::Tcp(TcpStream::connect_timeout(&addr, budget).map_err(|e| format!("{host}: {e}"))?),
+                Conn::Tcp(TcpStream::connect_timeout(&addr, budget).map_err(io_error(host.as_str()))?),
                 host.clone(),
             ))
         }
-        _ => Err("exactly one of `socket` or `host` is required".into()),
+        _ => Err(HttpError::Refused(
+            "exactly one of `socket` or `host` is required".into(),
+        )),
     }
 }
 
@@ -112,19 +215,21 @@ pub fn request(
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
     on_body: &mut dyn FnMut(&[u8]) -> bool,
-) -> Result<Head, String> {
+) -> Result<Head, HttpError> {
     if !req.path.starts_with('/') || req.path.bytes().any(|b| b <= b' ' || b == 0x7f) {
-        return Err("path must start with `/` and contain no whitespace".into());
+        return Err(HttpError::Refused(
+            "path must start with `/` and contain no whitespace".into(),
+        ));
     }
     let method = req.method.to_ascii_uppercase();
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "PATCH") {
-        return Err(format!("method `{method}` is not allowed"));
+        return Err(HttpError::Refused(format!("method `{method}` is not allowed")));
     }
     let left = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
     let wanted = req.timeout_ms.map(Duration::from_millis).unwrap_or(left(deadline));
     let deadline = deadline.min(Instant::now() + wanted);
-    let (mut conn, host) = connect(policy, req, left(deadline))?;
-    conn.set_timeout(left(deadline));
+    let (mut conn, host) = connect(policy, req, deadline, cancelled)?;
+    conn.set_write_timeout(left(deadline));
 
     let body = req.body.as_deref().unwrap_or("");
     let mut head = format!(
@@ -149,7 +254,7 @@ pub fn request(
     head.push_str("\r\n");
     conn.write_all(head.as_bytes())
         .and_then(|_| conn.write_all(body.as_bytes()))
-        .map_err(|e| format!("write: {e}"))?;
+        .map_err(io_error("write"))?;
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 16 * 1024];
@@ -158,11 +263,11 @@ pub fn request(
             break pos + 4;
         }
         if raw.len() > MAX_HEAD_BYTES {
-            return Err("response head too large".into());
+            return Err(HttpError::Malformed("response head too large"));
         }
         let n = read_some(&mut conn, &mut buf, deadline, cancelled)?;
         if n == 0 {
-            return Err("connection closed before response head".into());
+            return Err(HttpError::Truncated("before the response head"));
         }
         raw.extend_from_slice(&buf[..n]);
     };
@@ -172,7 +277,7 @@ pub fn request(
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or("malformed status line")?;
+        .ok_or(HttpError::Malformed("malformed status line"))?;
     let headers: BTreeMap<String, String> = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
@@ -192,7 +297,8 @@ pub fn request(
         if chunked {
             decode_chunked(&mut source, on_body)?;
         } else {
-            source.pump(on_body)?;
+            let length = headers.get("content-length").and_then(|v| v.parse::<u64>().ok());
+            source.pump(length, on_body)?;
         }
     }
     Ok(Head { status, headers })
@@ -203,21 +309,23 @@ fn read_some(
     buf: &mut [u8],
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
-) -> Result<usize, String> {
+) -> Result<usize, HttpError> {
+    let mut slice = FIRST_SLICE;
     loop {
         if cancelled() {
-            return Err("cancelled".into());
+            return Err(HttpError::Cancelled);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("timeout".into());
+            return Err(HttpError::Timeout);
         }
-        // Short slices so cancellation is noticed promptly.
-        conn.set_timeout(left.min(Duration::from_millis(100)));
+        conn.set_read_timeout(left.min(slice));
         match conn.read(buf) {
             Ok(n) => return Ok(n),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(e) => return Err(format!("read: {e}")),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                slice = (slice * 2).min(IDLE_SLICE);
+            }
+            Err(e) => return Err(io_error("read")(e)),
         }
     }
 }
@@ -230,52 +338,64 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    fn fill(&mut self) -> Result<bool, String> {
+    fn fill(&mut self) -> Result<bool, HttpError> {
         let mut buf = [0u8; 16 * 1024];
         let n = read_some(self.conn, &mut buf, self.deadline, self.cancelled)?;
         self.pending.extend_from_slice(&buf[..n]);
         Ok(n > 0)
     }
 
-    fn pump(&mut self, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), String> {
+    /// Forwards the body until EOF, or until `length` bytes when the reply declared one.
+    fn pump(&mut self, length: Option<u64>, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), HttpError> {
+        let mut left = length.unwrap_or(u64::MAX);
         loop {
-            if !self.pending.is_empty() && !on_body(&std::mem::take(&mut self.pending)) {
+            let mut data = std::mem::take(&mut self.pending);
+            data.truncate(data.len().min(usize::try_from(left).unwrap_or(usize::MAX)));
+            left -= data.len() as u64;
+            if !data.is_empty() && !on_body(&data) {
+                return Ok(());
+            }
+            if left == 0 {
                 return Ok(());
             }
             if !self.fill()? {
-                return Ok(());
+                return match length {
+                    Some(_) => Err(HttpError::Truncated("before the whole body arrived")),
+                    None => Ok(()),
+                };
             }
         }
     }
 
-    fn take_line(&mut self) -> Result<Option<String>, String> {
+    fn take_line(&mut self) -> Result<String, HttpError> {
         loop {
             if let Some(pos) = self.pending.windows(2).position(|w| w == b"\r\n") {
                 let line = String::from_utf8_lossy(&self.pending[..pos]).into_owned();
                 self.pending.drain(..pos + 2);
-                return Ok(Some(line));
+                return Ok(line);
             }
-            if self.pending.len() > 1024 || !self.fill()? {
-                return Ok(None);
+            if self.pending.len() > 1024 {
+                return Err(HttpError::Malformed("chunk line too long"));
+            }
+            if !self.fill()? {
+                return Err(HttpError::Truncated("before the last chunk"));
             }
         }
     }
 }
 
-fn decode_chunked(src: &mut Source<'_>, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), String> {
+fn decode_chunked(src: &mut Source<'_>, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), HttpError> {
     loop {
-        let Some(line) = src.take_line()? else {
-            return Ok(());
-        };
+        let line = src.take_line()?;
         let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "bad chunk size".to_string())?;
+            .map_err(|_| HttpError::Malformed("bad chunk size"))?;
         if size == 0 {
             return Ok(());
         }
         let mut remaining = size;
         while remaining > 0 {
             if src.pending.is_empty() && !src.fill()? {
-                return Err("connection closed mid-chunk".into());
+                return Err(HttpError::Truncated("mid-chunk"));
             }
             let take = remaining.min(src.pending.len());
             let piece: Vec<u8> = src.pending.drain(..take).collect();
@@ -289,32 +409,27 @@ fn decode_chunked(src: &mut Source<'_>, on_body: &mut dyn FnMut(&[u8]) -> bool) 
     }
 }
 
-/// Buffered convenience: response as `{status, headers, body, truncated}`.
-pub fn request_buffered(
-    policy: &Policy,
-    req: &HttpRequest,
-    deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<serde_json::Value, String> {
-    let (head, body, truncated) = request_body(policy, req, deadline, cancelled)?;
-    Ok(serde_json::json!({
-        "status": head.status,
-        "headers": head.headers,
-        "body": String::from_utf8_lossy(&body),
-        "truncated": truncated,
-    }))
-}
-
 pub fn request_body(
     policy: &Policy,
     req: &HttpRequest,
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
-) -> Result<(Head, Vec<u8>, bool), String> {
+) -> Result<(Head, Vec<u8>, bool), HttpError> {
+    request_body_within(MAX_BODY_BYTES, policy, req, deadline, cancelled)
+}
+
+/// [`request_body`] keeping at most `limit` bytes.
+pub(super) fn request_body_within(
+    limit: usize,
+    policy: &Policy,
+    req: &HttpRequest,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Head, Vec<u8>, bool), HttpError> {
     let mut body = Vec::new();
     let mut truncated = false;
     let head = request(policy, req, deadline, cancelled, &mut |data| {
-        let room = MAX_BODY_BYTES.saturating_sub(body.len());
+        let room = limit.saturating_sub(body.len());
         body.extend_from_slice(&data[..data.len().min(room)]);
         truncated |= data.len() > room;
         !truncated

@@ -74,7 +74,7 @@ async fn with_mail_a_reset_link_sets_a_new_password(app: Application) -> laravel
     app.post("/login")
         .form([("email", "owner@example.com"), ("password", "brand-new-password")])
         .await
-        .assert_redirect_to("/projects");
+        .assert_redirect_to("/overview");
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 import { useHttp, usePage } from '@inertiajs/react';
-import { Check, Copy, Crown, Loader2, Pencil, Trash2 } from 'lucide-react';
+import { Check, Copy, Crown, Loader2, LogOut, Pencil, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { errorMessage } from '../../lib/errorMessage';
@@ -14,6 +14,7 @@ import { StatusBadge } from '../ui/table';
 import { DropdownMenuItem } from '../ui/dropdown';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 import type {
+    ClusterProblem,
     ClusterSnapshot,
     NodeChange,
     SwarmClusterRef,
@@ -21,6 +22,7 @@ import type {
     SwarmOverview,
     SwarmServerState,
     SwarmSnapshotEvent,
+    StaleReason,
 } from './swarmTypes';
 
 export type { SwarmClusterRef } from './swarmTypes';
@@ -28,6 +30,7 @@ export type { SwarmClusterRef } from './swarmTypes';
 export type Pending =
     | { kind: 'leave'; server?: { id: number; name: string } }
     | { kind: 'forceLeave'; server?: { id: number; name: string } }
+    | { kind: 'selfLeave'; server: { id: number; name: string }; otherWorkspace?: boolean }
     | { kind: 'remove'; node: SwarmNode; name?: string }
     | { kind: 'demote'; node: SwarmNode; name?: string }
     | { kind: 'promote'; node: SwarmNode; name?: string };
@@ -47,6 +50,14 @@ export const PENDING_COPY: Record<
         label: 'Remove',
         description: () =>
             'This is the last manager and Swarm apps are still running. Removing it dissolves the cluster and stops all of them.',
+    },
+    selfLeave: {
+        title: 'Leave cluster (force)',
+        label: 'Force leave cluster',
+        description: (p) =>
+            p.kind === 'selfLeave'
+                ? `No manager is reachable, so this node (${p.server.name}) will leave the Swarm cluster locally using --force. Running Swarm services on this node will stop and this node will become standalone again.${p.otherWorkspace ? ' The cluster it leaves belongs to another workspace.' : ''}`
+                : '',
     },
     remove: {
         title: 'Remove from cluster',
@@ -127,16 +138,40 @@ export function NodeRole({ node }: { node: SwarmNode }) {
     );
 }
 
-export function NodeAvailability({ node }: { node: SwarmNode }) {
-    return <ToneBadge tone={AVAILABILITY_TONE[node.availability] ?? 'muted'}>{node.availability}</ToneBadge>;
+/** Why the node's recorded state cannot be shown as live, or null when it can. */
+export function unknownReason(node: SwarmNode): string | null {
+    if (node.server_status === 'offline') return 'server offline';
+    if (node.stale === 'unreachable') return 'cluster unreachable';
+    return node.stale === 'outdated' ? 'last read failed' : null;
 }
 
-export function nodeStatusTone(node: SwarmNode): DotTone {
-    return node.status === 'ready' ? 'success' : 'danger';
+/** The dot and words for one node: live status and availability, or Unknown with the reason. */
+export function nodeHealth(node: SwarmNode): { tone: DotTone; label: string } {
+    const reason = unknownReason(node);
+    if (reason) return { tone: node.server_status === 'offline' ? 'warning' : 'muted', label: `Unknown (${reason})` };
+    const status = node.status || 'unknown';
+    return {
+        tone: node.status === 'ready' ? (AVAILABILITY_TONE[node.availability] ?? 'muted') : 'danger',
+        label: `${capitalize(node.availability)} · ${capitalize(status)}`,
+    };
+}
+
+const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+export function NodeAvailability({ node }: { node: SwarmNode }) {
+    const tone = unknownReason(node) ? 'muted' : (AVAILABILITY_TONE[node.availability] ?? 'muted');
+    return <ToneBadge tone={tone}>{node.availability}</ToneBadge>;
 }
 
 export function NodeStatus({ node }: { node: SwarmNode }) {
-    return <ToneBadge tone={nodeStatusTone(node)}>{node.status || 'unknown'}</ToneBadge>;
+    const reason = unknownReason(node);
+    if (!reason)
+        return <ToneBadge tone={node.status === 'ready' ? 'success' : 'danger'}>{node.status || 'unknown'}</ToneBadge>;
+    return (
+        <span title={capitalize(reason)}>
+            <ToneBadge tone={node.server_status === 'offline' ? 'warning' : 'muted'}>unknown</ToneBadge>
+        </span>
+    );
 }
 
 /** The registered server's name wins over the raw Docker hostname (often `ip-172-…`). */
@@ -147,6 +182,7 @@ export function nodeTitle(node: SwarmNode, server?: { name: string } | null): st
 export function NodeMenu({
     node,
     server,
+    onSelfLeave,
     onAsk,
     onManage,
 }: {
@@ -154,19 +190,28 @@ export function NodeMenu({
     server?: { id: number; name: string } | null;
     onAsk: (pending: Pending) => void;
     onManage: (node: SwarmNode) => void;
+    /** Set when the node's server can only leave on its own. */
+    onSelfLeave?: () => void;
 }) {
     return (
         <RowMenu label={nodeTitle(node, server)}>
             <DropdownMenuItem className="gap-2 text-xs" onClick={() => onManage(node)}>
                 <Pencil className="size-3.5" /> Edit
             </DropdownMenuItem>
+            {onSelfLeave && (
+                <DropdownMenuItem variant="destructive" className="gap-2 text-xs" onClick={onSelfLeave}>
+                    <LogOut className="size-3.5" /> Leave cluster (force)
+                </DropdownMenuItem>
+            )}
             {!node.current && (
                 <DropdownMenuItem
                     variant="destructive"
                     className="gap-2 text-xs"
+                    disabled={node.stale === 'unreachable'}
                     onClick={() => onAsk({ kind: 'remove', node })}
                 >
-                    <Trash2 className="size-3.5" /> Remove
+                    <Trash2 className="size-3.5" />
+                    {node.stale === 'unreachable' ? 'Remove (no manager reachable)' : 'Remove'}
                 </DropdownMenuItem>
             )}
         </RowMenu>
@@ -495,10 +540,32 @@ export function useSwarmCluster(
         setPending(null);
     }, [serverId, allMode]);
 
+    const problems = useMemo<ClusterProblem[]>(
+        () =>
+            ids.flatMap((id) => {
+                const snapshot = snapshots[id];
+                if (!snapshot || (snapshot.manager_reachable && !snapshot.error)) return [];
+                const reason: StaleReason = snapshot.manager_reachable ? 'outdated' : 'unreachable';
+                return [
+                    {
+                        serverId: id,
+                        reason,
+                        error: snapshot.error ?? snapshot.overview?.nodes_error ?? null,
+                        checkedAt: snapshot.synced_at,
+                        readAt: snapshot.overview?.read_at ?? null,
+                    },
+                ];
+            }),
+        [ids, snapshots],
+    );
+
     const { overview, error } = useMemo(() => {
         const parts = ids.flatMap((id) => {
             const snapshot = snapshots[id];
-            return snapshot?.overview ? [{ serverId: id, overview: snapshot.overview }] : [];
+            if (!snapshot?.overview) return [];
+            const stale = problems.find((problem) => problem.serverId === id)?.reason;
+            const nodes = snapshot.overview.nodes.map((node) => ({ ...node, stale }));
+            return [{ serverId: id, overview: { ...snapshot.overview, nodes } }];
         });
         const failure = ids.map((id) => snapshots[id]?.error).find(Boolean) ?? null;
         if (allMode) {
@@ -507,7 +574,7 @@ export function useSwarmCluster(
             return { overview: mergeOverviews(parts), error: null };
         }
         return { overview: parts[0]?.overview ?? null, error: parts.length === 0 ? failure : null };
-    }, [ids, snapshots, allMode]);
+    }, [ids, snapshots, allMode, problems]);
 
     const finish = (event: SwarmOperationEvent, intent: Intent) => {
         if (event.phase === 'completed') {
@@ -641,7 +708,10 @@ export function useSwarmCluster(
         setPending(null);
         if (!current) return;
         const nodeServer = 'node' in current ? current.node.server_id : undefined;
-        const leaveServer = current.kind === 'leave' || current.kind === 'forceLeave' ? current.server?.id : undefined;
+        const leaveServer =
+            current.kind === 'leave' || current.kind === 'forceLeave' || current.kind === 'selfLeave'
+                ? current.server?.id
+                : undefined;
         if (serverId === undefined && nodeServer === undefined && leaveServer === undefined) return;
         const nodeName = (node: SwarmNode, explicit?: string) =>
             explicit || resolveName?.(node) || node.hostname || 'Node';
@@ -663,6 +733,7 @@ export function useSwarmCluster(
                 );
                 break;
             case 'forceLeave':
+            case 'selfLeave':
                 queue('delete', `/servers/${leaveServer ?? serverId}/swarm?force=1`, {});
                 break;
             case 'demote':
@@ -680,6 +751,7 @@ export function useSwarmCluster(
     return {
         overview,
         error,
+        problems,
         loading,
         syncing: syncingNow,
         serverStates,

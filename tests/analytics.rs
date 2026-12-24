@@ -175,6 +175,7 @@ async fn owner_sees_the_report_for_a_range(app: Application) -> laravel::Result<
         .assert_json_path("summary.avg_latency_ms", 20.0)
         .assert_json_path("summary.bytes_sent", 400)
         .assert_json_count_at("series", 60)
+        .assert_json_path("series.59.duration_ms", 80)
         .assert_json_path("countries.0.value", "IN")
         .assert_json_path("paths.0.value", "/")
         .assert_json_path("paths.0.requests", 3);

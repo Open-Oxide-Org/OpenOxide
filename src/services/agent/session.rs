@@ -1,17 +1,23 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use agent_grpc::client::Client;
+use agent_grpc::v1::CancelExecRequest;
 use laravel::container::Inject;
 use laravel::model::{create, update};
 use laravel::time::{Dates, Timestamp, ToSpan};
 use tokio::task::AbortHandle;
 
+use super::history::{self, ContainerRecorder};
 use super::registry::AgentRegistry;
 use super::types::{ContainerStat, Metrics, ServiceStat};
 use crate::config::agent::Agent;
 use crate::events::{AgentRecovered, AgentStatusChanged, ServerMetricsUpdated};
-use crate::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerMetric, ServerStatus, Service};
+use crate::models::{
+    AgentCommand, AgentCommandStatus, AgentStatus, Resolution, Server, ServerMetric, ServerStatus, Service,
+};
 use crate::services::log_files::{self, LogKind};
+use crate::services::server_executor::REATTACH_GRACE;
 
 /// Renewed on every heartbeat, so only a dead owner lets it lapse.
 const COMMAND_LEASE_SECONDS: i64 = 90;
@@ -25,6 +31,17 @@ pub struct Connection {
     pub instance_id: String,
     /// Id `AgentRegistry::register_grpc` gave this link.
     pub link: u64,
+    /// The host records its own metrics history, so the panel's database gets no rows for it.
+    pub keeps_history: bool,
+    /// The host keeps commands running while the link is down.
+    pub detaches: bool,
+}
+
+/// A command this link is following.
+struct Running {
+    task: AbortHandle,
+    /// Its id on the host when the command survives the link, so another link can rejoin it.
+    host_id: Option<String>,
 }
 
 pub(super) struct Session {
@@ -34,10 +51,11 @@ pub(super) struct Session {
     pub(super) output: HashMap<u64, String>,
     /// Identifies this link as the owner of the commands it claims.
     owner: String,
-    running: HashMap<u64, AbortHandle>,
+    running: HashMap<u64, Running>,
     heartbeat_written: Instant,
     metric_row_written: Option<Instant>,
     service_stats_written: Option<Instant>,
+    containers: ContainerRecorder,
 }
 
 impl Session {
@@ -52,6 +70,7 @@ impl Session {
             heartbeat_written: Instant::now(),
             metric_row_written: None,
             service_stats_written: None,
+            containers: ContainerRecorder::default(),
         }
     }
 
@@ -61,6 +80,15 @@ impl Session {
 
     pub(super) fn server(&self) -> &Server {
         &self.server
+    }
+
+    /// Whether the server is gone or its token changed. A failed read is not a revocation.
+    pub(super) async fn is_revoked(&self, credential: Option<&str>) -> bool {
+        match Server::find(self.server.id).await {
+            Ok(Some(server)) => super::bearer_token(&server).as_deref() != credential,
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     pub(super) async fn mark_connected(&mut self) -> laravel::Result<()> {
@@ -78,6 +106,7 @@ impl Session {
             stale_alerted_at: None::<laravel::time::Timestamp>,
             agent_error: None::<String>,
             recovery_attempts: 0,
+            check_failures: 0,
             next_recovery_at: None::<laravel::time::Timestamp>,
             status: ServerStatus::Online,
         })
@@ -131,16 +160,26 @@ impl Session {
     }
 
     async fn record_metric_row(&mut self, metrics: &Metrics) {
-        if self
+        let due = self
             .metric_row_written
-            .is_none_or(|at| at.elapsed() >= METRIC_ROW_EVERY)
-        {
+            .is_none_or(|at| at.elapsed() >= METRIC_ROW_EVERY);
+        if due && !self.connection.keeps_history {
             match store_metrics(self.server.id, metrics).await {
                 Ok(_) => self.metric_row_written = Some(Instant::now()),
                 Err(error) => tracing::warn!(server_id = self.server.id, %error, "Could not store server metrics"),
             }
         }
         broadcast_metrics(self.server.id, metrics).await;
+    }
+
+    pub(super) async fn record_container_history(&mut self, containers: &[ContainerStat]) {
+        if self.connection.keeps_history {
+            return;
+        }
+        let at = laravel::now().timestamp();
+        if let Err(error) = self.containers.record(self.server.id, containers, at).await {
+            tracing::warn!(server_id = self.server.id, %error, "Could not store container metrics");
+        }
     }
 
     /// Caches the latest per-service usage on `services`, for the first paint of a page.
@@ -205,8 +244,78 @@ impl Session {
         matches!(claimed, Ok(1))
     }
 
-    pub(super) fn track(&mut self, id: u64, task: AbortHandle) {
-        self.running.insert(id, task);
+    pub(super) fn track(&mut self, id: u64, task: AbortHandle, host_id: Option<String>) {
+        let host_id = host_id.filter(|_| self.connection.detaches);
+        self.running.insert(id, Running { task, host_id });
+    }
+
+    pub(super) fn detaches(&self) -> bool {
+        self.connection.detaches
+    }
+
+    /// Commands a lost link left running on this host.
+    pub(super) async fn detached_commands(&self) -> Vec<AgentCommand> {
+        AgentCommand::query()
+            .filter(AgentCommand::server_id.eq(self.server.id))
+            .filter(AgentCommand::owner.is_null())
+            .filter(AgentCommand::status.is_in(AgentCommandStatus::IN_FLIGHT))
+            .get()
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Takes over a detached command; `None` when someone else got there first. Otherwise the
+    /// output frame to resume after.
+    pub(super) async fn adopt(&self, command: &AgentCommand) -> Option<u64> {
+        let adopted = update!(
+            AgentCommand::query()
+                .filter(AgentCommand::id.eq(command.id) & AgentCommand::owner.is_null())
+        {
+            owner: Some(self.owner.as_str()),
+            lease_until: Some(lease_deadline()),
+            updated_at: laravel::now(),
+        })
+        .await;
+        if !matches!(adopted, Ok(1)) {
+            return None;
+        }
+        if let Some(seq) = self.registry.output_seq(command.id) {
+            return Some(seq);
+        }
+        // Another panel process stored part of the output; the host's replay replaces it.
+        if let Err(error) = store_output(command.id, "").await {
+            tracing::warn!(command_id = command.id, %error, "Could not reset command output");
+        }
+        Some(0)
+    }
+
+    pub(super) fn record_output(&mut self, id: u64, text: &str, seq: u64) -> usize {
+        if seq > 0 {
+            self.registry.record_output_seq(id, seq);
+        }
+        let pending = self.output.entry(id).or_default();
+        pending.push_str(text);
+        pending.len()
+    }
+
+    /// Hands a command that outlives this link back, to be adopted while the lease lasts.
+    pub(super) async fn release(&mut self, id: u64) {
+        self.running.remove(&id);
+        let grace = REATTACH_GRACE.as_secs() as i64;
+        let lease: Timestamp = laravel::now().plus(grace.seconds()).into();
+        let released = update!(AgentCommand::query().filter(
+            AgentCommand::id.eq(id)
+                & AgentCommand::owner.eq(self.owner.as_str())
+                & AgentCommand::status.is_in(AgentCommandStatus::IN_FLIGHT)
+        ) {
+            owner: None::<String>,
+            lease_until: Some(lease),
+            updated_at: laravel::now(),
+        })
+        .await;
+        if let Err(error) = released {
+            tracing::warn!(command_id = id, %error, "Could not release the command");
+        }
     }
 
     pub(super) async fn renew_leases(&self) {
@@ -229,7 +338,7 @@ impl Session {
     }
 
     /// Drops the stream of every command whose caller gave up, which makes the host kill it.
-    pub(super) async fn stop_cancelled(&mut self) {
+    pub(super) async fn stop_cancelled(&mut self, client: &Client) {
         if self.running.is_empty() {
             return;
         }
@@ -242,8 +351,11 @@ impl Session {
             .unwrap_or_default();
 
         for command in cancelled {
-            if let Some(task) = self.running.get(&command.id) {
-                task.abort();
+            if let Some(running) = self.running.get(&command.id) {
+                running.task.abort();
+                if let Some(host_id) = running.host_id.clone() {
+                    cancel_on_host(client.clone(), host_id);
+                }
             }
             self.finish_command(command.id, 130, Some("Cancelled.".to_string()))
                 .await;
@@ -297,6 +409,7 @@ impl Session {
 
     pub(super) async fn finish_command(&mut self, id: u64, exit: i32, error: Option<String>) {
         self.running.remove(&id);
+        self.registry.forget_output_seq(id);
         let tail = self.output.remove(&id).unwrap_or_default();
         let Some(command) = self.owned_command(id).await else {
             return;
@@ -336,10 +449,11 @@ impl Session {
         }
     }
 
-    pub(super) async fn finish(&mut self) {
+    /// `revoked` links leave nothing behind to be rejoined.
+    pub(super) async fn finish(&mut self, revoked: bool) {
         self.flush_output().await;
         // A replaced link must also settle its own commands; nothing else will receive their results...
-        self.fail_in_flight_commands().await;
+        self.settle_in_flight_commands(revoked).await;
 
         if !self.registry.remove_grpc(self.server.id, self.connection.link) {
             return;
@@ -370,17 +484,35 @@ impl Session {
         .await;
     }
 
-    async fn fail_in_flight_commands(&mut self) {
-        for (id, task) in std::mem::take(&mut self.running) {
-            task.abort();
-            self.finish_command(id, 1, Some("Agent disconnected.".to_string()))
-                .await;
+    async fn settle_in_flight_commands(&mut self, revoked: bool) {
+        for (id, running) in std::mem::take(&mut self.running) {
+            running.task.abort();
+            if running.host_id.is_some() && !revoked {
+                self.release(id).await;
+            } else {
+                self.finish_command(id, 1, Some("Agent disconnected.".to_string()))
+                    .await;
+            }
         }
     }
 }
 
+/// Fire and forget: a host that cannot be reached kills the command at its own deadline.
+pub(super) fn cancel_on_host(mut client: Client, command_id: String) {
+    tokio::spawn(async move {
+        let _ = client.cancel_exec(CancelExecRequest { command_id }).await;
+    });
+}
+
 fn lease_deadline() -> Timestamp {
     laravel::now().plus(COMMAND_LEASE_SECONDS.seconds()).into()
+}
+
+/// The panel service a container belongs to.
+pub(crate) fn service_id_of(name: &str, compose_project: Option<&str>) -> Option<u64> {
+    name.strip_prefix("openoxide-svc-")
+        .and_then(|_| crate::services::containers::panel_service_id(name))
+        .or_else(|| compose_project?.parse().ok())
 }
 
 /// Sums container usage per service: `openoxide-svc-{id}` for apps and databases,
@@ -388,12 +520,9 @@ fn lease_deadline() -> Timestamp {
 pub fn aggregate_service_stats(containers: &[ContainerStat]) -> Vec<ServiceStat> {
     let mut totals: Vec<ServiceStat> = Vec::new();
     for container in containers {
-        let service_id = container
-            .name
-            .strip_prefix("openoxide-svc-")
-            .and_then(|_| crate::services::containers::panel_service_id(&container.name))
-            .or_else(|| container.compose_project.as_deref().and_then(|p| p.parse().ok()));
-        let Some(service_id) = service_id else { continue };
+        let Some(service_id) = service_id_of(&container.name, container.compose_project.as_deref()) else {
+            continue;
+        };
 
         match totals.iter_mut().find(|t| t.service_id == service_id) {
             Some(total) => {
@@ -431,6 +560,26 @@ pub async fn broadcast_metrics(server_id: u64, metrics: &Metrics) {
 
 /// The history row; callers throttle it to `METRIC_ROW_EVERY`.
 pub async fn store_metrics(server_id: u64, metrics: &Metrics) -> laravel::Result<ServerMetric> {
+    let now = laravel::now().timestamp();
+    let previous = ServerMetric::query()
+        .filter(ServerMetric::server_id.eq(server_id) & ServerMetric::resolution.eq(Resolution::OneMinute))
+        .order_by(ServerMetric::recorded_at.desc())
+        .first()
+        .await?;
+    let rates = previous.map(|previous| {
+        let seconds = now.as_second() - previous.recorded_at.as_second();
+        // A zero counter was never read (SSH samples have none), so there is nothing to compare with.
+        let since = |value: u64, before: i64| match u64::try_from(before) {
+            Ok(before) if before > 0 => history::rate(value, before, seconds),
+            _ => 0.0,
+        };
+        (
+            since(metrics.net_rx, previous.net_rx),
+            since(metrics.net_tx, previous.net_tx),
+        )
+    });
+    let (net_rx_rate, net_tx_rate) = rates.unwrap_or_default();
+
     create!(ServerMetric {
         server_id,
         cpu_percent: metrics.cpu_percent,
@@ -442,7 +591,11 @@ pub async fn store_metrics(server_id: u64, metrics: &Metrics) -> laravel::Result
         net_rx: clamp(metrics.net_rx),
         net_tx: clamp(metrics.net_tx),
         containers_running: i32::try_from(metrics.containers_running).unwrap_or(i32::MAX),
-        recorded_at: laravel::now(),
+        recorded_at: now,
+        cpu_max: metrics.cpu_percent,
+        mem_used_max: clamp(metrics.mem_used),
+        net_rx_rate: net_rx_rate,
+        net_tx_rate: net_tx_rate,
     })
     .await
 }
@@ -450,7 +603,7 @@ pub async fn store_metrics(server_id: u64, metrics: &Metrics) -> laravel::Result
 /// How often a sample becomes a history row, however often samples arrive.
 pub const METRIC_ROW_INTERVAL: Duration = METRIC_ROW_EVERY;
 
-fn clamp(value: u64) -> i64 {
+pub(super) fn clamp(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 

@@ -3,11 +3,14 @@ use super::toolbox::{self, Toolbox};
 use agent_grpc::EXEC_ALLOWED_PROGRAMS;
 use serde::Deserialize;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Includes the `sbin` directories that hold `ufw`, `iptables` and `ss`.
+const SCRIPT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const BIN_DIRS: [&str; 5] = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 // `docker system ...` stays out of the CLI list; anything the Engine API offers is reachable
 // through the `unix_http` capability on the Docker socket instead.
@@ -143,7 +146,8 @@ pub struct ExecRequest {
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
-    pub stdin: Option<String>,
+    #[serde(deserialize_with = "text_bytes")]
+    pub stdin: Option<Vec<u8>>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Working directory; must resolve inside `Policy::fs_roots`.
@@ -152,6 +156,11 @@ pub struct ExecRequest {
     /// Forward output as `emit_chunk` frames instead of buffering it (Invoke only).
     #[serde(default)]
     pub stream: bool,
+}
+
+/// JSON requests carry stdin as text; over gRPC it is already bytes.
+fn text_bytes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.map(String::into_bytes))
 }
 
 #[derive(Debug)]
@@ -166,6 +175,8 @@ pub enum ExecError {
     Denied(String),
     Timeout,
     Spawn(String),
+    /// The program was never started, so running the same command again is safe.
+    NotStarted(String),
     Limit,
     Cancelled,
 }
@@ -175,7 +186,7 @@ impl std::fmt::Display for ExecError {
         match self {
             Self::Denied(m) => write!(f, "denied: {m}"),
             Self::Timeout => write!(f, "timeout"),
-            Self::Spawn(m) => write!(f, "spawn: {m}"),
+            Self::Spawn(m) | Self::NotStarted(m) => write!(f, "spawn: {m}"),
             Self::Limit => write!(f, "output limit exceeded"),
             Self::Cancelled => write!(f, "cancelled"),
         }
@@ -582,6 +593,8 @@ pub enum Pipe {
 
 /// Receives live output; returning `false` or `cancelled() == true` kills the process group.
 pub trait Sink {
+    /// Told when the command must be over, so that a `chunk` which waits never waits past it.
+    fn set_deadline(&mut self, _deadline: Instant) {}
     fn chunk(&mut self, pipe: Pipe, data: &[u8]) -> bool;
     fn cancelled(&self) -> bool {
         false
@@ -593,11 +606,13 @@ pub trait Sink {
 struct GroupGuard {
     pid: i32,
     child: std::process::Child,
+    reaped: bool,
 }
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+        // No `try_wait` here: it would reap an exited leader and leave its children holding the pipes.
+        if !self.reaped {
             unsafe { libc::kill(-self.pid, libc::SIGKILL) };
             let _ = self.child.wait();
         }
@@ -661,8 +676,8 @@ pub fn run_cancellable(
     })
 }
 
-/// Like [`run`] but forwards output as it arrives. The pipes are drained through a bounded
-/// channel, so a slow sink back-pressures the child instead of growing memory.
+/// Like [`run`] but forwards output as it arrives. One thread moves all three pipes, so a slow
+/// sink back-pressures the child, and nothing is left waiting on a descendant that kept them open.
 pub fn run_streaming(
     policy: &Policy,
     req: &ExecRequest,
@@ -713,94 +728,182 @@ pub fn run_streaming(
         }
     }
     cmd.envs(env);
-    cmd.stdin(if req.stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| ExecError::Spawn(e.to_string()))?;
-    let pid = child.id() as i32;
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take().expect("piped");
-    let stderr = child.stderr.take().expect("piped");
-    let mut guard = GroupGuard { pid, child };
+    drive(cmd, req.stdin.as_deref(), timeout, sink)
+}
 
-    if let (Some(data), Some(mut stdin)) = (req.stdin.clone(), stdin) {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(data.as_bytes());
-        });
+/// Runs a `/bin/sh` script the panel built, with the same streaming, deadline and process-group
+/// handling as an allow-listed program. The caller decides whether shells are allowed at all.
+pub fn run_script(
+    script: &str,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    sink: &mut dyn Sink,
+) -> Result<i32, ExecError> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(script)
+        .env_clear()
+        .env("PATH", SCRIPT_PATH)
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .process_group(0);
+    for key in ["HOME", "DOCKER_HOST", "DOCKER_CONFIG"] {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
     }
+    drive(cmd, stdin, timeout, sink)
+}
 
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(Pipe, Vec<u8>)>(8);
-    let pump = |mut r: Box<dyn Read + Send>, pipe: Pipe, tx: std::sync::mpsc::SyncSender<(Pipe, Vec<u8>)>| {
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 16 * 1024];
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 || tx.send((pipe, buf[..n].to_vec())).is_err() {
-                    break;
-                }
-            }
-        })
+/// Feeds and drains a command in its own process group until it exits, times out or is cancelled.
+fn drive(mut cmd: Command, stdin: Option<&[u8]>, timeout: Duration, sink: &mut dyn Sink) -> Result<i32, ExecError> {
+    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| ExecError::NotStarted(e.to_string()))?;
+    let pid = child.id() as i32;
+    let mut pipes = Pipes::new(&mut child, stdin);
+    let mut guard = GroupGuard {
+        pid,
+        child,
+        reaped: false,
     };
-    let readers = [
-        pump(Box::new(stdout), Pipe::Stdout, tx.clone()),
-        pump(Box::new(stderr), Pipe::Stderr, tx),
-    ];
+    let io = |e: std::io::Error| ExecError::Spawn(e.to_string());
+    pipes.set_nonblocking().map_err(io)?;
 
     let deadline = Instant::now() + timeout;
-    let mut status = None;
-    let outcome = loop {
-        match rx.recv_timeout(Duration::from_millis(5)) {
-            Ok((pipe, data)) => {
-                if !sink.chunk(pipe, &data) {
-                    break Err(ExecError::Limit);
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // Both pipes closed: the child is finishing; wait for the exit status.
-                loop {
-                    match guard.child.try_wait() {
-                        Ok(Some(s)) => {
-                            status = Some(s);
-                            break;
-                        }
-                        Ok(None) if sink.cancelled() => break,
-                        Ok(None) if Instant::now() >= deadline => break,
-                        Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                        Err(e) => return Err(ExecError::Spawn(e.to_string())),
-                    }
-                }
-                break if status.is_some() {
-                    Ok(())
-                } else if sink.cancelled() {
-                    Err(ExecError::Cancelled)
-                } else {
-                    Err(ExecError::Timeout)
-                };
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
+    sink.set_deadline(deadline);
+    let expired = |sink: &dyn Sink| {
         if sink.cancelled() {
-            break Err(ExecError::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            break Err(ExecError::Timeout);
+            Some(ExecError::Cancelled)
+        } else if Instant::now() >= deadline {
+            Some(ExecError::Timeout)
+        } else {
+            None
         }
     };
-    if let Err(e) = outcome {
-        // Dropping the guard kills the group; closing the pipes releases the readers.
-        drop(guard);
-        drop(rx);
-        for r in readers {
-            let _ = r.join();
+    let mut buf = [0u8; 16 * 1024];
+    while pipes.open() {
+        pipes.wait(Duration::from_millis(5)).map_err(io)?;
+        pipes.feed();
+        for pipe in [Pipe::Stdout, Pipe::Stderr] {
+            if let Some(n) = pipes.read(pipe, &mut buf)
+                && !sink.chunk(pipe, &buf[..n])
+            {
+                // Dropping the guard kills the group.
+                return Err(expired(sink).unwrap_or(ExecError::Limit));
+            }
         }
-        return Err(e);
+        if let Some(error) = expired(sink) {
+            return Err(error);
+        }
     }
-    drop(rx);
-    for r in readers {
-        let _ = r.join();
+    // Both pipes closed: the child is finishing; wait for the exit status.
+    loop {
+        if let Some(status) = guard.child.try_wait().map_err(io)? {
+            guard.reaped = true;
+            return Ok(status.code().unwrap_or(-1));
+        }
+        if let Some(error) = expired(sink) {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(status.and_then(|s| s.code()).unwrap_or(-1))
+}
+
+/// The parent's ends of a child's pipes, all non-blocking.
+struct Pipes<'a> {
+    stdin: Option<(std::process::ChildStdin, &'a [u8])>,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+}
+
+impl<'a> Pipes<'a> {
+    fn new(child: &mut std::process::Child, input: Option<&'a [u8]>) -> Self {
+        Self {
+            stdin: child.stdin.take().zip(input),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+        }
+    }
+
+    fn descriptors(&self) -> [libc::pollfd; 3] {
+        let entry = |fd: Option<i32>, events| libc::pollfd {
+            fd: fd.unwrap_or(-1),
+            events,
+            revents: 0,
+        };
+        [
+            entry(self.stdin.as_ref().map(|(pipe, _)| pipe.as_raw_fd()), libc::POLLOUT),
+            entry(self.stdout.as_ref().map(AsRawFd::as_raw_fd), libc::POLLIN),
+            entry(self.stderr.as_ref().map(AsRawFd::as_raw_fd), libc::POLLIN),
+        ]
+    }
+
+    fn set_nonblocking(&self) -> std::io::Result<()> {
+        for fd in self.descriptors().iter().map(|entry| entry.fd).filter(|fd| *fd >= 0) {
+            // SAFETY: flag changes on a descriptor `self` owns.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn open(&self) -> bool {
+        self.stdout.is_some() || self.stderr.is_some()
+    }
+
+    fn wait(&self, limit: Duration) -> std::io::Result<()> {
+        let mut entries = self.descriptors();
+        // SAFETY: `entries` outlives the call and its length is passed with it.
+        let ready = unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as _, limit.as_millis() as i32) };
+        let error = std::io::Error::last_os_error();
+        if ready < 0 && error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Writes what the child will take now, closing its input once it has everything.
+    fn feed(&mut self) {
+        let Some((pipe, rest)) = &mut self.stdin else { return };
+        match pipe.write(rest) {
+            Ok(n) => *rest = &rest[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => *rest = &[],
+        }
+        if rest.is_empty() {
+            self.stdin = None;
+        }
+    }
+
+    fn read(&mut self, pipe: Pipe, buf: &mut [u8]) -> Option<usize> {
+        let result = match pipe {
+            Pipe::Stdout => self.stdout.as_mut()?.read(buf),
+            Pipe::Stderr => self.stderr.as_mut()?.read(buf),
+        };
+        match result {
+            Ok(n) if n > 0 => Some(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                None
+            }
+            _ => {
+                match pipe {
+                    Pipe::Stdout => self.stdout = None,
+                    Pipe::Stderr => self.stderr = None,
+                }
+                None
+            }
+        }
+    }
 }

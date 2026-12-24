@@ -1,9 +1,8 @@
-import { ActiveSessions } from './ActiveSessions';
-import { ApiTokens } from './ApiTokens';
 import { useForm } from '@inertiajs/react';
-import { Palette, Upload, User as UserIcon } from 'lucide-react';
+import { Eye, EyeOff, Palette, Pencil, RotateCcw, Upload, User as UserIcon, X } from 'lucide-react';
 import {
     type ChangeEvent,
+    type ComponentProps,
     type FormEvent,
     type ReactNode,
     useEffect,
@@ -14,8 +13,6 @@ import {
 } from 'react';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
-import { UserAvatar } from '../shared/UserAvatar';
-import { WizardField } from '../shared/StepTimeline';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 
@@ -54,10 +51,6 @@ function isSolidColorAvatar(val?: string | null): boolean {
     return !!val && val.startsWith('#');
 }
 
-export function formatDate(iso: string): string {
-    return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-}
-
 export function useProfileForm(user: AccountUser) {
     const form = useForm({
         name: user.name,
@@ -75,7 +68,7 @@ export function useProfileForm(user: AccountUser) {
         syncProfile();
     }, [user.name, user.email, user.avatar]);
 
-    const submit = (e: FormEvent) => {
+    const submit = (e: Pick<FormEvent, 'preventDefault'>) => {
         e.preventDefault();
         form.patch('/settings/profile', {
             preserveScroll: true,
@@ -98,228 +91,219 @@ export function useProfileForm(user: AccountUser) {
     return { form, submit, discard };
 }
 
-export function usePasswordForm() {
+export function usePasswordForm(onSaved?: () => void) {
     const form = useForm({
         current_password: '',
         password: '',
         password_confirmation: '',
     });
-    const formId = useId();
-    const toggleRef = useRef<HTMLButtonElement>(null);
-    const [open, setOpen] = useState(false);
-
-    const close = () => {
-        setOpen(false);
-        form.reset();
-        form.clearErrors();
-        toggleRef.current?.focus();
-    };
-
-    const toggle = () => {
-        if (form.processing) return;
-        if (open) close();
-        else setOpen(true);
-    };
 
     const submit = (e: FormEvent) => {
         e.preventDefault();
         form.patch('/settings/password', {
             preserveScroll: true,
             preserveState: true,
-            onSuccess: close,
+            onSuccess: () => {
+                discard();
+                onSaved?.();
+            },
         });
     };
 
-    return { form, formId, toggleRef, open, close, toggle, submit };
+    const discard = () => {
+        form.reset();
+        form.clearErrors();
+    };
+
+    return { form, submit, discard };
 }
 
-export function PasswordFields({ form }: { form: ReturnType<typeof usePasswordForm>['form'] }) {
-    const id = useId();
-    const field = (name: keyof typeof form.data, label: string, autoComplete: string, hint?: string) => (
-        <WizardField label={label} htmlFor={`${id}-${name}`}>
-            <Input
-                id={`${id}-${name}`}
-                type="password"
-                required
-                minLength={name === 'password' ? 8 : undefined}
-                autoComplete={autoComplete}
-                value={form.data[name]}
-                onChange={(e) => form.setData(name, e.target.value)}
-            />
-            {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
-            <FieldError message={form.errors[name]} />
-        </WizardField>
-    );
+export function PasswordInput({ id, label, ...props }: ComponentProps<typeof Input> & { id: string; label: string }) {
+    const [visible, setVisible] = useState(false);
+    const actionLabel = `${visible ? 'Hide' : 'Show'} ${label.toLowerCase()}`;
 
     return (
-        <>
-            {field('current_password', 'Current password', 'current-password')}
-            {field('password', 'New password', 'new-password', 'At least 8 characters.')}
-            {field('password_confirmation', 'Confirm new password', 'new-password')}
-        </>
-    );
-}
-
-export function AccountForms({ user, passwordChangedAt }: { user: AccountUser; passwordChangedAt?: string }) {
-    const { form: profileForm, submit: handleProfileSubmit, discard } = useProfileForm(user);
-    const password = usePasswordForm();
-    const passwordForm = password.form;
-
-    const memberSince = user.created_at ? formatDate(user.created_at) : '—';
-
-    return (
-        <div className="@container">
-            <div className="flex w-full max-w-5xl flex-col">
-                <SettingsSection title="Profile" description="How you appear in the panel and the audit log.">
-                    <form onSubmit={handleProfileSubmit} className="overflow-hidden rounded-xl border bg-card">
-                        <div className="flex items-center gap-3 p-4 @lg:gap-4 @lg:p-5">
-                            <UserAvatar avatar={profileForm.data.avatar} size="xl" />
-                            <div className="min-w-0 flex-1">
-                                <p className="truncate text-base font-semibold tracking-[-0.01em] text-foreground">
-                                    {profileForm.data.name.trim() || 'Unnamed'}
-                                </p>
-                                <p className="truncate text-xs text-muted-foreground">
-                                    Owner · Member since {memberSince}
-                                </p>
-                            </div>
-                        </div>
-
-                        <div className="divide-y divide-border/60 border-t border-border/60">
-                            <FieldRow label="Avatar">
-                                <AvatarPicker
-                                    avatarValue={profileForm.data.avatar}
-                                    onChange={(val) => profileForm.setData('avatar', val)}
-                                />
-                                <FieldError message={profileForm.errors.avatar} />
-                            </FieldRow>
-                            <FieldRow label="Full name" htmlFor="name">
-                                <Input
-                                    id="name"
-                                    required
-                                    autoComplete="name"
-                                    className="max-w-sm"
-                                    value={profileForm.data.name}
-                                    onChange={(e) => profileForm.setData('name', e.target.value)}
-                                />
-                                <FieldError message={profileForm.errors.name} />
-                            </FieldRow>
-                            <FieldRow label="Email" htmlFor="email">
-                                <Input
-                                    id="email"
-                                    type="email"
-                                    required
-                                    autoComplete="email"
-                                    className="max-w-sm"
-                                    value={profileForm.data.email}
-                                    onChange={(e) => profileForm.setData('email', e.target.value)}
-                                />
-                                <p className="text-xs text-muted-foreground">You sign in with this address.</p>
-                                <FieldError message={profileForm.errors.email} />
-                            </FieldRow>
-                        </div>
-
-                        {profileForm.isDirty && (
-                            <div className="flex animate-in flex-wrap items-center justify-end gap-2 border-t border-border/60 bg-muted/30 px-4 py-3 duration-200 @lg:px-5 fade-in-0">
-                                <span className="mr-auto text-xs text-muted-foreground">Unsaved changes</span>
-                                <Button type="button" variant="ghost" size="sm" onClick={discard}>
-                                    Discard
-                                </Button>
-                                <Button type="submit" size="sm" disabled={profileForm.processing}>
-                                    {profileForm.processing ? 'Saving…' : 'Save changes'}
-                                </Button>
-                            </div>
-                        )}
-                    </form>
-                </SettingsSection>
-
-                <SettingsSection title="Security" description="How you get into your account.">
-                    <div className="rounded-xl border bg-card">
-                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 @lg:px-5">
-                            <div className="min-w-0">
-                                <p className="text-[13px] font-medium text-foreground">Password</p>
-                                <p className="mt-0.5 text-xs text-muted-foreground">
-                                    {passwordChangedAt
-                                        ? `Last changed ${formatDate(passwordChangedAt)}`
-                                        : 'Use one you don’t use anywhere else.'}
-                                </p>
-                            </div>
-                            <Button
-                                ref={password.toggleRef}
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                aria-expanded={password.open}
-                                aria-controls={password.formId}
-                                aria-disabled={passwordForm.processing}
-                                onClick={password.toggle}
-                            >
-                                Change password
-                            </Button>
-                        </div>
-                        <form
-                            id={password.formId}
-                            hidden={!password.open}
-                            onSubmit={password.submit}
-                            className="border-t border-border/60"
-                        >
-                            <div className="max-w-md space-y-4 px-4 py-4 @lg:px-5">
-                                <PasswordFields form={passwordForm} />
-                            </div>
-                            <div className="flex flex-wrap justify-end gap-2 border-t border-border/60 px-4 py-3 @lg:px-5">
-                                <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={password.close}
-                                    disabled={passwordForm.processing}
-                                >
-                                    Cancel
-                                </Button>
-                                <Button type="submit" size="sm" disabled={passwordForm.processing}>
-                                    {passwordForm.processing ? 'Updating…' : 'Update password'}
-                                </Button>
-                            </div>
-                        </form>
-                    </div>
-                    <ActiveSessions />
-                </SettingsSection>
-
-                <SettingsSection title="API access" description="Let scripts and other services call the API.">
-                    <ApiTokens />
-                </SettingsSection>
-            </div>
+        <div className="relative">
+            <Input {...props} id={id} type={visible ? 'text' : 'password'} required className="pr-10" />
+            <button
+                type="button"
+                aria-label={actionLabel}
+                title={actionLabel}
+                aria-controls={id}
+                onClick={() => setVisible(!visible)}
+                className="absolute top-1/2 right-1 flex size-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+            >
+                {visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+            </button>
         </div>
     );
 }
 
-function SettingsSection({
-    title,
-    description,
-    children,
-}: {
-    title: string;
-    description: string;
-    children: ReactNode;
-}) {
+type PasswordForm = ReturnType<typeof usePasswordForm>;
+
+function PasswordFields({ password: { form, submit }, onCancel }: { password: PasswordForm; onCancel?: () => void }) {
+    const id = useId();
+    const filled = Object.values(form.data).every(Boolean);
+    const field = (name: keyof typeof form.data, label: string, autoComplete: string, hint?: string) => (
+        <Field label={label} htmlFor={`${id}-${name}`} hint={hint} error={form.errors[name]}>
+            <PasswordInput
+                id={`${id}-${name}`}
+                label={label}
+                minLength={name === 'password' ? 8 : undefined}
+                autoComplete={autoComplete}
+                aria-invalid={form.errors[name] ? true : undefined}
+                value={form.data[name]}
+                onChange={(e) => form.setData(name, e.target.value)}
+            />
+        </Field>
+    );
+
     return (
-        <section className="grid gap-x-10 gap-y-3 border-border/60 py-5 first:pt-0 last:pb-0 not-first:border-t @lg:py-6 @3xl:grid-cols-[220px_minmax(0,1fr)]">
-            <div>
-                <h2 className="text-sm font-semibold text-foreground">{title}</h2>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{description}</p>
+        <form onSubmit={submit} className="space-y-4">
+            {field('current_password', 'Current password', 'current-password')}
+            {field('password', 'New password', 'new-password', 'At least 8 characters.')}
+            {field('password_confirmation', 'Confirm new password', 'new-password')}
+            <div className="flex items-center justify-end gap-2">
+                {onCancel && (
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 text-muted-foreground"
+                        aria-label="Cancel password change"
+                        title="Cancel"
+                        disabled={form.processing}
+                        onClick={onCancel}
+                    >
+                        <X className="size-4" />
+                    </Button>
+                )}
+                <Button type="submit" size="sm" disabled={!filled || form.processing}>
+                    {form.processing ? 'Updating…' : 'Update password'}
+                </Button>
             </div>
-            <div className="min-w-0">{children}</div>
+        </form>
+    );
+}
+
+/** A one-line Password row whose edit button expands the change form in place. */
+export function PasswordRow({
+    password,
+    open,
+    onOpenChange,
+}: {
+    password: PasswordForm;
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+}) {
+    const panelId = useId();
+    const editRef = useRef<HTMLButtonElement>(null);
+    const panelRef = useRef<HTMLDivElement>(null);
+    const wasOpen = useRef(open);
+    const [attempt, setAttempt] = useState(0);
+
+    const reveal = () => panelRef.current?.scrollIntoView({ block: 'nearest' });
+
+    useEffect(() => {
+        if (wasOpen.current === open) return;
+        wasOpen.current = open;
+        const target = open ? panelRef.current?.querySelector('input') : editRef.current;
+        target?.focus({ preventScroll: true });
+        // With reduced motion there is no transition end to wait for.
+        if (open) reveal();
+    }, [open]);
+
+    const toggle = () => {
+        if (open) password.discard();
+        else setAttempt(attempt + 1);
+        onOpenChange(!open);
+    };
+
+    return (
+        <section>
+            <div className="flex items-center gap-4">
+                <div className="min-w-0 flex-1">
+                    <h3 className="text-[13px] leading-5 font-medium text-foreground">Password</h3>
+                    <p className="text-xs text-muted-foreground">Change your sign-in password</p>
+                </div>
+                <Button
+                    ref={editRef}
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-8 text-muted-foreground"
+                    aria-label="Change password"
+                    title="Change password"
+                    aria-expanded={open}
+                    aria-controls={panelId}
+                    disabled={password.form.processing}
+                    onClick={toggle}
+                >
+                    <Pencil className="size-3.5" />
+                </Button>
+            </div>
+            <div
+                ref={panelRef}
+                id={panelId}
+                inert={!open}
+                onTransitionEnd={(e) => {
+                    if (open && e.target === e.currentTarget) reveal();
+                }}
+                className={cn(
+                    // The gutter keeps input focus rings clear of the clipped edge.
+                    '-mx-1 grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none',
+                    open ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+                )}
+            >
+                <div className="min-h-0 overflow-hidden">
+                    <div className="px-1 pt-4 pb-1">
+                        {/* A new key per attempt re-masks any field that was left visible. */}
+                        <PasswordFields key={attempt} password={password} onCancel={toggle} />
+                    </div>
+                </div>
+            </div>
         </section>
     );
 }
 
-function FieldRow({ label, htmlFor, children }: { label: string; htmlFor?: string; children: ReactNode }) {
-    const Label = htmlFor ? 'label' : 'span';
+export function DiscardButton({ onClick, disabled }: { onClick: () => void; disabled: boolean }) {
     return (
-        <div className="grid gap-x-4 gap-y-2 px-4 py-3.5 @lg:grid-cols-[120px_minmax(0,1fr)] @lg:px-5 @lg:py-4">
-            <Label htmlFor={htmlFor} className="text-[13px] leading-5 font-medium text-foreground @lg:leading-9">
+        <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            aria-label="Discard changes"
+            title="Discard changes"
+            onClick={onClick}
+            disabled={disabled}
+        >
+            <RotateCcw className="size-3.5" />
+        </Button>
+    );
+}
+
+export function Field({
+    label,
+    htmlFor,
+    hint,
+    error,
+    children,
+}: {
+    label: string;
+    htmlFor: string;
+    hint?: string;
+    error?: string;
+    children: ReactNode;
+}) {
+    return (
+        <div className="space-y-1.5">
+            <label htmlFor={htmlFor} className="block text-[13px] leading-5 font-medium text-foreground">
                 {label}
-            </Label>
-            <div className="min-w-0 space-y-1.5">{children}</div>
+            </label>
+            {children}
+            {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
+            <FieldError message={error} />
         </div>
     );
 }
@@ -328,13 +312,24 @@ export function FieldError({ message }: { message?: string }) {
     return message ? <p className="text-xs text-destructive">{message}</p> : null;
 }
 
-export function AvatarPicker({ avatarValue, onChange }: { avatarValue: string; onChange: (value: string) => void }) {
+export function AvatarPicker({
+    avatarValue,
+    savedValue,
+    onChange,
+}: {
+    avatarValue: string;
+    /** What the Reset action returns to. */
+    savedValue: string;
+    onChange: (value: string) => void;
+}) {
     const colorInputRef = useRef<HTMLInputElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const uploadHintId = useId();
 
     const handleImageFileUpload = (e: ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
+        // Lets the same file be picked again after a reset.
+        e.target.value = '';
         if (!file) return;
         if (file.size > 2 * 1024 * 1024) {
             toast.error('Image size must be less than 2MB');
@@ -349,18 +344,30 @@ export function AvatarPicker({ avatarValue, onChange }: { avatarValue: string; o
     };
 
     const swatch =
-        'flex aspect-square w-full max-w-11 cursor-pointer items-center justify-center overflow-hidden rounded-full bg-muted text-muted-foreground ring-offset-2 ring-offset-card outline-none transition-shadow hover:ring-1 hover:ring-border focus-visible:ring-2 focus-visible:ring-ring';
-    const selected = 'ring-2 ring-primary hover:ring-2 hover:ring-primary';
+        'flex size-10 cursor-pointer items-center justify-center overflow-hidden rounded-full bg-muted text-muted-foreground ring-offset-2 ring-offset-card outline-none transition duration-150 hover:scale-105 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transform-none motion-reduce:transition-none';
+    const selected = 'ring-2 ring-primary focus-visible:ring-primary';
     const isColor = isSolidColorAvatar(avatarValue);
-    const isUpload = avatarValue.startsWith('data:');
 
     return (
-        <div className="max-w-md space-y-4">
-            <div role="group" aria-label="Avatar options" className="grid grid-cols-5 justify-items-center gap-2.5">
+        <div className="w-80 max-w-full overflow-hidden rounded-xl border border-border/70 bg-card">
+            <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                aria-label="Avatar image file"
+                className="hidden"
+                onChange={handleImageFileUpload}
+            />
+            <div
+                role="group"
+                aria-label="Avatar options"
+                className="grid grid-cols-5 justify-items-center gap-y-3.5 px-3 py-4"
+            >
                 <button
                     type="button"
                     onClick={() => onChange('')}
                     aria-label="Use default user icon"
+                    title="Default"
                     aria-pressed={!avatarValue}
                     className={cn(swatch, !avatarValue && selected)}
                 >
@@ -380,11 +387,12 @@ export function AvatarPicker({ avatarValue, onChange }: { avatarValue: string; o
                     </button>
                 ))}
 
-                <span className="relative w-full max-w-11">
+                <span className="relative size-10">
                     <button
                         type="button"
                         onClick={() => colorInputRef.current?.click()}
                         aria-label="Pick color"
+                        title="Pick a color"
                         aria-pressed={isColor}
                         className={cn(swatch, isColor && selected)}
                         style={{ backgroundColor: isColor ? avatarValue : undefined }}
@@ -402,29 +410,35 @@ export function AvatarPicker({ avatarValue, onChange }: { avatarValue: string; o
                     />
                 </span>
             </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-border/60 pt-3">
-                <span id={uploadHintId} className="text-xs text-muted-foreground">
-                    Up to 2 MB
-                </span>
+            <div className="flex h-11 items-center gap-2 border-t border-border/60 bg-muted/30 px-2">
                 <Button
                     type="button"
-                    variant="outline"
-                    size="sm"
-                    className="ml-auto"
+                    variant="ghost"
+                    size="icon"
+                    className="size-8 text-muted-foreground"
+                    aria-label="Upload image"
+                    title="Upload image"
                     aria-describedby={uploadHintId}
                     onClick={() => fileInputRef.current?.click()}
                 >
-                    <Upload className="size-3.5" />
-                    {isUpload ? 'Replace image' : 'Upload image'}
+                    <Upload className="size-4" />
                 </Button>
-                <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={handleImageFileUpload}
-                />
+                <p id={uploadHintId} className="mr-auto text-xs text-muted-foreground">
+                    Any image, max 2 MB
+                </p>
+                {avatarValue !== savedValue && (
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 text-muted-foreground"
+                        aria-label="Reset avatar"
+                        title="Reset avatar"
+                        onClick={() => onChange(savedValue)}
+                    >
+                        <RotateCcw className="size-3.5" />
+                    </Button>
+                )}
             </div>
         </div>
     );

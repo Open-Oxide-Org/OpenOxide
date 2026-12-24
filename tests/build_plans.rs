@@ -41,7 +41,11 @@ fn planned(service: &Service) -> (Vec<String>, bool, u16) {
         .map(|command| format!("{} {}", command.program, command.args.join(" ")))
         .collect();
 
-    (commands, build.tool.is_some(), container.publish.container)
+    (
+        commands,
+        build.tool.is_some(),
+        container.publish.as_ref().unwrap().container,
+    )
 }
 
 #[laravel::test]
@@ -162,8 +166,14 @@ async fn an_application_with_a_docker_image_source_runs_the_image(_app: Applicat
     };
 
     assert_eq!(container.image, "nginx:alpine");
-    assert_eq!((container.publish.host, container.publish.container), (8080, 8080));
-    assert_eq!(container.publish.host_ip, Some("127.0.0.1"));
+    assert_eq!(
+        (
+            container.publish.as_ref().unwrap().host,
+            container.publish.as_ref().unwrap().container
+        ),
+        (8080, 8080)
+    );
+    assert_eq!(container.publish.as_ref().unwrap().host_ip, Some("127.0.0.1"));
     assert_eq!(container.env.get("A").map(String::as_str), Some("1"));
 
     Ok(())
@@ -213,6 +223,6 @@ async fn built_applications_only_publish_on_loopback_behind_traefik(_app: Applic
         panic!("expected an app plan");
     };
 
-    assert_eq!(container.publish.host_ip, Some("127.0.0.1"));
+    assert_eq!(container.publish.as_ref().unwrap().host_ip, Some("127.0.0.1"));
     Ok(())
 }

@@ -10,8 +10,11 @@ pub mod deploy_log;
 pub mod deploy_service;
 pub mod install_certificate;
 pub mod panel_backup;
+pub mod probe_server_health;
 pub mod retention;
 pub mod run_schedule;
+pub mod run_server_cleanup;
+pub mod run_workflow;
 pub mod service_backup;
 pub mod setup_server;
 pub mod swarm_operation;
@@ -19,16 +22,21 @@ pub mod sync_routes;
 pub mod sync_swarm;
 
 pub use agent::{
-    CheckAgentHeartbeat, PruneAgentCommands, PruneServerMetrics, ReconcileAgentVersions, RecoverAgent, UpdateAgent,
+    CheckAgentHeartbeat, PruneAgentCommands, PruneServerMetrics, ReconcileAgentVersions, RecoverAgent, RollUpMetrics,
+    UpdateAgent,
 };
 pub use analytics::{PruneServiceAnalytics, SyncAccessLogs};
 pub use deploy_service::DeployService;
 pub use install_certificate::{InstallCertificate, RemoveCertificate};
 pub use panel_backup::RunPanelBackup;
+pub use probe_server_health::ProbeServerHealth;
 pub use retention::{
     OptimizeDatabase, PruneAuditLogs, PruneDeployments, PruneOrphanLogs, PruneQueueTables, PruneScheduleRuns,
+    PruneWorkflowRuns,
 };
 pub use run_schedule::RunSchedule;
+pub use run_server_cleanup::RunServerCleanup;
+pub use run_workflow::RunWorkflow;
 pub use service_backup::{BackupOperation, RunServiceBackup};
 pub use setup_server::SetupServer;
 pub use swarm_operation::{RunSwarmOperation, SwarmOperation};

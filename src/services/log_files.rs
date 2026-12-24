@@ -17,6 +17,7 @@ pub enum LogKind {
     AgentCommand,
     ScheduleRun,
     BackupRun,
+    WorkflowRun,
 }
 
 impl LogKind {
@@ -27,6 +28,7 @@ impl LogKind {
             Self::AgentCommand => "agent-commands",
             Self::ScheduleRun => "schedule-runs",
             Self::BackupRun => "backup-runs",
+            Self::WorkflowRun => "workflow-runs",
         }
     }
 

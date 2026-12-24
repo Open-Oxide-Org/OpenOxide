@@ -1,6 +1,7 @@
 import { MoreVertical, Loader2 } from 'lucide-react';
 import type { MouseEvent } from 'react';
 import { cn } from '../../lib/utils';
+import { lastChecked } from '../../lib/deployment-format';
 import type { AgentStatus } from '../../types/agent';
 import { CARD_SURFACE, CardBody, CardFooter, CardHeader } from '../ListKit';
 import { OsLogo } from '../OsLogo';
@@ -18,6 +19,7 @@ export interface ServerCardData {
     docker_version?: string | null;
     agent_version?: string | null;
     agent_status?: AgentStatus;
+    last_checked_at?: string | null;
     cpu_percent: number | null;
     memory_percent: number | null;
     mem_used?: number | null;
@@ -87,6 +89,8 @@ export function ServerCard({
     const system =
         [server.os_info, dockerLabel(server.docker_version)].filter(Boolean).join(' · ') || 'System not detected yet';
     const transport = server.agent_version ? `agent ${server.agent_status ?? 'disconnected'}` : 'SSH';
+    // A connected agent reports by heartbeat, so its last SSH probe is old news.
+    const checkedAt = server.agent_status === 'connected' ? null : server.last_checked_at;
 
     return (
         <div onClick={onOpen} onContextMenu={onContextMenu} className={cn(CARD_SURFACE, 'cursor-pointer')}>
@@ -130,7 +134,10 @@ export function ServerCard({
 
             <CardBody>{system}</CardBody>
 
-            <CardFooter at={server.updated_at ?? server.created_at}>
+            <CardFooter
+                at={checkedAt ? undefined : (server.updated_at ?? server.created_at)}
+                emptyLabel={checkedAt ? lastChecked(checkedAt) : undefined}
+            >
                 {settingUp ? (
                     <Loader2 className="size-3 shrink-0 animate-spin" />
                 ) : (

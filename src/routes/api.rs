@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 
 use crate::http::dto::errors::ApiError;
 use crate::http::guards::ApiGuard;
-use crate::http::handlers::{deployments, schedules, webhooks};
-use crate::routes::{deploy_limit, webhook_limit};
+use crate::http::handlers::{agent_binaries, agent_enrollments, deployments, schedules, webhooks};
+use crate::routes::{deploy_limit, enrollment_limit, webhook_limit};
 
 pub fn routes(route: &mut Router) {
     // `/version` predates `/v1` and stays for clients that already call it...
@@ -24,6 +24,14 @@ pub fn routes(route: &mut Router) {
     route
         .post("/webhooks/bitbucket", webhooks::bitbucket)
         .middleware(webhook_limit());
+
+    // A host has no session: its join token, then its agent token, are the credentials.
+    route
+        .post("/v1/agent/enroll", agent_enrollments::store)
+        .middleware(enrollment_limit());
+    route
+        .get("/v1/agent/binary", agent_binaries::show)
+        .middleware(enrollment_limit());
 
     route.middleware(Authenticate::via::<ApiGuard>()).group(|route| {
         route.get("/v1/deployments", deployments::api_list);

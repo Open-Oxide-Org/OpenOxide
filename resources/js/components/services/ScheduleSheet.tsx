@@ -13,6 +13,7 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { Switch } from '../ui/switch';
 import { INPUT_CLS, type ScheduleItem, type ServiceDetail } from './types';
 import { iconOption } from '../shared/OptionIcons';
+import { ShellEditor } from '../shared/ShellEditor';
 
 const SHELL_OPTIONS = [iconOption('sh', 'sh', Terminal), iconOption('bash', 'bash', SquareTerminal)];
 
@@ -151,12 +152,12 @@ function ScheduleForm({ service, schedule, defaultServiceName, onClose }: Schedu
                     )}
                 </div>
                 <Field label="Command">
-                    <input
+                    <ShellEditor
+                        singleLine
+                        label="Command"
                         value={command}
-                        onChange={(e) => setCommand(e.target.value)}
+                        onChange={(value) => setCommand(value.slice(0, 500))}
                         placeholder="php artisan schedule:run"
-                        maxLength={500}
-                        className={cn(INPUT_CLS, 'font-mono')}
                     />
                 </Field>
                 <Field label="Description (optional)">

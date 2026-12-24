@@ -7,17 +7,60 @@ use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::jobs::DeployService;
 use crate::jobs::deploy_service::NO_SERVER;
-use crate::models::{Deployment, DeploymentStatus, Service, ServiceKind, ServiceStatus, User};
+use crate::models::{Deployment, DeploymentStatus, Project, Service, ServiceKind, ServiceStatus, User};
 
 /// Held while something changes a service's container: queueing a deploy, stop, restart.
 pub fn operation_lock(service_id: u64) -> String {
     format!("service-operation:{service_id}")
 }
 
+/// What asked for a deployment, which decides what happens while another one is active.
+enum Trigger<'a> {
+    Request {
+        request_id: Option<&'a str>,
+        rollback_of: Option<u64>,
+    },
+    Push {
+        request_id: Option<&'a str>,
+        commit: Option<&'a str>,
+    },
+    /// The push that waited for the previous deployment.
+    Pending,
+}
+
 /// Queues a deployment. A repeated `request_id` returns the deployment it already created;
 /// otherwise a service without a server, or with a queued or running deployment, answers 409.
 pub async fn start(user: &User, service: &Service, request_id: Option<&str>) -> laravel::Result<Deployment> {
-    queue(user, service, request_id, None).await
+    let trigger = Trigger::Request {
+        request_id,
+        rollback_of: None,
+    };
+    required(queue(user, service, trigger).await?)
+}
+
+/// Like [`start`] for a Git push, except that a push during an active deployment is held instead of
+/// refused: only the latest one is kept, and it is queued once that deployment ends. `None` when held.
+pub async fn push(
+    user: &User,
+    service: &Service,
+    request_id: Option<&str>,
+    commit: Option<&str>,
+) -> laravel::Result<Option<Deployment>> {
+    queue(user, service, Trigger::Push { request_id, commit }).await
+}
+
+/// Queues the held push, if there is one and nothing else is active.
+pub async fn start_pending(service_id: u64) -> laravel::Result<Option<Deployment>> {
+    let Some(service) = Service::find(service_id).await? else {
+        return Ok(None);
+    };
+    if service.pending_deploy_at.is_none() {
+        return Ok(None);
+    }
+    let owner = Project::query().find_or_fail(service.project_id).await?.user_id;
+    let owner = User::query().find_or_fail(owner).await?;
+
+    queue(&owner, &service, Trigger::Pending).await
 }
 
 /// Queues a deployment of what an earlier successful one ran, with the service's current settings.
@@ -38,19 +81,33 @@ pub async fn rollback(user: &User, service: &Service, source: &Deployment) -> la
         return Err(refused("That deployment is the one currently running."));
     }
 
-    queue(user, service, None, Some(source.id)).await
+    let trigger = Trigger::Request {
+        request_id: None,
+        rollback_of: Some(source.id),
+    };
+    required(queue(user, service, trigger).await?)
 }
 
-async fn queue(
-    user: &User,
-    service: &Service,
-    request_id: Option<&str>,
-    rollback_of: Option<u64>,
-) -> laravel::Result<Deployment> {
+/// Only pushes are ever held, so a request always has its deployment.
+fn required(deployment: Option<Deployment>) -> laravel::Result<Deployment> {
+    deployment.ok_or_else(|| laravel::Error::msg("The deployment was not queued."))
+}
+
+async fn hold(service_id: u64, held: bool, commit: Option<&str>, request_id: Option<&str>) -> laravel::Result<()> {
+    update!(Service::query().filter(Service::id.eq(service_id)) {
+        pending_deploy_at: held.then(laravel::now),
+        pending_deploy_commit: commit,
+        pending_deploy_request_id: request_id,
+    })
+    .await?;
+    Ok(())
+}
+
+async fn queue(user: &User, service: &Service, trigger: Trigger<'_>) -> laravel::Result<Option<Deployment>> {
     let service_id = service.id;
 
     // Acquired outside the transaction so it is released only after the commit.
-    let (deployment, created) = cache::lock(&operation_lock(service_id), 30.seconds())?
+    let (deployment, created, rollback_of) = cache::lock(&operation_lock(service_id), 30.seconds())?
         .block(5.seconds())
         .get(async || {
             db::transaction_with_attempts(3, async |_| {
@@ -60,17 +117,41 @@ async fn queue(
                 })
                 .await?;
 
-                if let Some(request_id) = request_id {
+                let fresh = Service::query().find_or_fail(service_id).await?;
+                let (request_id, commit, rollback_of) = match trigger {
+                    Trigger::Request {
+                        request_id,
+                        rollback_of,
+                    } => (request_id.map(str::to_string), None, rollback_of),
+                    Trigger::Push { request_id, commit } => {
+                        (request_id.map(str::to_string), commit.map(str::to_string), None)
+                    }
+                    Trigger::Pending => {
+                        if fresh.pending_deploy_at.is_none() {
+                            return Ok((None, false, None));
+                        }
+                        if !fresh.auto_deploy || fresh.server_id.is_none() {
+                            hold(service_id, false, None, None).await?;
+                            return Ok((None, false, None));
+                        }
+                        (fresh.pending_deploy_request_id, fresh.pending_deploy_commit, None)
+                    }
+                };
+
+                if let Some(request_id) = request_id.as_deref() {
                     let replayed = Deployment::query()
                         .filter(Deployment::service_id.eq(service_id) & Deployment::request_id.eq(request_id))
                         .first()
                         .await?;
                     if let Some(deployment) = replayed {
-                        return Ok((deployment, false));
+                        if matches!(trigger, Trigger::Pending) {
+                            hold(service_id, false, None, None).await?;
+                        }
+                        return Ok((Some(deployment), false, rollback_of));
                     }
                 }
 
-                if service.server_id.is_none() {
+                if fresh.server_id.is_none() {
                     return Err(ApiError::response(StatusCode::CONFLICT, "no_server", NO_SERVER));
                 }
 
@@ -79,33 +160,45 @@ async fn queue(
                     .exists()
                     .await?;
                 if busy {
-                    return Err(ApiError::response(
-                        StatusCode::CONFLICT,
-                        "deployment_in_progress",
-                        "Deployment already in progress.",
-                    ));
+                    return match trigger {
+                        Trigger::Request { .. } => Err(ApiError::response(
+                            StatusCode::CONFLICT,
+                            "deployment_in_progress",
+                            "Deployment already in progress.",
+                        )),
+                        Trigger::Push { .. } => {
+                            hold(service_id, true, commit.as_deref(), request_id.as_deref()).await?;
+                            Ok((None, false, None))
+                        }
+                        Trigger::Pending => Ok((None, false, None)),
+                    };
                 }
 
                 let deployment = create!(Deployment {
                     service_id: service_id,
                     status: DeploymentStatus::Queued,
                     request_id: request_id,
+                    commit_sha: commit,
                     rollback_of_id: rollback_of,
                 })
                 .await?;
+                // Whatever was held is older than this deployment, which fetches the branch afresh.
+                if fresh.pending_deploy_at.is_some() {
+                    hold(service_id, false, None, None).await?;
+                }
                 DeployService {
                     deployment_id: deployment.id,
                 }
                 .dispatch()
                 .await?;
 
-                Ok((deployment, true))
+                Ok((Some(deployment), true, rollback_of))
             })
             .await
         })
         .await?;
 
-    if created {
+    if created && let Some(deployment) = &deployment {
         let (action, detail) = match rollback_of {
             Some(source) => (
                 "deployment.rolled_back",

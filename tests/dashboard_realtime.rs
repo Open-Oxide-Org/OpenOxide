@@ -52,9 +52,9 @@ async fn dashboard_presence_identifies_authenticated_login_sessions(app: Applica
 
     let login = [("email", user.email.as_str()), ("password", "password")];
     let first_login = app.post("/login").form(login).await;
-    first_login.assert_redirect_to("/projects");
+    first_login.assert_redirect_to("/overview");
     let second_login = app.post("/login").form(login).await;
-    second_login.assert_redirect_to("/projects");
+    second_login.assert_redirect_to("/overview");
 
     let mut members = Vec::new();
     for (login, socket) in [

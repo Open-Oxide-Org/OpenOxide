@@ -5,6 +5,12 @@ use laravel::time::Timestamp;
 
 use crate::models::{User, can_use};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailProviderKind {
+    Smtp,
+    Resend,
+}
+
 #[model]
 pub struct MailProvider {
     pub id: u64,
@@ -35,6 +41,15 @@ pub struct MailProvider {
 
     #[belongs_to]
     pub user: BelongsTo<User>,
+}
+
+impl MailProvider {
+    pub fn transport(&self) -> MailProviderKind {
+        match self.kind.as_str() {
+            "resend" => MailProviderKind::Resend,
+            _ => MailProviderKind::Smtp,
+        }
+    }
 }
 
 pub struct MailProviderPolicy;

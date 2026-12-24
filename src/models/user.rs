@@ -58,14 +58,7 @@ impl User {
             .first()
             .await?;
         let Some(mut user) = reserved else {
-            let user = create!(User {
-                name: name,
-                email: email,
-                password: password,
-            })
-            .await?;
-            Workspace::open_personal(&user).await?;
-            return Ok(user);
+            return Self::open_account(name, email, password).await;
         };
         update!(user {
             name: name,
@@ -75,6 +68,18 @@ impl User {
         })
         .await?;
         Workspace::take_over_personal(&user).await?;
+        Ok(user)
+    }
+
+    /// A new account with its personal workspace. It never takes over the installer's stand-in.
+    pub async fn open_account(name: &str, email: &str, password: &Password) -> laravel::Result<User> {
+        let user = create!(User {
+            name: name,
+            email: email,
+            password: password,
+        })
+        .await?;
+        Workspace::open_personal(&user).await?;
         Ok(user)
     }
 

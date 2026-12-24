@@ -67,6 +67,8 @@ export function sampleReport(range: Range) {
             status_3xx,
             status_4xx,
             status_5xx,
+            bytes_sent: total * BYTES_PER_REQUEST,
+            duration_ms: Math.round(total * [118, 142, 156, 171][seed] * (1 + 0.22 * Math.sin(index / 4))),
         };
     });
 
@@ -90,7 +92,7 @@ export function sampleReport(range: Range) {
             status_5xx: sum(series, 'status_5xx'),
             bytes_sent,
             error_rate: (sum(series, 'status_4xx') + sum(series, 'status_5xx')) / requests,
-            avg_latency_ms: [118, 142, 156, 171][seed],
+            avg_latency_ms: sum(series, 'duration_ms') / requests,
         },
         series,
         countries: COUNTRIES.map(([value, share]) => ranked(value, share)),

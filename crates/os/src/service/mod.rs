@@ -5,11 +5,13 @@ pub mod action;
 pub mod builder;
 pub mod list;
 pub mod logs;
+pub mod transient;
 
 pub use action::ServiceActionBuilder;
 pub use builder::ServiceBuilder;
 pub use list::ServiceCommandBuilder;
 pub use logs::ServiceLogsBuilder;
+pub use transient::TransientUnitBuilder;
 
 pub struct ServiceCli<'a> {
     pub(crate) executor: &'a CommandExecutor,
@@ -44,6 +46,9 @@ impl<'a> ServiceCli<'a> {
     }
     pub fn daemon_reload(&self) -> ServiceCommandBuilder<'a> {
         ServiceCommandBuilder::new(self.executor, vec!["daemon-reload".to_string()])
+    }
+    pub fn transient(&self, unit: impl IntoCommand, program: impl IntoCommand) -> TransientUnitBuilder<'a> {
+        TransientUnitBuilder::new(self.executor, unit, program)
     }
     pub fn service(&self, name: impl IntoCommand) -> ServiceBuilder<'a> {
         ServiceBuilder::new(self.executor, name)

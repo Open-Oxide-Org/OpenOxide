@@ -61,45 +61,33 @@ async fn host_tokens_authenticate_only_with_the_exact_secret(_app: Application) 
 async fn a_changed_build_is_published_under_the_same_crate_version(_app: Application) -> laravel::Result<()> {
     let root = tempfile::tempdir()?;
     let staged = root.path().join("storage/app/agent/x86_64");
-    let modules = root.path().join("storage/app/agent/modules");
     std::fs::create_dir_all(&staged)?;
-    std::fs::create_dir_all(&modules)?;
     std::fs::write(staged.join("VERSION"), "9.9.7\n")?;
-    let stage = |host: &[u8], module: &[u8]| -> std::io::Result<()> {
-        std::fs::write(staged.join("openoxide-host"), host)?;
-        std::fs::write(modules.join("monitor.wasm"), module)
-    };
+    let stage = |host: &[u8]| std::fs::write(staged.join("openoxide-host"), host);
 
-    stage(b"host one", b"\0asm one")?;
+    stage(b"host one")?;
     let first = releases::publish_staged(root.path(), "x86_64")
         .await?
         .expect("published");
     assert!(releases::publish_staged(root.path(), "x86_64").await?.is_none());
 
-    stage(b"host two", b"\0asm two")?;
+    stage(b"host two")?;
     let second = releases::publish_staged(root.path(), "x86_64")
         .await?
         .expect("published");
     assert_ne!(first.version, second.version);
     assert_eq!(releases::latest_for("x86_64").await?.unwrap().id, second.id);
-    let latest_module = releases::latest_module("monitor").await?.unwrap();
-    assert_eq!(latest_module.sha256, releases::hex_digest(b"\0asm two"));
 
     // A stale staging directory does not downgrade; an explicit publish of the old build does.
-    stage(b"host one", b"\0asm one")?;
+    stage(b"host one")?;
     assert!(releases::publish_staged(root.path(), "x86_64").await?.is_none());
     assert_eq!(releases::latest_for("x86_64").await?.unwrap().id, second.id);
     let again = releases::publish_release("9.9.7", "x86_64", b"host one".to_vec()).await?;
     assert_eq!(releases::latest_for("x86_64").await?.unwrap().id, again.id);
-    let promoted = releases::publish_staged_modules(root.path(), "9.9.7", true).await?;
-    assert_eq!(promoted[0].sha256, releases::hex_digest(b"\0asm one"));
 
     let disk = laravel::storage::disk(&again.disk)?;
     for release in [again, second] {
         disk.delete(&release.storage_path).await?;
-    }
-    for module in AgentModule::query().get().await? {
-        disk.delete(&module.storage_path).await?;
     }
     Ok(())
 }

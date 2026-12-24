@@ -1,11 +1,21 @@
+use std::time::Duration;
+
 use axum::extract::Request;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
+use laravel::config::broadcasting::ConnectionConfig;
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as Upstream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as UpstreamClose;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+type UpstreamSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Serves Reverb's browser WebSocket (`/app/{key}`) on the panel's own port, so only one port needs
 /// to be reachable from outside.
@@ -27,27 +37,32 @@ pub async fn reverb_proxy(request: Request, next: Next) -> Response {
             Err(rejection) => return rejection.into_response(),
         };
 
-    upgrade.on_upgrade(move |socket| relay_reverb(socket, target))
+    // Reverb is reached before the browser is upgraded, so an outage is a clear 502.
+    let url = format!("ws://{}{target}", reverb_address());
+    match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&url)).await {
+        Ok(Ok((reverb, _))) => upgrade.on_upgrade(move |socket| pump(socket, reverb)),
+        _ => {
+            tracing::warn!(%url, "Could not reach Reverb for a browser connection");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
 }
 
+/// The host and port events are published to, so browsers and the server reach the same Reverb.
 fn reverb_address() -> String {
-    std::env::var("REVERB_INTERNAL_URL")
-        .ok()
-        .filter(|url| !url.is_empty())
-        .and_then(|url| {
-            url.split_once("://")
-                .map(|(_, address)| address.trim_end_matches('/').to_owned())
+    let config = laravel::config();
+    config
+        .broadcasting
+        .connections
+        .values()
+        .find_map(|connection| match connection {
+            ConnectionConfig::Reverb(reverb) => reverb.endpoint.split_once("://"),
+            _ => None,
         })
-        .unwrap_or_else(|| {
-            format!(
-                "127.0.0.1:{}",
-                std::env::var("REVERB_SERVER_PORT").unwrap_or_else(|_| "8080".into())
-            )
-        })
-}
-
-async fn relay_reverb(browser: WebSocket, target: String) {
-    relay(browser, format!("ws://{}{target}", reverb_address())).await;
+        .map_or_else(
+            || format!("127.0.0.1:{}", config.reverb.port),
+            |(_, address)| address.trim_end_matches('/').to_owned(),
+        )
 }
 
 /// Pumps frames between a browser socket and the upstream WebSocket at `url` until either side closes.
@@ -63,10 +78,15 @@ pub(super) async fn relay_to(browser: WebSocket, url: String, protocol: Option<&
     if let Some(protocol) = protocol.and_then(|protocol| protocol.parse().ok()) {
         request.headers_mut().insert("sec-websocket-protocol", protocol);
     }
-    let Ok((reverb, _)) = tokio_tungstenite::connect_async(request).await else {
+    let Ok((upstream, _)) = tokio_tungstenite::connect_async(request).await else {
         tracing::warn!("Could not reach the upstream WebSocket for a browser connection");
         return;
     };
+    pump(browser, upstream).await;
+}
+
+/// A side that drops without a Close frame is reported to the other as going away.
+async fn pump(browser: WebSocket, reverb: UpstreamSocket) {
     let (mut to_browser, mut from_browser) = browser.split();
     let (mut to_reverb, mut from_reverb) = reverb.split();
 
@@ -83,14 +103,19 @@ pub(super) async fn relay_to(browser: WebSocket, url: String, protocol: Option<&
                         reason: frame.reason.as_str().into(),
                     });
                     let _ = to_browser.send(Message::Close(frame)).await;
-                    break;
+                    return;
                 }
                 Upstream::Frame(_) => continue,
             };
             if to_browser.send(message).await.is_err() {
-                break;
+                return;
             }
         }
+        let going_away = CloseFrame {
+            code: close_code::AWAY,
+            reason: "upstream lost".into(),
+        };
+        let _ = to_browser.send(Message::Close(Some(going_away))).await;
     };
     let downstream = async {
         while let Some(Ok(message)) = from_browser.next().await {
@@ -105,13 +130,18 @@ pub(super) async fn relay_to(browser: WebSocket, url: String, protocol: Option<&
                         reason: frame.reason.as_str().into(),
                     });
                     let _ = to_reverb.send(Upstream::Close(frame)).await;
-                    break;
+                    return;
                 }
             };
             if to_reverb.send(message).await.is_err() {
-                break;
+                return;
             }
         }
+        let going_away = UpstreamClose {
+            code: close_code::AWAY.into(),
+            reason: "browser lost".into(),
+        };
+        let _ = to_reverb.send(Upstream::Close(Some(going_away))).await;
     };
 
     tokio::select! {

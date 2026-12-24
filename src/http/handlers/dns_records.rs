@@ -1,10 +1,12 @@
 use laravel::auth::Authenticated;
 use laravel::prelude::*;
 use laravel::validation::invalid;
+use serde_json::json;
 
 use crate::actions;
+use crate::events::AuditRecorded;
 use crate::http::dto::dns::SaveDnsRecord;
-use crate::models::{DnsProvider, DnsProviderPolicy, DnsRecord, DnsZone, User};
+use crate::models::{AuditChange, DnsProvider, DnsProviderPolicy, DnsRecord, DnsZone, User};
 use crate::services::dns::Dns;
 
 pub async fn store(
@@ -19,6 +21,23 @@ pub async fn store(
     if let Err(error) = client.create_record(&dns_zone.zone_id, &record).await {
         invalid!(content => error.to_string());
     }
+
+    let details = json!({
+        "zone": dns_zone.name,
+        "type": record.record_type,
+        "content": record.content,
+        "ttl": record.ttl,
+        "proxied": record.proxied,
+    });
+    AuditRecorded::emit(
+        &user,
+        "dns.record_created",
+        "infrastructure",
+        "dns_record",
+        Some(&record.name),
+        Some(&details.to_string()),
+    )
+    .await;
 
     refreshed(&mut dns_zone, client.as_ref(), "DNS record created.").await
 }
@@ -41,6 +60,8 @@ pub async fn update(
         invalid!(content => error.to_string());
     }
 
+    audit_updated(&user, &provider, &zone, &dns_record, &record).await;
+
     refreshed(&mut zone, client.as_ref(), "DNS record updated.").await
 }
 
@@ -59,9 +80,63 @@ pub async fn destroy(
     {
         return Ok(Redirect::back().with("status", format!("Delete failed. {error}")));
     }
+    audit_deleted(&user, &zone, &dns_record).await;
     dns_record.delete().await?;
 
     refreshed(&mut zone, client.as_ref(), "DNS record deleted.").await
+}
+
+/// Compares with what was sent, so the event does not depend on the list being read back.
+async fn audit_updated(
+    user: &User,
+    provider: &DnsProvider,
+    zone: &DnsZone,
+    before: &DnsRecord,
+    sent: &dns::RecordInput,
+) {
+    let mut after = before.clone();
+    after.name.clone_from(&sent.name);
+    after.record_type.clone_from(&sent.record_type);
+    after.content.clone_from(&sent.content);
+    after.proxied = sent.proxied;
+    // Cloudflare spells Auto as 1.
+    let cloudflare = dns::Kind::parse(&provider.provider_type) == Some(dns::Kind::Cloudflare);
+    after.ttl = sent
+        .ttl
+        .map(i64::from)
+        .unwrap_or(if cloudflare { 1 } else { before.ttl });
+
+    let mut changes = AuditChange::between(before, &after).await;
+    if sent.ttl.is_none() && !cloudflare {
+        changes.push(AuditChange::Recorded {
+            field: "ttl".to_string(),
+            old: json!(before.ttl),
+            new: json!("provider default"),
+        });
+    }
+    AuditRecorded::emit_changed(
+        user,
+        "dns.record_updated",
+        "infrastructure",
+        "dns_record",
+        Some(&after.name),
+        Some(&json!({ "zone": zone.name, "type": after.record_type }).to_string()),
+        changes,
+    )
+    .await;
+}
+
+pub(crate) async fn audit_deleted(user: &User, zone: &DnsZone, record: &DnsRecord) {
+    let details = json!({ "zone": zone.name, "type": record.record_type, "content": record.content });
+    AuditRecorded::emit(
+        user,
+        "dns.record_deleted",
+        "infrastructure",
+        "dns_record",
+        Some(&record.name),
+        Some(&details.to_string()),
+    )
+    .await;
 }
 
 fn ensure_editable(record: &DnsRecord) -> laravel::Result<()> {

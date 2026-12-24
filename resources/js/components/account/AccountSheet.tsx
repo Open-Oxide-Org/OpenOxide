@@ -1,29 +1,21 @@
-import { ActiveSessions } from './ActiveSessions';
-import { ApiTokens } from './ApiTokens';
 import { Pencil } from 'lucide-react';
-import { type CSSProperties, type ReactNode, useId, useState } from 'react';
+import { useId, useState } from 'react';
+import { cn } from '../../lib/utils';
 import { UserAvatar } from '../shared/UserAvatar';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
-import { TabBar } from '../ui/tab-bar';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
 import {
     type AccountUser,
     AvatarPicker,
+    DiscardButton,
+    Field,
     FieldError,
-    formatDate,
-    PasswordFields,
+    PasswordRow,
     usePasswordForm,
     useProfileForm,
 } from './AccountForms';
-
-type TabId = 'profile' | 'security' | 'tokens';
-
-const TABS: { id: TabId; label: string }[] = [
-    { id: 'profile', label: 'Profile' },
-    { id: 'security', label: 'Security' },
-    { id: 'tokens', label: 'API tokens' },
-];
+import { formatDate } from './formatDate';
 
 export function AccountSheet({
     user,
@@ -38,7 +30,7 @@ export function AccountSheet({
         <Sheet open={open} onOpenChange={onOpenChange}>
             <SheetContent
                 side="right"
-                className="p-0 data-[side=right]:max-w-[calc(100%-1.5rem)] sm:data-[side=right]:w-[620px] sm:data-[side=right]:max-w-[calc(100vw-1.5rem)]"
+                className="p-0 data-[side=right]:max-w-[calc(100%-1.5rem)] sm:data-[side=right]:w-[480px] sm:data-[side=right]:max-w-[calc(100vw-1.5rem)]"
             >
                 <AccountPanel user={user} />
             </SheetContent>
@@ -48,190 +40,112 @@ export function AccountSheet({
 
 function AccountPanel({ user }: { user: AccountUser }) {
     const { form, submit, discard } = useProfileForm(user);
-    const password = usePasswordForm();
-    const [tab, setTab] = useState<TabId>('profile');
-    const [shift, setShift] = useState(0);
+    const [passwordOpen, setPasswordOpen] = useState(false);
+    const password = usePasswordForm(() => setPasswordOpen(false));
     const [pickerOpen, setPickerOpen] = useState(false);
     const profileFormId = useId();
     const pickerId = useId();
     const nameId = useId();
     const emailId = useId();
 
-    const select = (id: TabId) => {
-        setShift(Math.sign(TABS.findIndex((t) => t.id === id) - TABS.findIndex((t) => t.id === tab)));
-        setTab(id);
-    };
-
     return (
         <>
-            <SheetHeader className="flex-row items-center gap-3 border-b-0 px-6 pt-5 pb-3 pr-14">
-                <UserAvatar avatar={form.data.avatar} size="md" />
-                <div className="min-w-0">
-                    <SheetTitle className="truncate leading-tight">{form.data.name.trim() || 'Unnamed'}</SheetTitle>
-                    <SheetDescription className="mt-1 truncate text-xs">{user.email}</SheetDescription>
-                </div>
+            <SheetHeader className="shrink-0 border-b-0 px-4 pt-5 pr-14 pb-2 sm:px-6 sm:pr-14">
+                <SheetTitle>Account</SheetTitle>
+                <SheetDescription className="text-xs">Your profile and sign-in password.</SheetDescription>
             </SheetHeader>
 
-            <div className="shrink-0 border-b border-border px-6 pt-1 pb-3">
-                <TabBar tabs={TABS} current={tab} onSelect={select} />
-            </div>
-
-            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
-                <div
-                    key={tab}
-                    className="tab-panel-in flex flex-col gap-6"
-                    style={{ '--tab-shift': `${shift * 10}px` } as CSSProperties}
-                >
-                    {tab === 'profile' && (
-                        <>
-                            <div className="flex items-center gap-5">
-                                <button
-                                    type="button"
-                                    onClick={() => setPickerOpen(!pickerOpen)}
-                                    aria-label="Change avatar"
-                                    aria-expanded={pickerOpen}
-                                    aria-controls={pickerId}
-                                    className="relative shrink-0 cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                >
-                                    <UserAvatar avatar={form.data.avatar} size="xl" />
-                                    <span className="absolute -right-0.5 -bottom-0.5 flex size-6 items-center justify-center rounded-full border border-border bg-card text-muted-foreground">
-                                        <Pencil className="size-3" />
-                                    </span>
-                                </button>
-                                <div className="min-w-0">
-                                    <p className="text-[13px] font-semibold text-foreground">Photo</p>
-                                    <p className="mt-0.5 text-xs text-muted-foreground">
-                                        Owner{user.created_at && ` · Member since ${formatDate(user.created_at)}`}
-                                    </p>
-                                </div>
-                            </div>
-                            <div id={pickerId} hidden={!pickerOpen} className="rounded-xl border bg-card p-4 shadow-sm">
+            <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pt-3 pb-5 sm:px-6">
+                <div className="flex flex-col items-center pt-2 pb-1 text-center">
+                    <button
+                        type="button"
+                        onClick={() => setPickerOpen(!pickerOpen)}
+                        aria-label="Change avatar"
+                        title="Change avatar"
+                        aria-expanded={pickerOpen}
+                        aria-controls={pickerId}
+                        className="group relative cursor-pointer rounded-full ring-offset-2 ring-offset-card outline-none focus-visible:ring-2 focus-visible:ring-ring [&>:first-child]:size-20 [&>:first-child>svg]:size-8"
+                    >
+                        <UserAvatar avatar={form.data.avatar} size="xl" />
+                        <span className="absolute right-0 bottom-0 flex size-6 items-center justify-center rounded-full bg-muted-solid text-muted-foreground ring-2 ring-card transition-colors group-hover:text-foreground group-aria-expanded:bg-primary group-aria-expanded:text-primary-foreground">
+                            <Pencil className="size-3" />
+                        </span>
+                    </button>
+                    <p className="mt-3 w-full truncate text-lg leading-6 font-semibold tracking-[-0.01em] text-foreground">
+                        {form.data.name.trim() || 'Unnamed'}
+                    </p>
+                    <p className="w-full truncate text-[13px] leading-5 text-muted-foreground">{user.email}</p>
+                    {user.created_at && (
+                        <p className="mt-1 text-xs text-muted-foreground/80">
+                            Member since {formatDate(user.created_at)}
+                        </p>
+                    )}
+                    <div
+                        id={pickerId}
+                        inert={!pickerOpen}
+                        className={cn(
+                            'grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none',
+                            pickerOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+                        )}
+                    >
+                        <div className="min-h-0 overflow-hidden">
+                            {/* Padding keeps the selected swatch's ring clear of the clipped edge. */}
+                            <div className="px-1.5 pt-5 pb-1.5">
                                 <AvatarPicker
                                     avatarValue={form.data.avatar}
+                                    savedValue={user.avatar ?? ''}
                                     onChange={(val) => form.setData('avatar', val)}
                                 />
                             </div>
-                            <FieldError message={form.errors.avatar} />
+                        </div>
+                    </div>
+                    <FieldError message={form.errors.avatar} />
+                </div>
 
-                            <form
-                                id={profileFormId}
-                                onSubmit={submit}
-                                className="grid gap-4 rounded-xl border bg-card p-4 shadow-sm sm:grid-cols-2"
-                            >
-                                <Field label="Full name" htmlFor={nameId} error={form.errors.name}>
-                                    <Input
-                                        id={nameId}
-                                        required
-                                        autoComplete="name"
-                                        value={form.data.name}
-                                        onChange={(e) => form.setData('name', e.target.value)}
-                                    />
-                                </Field>
-                                <Field
-                                    label="Email"
-                                    htmlFor={emailId}
-                                    hint="You sign in with this address."
-                                    error={form.errors.email}
-                                >
-                                    <Input
-                                        id={emailId}
-                                        type="email"
-                                        required
-                                        autoComplete="email"
-                                        value={form.data.email}
-                                        onChange={(e) => form.setData('email', e.target.value)}
-                                    />
-                                </Field>
-                            </form>
-                        </>
-                    )}
+                <form id={profileFormId} onSubmit={submit} className="space-y-4">
+                    <Field label="Full name" htmlFor={nameId} error={form.errors.name}>
+                        <Input
+                            id={nameId}
+                            required
+                            autoComplete="name"
+                            value={form.data.name}
+                            onChange={(e) => form.setData('name', e.target.value)}
+                        />
+                    </Field>
+                    <Field
+                        label="Email"
+                        htmlFor={emailId}
+                        hint="You sign in with this address."
+                        error={form.errors.email}
+                    >
+                        <Input
+                            id={emailId}
+                            type="email"
+                            required
+                            autoComplete="email"
+                            value={form.data.email}
+                            onChange={(e) => form.setData('email', e.target.value)}
+                        />
+                    </Field>
+                </form>
 
-                    {tab === 'security' && (
-                        <>
-                            <div>
-                                <div className="flex items-center justify-between gap-3 rounded-xl border bg-card p-4 shadow-sm">
-                                    <div className="min-w-0">
-                                        <p className="text-[13px] font-medium text-foreground">Password</p>
-                                        <p className="mt-0.5 text-xs text-muted-foreground">
-                                            Use one you don’t use anywhere else.
-                                        </p>
-                                    </div>
-                                    <Button
-                                        ref={password.toggleRef}
-                                        type="button"
-                                        variant="outline"
-                                        size="sm"
-                                        aria-expanded={password.open}
-                                        aria-controls={password.formId}
-                                        aria-disabled={password.form.processing}
-                                        onClick={password.toggle}
-                                    >
-                                        {password.open ? 'Cancel' : 'Change'}
-                                    </Button>
-                                </div>
-                                <form
-                                    id={password.formId}
-                                    hidden={!password.open}
-                                    onSubmit={password.submit}
-                                    className="mt-3 rounded-xl border bg-card p-4 shadow-sm"
-                                >
-                                    <div className="space-y-4">
-                                        <PasswordFields form={password.form} />
-                                        <Button
-                                            type="submit"
-                                            size="sm"
-                                            className="w-full"
-                                            disabled={password.form.processing}
-                                        >
-                                            {password.form.processing ? 'Updating…' : 'Update password'}
-                                        </Button>
-                                    </div>
-                                </form>
-                            </div>
-                            <ActiveSessions />
-                        </>
-                    )}
-
-                    {tab === 'tokens' && <ApiTokens />}
+                <div className="mt-2 border-t border-border/60 pt-4">
+                    <PasswordRow password={password} open={passwordOpen} onOpenChange={setPasswordOpen} />
                 </div>
             </div>
 
             {form.isDirty && (
-                <SheetFooter className="shrink-0 animate-in gap-2 rounded-b-[14px] px-6 py-3 duration-200 fade-in-0">
-                    <span className="mr-auto text-xs text-muted-foreground">Unsaved profile changes</span>
-                    <Button type="button" variant="ghost" size="sm" onClick={discard} disabled={form.processing}>
-                        Discard
-                    </Button>
+                <SheetFooter className="shrink-0 animate-in gap-2 rounded-b-[14px] px-4 py-3 sm:px-6 duration-200 fade-in-0 motion-reduce:animate-none">
+                    <span role="status" className="mr-auto flex items-center gap-2 text-xs text-muted-foreground">
+                        <span aria-hidden className="size-1.5 rounded-full bg-warning" />
+                        Unsaved profile changes
+                    </span>
+                    <DiscardButton onClick={discard} disabled={form.processing} />
                     <Button type="submit" form={profileFormId} size="sm" disabled={form.processing}>
                         {form.processing ? 'Saving…' : 'Save changes'}
                     </Button>
                 </SheetFooter>
             )}
         </>
-    );
-}
-
-function Field({
-    label,
-    htmlFor,
-    hint,
-    error,
-    children,
-}: {
-    label: string;
-    htmlFor: string;
-    hint?: string;
-    error?: string;
-    children: ReactNode;
-}) {
-    return (
-        <div className="space-y-1.5">
-            <label htmlFor={htmlFor} className="block text-xs font-semibold text-foreground">
-                {label}
-            </label>
-            {children}
-            {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
-            <FieldError message={error} />
-        </div>
     );
 }

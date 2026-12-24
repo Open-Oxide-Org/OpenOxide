@@ -1,29 +1,27 @@
-use crate::docker::{DockerCli, DockerOutput, DockerResult, core::ArgBuilder, query::filter::NetworkFilter};
+use crate::docker::{
+    DockerCli, DockerOutput, DockerResult, core::ArgBuilder, macros::impl_prune_builder, query::filter::NetworkFilter,
+};
 
-pub struct NetworkPrune<'a> {
+pub struct DockerNetworkPruneBuilder<'a> {
     pub(crate) cli: &'a DockerCli,
     pub(crate) args: ArgBuilder,
+    until: Option<String>,
 }
 
-impl<'a> NetworkPrune<'a> {
+impl<'a> DockerNetworkPruneBuilder<'a> {
     pub(crate) fn new(cli: &'a DockerCli) -> Self {
         Self {
             cli,
             args: ArgBuilder::cmd(&["network", "prune", "--force"]),
+            until: None,
         }
     }
     pub fn filter(mut self, f: NetworkFilter) -> Self {
         self.args.filter(f);
         self
     }
-    pub fn print(&self) -> String {
-        self.args.preview()
-    }
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        self.cli.execute(&self.args).await
-    }
 }
-crate::impl_builder_opts!(NetworkPrune);
+impl_prune_builder!(DockerNetworkPruneBuilder, until);
 
 pub struct NetworkRmBuilder<'a> {
     pub(crate) cli: &'a DockerCli,

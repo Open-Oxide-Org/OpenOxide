@@ -1,3 +1,4 @@
+use laravel::db::Json;
 use laravel::event::{Event, listener};
 use laravel::model::create;
 
@@ -14,7 +15,9 @@ pub async fn record_audit_log(event: Event<AuditRecorded>) {
         category: &event.category,
         resource_type: &event.resource_type,
         resource_name: event.resource_name.clone(),
+        ip_address: event.ip_address.clone(),
         metadata: event.metadata.clone(),
+        changes: event.changes.clone().map(Json),
     })
     .await;
 }

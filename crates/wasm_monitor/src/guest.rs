@@ -160,7 +160,12 @@ mod guest {
         let mut out = String::new();
         for container in containers {
             let stats = docker_get(socket, &container.stats_path()?)?;
-            if let Some(line) = container.stats_line(stats.status, stats.truncated, stats.body.as_bytes())? {
+            if let Some(line) = container.stats_line(
+                stats.status,
+                stats.truncated,
+                stats.body.as_bytes(),
+                &container.details(),
+            )? {
                 if out.len() + line.len() + 1 > 1024 * 1024 {
                     return Err("Docker stats exceeded the response size limit".into());
                 }

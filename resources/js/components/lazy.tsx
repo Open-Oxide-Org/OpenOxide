@@ -1,10 +1,13 @@
-// The terminal, code editor and flow canvas carry the heaviest dependencies, so they load on first use.
+// The terminal, code editor and flow canvases carry the heaviest dependencies, so they load on first use.
 import { Component, type ComponentProps, lazy, type ReactNode, Suspense, useEffect, useState } from 'react';
 import { cn } from '../lib/utils';
 
 const Terminal = lazy(() => import('./ServerTerminalModal').then((m) => ({ default: m.ServerTerminalModal })));
 const Editor = lazy(() => import('./YamlCodeEditor').then((m) => ({ default: m.YamlCodeEditor })));
 const Canvas = lazy(() => import('./services/ArchitectureCanvas').then((m) => ({ default: m.ArchitectureCanvas })));
+const Diagram = lazy(() =>
+    import('./services/studio/StudioDiagramPanel').then((m) => ({ default: m.StudioDiagramPanel })),
+);
 
 export function ServerTerminalModal(props: ComponentProps<typeof Terminal>) {
     // Stay mounted after the first open so the sheet can slide closed.
@@ -36,6 +39,14 @@ export function ArchitectureCanvas(props: ComponentProps<typeof Canvas>) {
     return (
         <Deferred fallback={<div className={props.wrapperClassName ?? 'h-[calc(100dvh_-_240px)] min-h-[420px]'} />}>
             <Canvas {...props} />
+        </Deferred>
+    );
+}
+
+export function StudioDiagramPanel(props: ComponentProps<typeof Diagram>) {
+    return (
+        <Deferred>
+            <Diagram {...props} />
         </Deferred>
     );
 }

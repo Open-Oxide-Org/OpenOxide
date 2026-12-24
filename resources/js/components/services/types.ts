@@ -2,6 +2,9 @@ export type ServiceKind = 'app' | 'compose' | 'database';
 
 export type ServiceTabId =
     | 'General'
+    | 'Studio'
+    | 'DB Metrics'
+    | 'Queries'
     | 'Architecture'
     | 'Domains'
     | 'Deployments'
@@ -9,6 +12,7 @@ export type ServiceTabId =
     | 'Volume Backups'
     | 'Backups'
     | 'Logs'
+    | 'Monitoring'
     | 'Analytics'
     | 'Schedules'
     | 'Advanced';
@@ -21,6 +25,7 @@ export const APP_TABS: readonly ServiceTabId[] = [
     'Volume Backups',
     'Logs',
     'Analytics',
+    'Monitoring',
     'Schedules',
     'Advanced',
 ];
@@ -34,15 +39,18 @@ export const COMPOSE_TABS: readonly ServiceTabId[] = [
     'Backups',
     'Logs',
     'Analytics',
+    'Monitoring',
     'Advanced',
 ];
 
 export const DATABASE_TABS: readonly ServiceTabId[] = [
     'General',
+    'Studio',
     'Architecture',
     'Deployments',
     'Backups',
     'Logs',
+    'Monitoring',
     'Advanced',
 ];
 
@@ -52,10 +60,45 @@ export function isLibsql(service: Pick<ServiceDetail, 'kind' | 'db_kind' | 'imag
     return (service.db_kind || service.image || '').toLowerCase().includes('libsql');
 }
 
-export function tabsForService(service: ServiceDetail): readonly ServiceTabId[] {
-    if (service.kind === 'compose') return COMPOSE_TABS;
-    const tabs = service.kind === 'database' ? DATABASE_TABS : APP_TABS;
-    if (service.deploy_mode !== 'swarm' || isLibsql(service)) return tabs;
+/** A database a compose stack runs, or one an application is wired to. */
+export interface StudioTarget {
+    /** The compose service's name, or the linked database service's id. */
+    key: string;
+    name: string;
+    engine: 'postgres' | 'mysql' | 'mariadb' | 'mongodb' | 'redis' | 'libsql';
+    image: string | null;
+    database_service_id: number | null;
+}
+
+export type DatabaseEngine = StudioTarget['engine'];
+
+/** The engine a database service runs. */
+export function databaseEngine(service: Pick<ServiceDetail, 'db_kind' | 'image'>): DatabaseEngine {
+    const kind = (service.db_kind || service.image || '').toLowerCase();
+    if (kind.includes('libsql')) return 'libsql';
+    if (kind.includes('mariadb')) return 'mariadb';
+    if (kind.includes('mysql')) return 'mysql';
+    if (kind.includes('mongo')) return 'mongodb';
+    if (kind.includes('redis')) return 'redis';
+    return 'postgres';
+}
+
+/** The host collects no metrics or queries for MySQL and MariaDB. */
+export const hasInsights = (engine: DatabaseEngine) => engine !== 'mysql' && engine !== 'mariadb';
+
+/** Only where there is a database: Studio sits after General, DB Metrics and Queries after Monitoring. */
+export function tabsForService(
+    service: ServiceDetail,
+    hasDatabase = false,
+    hasInsightsDatabase = false,
+): readonly ServiceTabId[] {
+    let tabs = service.kind === 'compose' ? COMPOSE_TABS : service.kind === 'database' ? DATABASE_TABS : APP_TABS;
+    if (hasDatabase && service.kind !== 'database') tabs = [tabs[0], 'Studio', ...tabs.slice(1)];
+    if (service.kind === 'database' ? hasInsights(databaseEngine(service)) : hasInsightsDatabase) {
+        const at = tabs.indexOf('Monitoring') + 1;
+        tabs = [...tabs.slice(0, at), 'DB Metrics', 'Queries', ...tabs.slice(at)];
+    }
+    if (service.kind === 'compose' || service.deploy_mode !== 'swarm' || isLibsql(service)) return tabs;
     const at = tabs.indexOf('Deployments') + 1;
     return [...tabs.slice(0, at), 'Swarm Tasks', ...tabs.slice(at)];
 }
@@ -126,6 +169,7 @@ export interface ServiceDetail {
     description: string | null;
     kind: ServiceKind;
     status: string;
+    server_status?: string | null;
     image: string | null;
     repo_url: string | null;
     branch: string;
@@ -400,6 +444,7 @@ export interface ServiceDependency {
     port: number | null;
     service_id: number;
     name: string;
+    server_status?: string | null;
     status: string;
     server_id: number | null;
     server_name: string | null;

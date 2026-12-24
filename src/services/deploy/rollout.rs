@@ -165,6 +165,8 @@ impl Swap {
     pub(crate) const SWARM_UPDATING: u8 = 3;
     /// A Swarm stack is being created for the first time; cancelling removes it.
     pub(crate) const SWARM_FIRST: u8 = 4;
+    /// A trial container is running next to the live one, which is untouched.
+    const TRIAL: u8 = 5;
 
     fn set(&self, stage: u8) {
         self.0.store(stage, Ordering::SeqCst);
@@ -224,6 +226,19 @@ pub(crate) async fn abandon_rollout(
     swap: &Swap,
 ) -> Result<Option<&'static str>, String> {
     match swap.0.load(Ordering::SeqCst) {
+        Swap::TRIAL => {
+            bounded(async {
+                docker
+                    .container(trial_name(name))
+                    .remove()
+                    .force()
+                    .run()
+                    .await
+                    .map_err(|e| format!("removing the new container failed: {e}"))?;
+                Ok(Some("Removed the new container; the previous one was not touched"))
+            })
+            .await
+        }
         Swap::REPLACING => {
             if !restore_previous(docker, name).await? {
                 // Stopped or renamed back already, but maybe not started yet...
@@ -308,20 +323,59 @@ async fn append_container_logs(docker: &DockerCli, name: &str, lines: usize, log
     }
 }
 
-async fn start_candidate(docker: &DockerCli, plan: &ContainerPlan, log: &mut DeployLog) -> Result<(), String> {
-    let mut publish = Port::tcp(plan.publish.host, plan.publish.container);
-    if let Some(ip) = plan.publish.host_ip {
-        publish = publish.host_ip(ip);
-    }
+fn trial_name(name: &str) -> String {
+    format!("{name}-candidate")
+}
+
+/// Runs the new release beside the live container until it is ready. It takes no host ports, which
+/// the live one holds, and none of the custom labels, which could route traffic to it.
+async fn try_candidate(
+    docker: &DockerCli,
+    plan: &ContainerPlan,
+    swap: &Swap,
+    log: &mut DeployLog,
+) -> Result<(), String> {
+    let name = trial_name(&plan.name);
+    // There is usually no leftover to remove.
+    let _ = docker.container(&name).remove().force().run().await;
+    swap.set(Swap::TRIAL);
+    log.step(format!(
+        "Checking the new release in {name}; {} keeps running meanwhile",
+        plan.name
+    ))
+    .await;
+    let result = start_candidate(docker, plan, &name, true, log).await;
+    let _ = docker.container(&name).remove().force().run().await;
+    swap.set(Swap::IDLE);
+
+    result.map_err(|error| format!("{error}\nThe previous container was not touched."))
+}
+
+async fn start_candidate(
+    docker: &DockerCli,
+    plan: &ContainerPlan,
+    name: &str,
+    trial: bool,
+    log: &mut DeployLog,
+) -> Result<(), String> {
     let containers = docker.containers();
     let mut create = containers
         .create(&plan.image)
-        .name(&plan.name)
+        .name(name)
         .detach()
-        .restart(plan.options.restart.clone().unwrap_or(RestartPolicy::UnlessStopped))
+        .restart(match trial {
+            true => RestartPolicy::No,
+            false => plan.options.restart.clone().unwrap_or(RestartPolicy::UnlessStopped),
+        })
         .label("openoxide.service_id", plan.service_id.to_string())
-        .envs(plan.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .publish(publish);
+        .envs(plan.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    if let Some(publish) = plan.publish.as_ref().filter(|_| !trial) {
+        let mut port = Port::tcp(publish.host, publish.container);
+        if let Some(ip) = publish.host_ip {
+            port = port.host_ip(ip);
+        }
+        create = create.publish(port);
+    }
     if let Some(network) = plan.network {
         create = create.network(network);
     }
@@ -335,14 +389,14 @@ async fn start_candidate(docker: &DockerCli, plan: &ContainerPlan, log: &mut Dep
         create = create.cpus(cpus);
     }
     let options = &plan.options;
-    for port in &options.ports {
+    for port in options.ports.iter().filter(|_| !trial) {
         create = create.publish(port.clone());
     }
     for mount in &options.mounts {
         create = create.mount(mount.clone());
     }
-    for (name, value) in &options.labels {
-        create = create.label(name, value);
+    for (key, value) in options.labels.iter().filter(|_| !trial) {
+        create = create.label(key, value);
     }
     if let Some(seconds) = options.stop_timeout {
         create = create.stop_timeout(seconds);
@@ -368,7 +422,7 @@ async fn start_candidate(docker: &DockerCli, plan: &ContainerPlan, log: &mut Dep
     }
     log.step(format!(
         "Starting container {} from {} with {} environment variables",
-        plan.name,
+        name,
         plan.image,
         plan.env.len()
     ))
@@ -376,44 +430,54 @@ async fn start_candidate(docker: &DockerCli, plan: &ContainerPlan, log: &mut Dep
     let out = create
         .run()
         .await
-        .map_err(|error| run_error(&error.to_string(), plan.publish.host))?;
+        .map_err(|error| run_error(&error.to_string(), plan.publish.as_ref().map(|publish| publish.host)))?;
     log.output(&out.stderr);
     let id: String = out.stdout.trim().chars().take(12).collect();
     if !id.is_empty() {
         log.output(&format!("Container ID: {id}"));
     }
 
-    for network in &plan.options.networks {
+    // Docker refuses to join a network twice, and `--network` already joined this one.
+    for network in plan
+        .options
+        .networks
+        .iter()
+        .filter(|network| Some(network.as_str()) != plan.network)
+    {
         docker
             .networks()
-            .connect(network, &plan.name)
+            .connect(network, name)
             .run()
             .await
             .map_err(|e| format!("joining network {network} failed: {e}"))?;
     }
 
-    let ready = wait_until_ready(docker, &plan.name, log).await;
+    let ready = wait_until_ready(docker, name, log).await;
     let lines = if ready.is_ok() {
         STARTUP_LOG_LINES
     } else {
         FAILURE_LOG_LINES
     };
-    append_container_logs(docker, &plan.name, lines, log).await;
+    append_container_logs(docker, name, lines, log).await;
     ready
 }
 
-fn run_error(error: &str, port: u16) -> String {
+fn run_error(error: &str, port: Option<u16>) -> String {
     let taken = error.contains("port is already allocated") || error.contains("address already in use");
     match taken {
-        true => format!(
-            "A host port is already in use on this server. Change the service's port (currently {port}) or its \
-             external port, then deploy again.\ndocker run failed: {error}"
-        ),
+        true => {
+            let current = port.map(|port| format!(" (currently {port})")).unwrap_or_default();
+            format!(
+                "A host port is already in use on this server. Change the service's published port{current}, then \
+                 deploy again.\ndocker run failed: {error}"
+            )
+        }
         false => format!("docker run failed: {error}"),
     }
 }
 
 /// Swaps the running container for the planned one, keeping the old one until the new one is ready.
+/// A stateless release is first proven beside the live container, so a broken one causes no outage.
 /// `swap` records how far it got, for [`abandon_rollout`].
 pub(super) async fn roll_out(
     docker: &DockerCli,
@@ -425,6 +489,11 @@ pub(super) async fn roll_out(
     let previous = previous_name(name);
     restore_previous(docker, name).await?;
     let replacing = container_exists(docker, name).await?;
+
+    let stateless = plan.mount.is_none() && !plan.options.stateful;
+    if replacing && stateless {
+        try_candidate(docker, plan, swap, log).await?;
+    }
 
     swap.set(if replacing { Swap::REPLACING } else { Swap::FIRST });
     let result = async {
@@ -446,7 +515,7 @@ pub(super) async fn roll_out(
                 .await
                 .map_err(|e| format!("docker stop failed: {e}"))?;
         }
-        start_candidate(docker, plan, log).await
+        start_candidate(docker, plan, name, false, log).await
     }
     .await;
 

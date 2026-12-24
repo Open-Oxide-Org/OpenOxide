@@ -6,6 +6,13 @@
 
 /* ── Light ────────────────────────────────────────────────────── */
 :root {
+    /* Code colours, shared by the editors and highlighted queries; each reads at 4.5:1 or better on --card. */
+    --syntax-key: #2563eb;
+    --syntax-string: #0f766e;
+    --syntax-number: #c2410c;
+    --syntax-constant: #7c3aed;
+    --syntax-type: #0e7490;
+
     /* ─ Backgrounds (Geist background scale) ─ */
     --background: #ffffff;
     --foreground: #171717;
@@ -101,10 +108,27 @@
     --st-warning-solid: var(--color-amber-500);
     --st-info-solid: var(--color-blue-500);
     --st-neutral-solid: var(--color-zinc-400);
+
+    /* ─ Column types in the schema diagram: the editor's syntax hues, deep enough for a highlighted row ─ */
+    --erd-type-string: #115e59;
+    --erd-type-number: #854d0e;
+    --erd-type-boolean: #6d28d9;
+    --erd-type-temporal: #1e40af;
+    --erd-type-structured: #9d174d;
+    --erd-type-punctuation: #55617a;
+    --erd-type-parameter: #9a3412;
+    /* The light catching a card's top edge. */
+    --erd-sheen: rgba(255, 255, 255, 0.85);
 }
 
 /* ── Dark ────────────────────────────────────────────────────── */
 .dark {
+    --syntax-key: #7cb4ff;
+    --syntax-string: #7fd6b4;
+    --syntax-number: #f0a070;
+    --syntax-constant: #c4a5ff;
+    --syntax-type: #5fd0e6;
+
     --background: #000000;
     --foreground: #ededed; /* Gray 1000 (dark) */
 
@@ -185,6 +209,15 @@
     --st-warning-solid: var(--color-amber-400);
     --st-info-solid: var(--color-blue-400);
     --st-neutral-solid: var(--color-zinc-500);
+
+    --erd-type-string: #7fd6b4;
+    --erd-type-number: #e5c07b;
+    --erd-type-boolean: #c4a5ff;
+    --erd-type-temporal: #7cb4ff;
+    --erd-type-structured: #f5a3c7;
+    --erd-type-punctuation: #8e9ab3;
+    --erd-type-parameter: #f0a070;
+    --erd-sheen: rgba(255, 255, 255, 0.07);
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -354,4 +387,200 @@
     --warning-solid: var(--st-warning-solid);
     --info-solid: var(--st-info-solid);
     --neutral-solid: var(--st-neutral-solid);
+}
+
+/* ══════════════════════════════════════════════════════════════
+   SCHEMA DIAGRAM WIRES  -  neutral at rest, with one accent for
+   what stands out and for the light. A few lights drift at rest; a
+   line that stands out lights up from the end being looked at, then
+   carries light from the foreign key to the key.
+
+   Widths and dashes are set against --erd-zoom, so they hold on screen,
+   down to a zoom where lines would run into each other:
+   non-scaling-stroke does not see the zoom, which is on the HTML above.
+   ══════════════════════════════════════════════════════════════ */
+
+.erd-canvas {
+    --erd-rest-mix: 58%;
+    --erd-dim-mix: 20%;
+    --erd-core-mix: 36%;
+    --erd-light: var(--info);
+}
+
+.dark .erd-canvas {
+    --erd-rest-mix: 56%;
+    --erd-dim-mix: 20%;
+    --erd-core-mix: 42%;
+    --erd-light: white;
+}
+
+/* Opaque mixes: lines of a bundle lie on each other, and alpha would add up. */
+.erd-wire {
+    --erd-wire: color-mix(in oklab, var(--muted-foreground) var(--erd-rest-mix), var(--erd-canvas));
+    --erd-wire-dim: color-mix(in oklab, var(--muted-foreground) var(--erd-dim-mix), var(--erd-canvas));
+    --erd-wire-lit: color-mix(in oklab, var(--info) var(--erd-core-mix), var(--erd-canvas));
+    --erd-width: 1.75;
+    --erd-px: calc(1px / max(var(--erd-zoom, 1), 0.22));
+    --erd-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+    /* One width for the line, its marks and its lights. */
+    stroke-width: calc(var(--erd-width) * var(--erd-px));
+    stroke: var(--erd-wire);
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.erd-wire[data-relation='near'] {
+    --erd-width: 2.25;
+}
+
+.erd-wire[data-relation='focus'] {
+    --erd-width: 2.75;
+}
+
+/* Lines that stand out are drawn over the rest, and all of them still under the cards. */
+.erd-canvas .react-flow__edges {
+    isolation: isolate;
+}
+
+.erd-canvas .react-flow__edges > svg:has([data-relation='near'], .erd-lights) {
+    z-index: 1 !important;
+}
+
+.erd-canvas .react-flow__edges > svg:has([data-relation='focus']) {
+    z-index: 2 !important;
+}
+
+.erd-rest,
+.erd-marks > * {
+    transition: stroke 220ms ease-out;
+}
+
+.erd-marks > circle {
+    fill: var(--erd-canvas);
+}
+
+.erd-dashed {
+    stroke-dasharray: calc(3 * var(--erd-px)) calc(5 * var(--erd-px));
+}
+
+.erd-wire[data-relation='dim'] :is(.erd-rest, .erd-marks > *) {
+    stroke: var(--erd-wire-dim);
+}
+
+.erd-wire:is([data-relation='near'], [data-relation='focus']) .erd-marks > * {
+    stroke: var(--erd-wire-lit);
+}
+
+/* ─ Standing out ─ */
+.erd-lit {
+    transition: opacity 240ms ease-out;
+}
+
+.erd-lit[data-on='false'] {
+    opacity: 0;
+}
+
+.erd-casing {
+    stroke: var(--erd-canvas);
+    stroke-width: calc(9 * var(--erd-px));
+    animation: erd-fade 200ms ease-out;
+}
+
+.erd-core {
+    stroke: var(--erd-wire-lit);
+}
+
+.erd-core.erd-dashed {
+    animation: erd-fade 320ms ease-out;
+}
+
+/* A line runs parent to child, so a positive offset uncovers it from the parent and a negative one from the child. */
+.erd-sweep {
+    --erd-from: -1.01;
+
+    stroke-dasharray: 1.01 2;
+    animation: erd-sweep 520ms var(--erd-ease) backwards;
+}
+
+.erd-lit[data-down] .erd-sweep {
+    --erd-from: 1.01;
+}
+
+/* ─ The lights: the line itself lit up, never any wider; they stand out because the line is a quiet track ─ */
+.erd-lights {
+    pointer-events: none;
+}
+
+.erd-lights stop {
+    stop-color: var(--info);
+}
+
+.erd-lights .erd-light-tip {
+    stop-color: var(--erd-light);
+}
+
+.erd-stream {
+    animation: erd-fade 400ms ease-out 280ms backwards;
+}
+
+/* ─ A new arrangement: lines draw themselves in once the cards are down ─ */
+.erd-draw {
+    --erd-from: 1.01;
+
+    stroke-dasharray: 1.01 2;
+    animation: erd-sweep 800ms var(--erd-ease) calc(var(--erd-delay) + 200ms) backwards;
+}
+
+.erd-wire[data-entering] :is(.erd-rest, .erd-marks) {
+    animation: erd-fade 400ms ease-out calc(var(--erd-delay) + 650ms) backwards;
+}
+
+/* ─ A jump: light runs up the line, then the card it reaches blooms ─ */
+.erd-arrive {
+    box-shadow:
+        inset 0 0 0 2px var(--info),
+        inset 0 0 28px color-mix(in oklab, var(--info) 45%, transparent);
+    animation: erd-bloom 850ms ease-out 430ms both;
+}
+
+@keyframes erd-sweep {
+    from {
+        stroke-dashoffset: var(--erd-from);
+    }
+}
+
+@keyframes erd-fade {
+    from {
+        opacity: 0;
+    }
+}
+
+@keyframes erd-bloom {
+    0% {
+        opacity: 0;
+    }
+
+    25% {
+        opacity: 1;
+    }
+
+    100% {
+        opacity: 0;
+    }
+}
+
+/* Colour, weight and the marks say it all without motion; an arrival is a plain outline until it is removed. */
+@media (prefers-reduced-motion: reduce) {
+    .erd-lights,
+    .erd-draw {
+        display: none;
+    }
+
+    .erd-wire,
+    .erd-wire *,
+    .erd-arrive {
+        animation: none !important;
+        transition: none !important;
+    }
 }

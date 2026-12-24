@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::events::AuditRecorded;
 use crate::http::dto::schedules::SetEnabled;
 use crate::http::handlers::projects::services;
-use crate::models::{Service, ServicePolicy, User};
+use crate::models::{AuditChange, Service, ServicePolicy, User};
 use crate::services::analytics::report::{self, Range, Report};
 
 #[laravel::query]
@@ -51,19 +51,21 @@ pub async fn update(
     user.authorize(ServicePolicy::update, &service).await?;
 
     if form.enabled != service.analytics_enabled {
+        let before = service.clone();
         update_model!(service {
             analytics_enabled: form.enabled,
             analytics_enabled_at: form.enabled.then(laravel::now),
         })
         .await?;
 
-        AuditRecorded::emit(
+        AuditRecorded::emit_changed(
             &user,
             "service.updated",
             "deployments",
             "service",
             Some(&service.name),
             None,
+            AuditChange::between(&before, &service).await,
         )
         .await;
     }

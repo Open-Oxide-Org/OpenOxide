@@ -239,7 +239,10 @@ export function DataTable({
     footer,
     className,
     storageKey,
+    minWidth = 640,
 }: {
+    /** Width below which the table scrolls sideways; lower it when narrow screens drop columns. */
+    minWidth?: number;
     head?: ReactNode;
     children: ReactNode;
     footer?: ReactNode;
@@ -352,7 +355,7 @@ export function DataTable({
     );
 
     const total = Object.values(widths).reduce((sum, w) => sum + w, 0);
-    const tableMin = Math.max(customized ? total + MIN_COLUMN_WIDTH : 0, 640);
+    const tableMin = Math.max(customized ? total + MIN_COLUMN_WIDTH : 0, minWidth);
     const tableClass = 'w-full table-fixed border-separate border-spacing-0 text-left';
 
     return (
@@ -571,18 +574,25 @@ export function Tr({
     children,
     onClick,
     onContextMenu,
+    selected,
+    testId,
 }: {
     children: ReactNode;
     onClick?: () => void;
     onContextMenu?: ComponentProps<'tr'>['onContextMenu'];
+    selected?: boolean;
+    testId?: string;
 }) {
     return (
         <tr
+            data-testid={testId}
+            aria-selected={selected}
             onClick={onClick}
             onContextMenu={onContextMenu}
             className={cx(
                 'group/row transition-colors duration-100 hover:bg-(--table-hover) [&:last-child>td]:border-b-(--table-edge)',
                 onClick && 'cursor-pointer',
+                selected && 'bg-(--table-hover)',
             )}
         >
             {children}
@@ -774,15 +784,31 @@ export function TableFooter({
     );
 }
 
-export function TableEmpty({ icon, title, hint }: { icon?: ReactNode; title: string; hint?: string }) {
+export function TableEmpty({
+    icon,
+    title,
+    hint,
+    action,
+    className,
+}: {
+    icon?: ReactNode;
+    title: string;
+    hint?: string;
+    action?: ReactNode;
+    className?: string;
+}) {
     return (
         <div
             data-slot="table-empty"
-            className="flex flex-col items-center justify-center rounded-xl border border-border/70 bg-card/40 px-6 py-16 text-center"
+            className={cx(
+                'flex flex-col items-center justify-center rounded-xl border border-border/70 bg-card/40 px-6 py-16 text-center',
+                className,
+            )}
         >
             {icon && <div className="mb-3 text-muted-foreground/45">{icon}</div>}
             <p className="text-sm font-medium text-foreground">{title}</p>
             {hint && <p className="mt-1 max-w-sm text-xs text-muted-foreground">{hint}</p>}
+            {action && <div className="mt-3">{action}</div>}
         </div>
     );
 }

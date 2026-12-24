@@ -10,8 +10,9 @@ use serde_json::{Map, Value, json};
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::swarm_settings::{SECTIONS, SwarmSettingsView};
-use crate::models::{Service, ServiceKind, ServicePolicy, User};
-use crate::services::deploy::options::legacy_resources;
+use crate::models::{AuditChange, Service, ServiceKind, ServiceMount, ServicePolicy, ServicePort, User};
+use crate::services::deploy::options::fill_swarm_defaults;
+use crate::services::deploy::swarm::settings::{DATABASE_REPLICAS, ModeKind, ModeSettings};
 use crate::services::deploy::swarm::{Context, SettingsError, SwarmSettings};
 
 fn not_on_swarm() -> laravel::Error {
@@ -54,18 +55,32 @@ async fn authorized(user: &User, id: u64, ability: fn(&User, &Service) -> bool) 
     Ok(service)
 }
 
-fn view(service: &Service) -> laravel::Result<SwarmSettingsView> {
+async fn view(service: &Service) -> laravel::Result<SwarmSettingsView> {
     let mut settings = service.swarm().map_err(malformed)?;
-    if settings.resources.is_none() {
-        settings.resources = legacy_resources(service).map_err(malformed)?;
+    if settings.mode_kind() == ModeKind::Replicated {
+        settings.mode = Some(ModeSettings::replicated(service.desired_replicas()));
     }
+    let ports = ServicePort::query()
+        .filter(ServicePort::service_id.eq(service.id))
+        .order_by(ServicePort::id.asc())
+        .get()
+        .await?;
+    let mounts = ServiceMount::query()
+        .filter(ServiceMount::service_id.eq(service.id))
+        .get()
+        .await?;
     let mut notices = Vec::new();
     if service.kind == ServiceKind::Database {
-        notices.push("Databases run a single replica pinned to one node.".to_string());
+        notices.push(DATABASE_REPLICAS.to_string());
+    }
+    let mut defaults = SwarmSettings::default();
+    if let Err(error) = fill_swarm_defaults(&mut defaults, service, &ports, &mounts) {
+        notices.push(format!("The next deploy will be refused: {error}"));
     }
     Ok(SwarmSettingsView {
         deploy_mode: if service.on_swarm() { "swarm" } else { "standalone" }.to_string(),
         settings,
+        defaults,
         replicas: service.replicas,
         registry_id: service.swarm_registry_id,
         last_update_state: service.swarm_last_update_state.clone(),
@@ -79,22 +94,37 @@ pub async fn show(
     service: Service,
 ) -> laravel::Result<Json<SwarmSettingsView>> {
     let service = authorized(&user, service.id, ServicePolicy::view).await?;
-    Ok(Json(view(&service)?))
+    Ok(Json(view(&service).await?))
 }
 
 async fn save(
     user: &User,
     mut service: Service,
-    settings: SwarmSettings,
+    mut settings: SwarmSettings,
     action: &str,
 ) -> laravel::Result<Json<SwarmSettingsView>> {
     settings.validate(&context(&service)).map_err(rejected)?;
+    let replicas = settings
+        .take_replicas()
+        .and_then(|replicas| i32::try_from(replicas).ok())
+        .unwrap_or(service.replicas);
+    let before = service.clone();
     update!(service {
+        replicas: replicas,
         swarm_settings: Some(settings.to_json()),
     })
     .await?;
-    AuditRecorded::emit(user, action, "deployments", "service", Some(&service.name), None).await;
-    Ok(Json(view(&service)?))
+    AuditRecorded::emit_changed(
+        user,
+        action,
+        "deployments",
+        "service",
+        Some(&service.name),
+        None,
+        AuditChange::between(&before, &service).await,
+    )
+    .await;
+    Ok(Json(view(&service).await?))
 }
 
 /// Replaces every section: `{ "settings": { ... } }`.

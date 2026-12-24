@@ -26,9 +26,17 @@ export interface WorkspaceInvitationView {
     expires_at: string;
 }
 
+export interface MailProviderOption {
+    id: number;
+    name: string;
+    from_address: string;
+    is_default: boolean;
+}
+
 export interface WorkspaceSettingsData {
     members: WorkspaceMemberView[];
     invitations: WorkspaceInvitationView[];
+    mail_providers: MailProviderOption[];
 }
 
 export interface SharedWorkspaces {

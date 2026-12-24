@@ -1,13 +1,18 @@
 pub mod agent;
 pub mod agent_commands;
+pub mod agent_join_tokens;
 pub mod agent_upgrades;
+pub mod cleanups;
+pub mod container_metrics;
 pub mod containers;
+pub mod firewalls;
 pub mod schedules;
 pub mod setup;
 pub mod swarm;
 pub mod swarm_join_tokens;
 pub mod swarm_joins;
 pub mod swarm_nodes;
+pub mod updates;
 
 use std::collections::HashMap;
 
@@ -23,24 +28,27 @@ use crate::actions;
 use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::errors::ApiError;
-use crate::http::dto::servers::{OpenTerminalInput, ServerListing, StoreServer, TestServerInput, UpdateServer};
-use crate::models::{
-    Schedule, ScheduleScope, Server, ServerMetric, ServerPolicy, ServerStatus, ServerTransport, Service, SshKey,
-    SshKeyPolicy, User, Workspace,
+use crate::http::dto::servers::{
+    DeleteServer, LatestUsage, MetricsQuery, OpenTerminalInput, ServerApplication, ServerListing, StoreServer,
+    TestServerInput, UpdateServer,
 };
-use crate::services::agent as agent_service;
-use crate::services::{local_server, public_ip, ssh, terminal};
+use crate::models::{
+    AuditChange, Project, Resolution, Schedule, ScheduleScope, Server, ServerMetric, ServerPolicy, ServerStatus,
+    ServerTransport, Service, ServiceStatus, SshKey, SshKeyPolicy, User, Workspace,
+};
+use crate::services::agent::{self as agent_service, AgentRegistry, history};
+use crate::services::{local_server, public_ip, ssh, swarm as cluster, terminal};
 
 /// An SSH-only server's newest sample is shown while it is this recent.
 const SSH_SAMPLE_FRESH_SECONDS: u64 = 300;
 
-pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
+pub async fn index(Authenticated(user): Authenticated<User>, registry: Inject<AgentRegistry>) -> laravel::Result<Page> {
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
     local_server::ensure(&user).await?;
     let (servers, ssh_keys, schedules) = tokio::try_join!(
         Server::query()
-            .filter(crate::in_workspace!(Server, scope))
+            .filter(crate::workspace_servers!(scope))
             .order_by(Server::id.desc())
             .get(),
         SshKey::query()
@@ -52,7 +60,7 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
             .order_by(Schedule::id.desc())
             .get(),
     )?;
-    let servers = with_latest_metrics(servers).await?;
+    let servers = with_latest_metrics(&registry, servers).await?;
 
     Ok(inertia::render(
         "Servers",
@@ -64,9 +72,60 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
     ))
 }
 
+/// Metric samples charted on the server page.
+const HISTORY_POINTS: u64 = 90;
+
+pub async fn show(
+    Authenticated(user): Authenticated<User>,
+    registry: Inject<AgentRegistry>,
+    server: Server,
+    Query(query): Query<MetricsQuery>,
+) -> laravel::Result<Page> {
+    user.authorize(ServerPolicy::view, &server).await?;
+
+    let (services, history) = tokio::try_join!(
+        Service::query()
+            .filter(Service::server_id.eq(Some(server.id)))
+            .order_by(Service::name.asc())
+            .get(),
+        history::server_history(&registry, &server, query.range, HISTORY_POINTS),
+    )?;
+    let project_ids: Vec<u64> = services.iter().map(|service| service.project_id).collect();
+    let projects: HashMap<u64, String> = Project::query()
+        .filter(Project::id.is_in(&project_ids))
+        .get()
+        .await?
+        .into_iter()
+        .map(|project| (project.id, project.name))
+        .collect();
+    let applications: Vec<ServerApplication> = services
+        .into_iter()
+        .map(|service| {
+            let project = projects.get(&service.project_id).cloned();
+            ServerApplication::new(service, project)
+        })
+        .collect();
+    let server = with_latest_metrics(&registry, [server]).await?.remove(0);
+
+    Ok(inertia::render(
+        "ServerShow",
+        props! {
+            server => server,
+            applications => applications,
+            history => history.samples,
+            historyAvailable => history.available,
+            range => query.range,
+        },
+    ))
+}
+
+/// A connected agent's newest reading is in memory; the panel's rows stand in until it has sent one.
 /// Samples from a disconnected agent are stale, so only live servers report usage. An SSH-only
 /// server has no link to be live over; its samples count while the panel keeps recording them.
-async fn with_latest_metrics(servers: impl IntoIterator<Item = Server>) -> laravel::Result<Vec<ServerListing>> {
+pub(crate) async fn with_latest_metrics(
+    registry: &AgentRegistry,
+    servers: impl IntoIterator<Item = Server>,
+) -> laravel::Result<Vec<ServerListing>> {
     let servers: Vec<Server> = servers.into_iter().collect();
     let live: Vec<u64> = servers
         .iter()
@@ -84,9 +143,10 @@ async fn with_latest_metrics(servers: impl IntoIterator<Item = Server>) -> larav
         db::table("server_metrics")
             .select([col("id").max()])
             .filter(col("server_id").is_in(ids))
+            .filter(col("resolution").eq(Resolution::OneMinute))
             .group_by(["server_id"])
     };
-    let mut metrics: HashMap<u64, ServerMetric> = ServerMetric::query()
+    let mut stored: HashMap<u64, ServerMetric> = ServerMetric::query()
         .filter(
             ServerMetric::id.is_in(newest(&live))
                 | (ServerMetric::id.is_in(newest(&sampled_over_ssh)) & ServerMetric::recorded_at.gt(recent)),
@@ -100,8 +160,15 @@ async fn with_latest_metrics(servers: impl IntoIterator<Item = Server>) -> larav
     Ok(servers
         .into_iter()
         .map(|server| {
-            let metric = metrics.remove(&server.id);
-            ServerListing::new(server, metric)
+            // SSH samples stay in the registry after their last viewer left; only a link keeps it current.
+            let live = registry
+                .latest_metrics(server.id)
+                .filter(|_| registry.is_connected(server.id));
+            let stored = stored.remove(&server.id).map(LatestUsage::from);
+            let usage = live
+                .map(|live| LatestUsage::from(live).with_rates_of(stored))
+                .or(stored);
+            ServerListing::new(server, usage)
         })
         .collect())
 }
@@ -159,6 +226,7 @@ pub async fn store(
         user_id: user.id,
         workspace_id: Some(workspace.id()),
         public_ip: public_ip,
+        proxy_acme_email: Server::usable_acme_email(&user.email),
         ssh_key_id: Some(key.id),
         name: &form.name,
         host: &form.host,
@@ -225,6 +293,7 @@ pub async fn test_connection(
                 docker_version: probe.docker_version,
                 agent_version: probe.agent_version,
                 last_checked_at: Some(laravel::now()),
+                check_failures: 0,
             })
             .await?;
 
@@ -264,6 +333,7 @@ pub async fn update(
             laravel::validation::invalid!(ssh_key_id => "Select your own SSH key to change how the Host is reached.");
         }
         let ssh_key_id = own_key.map(|key| key.id).or(server.ssh_key_id);
+        let before = server.clone();
         update!(server {
             name: &form.name,
             ssh_key_id: ssh_key_id,
@@ -271,13 +341,14 @@ pub async fn update(
             username: username,
         })
         .await?;
-        AuditRecorded::emit(
+        AuditRecorded::emit_changed(
             &user,
             "server.updated",
             "infrastructure",
             "server",
             Some(&server.name),
             None,
+            AuditChange::between(&before, &server).await,
         )
         .await;
         return Ok(redirect!(index).with("status", "Server updated."));
@@ -291,6 +362,7 @@ pub async fn update(
     let username = form.username.as_deref().unwrap_or("root");
     let host_changed = server.host != form.host || server.port != form.port;
 
+    let before = server.clone();
     update!(server {
         ssh_key_id: Some(key.id),
         name: &form.name,
@@ -308,42 +380,95 @@ pub async fn update(
         .await?;
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "server.updated",
         "infrastructure",
         "server",
         Some(&form.name),
         Some(&format!("{username}@{}:{}", form.host, form.port)),
+        AuditChange::between(&before, &server).await,
     )
     .await;
 
     Ok(redirect!(index).with("status", "Server updated."))
 }
 
-pub async fn destroy(Authenticated(user): Authenticated<User>, server: Server) -> laravel::Result<Redirect> {
+pub async fn destroy(
+    Authenticated(user): Authenticated<User>,
+    registry: Inject<AgentRegistry>,
+    server: Server,
+    Query(query): Query<DeleteServer>,
+    request: Request,
+) -> laravel::Result<Redirect> {
     user.authorize(ServerPolicy::delete, &server).await?;
+    let body: DeleteServer = request.parse()?;
+    let force = query.force || body.force;
+    let remove_node = query.remove_node && body.remove_node;
+
     // Deleting the row would cascade to its services and strand their containers.
     let services = Service::query()
         .filter(Service::server_id.eq(Some(server.id)))
         .count()
         .await?;
-    if services > 0 {
+    if services > 0 && !force {
         let message = format!("Delete failed: {services} service(s) still run on this server. Delete them first.");
-        return Ok(redirect!(index).with("status", message));
+        return Ok(redirect!(index)
+            .with("status", message)
+            .with("blocked_server", server.id));
     }
+
+    let mut removal = None;
+    if force {
+        removal = Some(match remove_node {
+            true => cluster::force_remove_member(&server).await,
+            false => cluster::MemberRemoval::Kept,
+        });
+        cluster::repoint_followers(&server).await?;
+        // Unassigned rather than cascaded away: their configuration and backups outlive the host.
+        Service::query()
+            .filter(Service::server_id.eq(Some(server.id)))
+            .update()
+            .server_id(None::<u64>)
+            .status(ServiceStatus::Idle)
+            .container_id(None::<String>)
+            .await?;
+    }
+
     let logs = actions::log_cleanup::server(server.id).await?;
     Schedule::query()
         .filter(Schedule::server_id.eq(Some(server.id)))
         .delete()
         .await?;
     let name = server.name.clone();
+    let server_id = server.id;
     server.delete().await?;
+    registry.disconnect(server_id);
     actions::log_cleanup::remove(logs).await;
 
-    AuditRecorded::emit(&user, "server.deleted", "infrastructure", "server", Some(&name), None).await;
+    let metadata = removal
+        .as_ref()
+        .map(|removal| json!({ "force": true, "swarm_node": removal, "unassigned_services": services }).to_string());
+    AuditRecorded::emit(
+        &user,
+        "server.deleted",
+        "infrastructure",
+        "server",
+        Some(&name),
+        metadata.as_deref(),
+    )
+    .await;
 
-    Ok(redirect!(index).with("status", "Server deleted."))
+    let message = match removal {
+        None => "Server deleted.".to_string(),
+        Some(cluster::MemberRemoval::Failed { reason }) => {
+            format!("Server force removed, but its Swarm node is still listed in the cluster: {reason}")
+        }
+        Some(cluster::MemberRemoval::Removed) => "Server force removed, along with its Swarm node.".to_string(),
+        Some(_) => "Server force removed.".to_string(),
+    };
+
+    Ok(redirect!(index).with("status", message))
 }
 
 pub async fn terminal_open(

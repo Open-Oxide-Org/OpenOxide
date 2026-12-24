@@ -2,6 +2,7 @@ pub mod api;
 pub mod channels;
 pub mod infrastructure;
 pub mod integrations;
+pub mod mcp;
 pub mod projects;
 pub mod settings;
 pub mod web;
@@ -25,9 +26,29 @@ fn git_listing_limit() -> Throttle {
     Throttle::per_minute(60).bucket("git-listing")
 }
 
+// Per user, ahead of the tighter per-token limit on calls that change something.
+fn mcp_limit() -> Throttle {
+    Throttle::per_minute(120).bucket("mcp")
+}
+
 // Per address: deliveries are unauthenticated until their signature is checked.
 fn webhook_limit() -> Throttle {
     Throttle::per_minute(120).bucket("webhook")
+}
+
+// Per address: the join token is the only credential.
+fn enrollment_limit() -> Throttle {
+    Throttle::per_minute(10).bucket("agent-enrollment")
+}
+
+// Per address: whoever holds an invitation link creates an account without being signed in.
+fn invitation_limit() -> Throttle {
+    Throttle::per_minute(10).bucket("invitation")
+}
+
+// Per user: an invitation may be emailed, and an account's password is hashed.
+fn new_member_limit() -> Throttle {
+    Throttle::per_minute(30).bucket("new-member")
 }
 
 fn backup_limit() -> Throttle {

@@ -66,7 +66,7 @@ async fn deploy(user: &User, service: &Service) -> laravel::Result<()> {
     actions::deployments::start(user, service, None).await.map(drop)
 }
 
-async fn operate(
+pub(crate) async fn operate(
     user: &User,
     service: &Service,
     operation: ContainerOperation,

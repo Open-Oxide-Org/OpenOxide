@@ -2,7 +2,9 @@ use laravel::validation::{Field, RuleError, Sometimes, ValidationRule};
 use serde::Serialize;
 
 use crate::http::dto::schedules::{CronExpression, TimeZoneName};
-use crate::models::{CertificateType, DeployMode, Schedule, ScheduleShell, Service, ServiceKind, ServiceStatus};
+use crate::models::{
+    CertificateType, DeployMode, Schedule, ScheduleShell, Server, ServerStatus, Service, ServiceKind, ServiceStatus,
+};
 use crate::services::routing::valid_host;
 use crate::services::topology::EdgeKind;
 
@@ -115,10 +117,17 @@ pub struct ServiceView {
     pub has_env_vars: bool,
     pub has_db_password: bool,
     pub has_webhook_token: bool,
+    /// Lets pages tell a recorded `running` apart from one nobody can currently confirm.
+    pub server_status: Option<ServerStatus>,
 }
 
-impl From<Service> for ServiceView {
-    fn from(service: Service) -> Self {
+impl ServiceView {
+    /// `servers` supplies the status of the one the service is assigned to.
+    pub fn new(service: Service, servers: &[Server]) -> Self {
+        let server_status = servers
+            .iter()
+            .find(|server| Some(server.id) == service.server_id)
+            .map(|server| server.status);
         let has_env_vars = service
             .env_vars_encrypted
             .as_ref()
@@ -133,6 +142,7 @@ impl From<Service> for ServiceView {
             has_env_vars,
             has_db_password,
             has_webhook_token,
+            server_status,
         }
     }
 }
@@ -263,6 +273,12 @@ pub struct ValidateServiceDomain {
     #[validate(required, max_length(255), Hostname)]
     pub host: String,
     pub server_id: Option<u64>,
+    /// TLS diagnostics run only for HTTPS domains; the other fields mirror the unsaved form.
+    #[serde(default)]
+    pub https: bool,
+    #[serde(default = "default_cert_type")]
+    pub certificate_type: CertificateType,
+    pub custom_entrypoint: Option<String>,
 }
 
 #[laravel::input]
@@ -575,5 +591,6 @@ pub struct ServiceDependency {
     pub source_type: Option<String>,
     pub container_id: Option<String>,
     pub server_id: Option<u64>,
+    pub server_status: Option<ServerStatus>,
     pub server_name: Option<String>,
 }

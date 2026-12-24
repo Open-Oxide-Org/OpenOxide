@@ -8,7 +8,7 @@ use laravel::validation::invalid;
 use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::registries::{StoreRegistry, TestRegistryInput, UpdateRegistry};
-use crate::models::{Registry, RegistryPolicy, Server, Service, User, Workspace};
+use crate::models::{AuditChange, Registry, RegistryPolicy, Server, Service, User, Workspace};
 use crate::services::deploy::RegistryLogin;
 use crate::services::{local_server, registry};
 
@@ -23,7 +23,7 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
             .order_by(Registry::id.desc())
             .get(),
         Server::query()
-            .filter(crate::in_workspace!(Server, scope))
+            .filter(crate::workspace_servers!(scope))
             .order_by(Server::name.asc())
             .get(),
     )?;
@@ -101,6 +101,7 @@ pub async fn update(
         .map(str::to_string)
         .unwrap_or_else(|| registry.password.to_string());
 
+    let before = registry.clone();
     update!(registry {
         server_id: server_id,
         name: &name,
@@ -112,13 +113,14 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "registry.updated",
         "infrastructure",
         "registry",
         Some(&registry.name),
         None,
+        AuditChange::between(&before, &registry).await,
     )
     .await;
 

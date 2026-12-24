@@ -1,5 +1,5 @@
 pub use create::NetworkCreate;
-pub use lifecycle::{NetworkConnectBuilder, NetworkDisconnectBuilder, NetworkPrune, NetworkRmBuilder};
+pub use lifecycle::{DockerNetworkPruneBuilder, NetworkConnectBuilder, NetworkDisconnectBuilder, NetworkRmBuilder};
 pub use query::NetworkQuery;
 pub use resource::{NetworkRemoveBuilder, NetworkResource};
 

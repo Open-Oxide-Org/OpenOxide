@@ -59,7 +59,9 @@ export function useContainerSummary(composeService: string | null, stackStatus: 
     const stackTone = statusToneFor(stackStatus);
     // A build, deploy or failure on the stack outranks whatever the old containers are still doing.
     const stackLeads = stackTone === 'busy' || (stackTone === 'bad' && container?.state !== 'running');
-    const status = containers && !stackLeads ? (container?.state ?? 'not running') : stackStatus || 'idle';
+    // `unknown` means the server is offline, so an empty container list proves nothing.
+    const reported = containers && !stackLeads && stackStatus !== 'unknown';
+    const status = reported ? (container?.state ?? 'not running') : stackStatus || 'idle';
     const startedAt = container?.started_at ? Date.parse(container.started_at) : Number.NaN;
     const stats = sumUsage(replicas ?? []);
     const usage = stats
@@ -78,7 +80,8 @@ export function useContainerSummary(composeService: string | null, stackStatus: 
 
     return {
         status,
-        statusLabel: status.charAt(0).toUpperCase() + status.slice(1),
+        statusLabel:
+            status === 'unknown' ? 'Unknown (server offline)' : status.charAt(0).toUpperCase() + status.slice(1),
         since: Number.isNaN(startedAt) ? null : startedAt,
         usage,
         containerName: container?.name,

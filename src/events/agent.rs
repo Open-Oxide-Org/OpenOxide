@@ -50,3 +50,11 @@ pub struct AgentRecovered {
     pub user_id: u64,
     pub server_name: String,
 }
+
+/// A server marked offline answered over SSH again.
+#[derive(Event)]
+pub struct ServerReachable {
+    pub server_id: u64,
+    pub user_id: u64,
+    pub server_name: String,
+}

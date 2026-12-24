@@ -13,14 +13,14 @@ fn database_sessions_app() -> Application {
 async fn users_can_list_and_revoke_only_their_other_sessions(app: Application) -> laravel::Result<()> {
     let user = User::factory().create().await?;
     let other = User::factory().create().await?;
-    let endpoint = "/settings/sessions";
+    let endpoint = "/settings/active-sessions";
     let credentials = [
         ("email", user.email.as_str()),
         ("password", "password"),
         ("remember", "true"),
     ];
     let login = app.post("/login").form(credentials).await;
-    login.assert_redirect_to("/projects");
+    login.assert_redirect_to("/overview");
     let device = app
         .post("/login")
         .header(
@@ -30,15 +30,15 @@ async fn users_can_list_and_revoke_only_their_other_sessions(app: Application) -
         .form(credentials)
         .await;
     device
-        .assert_redirect_to("/projects")
+        .assert_redirect_to("/overview")
         .assert_cookie_present("remember_web");
     let third = app.post("/login").form(credentials).await;
-    third.assert_redirect_to("/projects");
+    third.assert_redirect_to("/overview");
     let other_login = app
         .post("/login")
         .form([("email", other.email.as_str()), ("password", "password")])
         .await;
-    other_login.assert_redirect_to("/projects");
+    other_login.assert_redirect_to("/overview");
 
     app.get(endpoint).await.assert_redirect_to("/login");
     app.delete(endpoint).await.assert_redirect_to("/login");
@@ -70,19 +70,28 @@ async fn users_can_list_and_revoke_only_their_other_sessions(app: Application) -
         .with_cookies_from(&login)
         .await
         .assert_no_content();
-    app.get("/settings")
+    app.get("/settings/sessions")
         .with_cookies_from(&device)
         .await
         .assert_redirect_to("/login");
-    app.get("/settings").with_cookies_from(&third).await.assert_ok();
+    app.get("/settings/sessions")
+        .with_cookies_from(&third)
+        .await
+        .assert_ok();
 
     app.delete(endpoint).with_cookies_from(&login).await.assert_no_content();
-    app.get("/settings")
+    app.get("/settings/sessions")
         .with_cookies_from(&third)
         .await
         .assert_redirect_to("/login");
-    app.get("/settings").with_cookies_from(&login).await.assert_ok();
-    app.get("/settings").with_cookies_from(&other_login).await.assert_ok();
+    app.get("/settings/sessions")
+        .with_cookies_from(&login)
+        .await
+        .assert_ok();
+    app.get("/settings/sessions")
+        .with_cookies_from(&other_login)
+        .await
+        .assert_ok();
     let events = broadcasts.broadcast_named("dashboard.invalidated");
     assert_eq!(events.len(), 2);
     assert!(events.iter().all(|event| event.payload["scope"] == "settings"));
@@ -99,7 +108,25 @@ async fn user_can_manage_account_and_view_audit_logs(app: Application) -> larave
     })
     .await?;
 
-    app.get("/settings").acting_as(&user).await.assert_ok();
+    for path in ["/settings", "/account"] {
+        app.get(path)
+            .acting_as(&user)
+            .await
+            .assert_redirect_to("/settings/sessions");
+    }
+    for (path, component) in [
+        ("/settings/sessions", "settings/Sessions"),
+        ("/settings/tokens", "settings/Tokens"),
+        ("/settings/mcp", "settings/Mcp"),
+        ("/audit-logs", "AuditLogs"),
+    ] {
+        app.get(path).await.assert_redirect_to("/login");
+        app.get(path)
+            .acting_as(&user)
+            .await
+            .assert_inertia()
+            .component(component);
+    }
 
     app.patch("/settings/profile")
         .acting_as(&user)
@@ -173,7 +200,7 @@ async fn changing_the_password_keeps_the_current_session_logged_in(app: Applicat
         .post("/login")
         .form([("email", user.email.as_str()), ("password", "password")])
         .await;
-    login.assert_redirect_to("/projects");
+    login.assert_redirect_to("/overview");
 
     let change = app
         .patch("/settings/password")
@@ -189,7 +216,10 @@ async fn changing_the_password_keeps_the_current_session_logged_in(app: Applicat
         .assert_redirect_to("/settings")
         .assert_valid(&["current_password", "password"]);
 
-    app.get("/settings").with_cookies_from(&change).await.assert_ok();
+    app.get("/settings/sessions")
+        .with_cookies_from(&change)
+        .await
+        .assert_ok();
 
     Ok(())
 }
