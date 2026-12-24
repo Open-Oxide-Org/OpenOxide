@@ -111,88 +111,95 @@ async fn queue(user: &User, service: &Service, trigger: Trigger<'_>) -> laravel:
         .block(5.seconds())
         .get(async || {
             db::transaction_with_attempts(3, async |_| {
-                // Writing first serializes concurrent requests on both SQLite and Postgres...
-                update!(Service::query().filter(Service::id.eq(service_id)) {
-                    updated_at: laravel::now(),
-                })
-                .await?;
-
-                let fresh = Service::query().find_or_fail(service_id).await?;
-                let (request_id, commit, rollback_of) = match trigger {
-                    Trigger::Request {
-                        request_id,
-                        rollback_of,
-                    } => (request_id.map(str::to_string), None, rollback_of),
-                    Trigger::Push { request_id, commit } => {
-                        (request_id.map(str::to_string), commit.map(str::to_string), None)
-                    }
-                    Trigger::Pending => {
-                        if fresh.pending_deploy_at.is_none() {
-                            return Ok((None, false, None));
-                        }
-                        if !fresh.auto_deploy || fresh.server_id.is_none() {
-                            hold(service_id, false, None, None).await?;
-                            return Ok((None, false, None));
-                        }
-                        (fresh.pending_deploy_request_id, fresh.pending_deploy_commit, None)
-                    }
-                };
-
-                if let Some(request_id) = request_id.as_deref() {
-                    let replayed = Deployment::query()
-                        .filter(Deployment::service_id.eq(service_id) & Deployment::request_id.eq(request_id))
-                        .first()
-                        .await?;
-                    if let Some(deployment) = replayed {
-                        if matches!(trigger, Trigger::Pending) {
-                            hold(service_id, false, None, None).await?;
-                        }
-                        return Ok((Some(deployment), false, rollback_of));
-                    }
-                }
-
-                if fresh.server_id.is_none() {
-                    return Err(ApiError::response(StatusCode::CONFLICT, "no_server", NO_SERVER));
-                }
-
-                let busy = Deployment::query()
-                    .filter(Deployment::service_id.eq(service_id) & Deployment::status.is_in(DeploymentStatus::ACTIVE))
-                    .exists()
+                // Boxed: a debug build copies this future into each wrapper's poll frame, which
+                // overflows a worker's default stack.
+                Box::pin(async {
+                    // Writing first serializes concurrent requests on both SQLite and Postgres...
+                    update!(Service::query().filter(Service::id.eq(service_id)) {
+                        updated_at: laravel::now(),
+                    })
                     .await?;
-                if busy {
-                    return match trigger {
-                        Trigger::Request { .. } => Err(ApiError::response(
-                            StatusCode::CONFLICT,
-                            "deployment_in_progress",
-                            "Deployment already in progress.",
-                        )),
-                        Trigger::Push { .. } => {
-                            hold(service_id, true, commit.as_deref(), request_id.as_deref()).await?;
-                            Ok((None, false, None))
+
+                    let fresh = Service::query().find_or_fail(service_id).await?;
+                    let (request_id, commit, rollback_of) = match trigger {
+                        Trigger::Request {
+                            request_id,
+                            rollback_of,
+                        } => (request_id.map(str::to_string), None, rollback_of),
+                        Trigger::Push { request_id, commit } => {
+                            (request_id.map(str::to_string), commit.map(str::to_string), None)
                         }
-                        Trigger::Pending => Ok((None, false, None)),
+                        Trigger::Pending => {
+                            if fresh.pending_deploy_at.is_none() {
+                                return Ok((None, false, None));
+                            }
+                            if !fresh.auto_deploy || fresh.server_id.is_none() {
+                                hold(service_id, false, None, None).await?;
+                                return Ok((None, false, None));
+                            }
+                            (fresh.pending_deploy_request_id, fresh.pending_deploy_commit, None)
+                        }
                     };
-                }
 
-                let deployment = create!(Deployment {
-                    service_id: service_id,
-                    status: DeploymentStatus::Queued,
-                    request_id: request_id,
-                    commit_sha: commit,
-                    rollback_of_id: rollback_of,
+                    if let Some(request_id) = request_id.as_deref() {
+                        let replayed = Deployment::query()
+                            .filter(Deployment::service_id.eq(service_id) & Deployment::request_id.eq(request_id))
+                            .first()
+                            .await?;
+                        if let Some(deployment) = replayed {
+                            if matches!(trigger, Trigger::Pending) {
+                                hold(service_id, false, None, None).await?;
+                            }
+                            return Ok((Some(deployment), false, rollback_of));
+                        }
+                    }
+
+                    if fresh.server_id.is_none() {
+                        return Err(ApiError::response(StatusCode::CONFLICT, "no_server", NO_SERVER));
+                    }
+
+                    let busy = Deployment::query()
+                        .filter(
+                            Deployment::service_id.eq(service_id) & Deployment::status.is_in(DeploymentStatus::ACTIVE),
+                        )
+                        .exists()
+                        .await?;
+                    if busy {
+                        return match trigger {
+                            Trigger::Request { .. } => Err(ApiError::response(
+                                StatusCode::CONFLICT,
+                                "deployment_in_progress",
+                                "Deployment already in progress.",
+                            )),
+                            Trigger::Push { .. } => {
+                                hold(service_id, true, commit.as_deref(), request_id.as_deref()).await?;
+                                Ok((None, false, None))
+                            }
+                            Trigger::Pending => Ok((None, false, None)),
+                        };
+                    }
+
+                    let deployment = create!(Deployment {
+                        service_id: service_id,
+                        status: DeploymentStatus::Queued,
+                        request_id: request_id,
+                        commit_sha: commit,
+                        rollback_of_id: rollback_of,
+                    })
+                    .await?;
+                    // Whatever was held is older than this deployment, which fetches the branch afresh.
+                    if fresh.pending_deploy_at.is_some() {
+                        hold(service_id, false, None, None).await?;
+                    }
+                    DeployService {
+                        deployment_id: deployment.id,
+                    }
+                    .dispatch()
+                    .await?;
+
+                    Ok((Some(deployment), true, rollback_of))
                 })
-                .await?;
-                // Whatever was held is older than this deployment, which fetches the branch afresh.
-                if fresh.pending_deploy_at.is_some() {
-                    hold(service_id, false, None, None).await?;
-                }
-                DeployService {
-                    deployment_id: deployment.id,
-                }
-                .dispatch()
-                .await?;
-
-                Ok((Some(deployment), true, rollback_of))
+                .await
             })
             .await
         })

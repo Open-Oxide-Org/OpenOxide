@@ -1,3 +1,5 @@
+use std::pin::Pin;
+
 use laravel::http::StatusCode;
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit, TooManyAttempts};
@@ -45,6 +47,8 @@ pub enum Tool {
     RestartService,
     StopService,
 }
+
+type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>>;
 
 /// Why a call produced no result.
 pub enum Refusal {
@@ -327,45 +331,50 @@ impl Tool {
                 .map_err(laravel::Error::from)?;
         }
         let caller = Caller::new(user, access).await?;
+        self.dispatch(&caller, arguments).await
+    }
 
+    /// A plain function returning boxed futures: inside an `async fn`, a debug build keeps room for
+    /// every tool's future in one poll frame, which overflows a worker's default stack.
+    fn dispatch<'a>(self, caller: &'a Caller<'a>, arguments: Value) -> ToolFuture<'a> {
         match self {
-            Self::ListServers => {
+            Self::ListServers => Box::pin(async move {
                 let NoInput {} = parse(arguments)?;
-                list_servers(&caller).await
-            }
-            Self::ListServices => list_services(&caller, parse(arguments)?).await,
-            Self::GetService => get_service(&caller, parse(arguments)?).await,
-            Self::ListDeployments => list_deployments(&caller, parse(arguments)?).await,
-            Self::GetDeployment => {
+                list_servers(caller).await
+            }),
+            Self::ListServices => Box::pin(async move { list_services(caller, parse(arguments)?).await }),
+            Self::GetService => Box::pin(async move { get_service(caller, parse(arguments)?).await }),
+            Self::ListDeployments => Box::pin(async move { list_deployments(caller, parse(arguments)?).await }),
+            Self::GetDeployment => Box::pin(async move {
                 let input: DeploymentInput = parse(arguments)?;
                 let deployment = caller.deployment(input.deployment_id).await?;
                 encode(DeploymentView::from(deployment))
-            }
-            Self::GetDeploymentLogs => get_deployment_logs(&caller, parse(arguments)?).await,
-            Self::GetServiceLogs => get_service_logs(&caller, parse(arguments)?).await,
-            Self::DeployService => deploy_service(&caller, parse(arguments)?).await,
-            Self::CancelDeployment => {
+            }),
+            Self::GetDeploymentLogs => Box::pin(async move { get_deployment_logs(caller, parse(arguments)?).await }),
+            Self::GetServiceLogs => Box::pin(async move { get_service_logs(caller, parse(arguments)?).await }),
+            Self::DeployService => Box::pin(async move { deploy_service(caller, parse(arguments)?).await }),
+            Self::CancelDeployment => Box::pin(async move {
                 let input: DeploymentInput = parse(arguments)?;
                 let deployment = caller.deployment(input.deployment_id).await?;
                 let service = caller.service(deployment.service_id, ServicePolicy::update).await?;
-                let cancelled = actions::deployments::cancel(user, &service, deployment.id).await?;
+                let cancelled = actions::deployments::cancel(caller.user, &service, deployment.id).await?;
                 encode(DeploymentView::from(cancelled))
-            }
-            Self::RollbackDeployment => {
+            }),
+            Self::RollbackDeployment => Box::pin(async move {
                 let input: DeploymentInput = parse(arguments)?;
                 let source = caller.deployment(input.deployment_id).await?;
                 let service = caller.service(source.service_id, ServicePolicy::update).await?;
-                let rollback = actions::deployments::rollback(user, &service, &source).await?;
+                let rollback = actions::deployments::rollback(caller.user, &service, &source).await?;
                 encode(DeploymentView::from(rollback))
-            }
-            Self::RestartService => {
+            }),
+            Self::RestartService => Box::pin(async move {
                 let (operation, status) = (ContainerOperation::Restart, ServiceStatus::Running);
-                operate_service(&caller, parse(arguments)?, operation, status).await
-            }
-            Self::StopService => {
+                operate_service(caller, parse(arguments)?, operation, status).await
+            }),
+            Self::StopService => Box::pin(async move {
                 let (operation, status) = (ContainerOperation::Stop, ServiceStatus::Stopped);
-                operate_service(&caller, parse(arguments)?, operation, status).await
-            }
+                operate_service(caller, parse(arguments)?, operation, status).await
+            }),
         }
     }
 }
