@@ -797,7 +797,7 @@ fn new_output(output: Option<&str>, sent: &mut Delivered) -> Vec<u8> {
         keep += 1;
     }
     sent.tail = output[keep..].to_string();
-    output[from..].as_bytes().to_vec()
+    output.as_bytes()[from..].to_vec()
 }
 
 struct CancelOnDrop {

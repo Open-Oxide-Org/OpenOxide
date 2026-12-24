@@ -22,6 +22,8 @@ jobs:
             CARGO_INCREMENTAL: 0
             # Override .cargo/config.toml's shared local build-dir for rust-cache.
             CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+            # As documented for local runs: debug test futures outgrow the default 2 MiB thread stack.
+            RUST_MIN_STACK: 16777216
         steps:
             # TODO(maintainer): pin third-party actions to reviewed commit SHAs before enforcing branch protection.
             - uses: actions/checkout@v7

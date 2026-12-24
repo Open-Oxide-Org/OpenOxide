@@ -79,19 +79,19 @@ pub enum DeployPlan {
         builder: &'static str,
         /// Settings the chosen builder cannot apply, reported in the deploy log.
         notes: Vec<String>,
-        container: ContainerPlan,
+        container: Box<ContainerPlan>,
     },
     Compose(ComposePlan),
     Image {
-        container: ContainerPlan,
+        container: Box<ContainerPlan>,
     },
     Database {
         data_dir: String,
-        container: ContainerPlan,
+        container: Box<ContainerPlan>,
     },
     /// A rollback: starts an image already on the server, without fetching or building.
     Release {
-        container: ContainerPlan,
+        container: Box<ContainerPlan>,
     },
 }
 
@@ -537,7 +537,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
             }
 
             DeployPlan::Image {
-                container: ContainerPlan {
+                container: Box::new(ContainerPlan {
                     image: image.to_string(),
                     name,
                     service_id: id,
@@ -555,7 +555,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                     cpus: cpu_limit(service.cpu_limit.as_deref())?,
                     options: RuntimeOptions::default(),
                     swarm: None,
-                },
+                }),
             }
         }
         ServiceKind::App => {
@@ -645,7 +645,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                 build,
                 builder,
                 notes,
-                container: ContainerPlan {
+                container: Box::new(ContainerPlan {
                     image,
                     name,
                     service_id: id,
@@ -663,7 +663,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                     cpus: cpu_limit(service.cpu_limit.as_deref())?,
                     options: RuntimeOptions::default(),
                     swarm: None,
-                },
+                }),
                 dir,
                 repo_url,
                 branch,
@@ -734,7 +734,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
             };
 
             DeployPlan::Database {
-                container: ContainerPlan {
+                container: Box::new(ContainerPlan {
                     name,
                     service_id: id,
                     env,
@@ -748,7 +748,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                     image,
                     options,
                     swarm: None,
-                },
+                }),
                 data_dir,
             }
         }

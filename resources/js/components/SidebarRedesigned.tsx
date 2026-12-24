@@ -153,7 +153,7 @@ const HEADER_BUTTON =
 const ROW =
     'group/item relative flex h-9 w-full items-center gap-2.5 rounded-md px-2 text-[13px] leading-5 outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 md:h-[30px]';
 const RAIL = 'justify-center gap-0 px-0';
-const QUIET = 'text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground';
+const QUIET = 'text-muted-foreground hover:text-foreground';
 const rowTone = (active: boolean) => (active ? 'font-medium text-foreground' : QUIET);
 
 /** Rows nested in a group: smaller icons, and the active one lights up its stretch of the guide line. */
@@ -389,7 +389,7 @@ function CollapsibleSection({
                 aria-expanded={open}
                 aria-controls={bodyId}
                 onClick={onToggle}
-                className={`${ROW} cursor-pointer text-left font-medium ${hasActive ? 'text-foreground hover:bg-sidebar-accent/50' : QUIET}`}
+                className={`${ROW} cursor-pointer text-left font-medium ${hasActive ? 'text-foreground' : QUIET}`}
             >
                 <span className="flex size-4 shrink-0 items-center justify-center">
                     <ChevronRight
@@ -479,7 +479,7 @@ function HelpMenu({ collapsed }: { collapsed: boolean }) {
             <DropdownMenuTrigger
                 aria-label={collapsed ? 'Help and support' : undefined}
                 title={collapsed ? 'Help and support' : undefined}
-                className={`${ROW} ${QUIET} cursor-pointer data-popup-open:bg-sidebar-accent/50 data-popup-open:text-foreground ${collapsed ? RAIL : ''}`}
+                className={`${ROW} ${QUIET} cursor-pointer data-popup-open:text-foreground ${collapsed ? RAIL : ''}`}
             >
                 <RowIcon icon={CircleHelp} active={false} />
                 {!collapsed && <span className="min-w-0 flex-1 truncate text-left">Help and support</span>}

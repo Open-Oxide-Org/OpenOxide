@@ -1,6 +1,7 @@
 import { Check, Copy } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
+import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
 import { TabBar } from '../ui/tab-bar';
 
@@ -13,12 +14,50 @@ const CLIENTS: { id: Client; label: string }[] = [
 
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
-function snippet(client: Client, url: string, token: string) {
-    if (client === 'claude') {
-        return `claude mcp add --transport http openoxide ${url} --header "Authorization: Bearer ${token}"`;
-    }
+type Part = { text: string; tone?: 'muted' | 'placeholder' };
+
+/** One displayed line; `indent` is in characters, so wrapped text hangs under its own line. */
+type Line = { indent: number; parts: Part[] };
+
+const PLACEHOLDER = 'YOUR_TOKEN';
+
+function claudeCommand(url: string, token: string) {
+    return `claude mcp add --transport http openoxide ${url} --header "Authorization: Bearer ${token}"`;
+}
+
+function jsonConfig(url: string, token: string) {
     const server = { type: 'http', url, headers: { Authorization: `Bearer ${token}` } };
     return JSON.stringify({ mcpServers: { openoxide: server } }, null, 2);
+}
+
+const muted = (text: string): Part => ({ text, tone: 'muted' });
+
+function withPlaceholder(text: string): Part[] {
+    return text
+        .split(new RegExp(`(${PLACEHOLDER})`))
+        .filter(Boolean)
+        .map((part) => (part === PLACEHOLDER ? { text: part, tone: 'placeholder' } : { text: part }));
+}
+
+/** Broken at arguments with a trailing backslash, so selecting the text by hand still gives a command that runs. */
+function claudeLines(url: string, token: string): Line[] {
+    return [
+        {
+            indent: 0,
+            parts: [{ text: 'claude mcp add ' }, muted('--transport '), { text: 'http ' }, muted('\\')],
+        },
+        { indent: 2, parts: [{ text: `openoxide ${url} ` }, muted('\\')] },
+        { indent: 2, parts: [muted('--header '), ...withPlaceholder(`"Authorization: Bearer ${token}"`)] },
+    ];
+}
+
+function jsonLines(json: string): Line[] {
+    return json.split('\n').map((line) => {
+        const text = line.trimStart();
+        const [, key = '', value, end] = /^("[^"]*": )?(.*?)(,?)$/.exec(text) ?? [];
+        const parts = value.startsWith('"') ? withPlaceholder(value) : [muted(value)];
+        return { indent: line.length - text.length, parts: [muted(key), ...parts, muted(end)] };
+    });
 }
 
 function CopyButton({ text, label }: { text: string; label: string }) {
@@ -26,12 +65,18 @@ function CopyButton({ text, label }: { text: string; label: string }) {
 
     useEffect(() => setCopied(false), [text]);
 
+    useEffect(() => {
+        if (!copied) return;
+        const timer = setTimeout(() => setCopied(false), 2000);
+        return () => clearTimeout(timer);
+    }, [copied]);
+
     return (
         <Button
             type="button"
             variant="ghost"
             size="icon"
-            className="size-8 shrink-0"
+            className="ml-auto size-8 shrink-0 text-muted-foreground"
             aria-label={copied ? 'Copied' : label}
             title={copied ? 'Copied' : label}
             onClick={async () => setCopied(await copyText(text))}
@@ -53,44 +98,92 @@ function useEndpoint() {
     return endpoint;
 }
 
-export function McpEndpoint() {
-    const { url, insecure } = useEndpoint();
-
+function Panel({ children }: { children: ReactNode }) {
     return (
-        <div className="min-w-0">
-            <div className="flex min-w-0 items-center gap-1 rounded-lg border bg-card py-1 pr-1 pl-3">
-                <span className="shrink-0 text-xs text-muted-foreground">Endpoint</span>
-                <code className="min-w-0 flex-1 truncate px-2 font-mono text-xs text-foreground" title={url}>
-                    {url}
-                </code>
-                <CopyButton text={url} label="Copy endpoint URL" />
-            </div>
-            {insecure && (
-                <p role="alert" className="pt-1.5 text-xs text-warning">
-                    Tokens are sent unencrypted over HTTP. Use HTTPS.
-                </p>
-            )}
+        <div className="w-full min-w-0 shrink-0 overflow-hidden rounded-xl border border-border/70 bg-card/40">
+            {children}
         </div>
     );
 }
 
-export function McpSnippets({ token = 'YOUR_TOKEN' }: { token?: string }) {
-    const { url } = useEndpoint();
+function Row({ label, children }: { label: string; children: ReactNode }) {
+    return (
+        <div className="flex min-h-12 min-w-0 items-center py-1.5 pr-3 pl-5">
+            <span className="w-20 shrink-0 text-xs text-muted-foreground">{label}</span>
+            {children}
+        </div>
+    );
+}
+
+function Snippet({ url, token }: { url: string; token: string }) {
     const [client, setClient] = useState<Client>('claude');
-    const text = snippet(client, url, token);
+    const text = client === 'claude' ? claudeCommand(url, token) : jsonConfig(url, token);
+    const lines = client === 'claude' ? claudeLines(url, token) : jsonLines(text);
 
     return (
-        <div className="flex min-w-0 flex-col gap-2">
-            <TabBar tabs={CLIENTS} current={client} onSelect={setClient} />
-            <div className="flex min-w-0 items-start gap-1 rounded-lg border bg-card py-1 pr-1 pl-3">
-                <pre
-                    data-testid="mcp-snippet"
-                    className="max-h-52 min-w-0 flex-1 overflow-auto py-2 font-mono text-xs leading-5 break-all whitespace-pre-wrap text-foreground"
-                >
-                    {text}
-                </pre>
-                <CopyButton text={text} label="Copy setup snippet" />
+        <>
+            <Row label="Client">
+                <TabBar tabs={CLIENTS} current={client} onSelect={setClient} />
+                <CopyButton text={text} label={client === 'claude' ? 'Copy command' : 'Copy JSON'} />
+            </Row>
+            <pre
+                data-testid="mcp-snippet"
+                className="border-t border-border/70 bg-muted/40 px-5 py-3.5 font-mono text-xs leading-5 [overflow-wrap:anywhere] whitespace-pre-wrap text-foreground"
+            >
+                {lines.map(({ indent, parts }, i) => (
+                    <code
+                        key={i}
+                        className="block"
+                        style={{ paddingLeft: `${indent + 2}ch`, textIndent: `-${indent + 2}ch` }}
+                    >
+                        {' '.repeat(indent)}
+                        {parts.map((part, j) => (
+                            <span
+                                key={j}
+                                className={cn(
+                                    part.tone === 'muted' && 'text-muted-foreground',
+                                    part.tone === 'placeholder' && 'rounded-sm bg-accent ring-2 ring-accent',
+                                )}
+                            >
+                                {part.text}
+                            </span>
+                        ))}
+                    </code>
+                ))}
+            </pre>
+        </>
+    );
+}
+
+export function McpConnection() {
+    const { url, insecure } = useEndpoint();
+
+    return (
+        <Panel>
+            <div className="border-b border-border/70">
+                <Row label="Endpoint">
+                    <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground" title={url}>
+                        {url}
+                    </code>
+                    <CopyButton text={url} label="Copy endpoint URL" />
+                </Row>
+                {insecure && (
+                    <p role="alert" className="-mt-1.5 pr-5 pb-3 pl-25 text-xs text-warning">
+                        Tokens are sent unencrypted over HTTP. Use HTTPS.
+                    </p>
+                )}
             </div>
-        </div>
+            <Snippet url={url} token={PLACEHOLDER} />
+        </Panel>
+    );
+}
+
+export function McpSnippets({ token }: { token: string }) {
+    const { url } = useEndpoint();
+
+    return (
+        <Panel>
+            <Snippet url={url} token={token} />
+        </Panel>
     );
 }

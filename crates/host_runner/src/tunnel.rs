@@ -227,6 +227,7 @@ async fn tls_wrap<S: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
     mtls: Option<&TunnelMtls>,
 ) -> Result<tokio_rustls::client::TlsStream<S>, String> {
+    #[allow(deprecated)] // ring's default provider lacks post-quantum kx; classical groups suffice here
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let host = mtls.and_then(|m| m.server_name.as_deref()).unwrap_or(host);
     let config = match mtls {

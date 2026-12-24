@@ -54,7 +54,7 @@ async fn host<T>(
                     None => (AgentCommandStatus::Succeeded, 0, answer),
                 };
                 let log_path = LogKind::AgentCommand.path(command.id);
-                log_files::write(&log_path, &output).await?;
+                log_files::write(&log_path, output).await?;
                 update!(command {
                     status: status,
                     exit_code: Some(code),

@@ -26,6 +26,6 @@ pub async fn reset_password(
         password: password.as_str()
     })
     .await?;
-    console.info(&format!("New password for {}: {password}", user.email));
+    console.info(format!("New password for {}: {password}", user.email));
     Ok(0)
 }

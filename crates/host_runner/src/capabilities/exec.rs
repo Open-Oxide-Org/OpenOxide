@@ -227,9 +227,12 @@ fn writable_file(policy: &Policy, program: &str, path: &str) -> Result<(), ExecE
     Ok(())
 }
 
+/// The variables `env` sets, and the request they apply to when there is one.
+pub type EnvSplit = (Vec<(String, String)>, Option<ExecRequest>);
+
 /// Splits `env NAME=value… <program> <args>…` into its variables and the request they apply to.
 /// The wrapped program is validated like any other, so `env` never widens what may run.
-pub fn split_env(req: &ExecRequest) -> Result<(Vec<(String, String)>, Option<ExecRequest>), ExecError> {
+pub fn split_env(req: &ExecRequest) -> Result<EnvSplit, ExecError> {
     if req.program != "env" {
         return Ok((Vec::new(), None));
     }

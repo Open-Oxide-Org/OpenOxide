@@ -384,7 +384,7 @@ impl Store {
                 self.send(get(&url).token(token), "the secret list").await?;
             }
             "SCALEWAY" => {
-                let request = get(&format!("{}/secrets", self.scaleway_url()?)).query(&[
+                let request = get(&format!("{}/secrets", self.scaleway_url()?)).query([
                     ("project_id", self.required("projectId", "Project ID")?),
                     ("page_size", "1"),
                 ]);
@@ -548,7 +548,7 @@ impl Store {
             .json(json!({"clientId": self.required("clientId", "Client ID")?, "clientSecret": self.token}));
         let session = self.cached(login, "the login").await?;
         let token = text(&session["accessToken"]).ok_or_else(|| format!("{} sent no access token.", self.name))?;
-        let request = get(&format!("{site}/api/v3/secrets/raw")).token(token).query(&[
+        let request = get(&format!("{site}/api/v3/secrets/raw")).token(token).query([
             ("workspaceId", project.as_str()),
             ("environment", environment.as_str()),
             ("secretPath", path),
@@ -712,7 +712,7 @@ impl Store {
             self.scaleway_url()?
         ))
         .header("X-Auth-Token", &self.token)
-        .query(&[
+        .query([
             ("project_id", self.required("projectId", "Project ID")?),
             ("secret_name", name),
             ("secret_path", &folder),
@@ -738,7 +738,7 @@ impl Store {
 
     async fn phase_secrets(&mut self) -> Result<Value, String> {
         let url = format!("{}/v1/secrets/", self.base_url("apiUrl", "https://api.phase.dev"));
-        let request = self.phase_get(&url).query(&[
+        let request = self.phase_get(&url).query([
             ("app_id", self.required("appId", "App ID")?),
             ("env", self.required("env", "Environment")?),
             ("path", self.setting("path").unwrap_or("/")),

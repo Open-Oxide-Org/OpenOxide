@@ -30,7 +30,7 @@ async fn libsql() -> laravel::Result<(User, Project, Service)> {
 
 fn container(service: &Service) -> app::jobs::deploy_service::ContainerPlan {
     match plan_deploy(service, "", 1) {
-        Ok(DeployPlan::Database { container, .. }) => container,
+        Ok(DeployPlan::Database { container, .. }) => *container,
         other => panic!("expected a database plan, got {other:?}"),
     }
 }

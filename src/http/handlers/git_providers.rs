@@ -149,10 +149,11 @@ pub async fn store(
         servers::selectable_key(&user, key_id).await?;
     }
 
-    if provider_type == "github" && cfg.get("access_token").is_some_and(|token| !token.trim().is_empty()) {
-        if let Some(login) = fetch_github_account(form.url.as_deref(), &mut cfg).await {
-            name = available_name(user.id, 0, &login, &name).await?;
-        }
+    if provider_type == "github"
+        && cfg.get("access_token").is_some_and(|token| !token.trim().is_empty())
+        && let Some(login) = fetch_github_account(form.url.as_deref(), &mut cfg).await
+    {
+        name = available_name(user.id, 0, &login, &name).await?;
     }
 
     create!(GitProvider {
@@ -451,10 +452,10 @@ pub async fn test_saved(
     let mut name = git_provider.name.clone();
     if git_provider.provider_type == "github" && result.status() == "succeeded" {
         let first_fetch = config.get("account_login").is_none_or(|login| login.trim().is_empty());
-        if let Some(login) = fetch_github_account(git_provider.url.as_deref(), &mut config).await {
-            if first_fetch {
-                name = available_name(git_provider.user_id, git_provider.id, &login, &name).await?;
-            }
+        if let Some(login) = fetch_github_account(git_provider.url.as_deref(), &mut config).await
+            && first_fetch
+        {
+            name = available_name(git_provider.user_id, git_provider.id, &login, &name).await?;
         }
     }
     update!(git_provider {

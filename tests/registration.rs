@@ -7,7 +7,7 @@ async fn registration_is_only_open_until_the_first_user_exists(app: Application)
     app.get("/register").await.assert_ok();
 
     app.post("/register")
-        .json(&serde_json::json!({
+        .json(serde_json::json!({
             "name": "First",
             "email": "first@example.com",
             "password": "password123",
@@ -19,7 +19,7 @@ async fn registration_is_only_open_until_the_first_user_exists(app: Application)
 
     app.get("/register").await.assert_redirect_to("/login");
     app.post("/register")
-        .json(&serde_json::json!({
+        .json(serde_json::json!({
             "name": "Second",
             "email": "second@example.com",
             "password": "password123",

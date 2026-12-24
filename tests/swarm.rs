@@ -475,7 +475,7 @@ async fn swarm_page_requires_login_and_lists_only_owners_servers(app: Applicatio
         .equals("allServers", true)
         .equals("selectedServerId", json!(null));
 
-    app.get(&format!("/swarm?server={}", manager.id))
+    app.get(format!("/swarm?server={}", manager.id))
         .acting_as(&owner)
         .await
         .assert_inertia()
@@ -522,7 +522,7 @@ async fn the_all_view_lists_each_cluster_once_through_an_online_manager(app: App
         .equals("clusters.1.server_id", other.id)
         .missing("clusters.2");
 
-    app.get(&format!("/swarm?server={}", other.id))
+    app.get(format!("/swarm?server={}", other.id))
         .acting_as(&owner)
         .await
         .assert_inertia()
