@@ -36,7 +36,11 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the community leaders responsible for enforcement by contacting the maintainer [@ananddub](https://github.com/ananddub) through GitHub: use a [private security advisory](https://github.com/Open-Oxide-Org/openoxide/security/advisories/new) marked as a Code of Conduct report if the matter must stay private, or open an issue for anything that can be public. All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the community leaders responsible for enforcement by contacting the maintainer [@ananddub](https://github.com/ananddub). For matters that can be public, open an issue in [open-Oxide-Org/OpenOxide](https://github.com/open-Oxide-Org/OpenOxide/issues).
+
+Do **not** submit Code of Conduct reports through GitHub Security Advisories — those are reserved exclusively for security vulnerabilities (see [SECURITY.md](SECURITY.md)). A dedicated private Code of Conduct email address has not been published yet; maintainers should add one here once configured so private reports have a neutral, non-advisory channel.
+
+All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the reporter of any incident.
 

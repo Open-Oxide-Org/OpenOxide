@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="OpenOxide logo">
+  <rect width="64" height="64" rx="14" fill="#111827"/>
+  <g transform="translate(14,14) scale(1.5)" stroke="#F97316" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3v6.5"/>
+    <path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>
+  </g>
+</svg>

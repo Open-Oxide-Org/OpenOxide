@@ -8,14 +8,14 @@ OpenOxide is pre-1.0 and ships frequently. Only the latest stable release receiv
 
 | Version | Supported |
 | --- | --- |
-| Latest release (currently `v0.1.20`) | Yes |
+| [Latest release](https://github.com/open-Oxide-Org/OpenOxide/releases/latest) | Yes |
 | Older `0.1.x` releases | No. Upgrade to the latest release. |
 
 ## Reporting a vulnerability
 
 Please do **not** open a public issue, discussion or pull request for a vulnerability.
 
-Report it privately through GitHub: <https://github.com/Open-Oxide-Org/openoxide/security/advisories/new> (the repository's **Security** tab, then **Report a vulnerability**).
+Report it privately through GitHub: <https://github.com/open-Oxide-Org/OpenOxide/security/advisories/new> (the repository's **Security** tab, then **Report a vulnerability**).
 
 Please include:
 
@@ -28,6 +28,6 @@ You can expect an acknowledgement of your report, and updates as it is investiga
 
 ## Scope
 
-In scope: the panel, the `openoxide-host` agent and its gRPC/mTLS channel, the installer and update mechanism (including release signature verification), authentication and API tokens, and secret handling.
+In scope: the panel, the `openoxide-host` agent (including its gRPC/mTLS channel, exec allow-list policy and WASM monitor guest sandbox), the installer and update mechanism (including release signature verification), authentication and API tokens, and secret handling.
 
 Out of scope: vulnerabilities in third-party software OpenOxide manages or depends on (Docker, Traefik, upstream crates) that should be reported upstream, and issues that require an already-compromised panel admin account or host.

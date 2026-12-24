@@ -1,0 +1,49 @@
+name: Docker
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - Dockerfile
+      - docker/**
+      - Cargo.toml
+      - Cargo.lock
+      - package.json
+      - package-lock.json
+      - src/**
+      - crates/**
+      - resources/**
+      - scripts/build-host.sh
+  push:
+    branches: [master]
+    paths:
+      - Dockerfile
+      - docker/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build container image (no push)
+    runs-on: ubuntu-latest
+    steps:
+      # TODO(maintainer): pin third-party actions to reviewed commit SHAs.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build panel image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: openoxide:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

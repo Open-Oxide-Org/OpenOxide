@@ -17,7 +17,7 @@ Releases are built and published locally by a maintainer with `scripts/release.s
 
 ## Becoming a maintainer
 
-Contributors with a sustained record of quality contributions and reviews may be invited by the existing maintainer(s) to become maintainers. This document will be updated when the maintainer group grows or if the project moves to an organization.
+Contributors with a sustained record of quality contributions and reviews may be invited by the existing maintainer(s) to become maintainers. This document will be updated as the maintainer group in `open-Oxide-Org` grows.
 
 ## Conduct and security
 
