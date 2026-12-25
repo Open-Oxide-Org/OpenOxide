@@ -6,9 +6,9 @@ use laravel::queue::{Queueable, job};
 use os::OsCli;
 use tokio::time::Instant;
 
-use crate::actions::deployments::lock_in;
+use crate::actions::deployments::{lock_in, start_pending};
 use crate::config::timeouts::Timeouts;
-use crate::events::DeploymentFinished;
+use crate::events::{DeploymentFinished, ServiceDown};
 use crate::jobs::deploy_log::{self, DeployLog};
 use crate::models::{
     Deployment, DeploymentStatus, Environment, Project, Registry, Server, Service, ServiceKind, ServiceMount,
@@ -21,7 +21,7 @@ pub use crate::services::deploy::{
 };
 use crate::services::deploy::{
     RepositoryAuth, Swap, abandon_rollout, abandon_swarm, apply_options, execute, execute_swarm, generate_password,
-    needs_password, registry_sign_in, released, resolve_auth, secret_values,
+    is_serving, needs_password, registry_sign_in, released, resolve_auth, secret_values,
 };
 use crate::services::server_executor::{Route, ServerExecutor};
 use crate::services::{log_files, routing, vault};
@@ -155,7 +155,15 @@ async fn deploy(
             let swarm_release = match plan.swarm() {
                 Some(_) => Some(execute_swarm(&plan, &executor, auth.as_ref(), &swap, &server_executor, &mut log).await?),
                 None => {
-                    execute(&plan, &executor, auth.as_ref(), &swap, &server_executor, &mut log).await?;
+                    let done = execute(&plan, &executor, auth.as_ref(), &swap, &server_executor, &mut log).await;
+                    // Restored compose containers are new ones, which have to rejoin the proxy network.
+                    if done.is_err()
+                        && matches!(&plan, DeployPlan::Compose(compose) if !compose.stack)
+                        && let Err(error) = routing::sync(service, &server_executor).await
+                    {
+                        log.step(format!("Domain routing was not updated: {error}")).await;
+                    }
+                    done?;
                     None
                 }
             };
@@ -263,11 +271,19 @@ async fn registry_login(service: &Service, owner: u64) -> Result<Option<Registry
 #[job(queue = "deploys", timeout = laravel::config().section::<Timeouts>().deploy_job())]
 impl DeployService {
     pub async fn handle(self) -> laravel::Result<()> {
-        let deployment_id = self.deployment_id;
-        let deadline = Instant::now() + laravel::config().section::<Timeouts>().deploy();
-        let Some(queued) = Deployment::find(deployment_id).await? else {
+        let Some(queued) = Deployment::find(self.deployment_id).await? else {
             return Ok(());
         };
+        let service_id = queued.service_id;
+        self.run(queued).await?;
+        promote_pending(service_id).await;
+
+        Ok(())
+    }
+
+    async fn run(&self, queued: Deployment) -> laravel::Result<()> {
+        let deployment_id = self.deployment_id;
+        let deadline = Instant::now() + laravel::config().section::<Timeouts>().deploy();
         let mut service = Service::query().find_or_fail(queued.service_id).await?;
         let env_text = deployment_env(&service).await?;
 
@@ -314,7 +330,8 @@ impl DeployService {
             ),
             Some(error) => (DeploymentStatus::Failed, "failed", error),
         };
-        if !finish(deployment_id, status, &logs).await? {
+        let serving = status == DeploymentStatus::Failed && still_serving(&service).await;
+        if !finish(deployment_id, status, &logs, serving).await? {
             return Ok(());
         }
         if status == DeploymentStatus::Succeeded {
@@ -325,7 +342,7 @@ impl DeployService {
             keep_swarm_record(&service, deployment_id, &released).await?;
             keep_release(deployment_id, service.kind, released).await?;
         }
-        announce(&service, deployment_id, final_status, summary).await;
+        announce(&service, deployment_id, final_status, summary, serving).await;
 
         Ok(())
     }
@@ -341,12 +358,17 @@ impl DeployService {
             Some(progress) => format!("{progress}\n{detail}"),
             None => detail.clone(),
         };
-        if finish(self.deployment_id, DeploymentStatus::Failed, &logs).await?
-            && let Some(deployment) = Deployment::find(self.deployment_id).await?
-            && let Some(service) = Service::find(deployment.service_id).await?
-        {
-            announce(&service, self.deployment_id, "failed", detail).await;
+        let Some(deployment) = Deployment::find(self.deployment_id).await? else {
+            return Ok(());
+        };
+        let Some(service) = Service::find(deployment.service_id).await? else {
+            return Ok(());
+        };
+        let serving = still_serving(&service).await;
+        if finish(self.deployment_id, DeploymentStatus::Failed, &logs, serving).await? {
+            announce(&service, self.deployment_id, "failed", detail, serving).await;
         }
+        promote_pending(service.id).await;
 
         Ok(())
     }
@@ -363,7 +385,36 @@ fn failure_detail(error: &laravel::Error) -> String {
     }
 }
 
-async fn announce(service: &Service, deployment_id: u64, status: &str, summary: String) {
+async fn promote_pending(service_id: u64) {
+    if let Err(error) = start_pending(service_id).await {
+        tracing::warn!(service_id, %error, "the pending push was not queued");
+    }
+}
+
+/// Whether an earlier deployment is still running on the host after a failed one. An unreachable
+/// server counts as not serving.
+async fn still_serving(service: &Service) -> bool {
+    if service.last_deployed_at.is_none() {
+        return false;
+    }
+    match is_serving(service).await {
+        Ok(serving) => serving,
+        Err(error) => {
+            tracing::warn!(service_id = service.id, %error, "could not check whether the service is still up");
+            false
+        }
+    }
+}
+
+async fn announce(service: &Service, deployment_id: u64, status: &str, summary: String, serving: bool) {
+    if status == "failed" && !serving {
+        let _ = ServiceDown {
+            service_id: service.id,
+            reason: summary.clone(),
+        }
+        .dispatch()
+        .await;
+    }
     if let Ok(Some(project)) = Project::find(service.project_id).await {
         let _ = DeploymentFinished {
             user_id: project.user_id,
@@ -389,15 +440,18 @@ async fn keep_swarm_record(service: &Service, deployment_id: u64, released: &Rel
     })
     .await?;
     let mut service = Service::query().find_or_fail(service.id).await?;
-    let mut settings = service.swarm().unwrap_or_default();
-    if record.pinned_node.is_some() && settings.pinned_node.is_none() {
+    let mut swarm_settings = service.swarm_settings.clone();
+    if let Ok(mut settings) = service.swarm()
+        && record.pinned_node.is_some()
+        && settings.pinned_node.is_none()
+    {
         settings.pinned_node = record.pinned_node.clone();
-        service.swarm_settings = Some(settings.to_json());
+        swarm_settings = Some(settings.to_json());
     }
     update!(service {
         swarm_last_update_state: Some(record.update_state.clone()),
         swarm_image_digest: record.image_digest.clone(),
-        swarm_settings: service.swarm_settings.clone(),
+        swarm_settings: swarm_settings,
     })
     .await?;
     Ok(())
@@ -418,7 +472,7 @@ async fn keep_release(deployment_id: u64, kind: ServiceKind, released: Released)
 }
 
 /// Records the outcome unless the deployment was cancelled or removed in the meantime.
-async fn finish(deployment_id: u64, status: DeploymentStatus, logs: &str) -> laravel::Result<bool> {
+async fn finish(deployment_id: u64, status: DeploymentStatus, logs: &str, serving: bool) -> laravel::Result<bool> {
     db::transaction_with_attempts(3, async |_| {
         let Some(mut deployment) = lock_in(deployment_id, &DeploymentStatus::ACTIVE).await? else {
             return Ok(false);
@@ -439,7 +493,11 @@ async fn finish(deployment_id: u64, status: DeploymentStatus, logs: &str) -> lar
             .await?;
         } else {
             update!(service {
-                status: ServiceStatus::Failed,
+                status: if serving {
+                    ServiceStatus::Running
+                } else {
+                    ServiceStatus::Failed
+                },
             })
             .await?;
         }

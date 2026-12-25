@@ -36,7 +36,7 @@ export function SidebarVersion({
         shape = `relative mx-auto flex size-9 items-center justify-center rounded-lg ${
             updateAvailable
                 ? 'border border-border/60 bg-gradient-to-b from-muted/50 to-muted/20 text-primary shadow-sm hover:border-border'
-                : 'text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground'
+                : 'text-muted-foreground hover:text-foreground'
         }`;
         content = (
             <>
@@ -68,7 +68,7 @@ export function SidebarVersion({
             </>
         );
     } else {
-        shape = 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left hover:bg-sidebar-accent/50';
+        shape = 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left';
         content = (
             <>
                 <span className="flex size-4 shrink-0 items-center justify-center">{dot}</span>

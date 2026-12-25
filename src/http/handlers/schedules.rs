@@ -8,7 +8,7 @@ use crate::actions;
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::schedules::{SaveSchedule, ScheduleRun, ScheduleServerOption, SetEnabled, UpdateSchedule};
-use crate::models::{Schedule, SchedulePolicy, ScheduleScope, Server, User, Workspace};
+use crate::models::{AuditChange, Schedule, SchedulePolicy, ScheduleScope, Server, User, Workspace};
 
 /// Script schedules of the panel host and of the user's servers; service schedules live on their
 /// service.
@@ -17,7 +17,7 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
     let scope = workspace.scope();
     let host = actions::schedules::panel_server(&user).await?;
     let servers = Server::query()
-        .filter(crate::in_workspace!(Server, scope))
+        .filter(crate::workspace_servers!(scope))
         .order_by(Server::name.asc())
         .get()
         .await?;
@@ -43,6 +43,22 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
     Ok(inertia::render(
         "Schedules",
         props! { schedules => schedules, servers => servers },
+    ))
+}
+
+/// One script schedule with its run history.
+pub async fn show(Authenticated(user): Authenticated<User>, schedule: Schedule) -> laravel::Result<Page> {
+    user.authorize(SchedulePolicy::view, &schedule).await?;
+    ensure_script_scope(&schedule)?;
+
+    let target = match (schedule.scope, schedule.server_id) {
+        (ScheduleScope::Server, Some(id)) => Server::find_or_fail(id).await?.name,
+        _ => "localhost".to_string(),
+    };
+
+    Ok(inertia::render(
+        "ScheduleShow",
+        props! { schedule => schedule, target => target },
     ))
 }
 
@@ -90,6 +106,7 @@ pub async fn update(
         None => (schedule.scope, schedule.server_id),
     };
 
+    let before = schedule.clone();
     update!(schedule {
         scope: scope,
         server_id: server_id,
@@ -102,13 +119,14 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "schedule.updated",
         "deployments",
         "schedule",
         Some(&schedule.name),
         None,
+        AuditChange::between(&before, &schedule).await,
     )
     .await;
 
@@ -122,7 +140,7 @@ pub async fn update_enabled(
 ) -> laravel::Result<Redirect> {
     user.authorize(SchedulePolicy::update, &schedule).await?;
 
-    update!(schedule { enabled: form.enabled }).await?;
+    actions::schedules::set_enabled(&user, &mut schedule, form.enabled).await?;
 
     let status = if form.enabled {
         "Schedule enabled."

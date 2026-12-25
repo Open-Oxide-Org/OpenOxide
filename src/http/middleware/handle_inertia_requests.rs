@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::http::handlers::notifications::unread_count;
 use crate::http::handlers::workspaces::WorkspaceSettings;
 use crate::models::{User, Workspace, WorkspaceRole};
+use crate::services::git::BITBUCKET_ENABLED;
 use crate::services::update::{current_version, release};
 
 pub struct HandleInertiaRequests;
@@ -45,6 +46,7 @@ impl inertia::Middleware for HandleInertiaRequests {
                 updateAvailable => available,
             },
             unreadNotifications => unread,
+            bitbucketEnabled => BITBUCKET_ENABLED,
             name => laravel::config().app.name.clone(),
             auth => props! {
                 user => user,
@@ -56,6 +58,8 @@ impl inertia::Middleware for HandleInertiaRequests {
                 None => Ok(None),
             }),
             status => request.session().ok().and_then(|session| session.get::<String>("status")),
+            // A server whose delete was refused, so the page can offer to force it.
+            blockedServer => request.session().ok().and_then(|session| session.get::<u64>("blocked_server")),
         })
     }
 

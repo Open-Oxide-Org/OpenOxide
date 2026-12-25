@@ -1,5 +1,6 @@
 import { useHttp } from '@inertiajs/react';
 import { useState } from 'react';
+import { useBitbucketEnabled } from '../../lib/gitProviders';
 import { databaseConnection } from '../../lib/databaseUrl';
 import { fetchServiceSecrets } from '../../lib/serviceSecrets';
 import { toast } from '../../lib/toast';
@@ -36,9 +37,9 @@ export function WebhookCard({ service }: { service: ServiceDetail }) {
     const http = useHttp<Record<string, never>, { token: string }>({});
     const [secret, setSecret] = useState<string | null>(null);
     const host = service.source_type?.toLowerCase();
-    const endpoint = ['github', 'gitlab', 'gitea', 'bitbucket'].includes(host ?? '')
-        ? host
-        : '<github|gitlab|gitea|bitbucket>';
+    const bitbucketEnabled = useBitbucketEnabled();
+    const hosts = bitbucketEnabled ? ['github', 'gitlab', 'gitea', 'bitbucket'] : ['github', 'gitlab', 'gitea'];
+    const endpoint = hosts.includes(host ?? '') ? host : `<${hosts.join('|')}>`;
 
     const generate = () =>
         http.post(`/services/${service.id}/webhook/rotate`, {

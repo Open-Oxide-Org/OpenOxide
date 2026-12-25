@@ -1,19 +1,24 @@
-//! Panel-side connection helpers: direct dials and accepted tunnels yield the same client type.
+//! Panel-side connection helpers: turns an accepted tunnel into a gRPC client.
 
 use crate::{AgentServiceClient, TUNNEL_ACK, parse_tunnel_hello};
 use hyper_util::rt::TokioIo;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+pub use tonic::Streaming;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Uri};
+use tonic::transport::{Channel, Endpoint, Uri};
 
-use crate::tls::ClientMtls;
+use crate::sever::{LinkCut, severable};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HELLO_BYTES: usize = 512;
+/// hyper's defaults (2 MB per stream, 5 MB per connection) let three unread streams use up the
+/// connection window, which stalls every other call on the link, the heartbeat included.
+const STREAM_WINDOW: u32 = 256 * 1024;
+const CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 
 /// Adds `authorization: Bearer <token>` to every call (no-op without a token).
 #[derive(Clone, Debug, Default)]
@@ -35,48 +40,6 @@ impl Interceptor for Bearer {
 }
 
 pub type Client = AgentServiceClient<InterceptedService<Channel, Bearer>>;
-
-/// Connects to a host's listening gRPC endpoint (`http://` or `https://`).
-pub async fn connect_direct(endpoint: &str, token: Option<&str>) -> Result<Client, tonic::transport::Error> {
-    dial_direct(endpoint, token, None).await
-}
-
-/// Like [`connect_direct`] over `https://`, trusting only `mtls.ca_pem` and presenting the panel's
-/// client certificate, so a host that requires client auth accepts the call.
-pub async fn connect_direct_mtls(
-    endpoint: &str,
-    token: Option<&str>,
-    mtls: &ClientMtls,
-) -> Result<Client, tonic::transport::Error> {
-    dial_direct(endpoint, token, Some(mtls)).await
-}
-
-async fn dial_direct(
-    endpoint: &str,
-    token: Option<&str>,
-    mtls: Option<&ClientMtls>,
-) -> Result<Client, tonic::transport::Error> {
-    // Other dependencies enable aws-lc-rs too, so rustls cannot pick a process default on its own.
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let mut endpoint = Endpoint::from_shared(endpoint.to_string())?
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_nodelay(true)
-        .tcp_keepalive(Some(crate::TCP_KEEPALIVE))
-        .http2_keep_alive_interval(crate::KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(crate::KEEPALIVE_TIMEOUT)
-        .keep_alive_while_idle(true);
-    if let Some(mtls) = mtls {
-        let mut tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(&mtls.ca_pem))
-            .identity(Identity::from_pem(&mtls.cert_pem, &mtls.key_pem));
-        if let Some(domain) = &mtls.domain {
-            tls = tls.domain_name(domain.clone());
-        }
-        endpoint = endpoint.tls_config(tls)?;
-    }
-    let channel = endpoint.connect().await?;
-    Ok(AgentServiceClient::with_interceptor(channel, Bearer::new(token)))
-}
 
 /// A dialed-in host that has sent its hello line but has not been answered yet.
 pub struct Incoming {
@@ -129,12 +92,22 @@ async fn read_hello_boxed(mut stream: Box<dyn Io>) -> std::io::Result<Incoming> 
 impl Incoming {
     pub async fn reject(mut self, reason: &str) {
         let _ = self.stream.write_all(format!("ERR {reason}\n").as_bytes()).await;
+        // A WebSocket link holds writes until flushed.
+        let _ = self.stream.flush().await;
     }
 
     /// Acknowledges the host, then speaks gRPC *to* it over the same socket.
-    pub async fn accept(mut self) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn accept(self) -> Result<Client, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.accept_severable().await?.0)
+    }
+
+    /// Like [`Incoming::accept`], also returning the means to close the socket under the client,
+    /// which dropping the client cannot do while a clone or an open stream is still around.
+    pub async fn accept_severable(mut self) -> Result<(Client, LinkCut), Box<dyn std::error::Error + Send + Sync>> {
         self.stream.write_all(format!("{TUNNEL_ACK}\n").as_bytes()).await?;
-        let slot = std::sync::Arc::new(Mutex::new(Some(self.stream)));
+        self.stream.flush().await?;
+        let (stream, cut) = severable(self.stream);
+        let slot = std::sync::Arc::new(Mutex::new(Some(stream)));
         let connector = tower::service_fn(move |_: Uri| {
             let taken = slot.lock().expect("lock").take();
             async move {
@@ -147,8 +120,10 @@ impl Incoming {
             .http2_keep_alive_interval(crate::KEEPALIVE_INTERVAL)
             .keep_alive_timeout(crate::KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true)
+            .initial_stream_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW)
             .connect_with_connector(connector)
             .await?;
-        Ok(AgentServiceClient::with_interceptor(channel, Bearer::new(None)))
+        Ok((AgentServiceClient::with_interceptor(channel, Bearer::new(None)), cut))
     }
 }

@@ -1,21 +1,27 @@
 use laravel::prelude::*;
 
 use crate::http::handlers::{
-    account_sessions, active_workspaces, api_tokens, invitation_accepts, notification_reads, notifications,
-    panel_backup_runs, panel_backups, panel_swarm, settings, system_update_checks, system_updates,
-    workspace_invitations, workspace_members, workspace_photos, workspace_stars, workspaces,
+    account_sessions, active_workspaces, api_tokens, invitation_accepts, invitation_renewals, invitation_sessions,
+    notification_reads, notifications, panel_backup_runs, panel_backups, panel_swarm, settings, system_update_checks,
+    system_updates, workspace_accounts, workspace_invitations, workspace_members, workspace_photos, workspace_stars,
+    workspaces,
 };
-use crate::routes::backup_limit;
+use crate::routes::{backup_limit, new_member_limit};
 
 pub fn routes(route: &mut Router) {
-    route.get("/settings", settings::show);
-    route.get("/account", settings::show);
+    route.get("/settings", settings::index);
+    route.get("/account", settings::index);
+    route.get("/settings/sessions", settings::sessions);
+    route.get("/settings/tokens", settings::tokens);
+    route.get("/settings/mcp", settings::mcp);
+    route.get("/settings/members", settings::members);
+    route.redirect("/settings/invitations", "/settings/members");
     route.get("/audit-logs", settings::audit_logs);
     route.patch("/settings/profile", settings::update_profile);
     route.patch("/settings/password", settings::update_password);
-    route.get("/settings/sessions", account_sessions::index);
-    route.delete("/settings/sessions/{key}", account_sessions::destroy);
-    route.delete("/settings/sessions", account_sessions::destroy_others);
+    route.get("/settings/active-sessions", account_sessions::index);
+    route.delete("/settings/active-sessions/{key}", account_sessions::destroy);
+    route.delete("/settings/active-sessions", account_sessions::destroy_others);
     route.get("/settings/audit/export", settings::export_audit);
     route.get("/settings/panel-backup", panel_backups::show);
     route.put("/settings/panel-backup", panel_backups::update);
@@ -39,10 +45,16 @@ pub fn routes(route: &mut Router) {
     route.put("/active-workspace", active_workspaces::update);
     route.patch("/workspace-members/{id}", workspace_members::update);
     route.delete("/workspace-members/{id}", workspace_members::destroy);
-    route.post("/workspace-invitations", workspace_invitations::store);
+    route
+        .post("/workspace-accounts", workspace_accounts::store)
+        .middleware(new_member_limit());
+    route
+        .post("/workspace-invitations", workspace_invitations::store)
+        .middleware(new_member_limit());
     route.delete("/workspace-invitations/{id}", workspace_invitations::destroy);
-    route.get("/invitations/{token}", invitation_accepts::show);
+    route.post("/workspace-invitations/{id}/renewals", invitation_renewals::store);
     route.post("/invitations/{token}", invitation_accepts::store);
+    route.delete("/invitations/{token}/session", invitation_sessions::destroy);
     route.get("/notifications", notifications::index);
     route.post("/notification-reads", notification_reads::store);
     route.patch("/notifications/{id}/read", notification_reads::update);

@@ -1,3 +1,6 @@
+mod agent_tunnel;
+mod browser_origin;
+mod client_ip;
 mod handle_inertia_requests;
 mod reverb_proxy;
 mod security_headers;
@@ -6,6 +9,9 @@ mod terminal_proxy;
 mod update_hold;
 mod vite_proxy;
 
+pub use agent_tunnel::agent_tunnel;
+pub use browser_origin::reject_browser_origin;
+pub use client_ip::{client_ip, remember_client_ip};
 pub use handle_inertia_requests::{EncryptHistoryOnHttps, HandleInertiaRequests, StrictTransportSecurity};
 pub use reverb_proxy::reverb_proxy;
 pub use security_headers::security_headers;

@@ -80,6 +80,17 @@ main [data-slot='page-inset'] {
     background-color: color-mix(in oklch, var(--foreground) 30%, transparent);
 }
 
+/* The thumb shows only while the element carries `data-scrolling`; the gutter stays, so nothing shifts. */
+.scrollbar-while-scrolling:not([data-scrolling]),
+.scrollbar-while-scrolling:not([data-scrolling]) * {
+    scrollbar-color: transparent transparent;
+}
+
+.scrollbar-while-scrolling:not([data-scrolling])::-webkit-scrollbar-thumb,
+.scrollbar-while-scrolling:not([data-scrolling]) *::-webkit-scrollbar-thumb {
+    background-color: transparent;
+}
+
 .no-scrollbar {
     scrollbar-width: none;
     -ms-overflow-style: none;
@@ -401,6 +412,94 @@ html.dark:not([data-palette]) {
     }
 }
 
+/* One color per monitoring metric; `-alt` is its second direction (TX, Write). Palettes leave these alone, and
+   every value keeps 3:1 against each palette's card and popover while staying clear of the status hues. */
+:root {
+    --metric-cpu: #0e4ec8;
+    --metric-memory: #9152ec;
+    --metric-disk: #066a8a;
+    --metric-disk-alt: #009dcc;
+    --metric-network: #8f0f7c;
+    --metric-network-alt: #d847be;
+}
+.dark {
+    --metric-cpu: #6caefd;
+    --metric-memory: #a36bfd;
+    --metric-disk: #45d8fc;
+    --metric-disk-alt: #0995b2;
+    --metric-network: #f276d8;
+    --metric-network-alt: #bd33a5;
+}
+@theme inline {
+    --color-metric-cpu: var(--metric-cpu);
+    --color-metric-memory: var(--metric-memory);
+    --color-metric-disk: var(--metric-disk);
+    --color-metric-disk-alt: var(--metric-disk-alt);
+    --color-metric-network: var(--metric-network);
+    --color-metric-network-alt: var(--metric-network-alt);
+}
+
+/* Monitoring charts: columns rise from zero and lines are drawn in when a range opens. */
+@keyframes chart-rise {
+    from {
+        transform: scaleY(0);
+    }
+}
+@keyframes chart-wipe {
+    from {
+        clip-path: inset(0 100% 0 0);
+    }
+    to {
+        clip-path: inset(0);
+    }
+}
+@keyframes chart-fade {
+    from {
+        opacity: 0;
+    }
+}
+.chart-marks {
+    transition: opacity 120ms ease-out;
+}
+.chart-column > * {
+    transform-box: fill-box;
+    transform-origin: bottom;
+    animation: chart-rise 520ms cubic-bezier(0.22, 0.9, 0.3, 1) backwards;
+    animation-delay: inherit;
+}
+.chart-column > .chart-column-down {
+    transform-origin: top;
+}
+.chart-live-column {
+    transition:
+        y 600ms cubic-bezier(0.32, 0.72, 0, 1),
+        height 600ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.chart-wipe {
+    animation: chart-wipe 800ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.chart-fade {
+    animation: chart-fade 120ms ease-out;
+}
+/* Keeps text readable where it crosses the grid or a column. */
+.chart-label {
+    paint-order: stroke;
+    stroke: var(--card);
+    stroke-width: 4px;
+    stroke-linejoin: round;
+}
+@media (prefers-reduced-motion: reduce) {
+    .chart-column > *,
+    .chart-wipe,
+    .chart-fade {
+        animation: none;
+    }
+    .chart-marks,
+    .chart-live-column {
+        transition: none;
+    }
+}
+
 /* Calm indeterminate activity line: soft-edged glint gliding across a hairline
    track (Vercel/Linear style). Reduced motion falls back to a static faint line. */
 @keyframes log-live-sweep {
@@ -535,27 +634,5 @@ html.dark:not([data-palette]) {
     .swarm-flow-animated .react-flow__node:not(.dragging),
     .swarm-flow-animated .react-flow__edge-path {
         transition: none;
-    }
-}
-
-/* Workspace settings tabs: panel settles in from the direction of travel; transform/opacity only so nothing reflows. */
-@keyframes tab-panel-in {
-    from {
-        opacity: 0;
-        transform: translate3d(var(--tab-shift, 0px), 6px, 0);
-    }
-    to {
-        opacity: 1;
-        transform: translate3d(0, 0, 0);
-    }
-}
-
-.tab-panel-in {
-    animation: tab-panel-in 220ms cubic-bezier(0.32, 0.72, 0, 1) both;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .tab-panel-in {
-        animation: none;
     }
 }

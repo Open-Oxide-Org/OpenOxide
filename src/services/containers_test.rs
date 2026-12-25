@@ -35,6 +35,12 @@ fn stat(name: &str, cpu_percent: f64) -> ContainerStat {
         cpu_percent,
         mem_used: 1024,
         mem_limit: 2048,
+        net_rx: 0,
+        net_tx: 0,
+        block_read: 0,
+        block_write: 0,
+        health: None,
+        restart_count: None,
     }
 }
 
@@ -126,7 +132,7 @@ async fn removed_and_added_containers_are_picked_up() {
         1 => Vec::new(),
         _ => vec![container("openoxide-svc-1"), container("openoxide-svc-2")],
     };
-    let (published, _) = run(Duration::from_millis(5_500), usize::MAX, async || true, listed).await;
+    let (published, _) = run(Duration::from_millis(15_500), usize::MAX, async || true, listed).await;
 
     let sizes: Vec<usize> = published.iter().map(|(_, containers)| containers.len()).collect();
     assert!(sizes.contains(&0), "{sizes:?}");
@@ -178,4 +184,41 @@ fn swarm_stack_tasks_belong_to_their_service() {
     assert_eq!(by_namespace.service_id, 7);
     assert_eq!(super::panel_service_id("openoxide-svc-12-db-1"), Some(12));
     assert_eq!(super::panel_service_id("openoxide-svc-12x"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_list_is_read_only_every_interval() {
+    let listings = AtomicUsize::new(0);
+    let listed = || {
+        listings.fetch_add(1, Ordering::SeqCst);
+        vec![container("openoxide-svc-1")]
+    };
+    run(Duration::from_secs(25), usize::MAX, async || true, listed).await;
+
+    assert_eq!(listings.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn usage_from_an_unlisted_container_reads_the_list_early() {
+    let listings = AtomicUsize::new(0);
+    // The first listing predates the container that usage then reports.
+    let listed = || match listings.fetch_add(1, Ordering::SeqCst) {
+        0 => Vec::new(),
+        _ => vec![container("openoxide-svc-1")],
+    };
+    let (published, _) = run(Duration::from_secs(5), usize::MAX, async || true, listed).await;
+
+    assert!(published.iter().any(|(_, containers)| containers.len() == 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_container_that_falls_silent_disagrees_with_the_list() {
+    let latest = Latest::default();
+    latest.record(stat("openoxide-svc-1", 1.0));
+    let listed = vec![container("openoxide-svc-1")];
+    assert!(!latest.disagrees_with(&listed));
+
+    sleep(super::SILENT_AFTER).await;
+
+    assert!(latest.disagrees_with(&listed));
 }

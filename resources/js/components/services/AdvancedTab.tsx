@@ -53,6 +53,7 @@ import {
     type ServiceSecurityItem,
     TEXTAREA_CLS,
 } from './types';
+import { ShellEditor } from '../shared/ShellEditor';
 
 const cpuValue = (raw: string) => (raw.trim() === '' || Number.isNaN(Number(raw)) ? undefined : Number(raw));
 
@@ -284,11 +285,11 @@ export function AdvancedTab({
     const isApp = service.kind === 'app';
     const isCompose = service.kind === 'compose';
     const onSwarm = service.deploy_mode === 'swarm' && !isCompose && !isLibsql(service);
-    const swarm = useSwarmOptions(
-        service.id,
-        onSwarm,
-        service.kind === 'database' || mounts.some((mount) => mount.mount_type === 'volume'),
-    );
+    const isDatabase = service.kind === 'database';
+    const swarm = useSwarmOptions(service.id, onSwarm, {
+        isDatabase,
+        keepsLocalData: isDatabase || mounts.some((mount) => mount.mount_type !== 'file'),
+    });
     const isStack = service.compose_type?.toUpperCase() === 'STACK';
 
     const visit = (busy: (value: boolean) => void, done?: () => void) => {
@@ -1195,11 +1196,12 @@ export function AdvancedTab({
                                 label="Command"
                                 hint="Run inside the container. Blank keeps the image's own check."
                             >
-                                <input
+                                <ShellEditor
+                                    singleLine
+                                    label="Command"
                                     value={healthCommand}
-                                    onChange={(e) => setHealthCommand(e.target.value)}
+                                    onChange={setHealthCommand}
                                     placeholder="curl -f http://localhost:3000/health"
-                                    className={cn(INPUT_CLS, 'font-mono')}
                                 />
                                 <PresetChips
                                     label="Healthcheck presets"
@@ -1351,6 +1353,7 @@ export function AdvancedTab({
                 )}
                 {onSwarm && (
                     <>
+                        {swarm.notices}
                         {swarm.row('mode')}
                         {swarm.row('placement')}
                         {swarm.row('update_config')}

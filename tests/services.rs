@@ -653,13 +653,22 @@ async fn database_plans_use_each_engines_data_directory_and_stay_private(_app: A
             panic!("{kind} should plan a database");
         };
         assert_eq!(container.mount.expect("data is persisted").1, path);
+        assert_eq!(container.publish, None);
+        assert!(container.options.ports.is_empty());
+        assert_eq!(container.network, Some("openoxide"));
+
+        let mut exposed = service.clone();
+        exposed.external_port = Some(5433);
+        let Ok(DeployPlan::Database { container: public, .. }) = plan_deploy(&exposed, "", 8) else {
+            panic!("{kind} should plan a database");
+        };
         assert_eq!(
-            container.publish,
-            Publish {
-                host_ip: Some("127.0.0.1"),
-                host: 15000,
+            public.publish,
+            Some(Publish {
+                host_ip: None,
+                host: 5433,
                 container: port,
-            }
+            })
         );
         let configured = container.env.values().chain(&container.command).any(|v| v == "s3cret");
         assert!(configured, "{kind} should receive its password");

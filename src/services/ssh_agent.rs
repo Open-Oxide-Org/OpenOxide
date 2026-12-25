@@ -18,7 +18,7 @@ use crate::services::agent::{self, mtls, releases};
 use crate::services::ssh::{build_auth, shell_command};
 
 const SERVICE: &str = "openoxide-host";
-const UNIT: &str = include_str!("../../deploy/openoxide-host.service");
+pub(crate) const UNIT: &str = include_str!("../../deploy/openoxide-host.service");
 const UNIT_PATH: &str = "/etc/systemd/system/openoxide-host.service";
 const BINARY_PATH: &str = "/usr/local/bin/openoxide-host";
 const ENV_PATH: &str = "/etc/openoxide/agent.env";
@@ -224,7 +224,14 @@ async fn stage(
 
     let allow_shell = laravel::config().section::<Agent>().allow_shell;
     let certs = mtls::issue_agent_certs(server).map_err(|e| format!("Could not issue the agent certificates: {e}"))?;
-    let env_file = host_env_file(&token, tunnel.as_deref(), allow_shell, certs.is_some());
+    let fallback = tunnel.as_ref().and_then(|_| releases::tunnel_fallback_for(server));
+    let env_file = host_env_file(
+        &token,
+        tunnel.as_deref(),
+        fallback.as_deref(),
+        allow_shell,
+        certs.is_some(),
+    );
     run_as_root(
         session,
         server,
@@ -350,10 +357,20 @@ pub async fn uninstall(session: &RusshSession, server: &Server) -> Result<(), St
 }
 
 /// `/etc/openoxide/agent.env`: what systemd passes to `openoxide-host`.
-fn host_env_file(token: &str, tunnel: Option<&str>, allow_shell: bool, mtls: bool) -> String {
-    let mut env = format!("OPENOXIDE_TOKEN={token}\nOPENOXIDE_GRPC_LISTEN=127.0.0.1:50051\n");
+pub(crate) fn host_env_file(
+    token: &str,
+    tunnel: Option<&str>,
+    fallback: Option<&str>,
+    allow_shell: bool,
+    mtls: bool,
+) -> String {
+    let mut env = format!("OPENOXIDE_TOKEN={token}\nOPENOXIDE_GRPC_LISTEN=off\n");
     if let Some(address) = tunnel {
         env.push_str(&format!("OPENOXIDE_TUNNEL_URL={address}\n"));
+    }
+    // Its own variable: a host rolled back to an older build ignores it and keeps the primary.
+    if let Some(url) = fallback {
+        env.push_str(&format!("OPENOXIDE_TUNNEL_FALLBACK_URL={url}\n"));
     }
     if allow_shell {
         env.push_str("OPENOXIDE_ALLOW_SHELL=1\n");

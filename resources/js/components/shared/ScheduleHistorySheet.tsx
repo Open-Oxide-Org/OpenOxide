@@ -1,12 +1,16 @@
 import { router } from '@inertiajs/react';
-import { Ban, Loader2 } from 'lucide-react';
+import { Ban, History, Loader2, ScrollText } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { cn } from '../../lib/utils';
 import { useRetained } from '../../hooks/useRetained';
 import { formatDuration, formatWhen, fullDate } from '../../lib/deployment-format';
+import { allStatusesOption, deploymentToneOption } from './OptionIcons';
+import { ClearFilters, FilterMenu, Toolbar, ToolbarSearch } from '../ListKit';
+import { DotLabel } from '../servers/swarmShared';
 import { LogViewer } from '../services/LogViewer';
 import { Button } from '../ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
-import { StatusBadge } from '../ui/table';
+import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
 
 interface ScheduleRun {
     id: number;
@@ -23,7 +27,7 @@ const TONE = {
     running: 'info',
     succeeded: 'success',
     failed: 'danger',
-    cancelled: 'neutral',
+    cancelled: 'muted',
 } as const;
 
 export function isScheduleActive(status: string | null): boolean {
@@ -34,27 +38,39 @@ export function cancelSchedule(scheduleId: number) {
     router.post(`/schedules/${scheduleId}/cancellations`, {}, { preserveScroll: true, preserveState: true });
 }
 
-export function ScheduleHistorySheet({
+type RunsSchedule = { id: number; name: string; last_status: string | null };
+
+/** Searchable, filterable run history of one schedule; a run's output opens in its own sheet. */
+export function ScheduleRuns({
     schedule,
-    onClose,
+    reloadProp = 'schedules',
+    className,
 }: {
-    schedule: { id: number; name: string; last_status: string | null } | null;
-    onClose: () => void;
+    schedule: RunsSchedule;
+    /** Inertia prop that carries the schedule's `last_status`, refreshed while a run is active. */
+    reloadProp?: string;
+    className?: string;
 }) {
     const [runs, setRuns] = useState<ScheduleRun[]>();
     const [nextToken, setNextToken] = useState<string | null>(null);
     const [older, setOlder] = useState<ScheduleRun[]>([]);
     const [error, setError] = useState('');
-    const id = schedule?.id;
-    const shown = useRetained(schedule);
-    const active = runs?.some((run) => isScheduleActive(run.status)) || isScheduleActive(schedule?.last_status ?? null);
+    const [logsRunId, setLogsRunId] = useState<number>();
+    const [search, setSearch] = useState('');
+    const [status, setStatus] = useState('all');
+    const { id } = schedule;
+    const shown = schedule;
+    const active = runs?.some((run) => isScheduleActive(run.status)) || isScheduleActive(schedule.last_status);
 
     useEffect(() => {
         setRuns(undefined);
         setOlder([]);
         setNextToken(null);
         setError('');
-    }, [shown?.id]);
+        setLogsRunId(undefined);
+        setSearch('');
+        setStatus('all');
+    }, [id]);
 
     const fetchPage = async (token?: string) => {
         const query = token ? `?page_token=${encodeURIComponent(token)}` : '';
@@ -70,7 +86,6 @@ export function ScheduleHistorySheet({
     };
 
     useEffect(() => {
-        if (!id) return;
         let current = true;
         const load = () =>
             fetchPage()
@@ -86,14 +101,14 @@ export function ScheduleHistorySheet({
             current = false;
             window.clearInterval(timer);
         };
-    }, [id, active, schedule?.last_status]);
+    }, [id, active, schedule.last_status]);
 
     // The list behind the sheet shows the same status.
     useEffect(() => {
-        if (!id || !isScheduleActive(schedule?.last_status ?? null)) return;
-        const timer = window.setInterval(() => router.reload({ only: ['schedules'] }), 3000);
+        if (!isScheduleActive(schedule.last_status)) return;
+        const timer = window.setInterval(() => router.reload({ only: [reloadProp] }), 3000);
         return () => window.clearInterval(timer);
-    }, [id, schedule?.last_status]);
+    }, [reloadProp, schedule.last_status]);
 
     const loadOlder = async () => {
         if (!nextToken) return;
@@ -103,66 +118,210 @@ export function ScheduleHistorySheet({
     };
 
     const rows = [...(runs ?? []), ...older.filter((run) => !runs?.some((r) => r.id === run.id))];
+    const query = search.trim().toLowerCase();
+    const filtered = rows.filter(
+        (run) =>
+            (status === 'all' || run.status === status) &&
+            (!query ||
+                run.status.includes(query) ||
+                String(run.id).includes(query) ||
+                (run.output ?? '').toLowerCase().includes(query)),
+    );
+    const pagination = usePagination(filtered, 'schedule-runs', 25);
+    const isFiltered = status !== 'all';
+    const logsRun = rows.find((run) => run.id === logsRunId);
+
+    return (
+        <>
+            <div className={cn('flex min-h-0 flex-1 flex-col gap-3', className)}>
+                {error && <p className="text-xs text-destructive">{error}</p>}
+                {!runs && !error && (
+                    <p className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <Loader2 className="size-3.5 animate-spin" /> Loading…
+                    </p>
+                )}
+                {runs?.length === 0 && (
+                    <TableEmpty
+                        icon={<History className="size-8" />}
+                        title="No runs yet"
+                        hint="Runs appear here once the schedule fires."
+                    />
+                )}
+                {rows.length > 0 && (
+                    <>
+                        <Toolbar>
+                            <ToolbarSearch
+                                value={search}
+                                onChange={setSearch}
+                                placeholder="Search runs by status, ID, or output..."
+                                shortcut={false}
+                            />
+                            <FilterMenu
+                                title="Status"
+                                value={status}
+                                onChange={setStatus}
+                                options={[
+                                    allStatusesOption(),
+                                    deploymentToneOption('queued', 'queued'),
+                                    deploymentToneOption('running', 'running'),
+                                    deploymentToneOption('succeeded', 'success'),
+                                    deploymentToneOption('failed', 'failed'),
+                                    deploymentToneOption('cancelled', 'cancelled'),
+                                ]}
+                            />
+                            {(search || isFiltered) && (
+                                <ClearFilters
+                                    onClick={() => {
+                                        setSearch('');
+                                        setStatus('all');
+                                    }}
+                                />
+                            )}
+                        </Toolbar>
+                        {filtered.length === 0 ? (
+                            <div className="rounded-xl border border-dashed border-border p-12 text-center text-sm text-muted-foreground">
+                                No runs match your filters.
+                            </div>
+                        ) : (
+                            <DataTable
+                                storageKey="schedule-runs"
+                                className="min-h-0 flex-1"
+                                head={
+                                    <>
+                                        <Th first width={150}>
+                                            Status
+                                        </Th>
+                                        <Th width={200}>Started</Th>
+                                        <Th width={200}>Finished</Th>
+                                        <Th width={110}>Duration</Th>
+                                        <Th width={80}>Exit</Th>
+                                        <Th align="right" width={88} minWidth={88}>
+                                            <span className="sr-only">Actions</span>
+                                        </Th>
+                                    </>
+                                }
+                                footer={
+                                    <>
+                                        {nextToken && (
+                                            <div className="flex justify-center border-t border-(--table-edge) p-2">
+                                                <Button
+                                                    type="button"
+                                                    variant="outline"
+                                                    size="sm"
+                                                    onClick={() => void loadOlder()}
+                                                >
+                                                    Load older runs
+                                                </Button>
+                                            </div>
+                                        )}
+                                        <PaginationFooter pagination={pagination} noun="run" />
+                                    </>
+                                }
+                            >
+                                {pagination.paged.map((run) => (
+                                    <Tr key={run.id} testId="schedule-run" onClick={() => setLogsRunId(run.id)}>
+                                        <Td first>
+                                            <DotLabel tone={TONE[run.status]} className="text-xs capitalize">
+                                                {run.status}
+                                            </DotLabel>
+                                        </Td>
+                                        <Td muted>
+                                            <span title={fullDate(run.started_at ?? run.created_at)}>
+                                                {formatWhen(run.started_at)}
+                                            </span>
+                                        </Td>
+                                        <Td muted>
+                                            <span title={fullDate(run.finished_at)}>{formatWhen(run.finished_at)}</span>
+                                        </Td>
+                                        <Td mono muted>
+                                            {formatDuration(run.started_at, run.finished_at)}
+                                        </Td>
+                                        <Td mono muted>
+                                            {run.exit_code ?? '—'}
+                                        </Td>
+                                        <Td align="right" className="gap-1">
+                                            {isScheduleActive(run.status) && schedule && (
+                                                <Button
+                                                    type="button"
+                                                    variant="ghost"
+                                                    size="icon-sm"
+                                                    aria-label="Cancel run"
+                                                    title="Cancel run"
+                                                    onClick={(event) => {
+                                                        event.stopPropagation();
+                                                        cancelSchedule(schedule.id);
+                                                    }}
+                                                >
+                                                    <Ban />
+                                                </Button>
+                                            )}
+                                            <Button
+                                                type="button"
+                                                variant="ghost"
+                                                size="icon-sm"
+                                                aria-label="View output"
+                                                title="View output"
+                                                onClick={(event) => {
+                                                    event.stopPropagation();
+                                                    setLogsRunId(run.id);
+                                                }}
+                                            >
+                                                <ScrollText />
+                                            </Button>
+                                        </Td>
+                                    </Tr>
+                                ))}
+                            </DataTable>
+                        )}
+                    </>
+                )}
+            </div>
+            <Sheet open={!!logsRun} onOpenChange={(open) => !open && setLogsRunId(undefined)}>
+                <SheetContent side="right" className="overflow-hidden p-0 sm:data-[side=right]:max-w-[820px]">
+                    {logsRun && (
+                        <>
+                            <SheetHeader className="gap-2 pr-14">
+                                <div className="flex flex-wrap items-center gap-2.5">
+                                    <SheetTitle>Run #{logsRun.id}</SheetTitle>
+                                    <DotLabel tone={TONE[logsRun.status]} className="text-xs capitalize">
+                                        {logsRun.status}
+                                    </DotLabel>
+                                </div>
+                                <SheetDescription className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                                    <span className="font-medium text-foreground">{shown?.name}</span>
+                                    <span title={fullDate(logsRun.started_at ?? logsRun.created_at)}>
+                                        {formatWhen(logsRun.started_at)}
+                                    </span>
+                                    <span>{formatDuration(logsRun.started_at, logsRun.finished_at)}</span>
+                                    <span className="font-mono">exit {logsRun.exit_code ?? '—'}</span>
+                                </SheetDescription>
+                            </SheetHeader>
+                            <LogViewer
+                                key={logsRun.id}
+                                logs={logsRun.output ?? ''}
+                                live={isScheduleActive(logsRun.status)}
+                                emptyText={isScheduleActive(logsRun.status) ? 'Waiting for output...' : 'No output.'}
+                                className="flex-1"
+                            />
+                        </>
+                    )}
+                </SheetContent>
+            </Sheet>
+        </>
+    );
+}
+
+export function ScheduleHistorySheet({ schedule, onClose }: { schedule: RunsSchedule | null; onClose: () => void }) {
+    const shown = useRetained(schedule);
 
     return (
         <Sheet open={!!schedule} onOpenChange={(open) => !open && onClose()}>
             <SheetContent side="right" className="sm:data-[side=right]:max-w-[920px]">
                 <SheetHeader>
                     <SheetTitle>Run history — {shown?.name}</SheetTitle>
-                    <SheetDescription>The last 100 runs are kept.</SheetDescription>
+                    <SheetDescription>The last 100 runs are kept. Open a run to read its output.</SheetDescription>
                 </SheetHeader>
-                <div className="flex-1 space-y-3 overflow-y-auto px-6 py-4">
-                    {error && <p className="text-xs text-destructive">{error}</p>}
-                    {!runs && !error && (
-                        <p className="flex items-center gap-2 text-xs text-muted-foreground">
-                            <Loader2 className="size-3.5 animate-spin" /> Loading…
-                        </p>
-                    )}
-                    {runs?.length === 0 && <p className="text-xs text-muted-foreground">No runs yet.</p>}
-                    {rows.map((run, index) => (
-                        <div key={run.id} data-testid="schedule-run" className="rounded-lg border bg-card p-3">
-                            <div className="flex items-center justify-between gap-2">
-                                <StatusBadge tone={TONE[run.status]}>
-                                    <span className="capitalize">{run.status}</span>
-                                </StatusBadge>
-                                {isScheduleActive(run.status) && schedule && (
-                                    <Button
-                                        type="button"
-                                        variant="outline"
-                                        size="sm"
-                                        onClick={() => cancelSchedule(schedule.id)}
-                                    >
-                                        <Ban /> Cancel
-                                    </Button>
-                                )}
-                            </div>
-                            <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                                <div title={fullDate(run.started_at ?? run.created_at)}>
-                                    Started: {formatWhen(run.started_at)}
-                                </div>
-                                <div title={fullDate(run.finished_at)}>Finished: {formatWhen(run.finished_at)}</div>
-                                <div>Duration: {formatDuration(run.started_at, run.finished_at)}</div>
-                                <div>Exit code: {run.exit_code ?? '—'}</div>
-                            </dl>
-                            {run.output && (
-                                <details open={index === 0} className="mt-2">
-                                    <summary className="cursor-pointer text-xs text-muted-foreground">Output</summary>
-                                    <LogViewer
-                                        logs={run.output}
-                                        emptyText="No output."
-                                        className="mt-1 overflow-hidden rounded-md border"
-                                        bodyClassName="max-h-48"
-                                    />
-                                </details>
-                            )}
-                        </div>
-                    ))}
-                    {nextToken && (
-                        <Button type="button" variant="outline" size="sm" onClick={() => void loadOlder()}>
-                            Load older runs
-                        </Button>
-                    )}
-                </div>
+                {shown && <ScheduleRuns schedule={shown} className="px-6 py-4" />}
             </SheetContent>
         </Sheet>
     );

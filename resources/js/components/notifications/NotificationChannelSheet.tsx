@@ -1,4 +1,4 @@
-import { useForm, useHttp } from '@inertiajs/react';
+import { Link, useForm, useHttp } from '@inertiajs/react';
 import { Bot, Check, Eye, EyeOff, Link2, Lock, LockKeyhole, LockOpen, Plus, Trash2, X } from 'lucide-react';
 import { type FormEvent, type ReactNode, useState } from 'react';
 import { connectionTestFeedback } from '../../lib/connectionTest';
@@ -12,6 +12,7 @@ import {
     ALL_EVENTS,
     type ChannelKind,
     EVENTS,
+    type MailProviderChoice,
     type NotificationChannelItem,
     type NotificationEvents,
     PROVIDERS,
@@ -52,6 +53,11 @@ const DEFAULT_PRIORITY: Partial<Record<ChannelKind, string>> = {
 
 type SlackMode = 'webhook' | 'bot';
 
+/** The picker's value for a channel that keeps the credentials it was saved with. */
+const OWN_SETTINGS = 'own';
+
+const isEmailKind = (kind: string) => kind === 'smtp' || kind === 'resend';
+
 const SLACK_MODES = [
     { value: 'webhook', label: 'Webhook URL', icon: Link2 },
     { value: 'bot', label: 'Bot Token + Channel ID', icon: Bot },
@@ -70,6 +76,7 @@ function numberOrNull(value: string) {
 
 type ChannelFormProps = {
     editing: NotificationChannelItem | null;
+    mailProviders: MailProviderChoice[];
     onClose: () => void;
 };
 
@@ -84,7 +91,8 @@ export function NotificationChannelSheet({ open, ...props }: ChannelFormProps & 
     );
 }
 
-function ChannelForm({ editing, onClose }: ChannelFormProps) {
+function ChannelForm({ editing, mailProviders, onClose }: ChannelFormProps) {
+    const hasOwnSettings = !!editing && !editing.mail_provider_id && isEmailKind(editing.kind);
     const [modalTestResult, setModalTestResult] = useState<{
         ok: boolean;
         message: string;
@@ -103,6 +111,11 @@ function ChannelForm({ editing, onClose }: ChannelFormProps) {
         name: editing?.name ?? '',
         kind: (editing?.kind ?? 'slack') as ChannelKind,
         is_default: editing?.is_default ?? false,
+        mail_provider_id: editing?.mail_provider_id
+            ? String(editing.mail_provider_id)
+            : hasOwnSettings
+              ? OWN_SETTINGS
+              : '',
         // secrets: always start blank
         api_key: '',
         password: '',
@@ -142,6 +155,23 @@ function ChannelForm({ editing, onClose }: ChannelFormProps) {
     const provider = providerMeta(data.kind);
     // Saved secrets belong to the saved provider; switching provider means entering them again.
     const keeps = (name: string) => !!editing && editing.kind === data.kind && saved.includes(name);
+
+    const isEmail = isEmailKind(data.kind);
+    const linked = mailProviders.find((p) => String(p.id) === data.mail_provider_id);
+    const usesOwnSettings = hasOwnSettings && data.mail_provider_id === OWN_SETTINGS;
+    const mailProviderId = isEmail ? (linked?.id ?? null) : null;
+    const needsMailProvider = isEmail && !linked && !usesOwnSettings;
+
+    // The channel's type follows the provider picked, so the two can never disagree.
+    const pickMailProvider = (value: string) => {
+        const picked = mailProviders.find((p) => String(p.id) === value);
+        setData((form) => ({
+            ...form,
+            mail_provider_id: value,
+            kind: picked?.kind ?? (editing?.kind as ChannelKind),
+        }));
+        setModalTestResult(null);
+    };
 
     const isBot = data.kind === 'slack' && slackMode === 'bot';
     const isWebhook = data.kind === 'slack' && slackMode === 'webhook';
@@ -199,6 +229,7 @@ function ChannelForm({ editing, onClose }: ChannelFormProps) {
         modalTestHttp.setData({
             kind: data.kind,
             channel_id: editing?.id ?? null,
+            mail_provider_id: mailProviderId,
             config: buildConfig(),
         });
         void modalTestHttp.post(
@@ -216,6 +247,7 @@ function ChannelForm({ editing, onClose }: ChannelFormProps) {
             name: form.name,
             kind: form.kind,
             is_default: form.is_default,
+            mail_provider_id: mailProviderId,
             config: buildConfig(),
         }));
         const options = {
@@ -437,7 +469,59 @@ function ChannelForm({ editing, onClose }: ChannelFormProps) {
                     hint: webhookHint,
                 })}
 
-            {data.kind === 'smtp' && (
+            {isEmail && (
+                <>
+                    {(mailProviders.length > 0 || hasOwnSettings) && (
+                        <SheetField label="Mail / SMTP provider">
+                            <SearchSelect
+                                aria-label="Mail / SMTP provider"
+                                placeholder="Select a mail provider…"
+                                searchPlaceholder="Search mail providers…"
+                                searchable
+                                value={data.mail_provider_id}
+                                onValueChange={pickMailProvider}
+                                options={[
+                                    ...(hasOwnSettings
+                                        ? [
+                                              {
+                                                  value: OWN_SETTINGS,
+                                                  label: 'This channel’s own settings',
+                                                  detail: 'Credentials saved on the channel',
+                                              },
+                                          ]
+                                        : []),
+                                    ...mailProviders.map((p) => ({
+                                        value: String(p.id),
+                                        label: p.name,
+                                        detail: `${p.kind === 'smtp' ? 'SMTP' : 'Resend'} · ${p.from_address}`,
+                                        icon: <ProviderIcon kind={p.kind} className="size-4" />,
+                                    })),
+                                ]}
+                            />
+                        </SheetField>
+                    )}
+                    {mailProviders.length === 0 && (
+                        <p className="text-xs text-muted-foreground">
+                            {hasOwnSettings
+                                ? 'To reuse saved credentials, '
+                                : 'Email is sent through a saved provider. '}
+                            <Link
+                                href="/mail-providers"
+                                className="text-foreground underline underline-offset-2 hover:no-underline"
+                            >
+                                Add Mail / SMTP provider
+                            </Link>
+                        </p>
+                    )}
+                    {linked &&
+                        text('to_addresses', 'To addresses', {
+                            placeholder: 'a@b.com, c@d.com',
+                            hint: 'Separate several recipients with commas.',
+                        })}
+                </>
+            )}
+
+            {usesOwnSettings && data.kind === 'smtp' && (
                 <>
                     {pair(
                         text('smtp_host', 'SMTP server', {
@@ -476,7 +560,7 @@ function ChannelForm({ editing, onClose }: ChannelFormProps) {
                 </>
             )}
 
-            {data.kind === 'resend' && (
+            {usesOwnSettings && data.kind === 'resend' && (
                 <>
                     {secret('api_key', 'API Key', { placeholder: 're_…' })}
                     {pair(
@@ -746,11 +830,15 @@ function ChannelForm({ editing, onClose }: ChannelFormProps) {
 
             <FormErrors errors={errors} />
             <SheetFooter className="justify-between">
-                <TestConnectionButton testing={modalTestHttp.processing} onClick={handleTestInSheet} />
+                <TestConnectionButton
+                    testing={modalTestHttp.processing}
+                    disabled={needsMailProvider}
+                    onClick={handleTestInSheet}
+                />
                 <Button
                     type="submit"
                     form="notification-channel-form"
-                    disabled={processing || !data.name.trim()}
+                    disabled={processing || !data.name.trim() || needsMailProvider}
                     className="h-10 px-5"
                 >
                     {processing ? (editing ? 'Saving…' : 'Creating…') : editing ? 'Save changes' : 'Create'}

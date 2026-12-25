@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::infra::StoreProxyMode;
-use crate::models::{ProxyMode, ProxyStatus, Server, ServerPolicy, User};
+use crate::models::{AuditChange, ProxyMode, ProxyStatus, Server, ServerPolicy, User};
 use crate::services::proxy;
 
 /// Moves the server's Traefik between a plain container and a Swarm service. The previous runtime
@@ -40,7 +40,7 @@ pub async fn store(
     }
 
     let (acme_email, https, redirect) = (
-        server.proxy_acme_email.clone(),
+        server.acme_contact(server.proxy_acme_email.as_deref()).await?,
         server.proxy_https_enabled,
         server.proxy_http_redirect,
     );
@@ -59,19 +59,22 @@ pub async fn store(
         ProxyMode::Container => "container",
         ProxyMode::SwarmService => "swarm_service",
     };
+    let before = server.clone();
     update!(server {
         proxy_mode: mode,
+        proxy_acme_email: acme_email.as_deref(),
         proxy_status: ProxyStatus::Running,
         proxy_last_checked_at: Some(laravel::now()),
     })
     .await?;
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "infra.proxy_mode_changed",
         "infrastructure",
         "server",
         Some(&server.name),
         None,
+        AuditChange::between(&before, &server).await,
     )
     .await;
 

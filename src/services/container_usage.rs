@@ -10,7 +10,7 @@ use os::docker::{DockerApi, DockerStreamEvent};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{sleep, timeout};
-use wasm_monitor::docker_stats::Container;
+use wasm_monitor::docker_stats::{Container, Details};
 
 use crate::services::agent::grpc::parse_stats_line;
 use crate::services::agent::types::ContainerStat;
@@ -78,7 +78,7 @@ async fn sample(api: &DockerApi, container: Container) -> Option<ContainerStat> 
         .await
         .ok()?
         .ok()?;
-    let line = container.stats_line(200, false, &body).ok()??;
+    let line = container.stats_line(200, false, &body, &Details::default()).ok()??;
     parse_stats_line(&line)
 }
 
@@ -96,7 +96,7 @@ async fn follow_one(api: DockerApi, container: Container, record: Arc<impl Fn(Co
             buffered.extend(data);
             while let Some(end) = buffered.iter().position(|&byte| byte == b'\n') {
                 let line: Vec<u8> = buffered.drain(..=end).collect();
-                if let Ok(Some(line)) = container.stream_line(&line)
+                if let Ok(Some(line)) = container.stream_line(&line, &Details::default())
                     && let Some(stat) = parse_stats_line(&line)
                 {
                     record(stat);

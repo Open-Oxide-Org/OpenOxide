@@ -14,8 +14,8 @@ use crate::actions;
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::handlers::projects::services::load_authorized_service;
-use crate::models::{Deployment, DeploymentStatus, Service, ServicePolicy, User};
-use crate::services::deploy::swarm::rollout::{RollbackProgress, has_previous_spec, wait_rollback};
+use crate::models::{AuditChange, Deployment, DeploymentStatus, Service, ServicePolicy, User};
+use crate::services::deploy::swarm::rollout::{RollbackProgress, has_previous_spec, spec_replicas, wait_rollback};
 use crate::services::deploy::swarm::stack_name;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -37,7 +37,7 @@ pub async fn store(Authenticated(user): Authenticated<User>, service: Service) -
         )
     };
     let name = format!("{}_app", stack_name(service.id as i64));
-    let progress = cache::lock(&actions::deployments::operation_lock(service.id), 2.minutes())?
+    let (progress, replicas) = cache::lock(&actions::deployments::operation_lock(service.id), 2.minutes())?
         .get(async || {
             let deploying = Deployment::query()
                 .filter(Deployment::service_id.eq(service.id) & Deployment::status.is_in(DeploymentStatus::ACTIVE))
@@ -62,7 +62,13 @@ pub async fn store(Authenticated(user): Authenticated<User>, service: Service) -
                 .run()
                 .await
                 .map_err(|error| remote(format!("docker service rollback failed: {error}")))?;
-            wait_rollback(&docker, &name, WAIT).await.map_err(remote)
+            let progress = wait_rollback(&docker, &name, WAIT).await.map_err(remote)?;
+            // The previous spec brings its own replica count back.
+            let replicas = spec_replicas(&docker, &name).await.unwrap_or_else(|error| {
+                tracing::warn!(service_id = service.id, %error, "could not read the replicas after a rollback");
+                None
+            });
+            Ok((progress, replicas))
         })
         .await?
         .ok_or_else(busy)?;
@@ -72,17 +78,20 @@ pub async fn store(Authenticated(user): Authenticated<User>, service: Service) -
         RollbackProgress::Paused(_) => "rollback_paused",
         RollbackProgress::Running => "rollback_started",
     };
+    let before = service.clone();
     update!(service {
         swarm_last_update_state: Some(state.to_string()),
+        replicas: replicas.unwrap_or(service.replicas),
     })
     .await?;
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.swarm_rolled_back",
         "deployments",
         "service",
         Some(&service.name),
         None,
+        AuditChange::between(&before, &service).await,
     )
     .await;
 

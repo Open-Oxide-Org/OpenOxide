@@ -70,13 +70,13 @@ pub async fn setup_local(console: &mut Console) -> laravel::Result<u8> {
     Ok(code)
 }
 
-/// Publish whatever scripts/build-host.sh staged (host binary and `.wasm` modules) when it changed.
+/// Publish the host binary scripts/build-host.sh staged, when it changed.
 #[command("host:publish")]
 pub async fn publish_staged(
     /// Target architecture: x86_64 or aarch64.
     #[arg(long, default_value = "x86_64")]
     arch: String,
-    /// Queue updates for outdated hosts and push changed modules right away.
+    /// Queue updates for outdated hosts right away.
     #[arg(long)]
     rollout: bool,
     console: &mut Console,
@@ -93,13 +93,6 @@ pub async fn publish_staged(
 
     let bytes = tokio::fs::read(&staged.binary).await?;
     publish_host(&staged.version, &arch, bytes, console).await?;
-    for module in releases::publish_staged_modules(&root, &staged.version, true).await? {
-        console.success(format!("Published module {} {}.", module.name, module.version));
-        if rollout {
-            push_to_connected_hosts(module.id, console).await?;
-        }
-    }
-
     if rollout {
         ReconcileAgentVersions.dispatch().await?;
         console.info("Queued host updates for outdated servers.");

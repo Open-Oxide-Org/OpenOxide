@@ -6,8 +6,9 @@ services:
             context: .
             dockerfile: docker/dev/Dockerfile
         init: true
-        cpus: 8.0
-        mem_limit: 16g
+        # 0 means no limit. Set these to cap the Rust build on a shared machine.
+        cpus: '${OPENOXIDE_DEV_CPUS:-0}'
+        mem_limit: '${OPENOXIDE_DEV_MEMORY:-0}'
         extra_hosts:
             - 'host.docker.internal:host-gateway'
         ports:
@@ -55,6 +56,8 @@ services:
             OPENOXIDE_CURRENT_HOST_USER: '${OPENOXIDE_CURRENT_HOST_USER:-root}'
             OPENOXIDE_CURRENT_HOST_KEY: /app/deploy/.local-ssh/id_ed25519
             OPENOXIDE_TUNNEL_LISTEN: '0.0.0.0:7443'
+            # The published port: the panel's own host dials it on loopback.
+            OPENOXIDE_TUNNEL_PORT: '${OPENOXIDE_DEV_TUNNEL_PORT:-17443}'
             OPENOXIDE_TUNNEL_PUBLIC: '${OPENOXIDE_DEV_TUNNEL_PUBLIC:-127.0.0.1:${OPENOXIDE_DEV_TUNNEL_PORT:-17443}}'
         volumes:
             - .:/app

@@ -1,12 +1,32 @@
-import { Check, Copy, KeyRound } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { Check, CheckCircle2, CircleDashed, Copy, Layers, Trash2, TriangleAlert } from 'lucide-react';
+import { type FormEvent, type ReactNode, useEffect, useId, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { csrfToken } from '../../lib/csrfToken';
-import { ConfirmDialog } from '../ListKit';
+import { formatWhen, fullDate } from '../../lib/deployment-format';
+import { cn } from '../../lib/utils';
+import { ConfirmDialog, FilterMenu, ListRegion, Toolbar, ToolbarSearch } from '../ListKit';
+import { McpIssuedToken } from '../settings/McpConnection';
 import { Button } from '../ui/button';
+import { Checkbox } from '../ui/checkbox';
 import { Input } from '../ui/input';
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
+import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
+import { Field } from './AccountForms';
+import { formatDate } from './formatDate';
+import { RowsLoading } from './RowsLoading';
+
+type McpScope = 'read' | 'logs' | 'deploy' | 'write' | 'dangerous';
+
+const SCOPES: { value: McpScope; hint: string; warning?: string }[] = [
+    { value: 'read', hint: 'Servers, services and deployments' },
+    { value: 'logs', hint: 'Build and container logs', warning: 'Unknown secrets an app prints are not masked.' },
+    { value: 'deploy', hint: 'Deploy, cancel and roll back' },
+    { value: 'write', hint: 'Restart services' },
+    { value: 'dangerous', hint: 'Stop services', warning: 'Can take services offline.' },
+];
 
 interface ApiToken {
+    scopes: McpScope[] | null;
     id: number;
     name: string;
     prefix: string;
@@ -14,20 +34,115 @@ interface ApiToken {
     created_at: string;
 }
 
+type UsageFilter = 'all' | 'used' | 'unused';
+
+const USAGE_FILTERS: { value: UsageFilter; label: string; icon: ReactNode }[] = [
+    { value: 'all', label: 'All tokens', icon: <Layers className="size-3.5" /> },
+    { value: 'used', label: 'Used', icon: <CheckCircle2 className="size-3.5" /> },
+    { value: 'unused', label: 'Never used', icon: <CircleDashed className="size-3.5" /> },
+];
+
 const endpoint = '/settings/api-tokens';
 
 function headers() {
     return { Accept: 'application/json', 'Content-Type': 'application/json', 'X-XSRF-TOKEN': csrfToken() };
 }
 
-export function ApiTokens() {
-    const [tokens, setTokens] = useState<ApiToken[]>();
+function ScopeList({
+    selected,
+    onToggle,
+}: {
+    selected: McpScope[];
+    onToggle: (scope: McpScope, checked: boolean) => void;
+}) {
+    const id = useId();
+
+    return (
+        <fieldset className="mt-6">
+            <legend className="pb-0.5 text-[13px] leading-5 font-medium text-foreground">Scopes</legend>
+            <div className="flex flex-col">
+                {SCOPES.map(({ value, hint, warning }) => {
+                    const required = value === 'read';
+                    return (
+                        <label
+                            key={value}
+                            data-testid="scope-row"
+                            htmlFor={`${id}-${value}`}
+                            className={cn(
+                                'flex items-start gap-3 py-2 text-xs leading-5',
+                                required ? 'cursor-default' : 'cursor-pointer',
+                            )}
+                        >
+                            <Checkbox
+                                id={`${id}-${value}`}
+                                className="mt-0.5"
+                                disabled={required}
+                                checked={selected.includes(value)}
+                                onCheckedChange={(checked) => onToggle(value, checked)}
+                            />
+                            <span className="min-w-0 flex-1">
+                                <span className="block font-mono font-medium text-foreground">{value}</span>
+                                <span className="block text-muted-foreground">{hint}</span>
+                                {warning && (
+                                    <span className="flex items-start gap-1.5 text-muted-foreground">
+                                        <TriangleAlert
+                                            aria-hidden
+                                            className={cn(
+                                                'mt-1 size-3 shrink-0',
+                                                value === 'dangerous' ? 'text-destructive' : 'text-warning',
+                                            )}
+                                        />
+                                        {warning}
+                                    </span>
+                                )}
+                            </span>
+                            {required && <span className="shrink-0 text-muted-foreground">Required</span>}
+                        </label>
+                    );
+                })}
+            </div>
+        </fieldset>
+    );
+}
+
+export function ApiTokens({
+    kind,
+    creating,
+    onCreateClose,
+}: {
+    kind: 'api' | 'mcp';
+    creating: boolean;
+    onCreateClose: () => void;
+}) {
+    const mcp = kind === 'mcp';
+    const label = mcp ? 'MCP' : 'API';
+    const [loaded, setTokens] = useState<ApiToken[]>();
+    const tokens = loaded?.filter((token) => !!token.scopes === mcp);
+    const [scopes, setScopes] = useState<McpScope[]>(['read']);
     const [name, setName] = useState('');
     const [issued, setIssued] = useState('');
     const [copied, setCopied] = useState(false);
     const [error, setError] = useState('');
     const [pending, setPending] = useState(false);
     const [revoking, setRevoking] = useState<ApiToken | null>(null);
+    const [search, setSearch] = useState('');
+    const [usage, setUsage] = useState<UsageFilter>('all');
+    const nameId = useId();
+    const needle = search.trim().toLowerCase();
+    const matches = (tokens ?? []).filter(
+        (token) =>
+            (usage === 'all' || (usage === 'used') === !!token.last_used_at) &&
+            `${token.name} ${token.prefix}`.toLowerCase().includes(needle),
+    );
+    const pagination = usePagination(matches, `${kind}-tokens`);
+
+    const closeCreate = () => {
+        onCreateClose();
+        setIssued('');
+        setName('');
+        setScopes(['read']);
+        setError('');
+    };
 
     useEffect(() => {
         const controller = new AbortController();
@@ -37,7 +152,7 @@ export function ApiTokens() {
                 setTokens(await response.json());
             })
             .catch(() => {
-                if (!controller.signal.aborted) setError('Could not load API tokens.');
+                if (!controller.signal.aborted) setError('Could not load tokens.');
             });
         return () => controller.abort();
     }, []);
@@ -50,7 +165,7 @@ export function ApiTokens() {
             const response = await fetch(endpoint, {
                 method: 'POST',
                 headers: headers(),
-                body: JSON.stringify({ name }),
+                body: JSON.stringify(mcp ? { name, scopes } : { name }),
             });
             const body = await response.json();
             if (!response.ok) {
@@ -71,96 +186,194 @@ export function ApiTokens() {
     async function revoke(token: ApiToken) {
         setRevoking(null);
         setError('');
-        const response = await fetch(`${endpoint}/${token.id}`, { method: 'DELETE', headers: headers() });
-        if (!response.ok && response.status !== 404) {
+        try {
+            const response = await fetch(`${endpoint}/${token.id}`, { method: 'DELETE', headers: headers() });
+            if (!response.ok && response.status !== 404) throw new Error();
+        } catch {
             setError('Could not revoke the token.');
             return;
         }
         setTokens((current) => current?.filter((item) => item.id !== token.id));
-        if (issued.startsWith(token.prefix)) setIssued('');
     }
 
     return (
-        <section className="rounded-xl border bg-card">
-            <div className="px-4 py-3.5">
-                <h3 className="text-[13px] font-medium">API tokens</h3>
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                    Send as <code className="font-mono">Authorization: Bearer &lt;token&gt;</code> to{' '}
-                    <code className="font-mono">/api/v1</code>. A token can do what you can.
-                </p>
-                <form onSubmit={create} className="mt-3 flex flex-wrap gap-2">
-                    <Input
-                        aria-label="Token name"
-                        placeholder="Token name, e.g. CI"
-                        required
-                        maxLength={80}
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        className="min-w-0 flex-1"
-                    />
-                    <Button type="submit" size="sm" className="h-9" disabled={pending || !name.trim()}>
-                        Create token
-                    </Button>
-                </form>
-                {issued && (
-                    <div className="mt-3 rounded-lg border border-warning-border bg-warning-bg p-3">
-                        <p className="text-xs font-medium text-warning">Copy it now. It is not shown again.</p>
-                        <div className="mt-2 flex items-center gap-2">
-                            <code data-testid="issued-token" className="min-w-0 flex-1 font-mono text-xs break-all">
-                                {issued}
-                            </code>
-                            <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                onClick={async () => setCopied(await copyText(issued))}
-                            >
-                                {copied ? <Check /> : <Copy />}
-                                {copied ? 'Copied' : 'Copy'}
-                            </Button>
-                            <Button type="button" variant="ghost" size="sm" onClick={() => setIssued('')}>
-                                Done
-                            </Button>
-                        </div>
-                    </div>
-                )}
-                {error && (
-                    <p role="alert" className="mt-2 text-xs text-destructive">
+        <>
+            <Toolbar>
+                <div className="flex min-w-0 flex-1 [&>label]:min-w-0">
+                    <ToolbarSearch value={search} onChange={setSearch} placeholder="Search tokens" />
+                </div>
+                <FilterMenu title="Usage" value={usage} options={USAGE_FILTERS} onChange={setUsage} />
+            </Toolbar>
+            <ListRegion>
+                {error && !creating && (
+                    <p role="alert" className="pb-3 text-xs text-destructive">
                         {error}
                     </p>
                 )}
-            </div>
-            {tokens?.length === 0 && <p className="border-t px-4 py-3 text-xs text-muted-foreground">No tokens yet.</p>}
-            {tokens && tokens.length > 0 && (
-                <ul className="divide-y border-t">
-                    {tokens.map((token) => (
-                        <li key={token.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
-                            <KeyRound className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                            <div className="min-w-0 grow">
-                                <p className="truncate text-[13px] font-medium">{token.name}</p>
-                                <p className="mt-0.5 text-xs text-muted-foreground">
-                                    <code className="font-mono">{token.prefix}…</code>
-                                    {' · Created '}
-                                    {new Date(token.created_at).toLocaleDateString()}
-                                    {' · '}
-                                    {token.last_used_at
-                                        ? `Last used ${new Date(token.last_used_at).toLocaleString()}`
-                                        : 'Never used'}
-                                </p>
+                {!tokens && !error && <RowsLoading label={`Loading ${label} tokens`} />}
+                {tokens && matches.length === 0 && (
+                    <TableEmpty
+                        title={tokens.length === 0 ? `No ${label} tokens` : 'No matching tokens'}
+                        hint={
+                            tokens.length === 0
+                                ? mcp
+                                    ? 'Create one to connect an AI tool.'
+                                    : 'Create one to call the API from scripts and other services.'
+                                : 'Try another search or change the filter.'
+                        }
+                    />
+                )}
+                {matches.length > 0 && (
+                    <DataTable
+                        minWidth={mcp ? 860 : 680}
+                        footer={<PaginationFooter pagination={pagination} noun="token" />}
+                        head={
+                            <>
+                                <Th first>Name</Th>
+                                <Th width={170}>Token</Th>
+                                {mcp && <Th width={190}>Scopes</Th>}
+                                <Th width={130}>Created</Th>
+                                <Th width={130}>Last used</Th>
+                                <Th width={60}>Actions</Th>
+                            </>
+                        }
+                    >
+                        {pagination.paged.map((token) => (
+                            <Tr key={token.id}>
+                                <Td first height={48}>
+                                    <span title={token.name} className="truncate font-medium text-foreground">
+                                        {token.name}
+                                    </span>
+                                </Td>
+                                <Td mono muted height={48}>
+                                    {token.prefix}…
+                                </Td>
+                                {mcp && (
+                                    <Td muted height={48}>
+                                        <span title={token.scopes?.join(', ')} className="truncate">
+                                            {token.scopes?.join(', ')}
+                                        </span>
+                                    </Td>
+                                )}
+                                <Td muted height={48}>
+                                    <span title={fullDate(token.created_at)}>{formatDate(token.created_at)}</span>
+                                </Td>
+                                <Td muted height={48}>
+                                    <span title={fullDate(token.last_used_at)}>
+                                        {token.last_used_at ? formatWhen(token.last_used_at) : 'Never'}
+                                    </span>
+                                </Td>
+                                <Td height={48}>
+                                    <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon"
+                                        className="size-7 text-muted-foreground hover:text-destructive"
+                                        aria-label={`Revoke token ${token.name}`}
+                                        title="Revoke token"
+                                        onClick={() => setRevoking(token)}
+                                    >
+                                        <Trash2 className="size-3.5" />
+                                    </Button>
+                                </Td>
+                            </Tr>
+                        ))}
+                    </DataTable>
+                )}
+            </ListRegion>
+            <Sheet open={creating} onOpenChange={(open) => !open && closeCreate()}>
+                <SheetContent className="p-0 data-[side=right]:max-w-[calc(100%-1.5rem)] sm:data-[side=right]:w-[480px]">
+                    <SheetHeader className="px-4 py-5 pr-14 sm:px-6 sm:pr-14">
+                        <SheetTitle>New {label} token</SheetTitle>
+                        <SheetDescription className="text-xs">
+                            {mcp ? (
+                                'An AI tool using this token works only in the current workspace.'
+                            ) : (
+                                <>
+                                    Send as{' '}
+                                    <code className="font-mono text-foreground">
+                                        Authorization: Bearer &lt;token&gt;
+                                    </code>{' '}
+                                    to <code className="font-mono text-foreground">/api/v1</code>. A token can do
+                                    anything you can.
+                                </>
+                            )}
+                        </SheetDescription>
+                    </SheetHeader>
+                    {issued ? (
+                        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+                            {mcp ? (
+                                <McpIssuedToken token={issued} />
+                            ) : (
+                                <div className="rounded-lg border border-warning-border bg-warning-bg p-3">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <p role="status" className="text-xs font-medium text-warning">
+                                            Copy this token now. You won’t see it again.
+                                        </p>
+                                    </div>
+                                    <div className="mt-2 flex items-center gap-1 rounded-md border bg-card py-1 pr-1 pl-3">
+                                        <code
+                                            data-testid="issued-token"
+                                            className="min-w-0 flex-1 py-1 font-mono text-xs leading-5 break-all text-foreground"
+                                        >
+                                            {issued}
+                                        </code>
+                                        <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon"
+                                            className="size-8"
+                                            aria-label={copied ? 'Token copied' : 'Copy token'}
+                                            title={copied ? 'Copied' : 'Copy token'}
+                                            onClick={async () => setCopied(await copyText(issued))}
+                                        >
+                                            {copied ? <Check className="text-success" /> : <Copy />}
+                                        </Button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    ) : (
+                        <form onSubmit={create} className="flex min-h-0 flex-1 flex-col">
+                            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+                                <Field
+                                    label="Name"
+                                    htmlFor={nameId}
+                                    hint={mcp ? 'Name it after the tool that will use it.' : undefined}
+                                    error={error}
+                                >
+                                    <Input
+                                        id={nameId}
+                                        placeholder={mcp ? 'e.g. Claude Code' : 'e.g. CI'}
+                                        required
+                                        autoFocus
+                                        maxLength={80}
+                                        value={name}
+                                        onChange={(e) => setName(e.target.value)}
+                                    />
+                                </Field>
+                                {mcp && (
+                                    <ScopeList
+                                        selected={scopes}
+                                        onToggle={(scope, checked) =>
+                                            setScopes((current) =>
+                                                checked
+                                                    ? [...current, scope]
+                                                    : current.filter((value) => value !== scope),
+                                            )
+                                        }
+                                    />
+                                )}
                             </div>
-                            <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                aria-label={`Revoke token ${token.name}`}
-                                onClick={() => setRevoking(token)}
-                            >
-                                Revoke
-                            </Button>
-                        </li>
-                    ))}
-                </ul>
-            )}
+                            <SheetFooter className="px-4 py-3 sm:px-6">
+                                <Button type="submit" size="sm" disabled={pending || !name.trim()}>
+                                    {pending ? 'Creating…' : 'Create token'}
+                                </Button>
+                            </SheetFooter>
+                        </form>
+                    )}
+                </SheetContent>
+            </Sheet>
             <ConfirmDialog
                 open={!!revoking}
                 onClose={() => setRevoking(null)}
@@ -169,6 +382,6 @@ export function ApiTokens() {
                 description="Clients using this token stop working immediately."
                 confirmLabel="Revoke"
             />
-        </section>
+        </>
     );
 }

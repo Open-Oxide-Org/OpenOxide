@@ -10,6 +10,7 @@ use crate::models::{
     User, can_use,
 };
 use crate::services::deploy::swarm::SwarmSettings;
+use crate::services::deploy::swarm::settings::MAX_DATABASE_REPLICAS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +90,13 @@ pub struct Service {
     pub status: ServiceStatus,
     pub container_id: Option<String>,
     pub last_deployed_at: Option<Timestamp>,
+    /// Set while a push waits for the running deployment to finish.
+    #[serde(skip)]
+    pub pending_deploy_at: Option<Timestamp>,
+    #[serde(skip)]
+    pub pending_deploy_commit: Option<String>,
+    #[serde(skip)]
+    pub pending_deploy_request_id: Option<String>,
     pub source_type: Option<String>,
     pub build_type: Option<String>,
     pub runtime: Option<String>,
@@ -194,6 +202,15 @@ impl Service {
                 .compose_type
                 .as_deref()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("stack"))
+    }
+
+    /// The replica count to deploy and show, wherever it was set from.
+    pub fn desired_replicas(&self) -> u64 {
+        let replicas = u64::try_from(self.replicas).unwrap_or(1);
+        match self.kind {
+            ServiceKind::Database => replicas.min(MAX_DATABASE_REPLICAS),
+            _ => replicas,
+        }
     }
 
     /// The stored Swarm settings; empty when none were saved.

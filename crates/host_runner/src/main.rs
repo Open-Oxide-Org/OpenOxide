@@ -1,24 +1,38 @@
 use agent_grpc::AgentServiceServer;
 use host_runner::capabilities::exec::Policy;
 use host_runner::capabilities::toolbox::Toolbox;
-use host_runner::modules::ModuleStore;
-use host_runner::sandbox::{RunRequest, Sandbox, SandboxConfig};
-use host_runner::service::{HostConfig, HostService};
-use host_runner::tunnel::{self, TunnelConfig};
-use std::sync::Arc;
+use host_runner::listen::{paced, require_auth};
+use host_runner::metrics_recorder;
+use host_runner::metrics_store::MetricsStore;
+use host_runner::service::{HostConfig, HostService, build_version};
+use host_runner::tunnel::{self, PanelEndpoint, TunnelConfig};
+use host_runner::update::{self, Layout, Systemd};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use tokio::signal::unix::{SignalKind, signal};
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Status};
 
 fn env(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = host_runner::runtime::build()?;
+    let result = runtime.block_on(run());
+    // Does not wait for calls stuck on Docker or a database; the tasks are still dropped, so their
+    // cleanup runs.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     let mut policy = Policy::default();
-    // Extra writable/readable roots for modules, e.g. `/etc/traefik:/srv/apps`.
+    // Extra writable/readable roots for commands, e.g. `/etc/traefik:/srv/apps`.
     for root in env("OPENOXIDE_FS_ROOTS", "").split(':').filter(|r| !r.is_empty()) {
         policy.fs_roots.push(root.into());
         policy.tee_prefixes.push(root.into());
@@ -27,47 +41,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy.unix_sockets.insert(0, sock.into());
     }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == update::SWAP_COMMAND) {
+        let outcome = update::run_swap(&args[1..]).await?;
+        tracing::info!(?outcome, "update finished");
+        return Ok(());
+    }
     policy.toolbox = Toolbox::from_settings(&mut args, |key| std::env::var(key).ok())?;
     if let Some(toolbox) = &policy.toolbox {
         tracing::info!(container = %toolbox.container, image = %toolbox.image, "toolbox mode");
     }
-    let mut config = SandboxConfig {
-        policy,
-        ..Default::default()
-    };
-    if let Some(mb) = std::env::var("OPENOXIDE_MODULE_MEM_MB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        config.max_mem = mb << 20;
-    }
-    let sandbox = Sandbox::new(config)?;
-
-    // Dev subcommand: `openoxide-host run-module <file.wasm> <op> [args-json]`.
-    if args.first().map(String::as_str) == Some("run-module") {
-        let bytes = std::fs::read(args.get(1).ok_or("usage: run-module <file> <op> [json]")?)?;
-        let module = sandbox.compile(&bytes)?;
-        let req = RunRequest {
-            op: args.get(2).cloned().unwrap_or_else(|| "describe".into()),
-            args_json: args.get(3).cloned().unwrap_or_default(),
-            ..Default::default()
-        };
-        let out = tokio::task::spawn_blocking(move || sandbox.run(&module, &req)).await?;
-        println!(
-            "{}",
-            if out.ok {
-                out.output
-            } else {
-                format!("error ({:?}): {}", out.trap, out.error)
-            }
-        );
-        return Ok(());
-    }
-
-    let store = ModuleStore::open(
-        env("OPENOXIDE_MODULES_DIR", "/var/lib/openoxide/modules"),
-        sandbox.clone(),
-    )?;
     let config = HostConfig {
         allow_shell: env("OPENOXIDE_ALLOW_SHELL", "0") == "1",
         instance_id: std::env::var("OPENOXIDE_INSTANCE_ID").unwrap_or_else(|_| HostConfig::default().instance_id),
@@ -75,9 +57,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let token = std::env::var("OPENOXIDE_TOKEN").ok().filter(|t| !t.is_empty());
     let instance_id = config.instance_id.clone();
-    let svc = Arc::new(HostService::new(store, sandbox, config));
+    // Hashes this binary once, before any RPC needs it on the async thread.
+    tokio::task::spawn_blocking(build_version).await?;
+    let history = record_metrics(policy.clone());
+    let toolbox = policy.toolbox.is_some();
+    let mut host = HostService::new(policy, config).with_history(history);
+    if let Some(layout) = updatable(toolbox) {
+        host = host.with_updater(layout, Arc::new(Systemd));
+    }
+    let svc = Arc::new(host);
+    let mut terminate = signal(SignalKind::terminate())?;
     let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        tracing::info!("shutting down");
     };
 
     #[cfg(feature = "tls")]
@@ -86,34 +81,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mtls = None;
 
     // Dial-out mode for NAT/private VMs: the panel reaches us through the connection we open.
-    let tunnel = std::env::var("OPENOXIDE_TUNNEL_URL")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .map(|addr| {
+    let endpoint = std::env::var("OPENOXIDE_TUNNEL_URL").ok().filter(|u| !u.is_empty());
+    let tunnel = match endpoint {
+        Some(url) => {
+            let fallbacks = env("OPENOXIDE_TUNNEL_FALLBACK_URL", "")
+                .split(',')
+                .filter(|url| !url.trim().is_empty())
+                // A bad fallback must not take the primary link down with it.
+                .filter_map(|url| {
+                    url.parse::<PanelEndpoint>()
+                        .inspect_err(|error| tracing::warn!(%error, "ignoring a tunnel fallback"))
+                        .ok()
+                })
+                .collect();
             let cfg = TunnelConfig {
-                panel_addr: addr,
+                endpoint: url.parse()?,
+                fallbacks,
                 token: token.clone().unwrap_or_default(),
                 instance_id,
                 tls: env("OPENOXIDE_TUNNEL_TLS", "0") == "1",
                 mtls,
             };
-            tunnel::run(cfg, svc.clone(), std::future::pending())
-        });
+            Some(tunnel::run(cfg, svc.clone(), std::future::pending()))
+        }
+        None => None,
+    };
 
-    let listen = env("OPENOXIDE_GRPC_LISTEN", "127.0.0.1:50051");
+    let listen = env("OPENOXIDE_GRPC_LISTEN", "off");
     let direct = async {
         if listen == "off" {
             return std::future::pending::<Result<(), Box<dyn std::error::Error>>>().await;
         }
-        let addr = listen.parse()?;
+        let addr: SocketAddr = listen.parse()?;
+        #[cfg(feature = "tls")]
+        let tls_env = |key: &str| std::env::var(key).ok();
+        #[cfg(feature = "tls")]
+        let client_certs_required = tls_env("OPENOXIDE_TLS_CLIENT_CA").is_some_and(|ca| !ca.is_empty());
+        #[cfg(not(feature = "tls"))]
+        let client_certs_required = false;
+        require_auth(addr, token.is_some(), client_certs_required)?;
         tracing::info!(%addr, "openoxide-host listening");
+        let incoming = TcpIncoming::bind(addr)?
+            .with_nodelay(Some(true))
+            .with_keepalive(Some(agent_grpc::TCP_KEEPALIVE));
         let mut server = tonic::transport::Server::builder()
-            .tcp_nodelay(true)
-            .tcp_keepalive(Some(agent_grpc::TCP_KEEPALIVE))
             .http2_keepalive_interval(Some(agent_grpc::KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(agent_grpc::KEEPALIVE_TIMEOUT));
         #[cfg(feature = "tls")]
-        if let Some(tls) = host_runner::tls::direct_tls_from_env(|key| std::env::var(key).ok())? {
+        if let Some(tls) = host_runner::tls::direct_tls_from_env(tls_env)? {
             server = server.tls_config(tls)?;
         }
         server
@@ -123,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     token: token.map(Into::into),
                 },
             ))
-            .serve(addr)
+            .serve_with_incoming(paced(incoming))
             .await?;
         Ok(())
     };
@@ -134,6 +149,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = shutdown => {}
     }
     Ok(())
+}
+
+/// Self-update needs the systemd install this binary is run from: a container or a build run by
+/// hand has nothing to restart it.
+fn updatable(toolbox: bool) -> Option<Layout> {
+    let installed = Path::new("/usr/local/bin/openoxide-host");
+    let running = std::env::current_exe().ok()?;
+    // Only a tunnel dialed by the new build confirms it, so a host without one would always roll back.
+    let dials = !env("OPENOXIDE_TUNNEL_URL", "").is_empty();
+    (dials && !toolbox && running == installed && Path::new("/run/systemd/system").is_dir()).then(|| Layout {
+        binary: installed.into(),
+        marker: Path::new(&env("OPENOXIDE_DATA_DIR", "/var/lib/openoxide")).join("update.confirmed"),
+    })
+}
+
+/// Starts the usage history. A host that cannot keep one yet still runs, and the panel stores its
+/// samples until it can.
+fn record_metrics(policy: Policy) -> Arc<OnceLock<Arc<MetricsStore>>> {
+    let path = Path::new(&env("OPENOXIDE_DATA_DIR", "/var/lib/openoxide")).join("metrics.sqlite");
+    let history = Arc::new(OnceLock::new());
+    let kept = metrics_recorder::keep(
+        path,
+        policy,
+        "/".into(),
+        history.clone(),
+        metrics_recorder::REOPEN_EVERY,
+    );
+    if let Err(error) = kept {
+        tracing::warn!(%error, "metrics history is off");
+    }
+    history
 }
 
 /// Static bearer check for the direct listener (the tunnel authenticates in its hello line).

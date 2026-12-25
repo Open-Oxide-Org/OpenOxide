@@ -71,7 +71,7 @@ async fn domain(service: &Service, service_name: Option<&str>) -> laravel::Resul
 async fn agent<T>(work: impl Future<Output = T>) -> laravel::Result<(T, Vec<String>)> {
     agent_answering(work, |payload| {
         if payload.contains(r#""ps""#) && payload.contains("json") {
-            r#"{"Name":"1-web-1","Service":"web"}"#
+            r#"{"Name":"1-web-1","Service":"web","State":"running"}"#
         } else {
             "running|0|"
         }
@@ -93,7 +93,7 @@ async fn agent_answering<T>(
             for mut command in pending {
                 let output = respond(&command.payload);
                 let log_path = LogKind::AgentCommand.path(command.id);
-                log_files::write(&log_path, &output).await?;
+                log_files::write(&log_path, output).await?;
                 update!(command {
                     status: AgentCommandStatus::Succeeded,
                     exit_code: Some(0),

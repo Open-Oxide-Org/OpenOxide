@@ -309,8 +309,6 @@ impl ServerSetup {
         let apps_mount = Mount::bind(&self.config.paths.applications, &self.config.paths.applications);
         let compose_mount = Mount::bind(&self.config.paths.compose, &self.config.paths.compose);
 
-        let p_grpc = Port::tcp(50051, 50051);
-
         // Guarantee the name is free right before (re)creating: earlier removal
         // only runs inside the inspect/spec branches, so a container left by a
         // prior partial run would otherwise cause a `docker run` name conflict
@@ -345,8 +343,7 @@ impl ServerSetup {
             .mount(Mount::bind_ro("/lib/modules", "/lib/modules"))
             .device("/dev/net/tun")
             .sysctl("net.ipv4.ip_forward", "1")
-            .sysctl("net.ipv4.conf.all.src_valid_mark", "1")
-            .publish(p_grpc);
+            .sysctl("net.ipv4.conf.all.src_valid_mark", "1");
         // Publish the managed-WireGuard UDP port range so each tunnel's
         // auto-allocated listen port (51820 upward) reaches this host.
         for port in 51820u16..=51839 {
@@ -940,8 +937,7 @@ impl ServerSetup {
             .mount(Mount::bind_ro("/lib/modules", "/lib/modules"))
             .device("/dev/net/tun")
             .sysctl("net.ipv4.ip_forward", "1")
-            .sysctl("net.ipv4.conf.all.src_valid_mark", "1")
-            .publish(Port::tcp(50051, 50051));
+            .sysctl("net.ipv4.conf.all.src_valid_mark", "1");
         // Publish the managed-WireGuard UDP port range (auto-allocated from
         // 51820 upward) so each tunnel reaches this host.
         for port in 51820u16..=51839 {

@@ -1,6 +1,6 @@
 use laravel::event::{Event, listener};
 
-use crate::events::{AgentRecovered, AgentStale};
+use crate::events::{AgentRecovered, AgentStale, ServerReachable};
 use crate::services::notifications::{self, NotificationEvent};
 
 #[listener]
@@ -19,6 +19,19 @@ pub async fn notify_agent_recovered(event: Event<AgentRecovered>) {
         NotificationEvent::ServerStatus,
         &subject,
         "The agent reconnected to the panel.",
+    )
+    .await;
+}
+
+#[listener]
+pub async fn notify_server_reachable(event: Event<ServerReachable>) {
+    let subject = format!("[OpenOxide] Server {} is back online", event.server_name);
+
+    notifications::dispatch_alert(
+        event.user_id,
+        NotificationEvent::ServerStatus,
+        &subject,
+        "The server answers over SSH again.",
     )
     .await;
 }

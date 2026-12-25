@@ -6,7 +6,7 @@ import { SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 
 // The panel width and inset shared with the deployment logs sidebar.
 export const VARIABLES_SHEET_CLS =
-    'gap-0 overflow-hidden p-0 data-[side=right]:w-[calc(100%-1.5rem)] sm:data-[side=right]:max-w-[760px]';
+    'gap-0 overflow-hidden p-0 data-[side=right]:w-[calc(100%-1.5rem)] sm:data-[side=right]:max-w-[600px]';
 // The editor's border is the only separator, so the panel draws no rules of its own around it.
 export const VARIABLES_BODY_CLS = 'flex min-h-0 flex-1 flex-col';
 export const VARIABLES_FOOTER_CLS = 'border-t-0 bg-transparent px-6 py-4';

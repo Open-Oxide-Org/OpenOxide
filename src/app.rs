@@ -6,8 +6,8 @@ use laravel::{Application, inertia, model};
 use crate::actions::system_update;
 use crate::http::dto::errors::ApiError;
 use crate::http::middleware::{
-    EncryptHistoryOnHttps, HandleInertiaRequests, StrictTransportSecurity, cache_build_assets, compress_build_assets,
-    reverb_proxy, security_headers, update_hold, vite_proxy,
+    EncryptHistoryOnHttps, HandleInertiaRequests, StrictTransportSecurity, agent_tunnel, cache_build_assets,
+    compress_build_assets, remember_client_ip, reverb_proxy, security_headers, update_hold, vite_proxy,
 };
 use crate::models::User;
 use crate::routes;
@@ -22,7 +22,7 @@ pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(migrations())
         .with_schema(laravel::db::schema!("database/schema"))
-        .with_config(|config, env| crate::config::broadcasting::use_internal_reverb(config, env))
+        .with_config(crate::config::broadcasting::use_internal_reverb)
         .with_services(|app| {
             app.instance(AgentRegistry::default());
             app.instance(Dns::default());
@@ -66,6 +66,7 @@ pub fn configure() -> ApplicationBuilder {
             routing
                 .web(routes::web::routes)
                 .api(routes::api::routes)
+                .routes(routes::mcp::routes)
                 .channels(routes::channels::routes)
                 .health("/up");
         })
@@ -73,11 +74,13 @@ pub fn configure() -> ApplicationBuilder {
             // The panel is reached by IP, localhost or any domain, so it can't pin Host to APP_URL.
             middleware.trust_hosts(["*"]);
             // Set where a tunnel or reverse proxy fronts the panel, so redirects keep its https scheme.
-            if let Ok(proxies) = std::env::var("OPENOXIDE_TRUST_PROXIES") {
-                if let Err(error) = middleware.try_trust_proxies(proxies.split(',')) {
-                    tracing::warn!(%error, "Ignoring OPENOXIDE_TRUST_PROXIES");
-                }
+            if let Ok(proxies) = std::env::var("OPENOXIDE_TRUST_PROXIES")
+                && let Err(error) = middleware.try_trust_proxies(proxies.split(','))
+            {
+                tracing::warn!(%error, "Ignoring OPENOXIDE_TRUST_PROXIES");
             }
+            middleware.append(remember_client_ip);
+            middleware.append(laravel::http::layer(axum::middleware::from_fn(agent_tunnel)));
             middleware.append(laravel::http::layer(compress_build_assets()));
             middleware.append(laravel::http::layer(axum::middleware::from_fn(cache_build_assets)));
             middleware.append(laravel::http::layer(axum::middleware::from_fn(security_headers)));

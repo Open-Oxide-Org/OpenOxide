@@ -1,5 +1,5 @@
 import { RowMenu } from '../components/ListKit';
-import { Head, Link, router, useForm, useHttp } from '@inertiajs/react';
+import { Head, router, useForm, useHttp } from '@inertiajs/react';
 import {
     Check,
     Eye,
@@ -63,6 +63,7 @@ import {
     TestConnectionIcon,
     testConnectionLabel,
 } from '../components/shared/TestConnectionButton';
+import { toast } from '../lib/toast';
 import { SearchSelect } from '../components/ui/search-select';
 import { iconOption } from '../components/shared/OptionIcons';
 
@@ -266,7 +267,7 @@ export default function Mail({ providers }: { providers: MailProviderItem[] }) {
             <div data-slot="page-inset" className="mx-auto flex w-full max-w-[1600px] flex-col gap-5">
                 <SectionHeader
                     title="Mail / SMTP"
-                    description="Legacy SMTP and Resend connections. Nothing sends through these."
+                    description="SMTP and Resend connections."
                     action={
                         <Button onClick={openCreate} className="h-9 gap-1.5 px-3.5 text-xs font-semibold">
                             <Plus className="size-3.5" />
@@ -274,13 +275,6 @@ export default function Mail({ providers }: { providers: MailProviderItem[] }) {
                         </Button>
                     }
                 />
-                <p className="rounded-lg border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                    Email alerts are sent by notification channels, which hold their own SMTP and Resend settings.{' '}
-                    <Link href="/notification-channels" className="font-medium text-foreground underline">
-                        Open Notifications
-                    </Link>
-                </p>
-
                 <Toolbar>
                     <ToolbarSearch value={search} onChange={setSearch} placeholder="Search mail providers..." />
                     <FilterMenu
@@ -680,6 +674,10 @@ export default function Mail({ providers }: { providers: MailProviderItem[] }) {
                     router.delete(`/mail-providers/${deleteTarget.id}`, {
                         preserveScroll: true,
                         onSuccess: () => setDeleteTarget(null),
+                        onError: (errors) => {
+                            toast.error(errors.mail_provider);
+                            setDeleteTarget(null);
+                        },
                     });
                 }}
             />

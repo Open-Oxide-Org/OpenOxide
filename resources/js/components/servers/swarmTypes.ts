@@ -24,6 +24,22 @@ export interface SwarmNode {
     current: boolean;
     /** The manager server that answers for this node's cluster; set when several clusters are listed together. */
     server_id?: number;
+    /** The linked panel server's status; absent when the node is not a registered server. */
+    server_status?: 'pending' | 'online' | 'offline' | null;
+    /** Set on the client when this node's cluster cannot be trusted right now. */
+    stale?: StaleReason;
+}
+
+/** `unreachable`: no manager answers. `outdated`: the latest read failed, though a manager still answers. */
+export type StaleReason = 'unreachable' | 'outdated';
+
+/** A cluster whose shown state is not live. */
+export interface ClusterProblem {
+    serverId: number;
+    reason: StaleReason;
+    error: string | null;
+    checkedAt: string | null;
+    readAt: string | null;
 }
 
 export interface SwarmOverview {
@@ -32,6 +48,8 @@ export interface SwarmOverview {
     /** Why the node list is empty although the Swarm is active. */
     nodes_error?: string | null;
     control_server_id?: number | null;
+    /** When this was last read successfully. */
+    read_at?: string | null;
     /** How many clusters were merged into this overview ("All" mode). */
     clusters?: number;
 }
@@ -105,6 +123,7 @@ export interface ClusterSnapshot {
     /** Why the latest read failed; the overview is then the last good one. */
     error: string | null;
     synced_at: string | null;
+    manager_reachable: boolean;
 }
 
 /** The Swarm columns of a panel server, pushed so open pages restyle without reloading. */

@@ -8,6 +8,7 @@ members = [
     "crates/sh_macros",
     "crates/agent_grpc",
     "crates/host_runner",
+    "crates/workflow",
     "crates/wasm_monitor",
 ]
 # Guests are built for wasm explicitly; plain `cargo build/test` skips them.
@@ -20,6 +21,7 @@ default-members = [
     "crates/sh_macros",
     "crates/agent_grpc",
     "crates/host_runner",
+    "crates/workflow",
 ]
 resolver = "3"
 
@@ -50,7 +52,10 @@ platform = { path = "crates/platform" }
 dns = { path = "crates/dns" }
 sh_macros = { path = "crates/sh_macros" }
 agent_grpc = { path = "crates/agent_grpc" }
+workflow = { path = "crates/workflow" }
 wasm_monitor = { path = "crates/wasm_monitor" }
+# The DB studio drivers, for databases on the panel's own host when no agent is connected.
+host_runner = { path = "crates/host_runner" }
 # Signs the AWS secret store requests.
 aws-sigv4 = "1"
 aws-credential-types = "1"
@@ -82,6 +87,8 @@ maxminddb = "0.33"
 rcgen = "0.14.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 x509-parser = "0.18.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 
 # Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
 [profile.dev]
@@ -118,7 +125,6 @@ codegen-units = 1
 
 [dev-dependencies]
 testcontainers = "0.28.0"
-host_runner = { path = "crates/host_runner" }
 wat = "1"
 wiremock = "0.6"
 tempfile = "3"

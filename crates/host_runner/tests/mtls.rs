@@ -1,19 +1,19 @@
 //! Mutual TLS on both transports: the host accepts only panels whose certificate the panel CA signed,
 //! and the panel accepts only hosts it signed. Missing and foreign certificates are refused.
 mod common;
-use agent_grpc::client::{connect_direct, connect_direct_mtls, read_hello};
-use agent_grpc::tls::{ClientMtls, TunnelAcceptor};
+use agent_grpc::client::read_hello;
+use agent_grpc::tls::TunnelAcceptor;
 use agent_grpc::v1::AgentInfoRequest;
 use agent_grpc::{AgentServiceClient, AgentServiceServer};
-use common::sandbox;
+use common::policy;
 use host_runner::service::{HostConfig, HostService};
 use host_runner::tls::server_tls_config;
-use host_runner::tunnel::{self, TunnelConfig, TunnelMtls};
+use host_runner::tunnel::{self, PanelEndpoint, TunnelConfig, TunnelMtls};
 use platform::utils::mtls::{Pem, agent_identity, generate_ca, sign_agent_leaf, sign_panel_identity};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
 struct Pki {
     ca_cert: String,
@@ -33,13 +33,11 @@ fn pki(server_id: i64) -> Pki {
 
 fn service() -> (Arc<HostService>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let sandbox = sandbox(64 << 20, dir.path());
-    let store = host_runner::modules::ModuleStore::open(dir.path().join("m"), sandbox.clone()).unwrap();
     let config = HostConfig {
         instance_id: "mtls-host".into(),
         ..Default::default()
     };
-    (Arc::new(HostService::new(store, sandbox, config)), dir)
+    (Arc::new(HostService::new(policy(dir.path()), config)), dir)
 }
 
 // ---- direct gRPC ------------------------------------------------------------------------------
@@ -71,16 +69,31 @@ async fn direct_host(pki: &Pki) -> (String, tempfile::TempDir) {
     (format!("https://{addr}"), dir)
 }
 
-fn client_mtls(ca: &str, identity: &Pem) -> ClientMtls {
-    ClientMtls {
-        ca_pem: ca.into(),
-        cert_pem: identity.cert.clone(),
-        key_pem: identity.key.clone(),
-        domain: None,
+type DirectClient = AgentServiceClient<Channel>;
+
+/// Dials the host's listener trusting only `ca`, presenting `identity` when given one.
+#[allow(deprecated)] // as in `tunnel.rs`: classical key exchange suffices for CA-signed links
+async fn connect(endpoint: &str, ca: &str, identity: Option<&Pem>) -> Result<DirectClient, tonic::transport::Error> {
+    // Other dependencies enable aws-lc-rs too, so rustls cannot pick a process default on its own.
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let mut tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca));
+    if let Some(identity) = identity {
+        tls = tls.identity(Identity::from_pem(&identity.cert, &identity.key));
     }
+    let channel = Endpoint::from_shared(endpoint.to_string())?
+        .tls_config(tls)?
+        .connect_timeout(Duration::from_secs(5))
+        .connect()
+        .await?;
+    Ok(AgentServiceClient::new(channel))
 }
 
-async fn info(client: &mut agent_grpc::client::Client) -> Result<String, tonic::Status> {
+async fn info<T>(client: &mut AgentServiceClient<T>) -> Result<String, tonic::Status>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
     client
         .get_agent_info(AgentInfoRequest::default())
         .await
@@ -88,8 +101,8 @@ async fn info(client: &mut agent_grpc::client::Client) -> Result<String, tonic::
 }
 
 /// Whether dialing and calling the host fails (the handshake may only surface on the first RPC).
-async fn refused(endpoint: &str, mtls: &ClientMtls) -> bool {
-    match connect_direct_mtls(endpoint, None, mtls).await {
+async fn refused(endpoint: &str, ca: &str, identity: Option<&Pem>) -> bool {
+    match connect(endpoint, ca, identity).await {
         Err(_) => true,
         Ok(mut client) => info(&mut client).await.is_err(),
     }
@@ -99,9 +112,7 @@ async fn refused(endpoint: &str, mtls: &ClientMtls) -> bool {
 async fn direct_grpc_accepts_a_panel_certificate_signed_by_the_ca() {
     let p = pki(7);
     let (endpoint, _dir) = direct_host(&p).await;
-    let mut client = connect_direct_mtls(&endpoint, None, &client_mtls(&p.ca_cert, &p.panel))
-        .await
-        .unwrap();
+    let mut client = connect(&endpoint, &p.ca_cert, Some(&p.panel)).await.unwrap();
     assert_eq!(info(&mut client).await.unwrap(), "mtls-host");
 }
 
@@ -111,40 +122,29 @@ async fn direct_grpc_rejects_clients_without_or_with_untrusted_certificates() {
     let (endpoint, _dir) = direct_host(&p).await;
 
     // No client certificate at all: trusts the host but cannot authenticate.
-    let channel = Endpoint::from_shared(endpoint.clone())
-        .unwrap()
-        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(&p.ca_cert)))
-        .unwrap()
-        .connect_timeout(Duration::from_secs(5))
-        .connect()
-        .await;
-    let rejected = match channel {
-        Err(_) => true,
-        Ok(channel) => AgentServiceClient::new(channel)
-            .get_agent_info(AgentInfoRequest::default())
-            .await
-            .is_err(),
-    };
-    assert!(rejected, "a client without a certificate must be refused");
+    assert!(
+        refused(&endpoint, &p.ca_cert, None).await,
+        "a client without a certificate must be refused"
+    );
 
     // A certificate from some other CA.
     let stranger = pki(7);
     assert!(
-        refused(&endpoint, &client_mtls(&p.ca_cert, &stranger.panel)).await,
+        refused(&endpoint, &p.ca_cert, Some(&stranger.panel)).await,
         "a client certificate from an untrusted CA must be refused"
     );
 
     // The panel also refuses a host whose certificate is not from its CA.
     assert!(
-        refused(&endpoint, &client_mtls(&stranger.ca_cert, &p.panel)).await,
+        refused(&endpoint, &stranger.ca_cert, Some(&p.panel)).await,
         "a host certificate from an untrusted CA must be refused"
     );
 
     // Plaintext never reaches the service.
     let plain = endpoint.replacen("https://", "http://", 1);
-    let rejected = match connect_direct(&plain, None).await {
+    let rejected = match Endpoint::from_shared(plain).unwrap().connect().await {
         Err(_) => true,
-        Ok(mut c) => info(&mut c).await.is_err(),
+        Ok(channel) => info(&mut AgentServiceClient::new(channel)).await.is_err(),
     };
     assert!(rejected, "plaintext must be refused");
 }
@@ -186,7 +186,8 @@ async fn panel(pki: &Pki) -> Panel {
 fn dial(panel_addr: &str, mtls: TunnelMtls) -> tokio::task::JoinHandle<()> {
     let (svc, dir) = service();
     let cfg = TunnelConfig {
-        panel_addr: panel_addr.to_string(),
+        endpoint: PanelEndpoint::Tcp(panel_addr.to_string()),
+        fallbacks: Vec::new(),
         token: "7.s3cret".into(),
         instance_id: "mtls-host".into(),
         tls: true,

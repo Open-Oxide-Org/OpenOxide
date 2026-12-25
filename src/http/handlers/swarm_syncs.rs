@@ -15,7 +15,7 @@ pub async fn store(
 ) -> laravel::Result<(StatusCode, Json<Value>)> {
     let scope = Workspace::active(&user).await?.scope();
     let owned = Server::query()
-        .filter(crate::in_workspace!(Server, scope) & Server::id.is_in(input.server_ids))
+        .filter(crate::workspace_servers!(scope) & Server::id.is_in(input.server_ids))
         .get()
         .await?;
     let mut pending = Vec::new();

@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use laravel::model::update;
+use laravel::time::Timestamp;
 use os::OsCli;
 use os::docker::core::types::{NodeAvailability, NodeRole, SwarmRole};
 use os::docker::{DockerCli, NetworkDriver};
@@ -79,6 +80,9 @@ pub struct SwarmNode {
     pub labels: BTreeMap<String, String>,
     /// Whether this is the node the panel is talking to.
     pub current: bool,
+    /// The linked panel server's status, filled in when the snapshot is served and never stored.
+    #[serde(default)]
+    pub server_status: Option<ServerStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -252,6 +256,7 @@ pub async fn nodes(docker: &DockerCli, current_id: Option<&str>) -> Result<Vec<S
             let manager = node.manager_status.as_ref();
             SwarmNode {
                 current: current_id == Some(node.id.as_str()),
+                server_status: None,
                 role: node.spec.role,
                 availability: node.spec.availability.parse().unwrap_or(NodeAvailability::Active),
                 status: NodeState::from_docker(&node.status.state),
@@ -418,12 +423,12 @@ async fn leave_current(
     if let Some((_, survivor)) = &survivor {
         forget_left_node(survivor, &node.id).await;
     }
-    clear_swarm_fields(server.clone()).await;
+    let _ = clear_swarm_fields(server.clone()).await;
     Ok(())
 }
 
-async fn clear_swarm_fields(mut server: Server) {
-    let _ = update!(server {
+pub async fn clear_swarm_fields(mut server: Server) -> laravel::Result<()> {
+    update!(server {
         swarm_state: None::<&str>,
         swarm_role: None::<&str>,
         swarm_node_id: None::<&str>,
@@ -431,7 +436,8 @@ async fn clear_swarm_fields(mut server: Server) {
         swarm_manager_server_id: None::<u64>,
         swarm_checked_at: Some(laravel::now()),
     })
-    .await;
+    .await?;
+    Ok(())
 }
 
 /// Best effort: a node that cannot be reached still gets force-removed from the manager's list.
@@ -449,7 +455,7 @@ async fn leave_member(manager_docker: &DockerCli, node: &SwarmNode, server: Serv
         return;
     };
     if leave(&member_docker, true).await.is_ok() {
-        clear_swarm_fields(server).await;
+        let _ = clear_swarm_fields(server).await;
     }
 }
 
@@ -787,6 +793,72 @@ async fn cluster_managers(server: &Server) -> Vec<Server> {
         .into_iter()
         .filter(|other| other.id != server.id && other.swarm_manager() && other.status == ServerStatus::Online)
         .collect()
+}
+
+/// What a forced server removal did to the server's Swarm node.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "outcome")]
+pub enum MemberRemoval {
+    NotMember,
+    /// The user chose to leave the node in the cluster.
+    Kept,
+    Removed,
+    Failed {
+        reason: String,
+    },
+}
+
+/// Best effort: has another online manager of the cluster demote and `node rm --force` the node of a
+/// server that is being removed without being reachable. Never contacts the server itself.
+pub async fn force_remove_member(server: &Server) -> MemberRemoval {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    if server.swarm_role.is_none() && server.swarm_node_id.is_none() {
+        return MemberRemoval::NotMember;
+    }
+    let removal = tokio::time::timeout(WAIT, remove_through_manager(server))
+        .await
+        .unwrap_or_else(|_| Err("The Swarm manager did not answer in time.".to_string()));
+    match removal {
+        Ok(()) => MemberRemoval::Removed,
+        Err(reason) => {
+            tracing::warn!(server = server.id, %reason, "swarm node was not removed");
+            MemberRemoval::Failed { reason }
+        }
+    }
+}
+
+async fn remove_through_manager(server: &Server) -> Result<(), String> {
+    for manager in cluster_managers(server).await {
+        let Ok(docker) = docker(&manager) else { continue };
+        if !is_live_manager(&docker).await {
+            continue;
+        }
+        let listed = nodes(&docker, None).await?;
+        // A recorded node id is exact; only without one is the address or hostname trusted.
+        let node = listed.iter().find(|node| match server.swarm_node_id.as_deref() {
+            Some(id) => node.id == id,
+            None => is_ghost_of(server, node),
+        });
+        let Some(node) = node else { return Ok(()) };
+        if node.role == NodeRole::Manager {
+            demote_leaving(&docker, &node.id).await;
+        }
+        return remove_node(&docker, &node.id, true).await;
+    }
+    Err("No online manager of this cluster is reachable.".to_string())
+}
+
+/// Hands the servers that ran cluster commands through `server` to another online manager.
+pub async fn repoint_followers(server: &Server) -> laravel::Result<()> {
+    let Some(manager) = cluster_managers(server).await.into_iter().next() else {
+        return Ok(());
+    };
+    Server::query()
+        .filter(Server::user_id.eq(server.user_id) & Server::swarm_manager_server_id.eq(Some(server.id)))
+        .update()
+        .swarm_manager_server_id(Some(manager.id))
+        .await?;
+    Ok(())
 }
 
 /// Shown when a node's role cannot change because the cluster lost track of it and the server
@@ -1481,10 +1553,11 @@ pub async fn link_members(manager: &Server, nodes: &[SwarmNode]) -> Result<(), S
         .await
         .map_err(|error| error.to_string())?;
     for mut server in servers {
-        let Some(node) = nodes
-            .iter()
-            .find(|node| node.addr == server.host || server.public_ip.as_deref().is_some_and(|ip| ip == node.addr))
-        else {
+        // A `down` entry may be a node that has since left; it must not pull its server back in.
+        let Some(node) = nodes.iter().find(|node| {
+            node.status != NodeState::Down
+                && (node.addr == server.host || server.public_ip.as_deref().is_some_and(|ip| ip == node.addr))
+        }) else {
             continue;
         };
         if server.swarm_node_id.as_deref() == Some(node.id.as_str())
@@ -1580,6 +1653,9 @@ pub struct SwarmOverview {
     /// Why the node list is empty although the Swarm is active.
     pub nodes_error: Option<String>,
     pub control_server_id: Option<u64>,
+    /// When this was last read successfully; a failed read keeps the older overview and its time.
+    #[serde(default)]
+    pub read_at: Option<Timestamp>,
 }
 
 /// Refreshes the server's cached columns and reads its status with the nodes of the cluster it belongs to.
@@ -1613,6 +1689,7 @@ pub async fn overview(server: &mut Server) -> Result<SwarmOverview, String> {
         nodes,
         nodes_error,
         control_server_id: server.swarm_manager_server_id,
+        read_at: Some(laravel::now().into()),
     })
 }
 

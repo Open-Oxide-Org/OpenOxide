@@ -9,7 +9,7 @@ use platform::utils::backup::database::S3Destination;
 use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::destinations::{StoreDestination, TestDestinationInput, UpdateDestination};
-use crate::models::{Destination, DestinationPolicy, PanelBackup, ServiceBackup, User, Workspace};
+use crate::models::{AuditChange, Destination, DestinationPolicy, PanelBackup, ServiceBackup, User, Workspace};
 use crate::services::s3;
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
@@ -124,6 +124,7 @@ pub async fn update(
     }
     let encryption_key = stored_key.or(sent_key.filter(|_| encryption_enabled));
 
+    let before = destination.clone();
     update!(destination {
         name: &name,
         provider: &provider,
@@ -139,13 +140,14 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "destination.updated",
         "infrastructure",
         "destination",
         Some(&destination.name),
         None,
+        AuditChange::between(&before, &destination).await,
     )
     .await;
 

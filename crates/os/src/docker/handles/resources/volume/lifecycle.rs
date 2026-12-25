@@ -1,11 +1,13 @@
-use crate::docker::{DockerCli, DockerOutput, DockerResult, core::ArgBuilder, query::filter::VolumeFilter};
+use crate::docker::{
+    DockerCli, DockerOutput, DockerResult, core::ArgBuilder, macros::impl_prune_builder, query::filter::VolumeFilter,
+};
 
-pub struct VolumePrune<'a> {
+pub struct DockerVolumePruneBuilder<'a> {
     pub(crate) cli: &'a DockerCli,
     pub(crate) args: ArgBuilder,
 }
 
-impl<'a> VolumePrune<'a> {
+impl<'a> DockerVolumePruneBuilder<'a> {
     pub(crate) fn new(cli: &'a DockerCli) -> Self {
         Self {
             cli,
@@ -16,18 +18,13 @@ impl<'a> VolumePrune<'a> {
         self.args.filter(f);
         self
     }
-    pub fn all(mut self) -> Self {
-        self.args.flag("--all");
+    /// Also remove unused *named* volumes (Docker 23+). Off by default: only anonymous ones go.
+    pub fn all(mut self, enabled: bool) -> Self {
+        self.args.flag_if("--all", enabled);
         self
     }
-    pub fn print(&self) -> String {
-        self.args.preview()
-    }
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        self.cli.execute(&self.args).await
-    }
 }
-crate::impl_builder_opts!(VolumePrune);
+impl_prune_builder!(DockerVolumePruneBuilder);
 
 pub struct VolumeRmBuilder<'a> {
     pub(crate) cli: &'a DockerCli,

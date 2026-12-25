@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
 pub const MAX_STOP_GRACE_NS: u64 = 3_600 * NANOS_PER_SECOND;
 pub const MAX_REPLICAS: u64 = 1000;
+/// A database's replicas would all open the same data directory.
+pub const MAX_DATABASE_REPLICAS: u64 = 1;
+pub const DATABASE_REPLICAS: &str =
+    "A database keeps its files in one data directory, so it runs at most 1 replica. More would corrupt the data.";
 pub const MIN_MEMORY_BYTES: u64 = 6 * 1024 * 1024;
 pub const SWARM_NETWORK: &str = "openoxide-swarm";
 pub const RESERVED_LABEL_PREFIXES: [&str; 2] = ["openoxide.", "com.docker."];
@@ -246,6 +250,30 @@ pub struct UpdateConfig {
     pub order: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOrder {
+    StartFirst,
+    StopFirst,
+}
+
+impl UpdateOrder {
+    /// Two tasks must not have the same local data open, so the old one stops first.
+    pub fn default_for(keeps_local_data: bool) -> Self {
+        if keeps_local_data {
+            Self::StopFirst
+        } else {
+            Self::StartFirst
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StartFirst => "start-first",
+            Self::StopFirst => "stop-first",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct RestartPolicy {
@@ -365,6 +393,12 @@ impl SwarmSettings {
             .unwrap_or(ModeKind::Replicated)
     }
 
+    /// Takes the replica count out of the mode. `services.replicas` is where the count lives, so
+    /// settings are stored without one.
+    pub fn take_replicas(&mut self) -> Option<u64> {
+        self.mode.as_mut()?.replicated.as_mut()?.replicas.take()
+    }
+
     /// Replicas for `replicated` mode; global modes ignore the count.
     pub fn effective_replicas(&self, service_replicas: u64) -> Option<u64> {
         match self.mode_kind() {
@@ -453,6 +487,15 @@ impl SwarmSettings {
                 "mode.Replicated.Replicas",
                 format!("must be between 0 and {MAX_REPLICAS}"),
             );
+        }
+        if context.is_database
+            && mode
+                .replicated
+                .as_ref()
+                .and_then(|replicated| replicated.replicas)
+                .is_some_and(|replicas| replicas > MAX_DATABASE_REPLICAS)
+        {
+            fail("mode.Replicated.Replicas", DATABASE_REPLICAS.into());
         }
         if let Some(job) = &mode.replicated_job {
             for (name, value) in [

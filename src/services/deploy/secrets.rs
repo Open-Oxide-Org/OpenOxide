@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use super::engine::Engine;
-use crate::models::{Service, ServiceKind};
+use crate::jobs::deploy_log::DeployLog;
+use crate::jobs::deploy_service::deployment_env;
+use crate::models::{Project, Service, ServiceKind};
+use crate::services::vault;
 
 /// Reads `.env` text the way dotenv does: `export ` prefixes, matching quotes around a value and a
 /// ` #` comment after an unquoted one are dropped, so none of them reach the container. A `\'`
@@ -30,6 +33,50 @@ fn env_value(value: &str) -> String {
         Some(at) => value[..at].trim_end().to_string(),
         None => value.to_string(),
     }
+}
+
+/// The variables of `.env` text under names that are safe to show. A line inside a quoted value or a
+/// PEM block belongs to the value above it, however much it looks like a name of its own.
+pub fn named_env_values(env_text: &str) -> BTreeMap<String, String> {
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    let mut open: Option<(String, &str)> = None;
+    for line in env_text.lines() {
+        if let Some((key, end)) = &open {
+            if let Some(value) = found.get_mut(key) {
+                value.push('\n');
+                value.push_str(line);
+            }
+            if line.contains(end) {
+                open = None;
+            }
+            continue;
+        }
+        let line = line.trim();
+        let Some((key, value)) = line.strip_prefix("export ").unwrap_or(line).split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if !is_env_name(key) {
+            continue;
+        }
+        let end = match value.chars().next() {
+            Some('"') if !value[1..].contains('"') => Some("\""),
+            Some('\'') if !value[1..].contains('\'') => Some("'"),
+            _ if value.contains("-----BEGIN") && !value.contains("-----END") => Some("-----END"),
+            _ => None,
+        };
+        open = end.map(|end| (key.to_string(), end));
+        found.insert(key.to_string(), env_value(value));
+    }
+    found
+}
+
+fn is_env_name(key: &str) -> bool {
+    key.len() <= 128
+        && key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 /// Shared environment variables first, so the service's own lines win.
@@ -90,6 +137,28 @@ pub(crate) fn secret_values(service: &Service, env_text: &str) -> Vec<String> {
         .chain(repo_credentials)
         .filter(|value| value.len() >= 3)
         .collect()
+}
+
+/// Container output with every known secret masked, cut to its last `max_bytes`. Fails rather than
+/// returning text when the secrets cannot all be resolved.
+pub(crate) async fn mask_container_logs(
+    service: &Service,
+    text: &str,
+    max_bytes: usize,
+) -> laravel::Result<(String, bool)> {
+    let owner = Project::query().find_or_fail(service.project_id).await?.user_id;
+    let (env_text, vault_secrets) = vault::resolve_references(owner, &deployment_env(service).await?)
+        .await
+        .map_err(laravel::Error::msg)?;
+    let mut secrets = secret_values(service, &env_text);
+    secrets.extend(vault_secrets.into_iter().filter(|secret| secret.len() >= 3));
+    // Longest first, so a secret that contains another is masked whole.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+
+    let masked = DeployLog::new(0, secrets).redact(text);
+    // Cut after masking, so a secret is never split into an unrecognized half.
+    let start = masked.ceil_char_boundary(masked.len().saturating_sub(max_bytes));
+    Ok((masked[start..].to_string(), start > 0))
 }
 
 /// Whether a password must be generated: the image refuses to boot without one, or (Redis) would run open to the network.

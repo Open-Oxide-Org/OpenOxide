@@ -1,5 +1,6 @@
 use app::models::{AuditLog, GitProvider, Project, Service, ServiceKind, SshKey, User};
 use app::services::deploy::{RepositoryAuth, clone_auth};
+use app::services::git::is_disabled;
 use laravel::http::client;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -273,6 +274,7 @@ async fn a_provider_is_connected_only_with_credentials_it_can_use(app: Applicati
         ("bitbucket", r#"{"username":"me","workspace":"w"}"#, false),
     ]
     .into_iter()
+    .filter(|(kind, _, _)| !is_disabled(kind))
     .enumerate()
     {
         let name = format!("provider-{index}");
@@ -447,12 +449,16 @@ async fn the_create_form_payload_saves_every_kind_and_reports_a_taken_name(app: 
     })
     .await?;
 
-    for (kind, url) in [
+    let kinds: Vec<_> = [
         ("bitbucket", "https://bitbucket.org"),
         ("github", "https://github.com"),
         ("gitlab", "https://gitlab.com"),
         ("gitea", "https://gitea.com"),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(kind, _)| !is_disabled(kind))
+    .collect();
+    for &(kind, url) in &kinds {
         app.post("/git-providers")
             .acting_as(&user)
             .json(serde_json::json!({
@@ -469,7 +475,7 @@ async fn the_create_form_payload_saves_every_kind_and_reports_a_taken_name(app: 
 
     app.post("/git-providers")
         .acting_as(&user)
-        .json(serde_json::json!({ "name": "gitea", "provider_type": "bitbucket", "config_json": "{}" }))
+        .json(serde_json::json!({ "name": "gitea", "provider_type": "gitlab", "config_json": "{}" }))
         .await
         .assert_invalid(&["name"]);
 
@@ -478,7 +484,7 @@ async fn the_create_form_payload_saves_every_kind_and_reports_a_taken_name(app: 
             .filter(GitProvider::user_id.eq(user.id))
             .count()
             .await?,
-        4
+        kinds.len() as u64
     );
 
     Ok(())

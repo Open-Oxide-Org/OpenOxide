@@ -23,7 +23,10 @@ pub const SECTIONS: [&str; 13] = [
 #[derive(Serialize)]
 pub struct SwarmSettingsView {
     pub deploy_mode: String,
+    /// What was saved; a replicated mode carries the service's replica count.
     pub settings: SwarmSettings,
+    /// What a deploy applies for each section `settings` leaves unset.
+    pub defaults: SwarmSettings,
     pub replicas: i32,
     pub registry_id: Option<u64>,
     pub last_update_state: Option<String>,

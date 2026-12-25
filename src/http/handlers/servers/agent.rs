@@ -5,10 +5,11 @@ use laravel::prelude::*;
 use serde_json::{Value, json};
 
 use crate::events::AuditRecorded;
+use crate::http::dto::servers::MetricsQuery;
 use crate::http::handlers::servers;
-use crate::models::{AgentStatus, Server, ServerMetric, ServerPolicy, SshKey, SshKeyPolicy, User};
+use crate::models::{AgentStatus, Server, ServerPolicy, SshKey, SshKeyPolicy, User};
 use crate::services::agent::releases_summary;
-use crate::services::agent::{self, AgentRegistry};
+use crate::services::agent::{self, AgentRegistry, history};
 use crate::services::ssh_agent;
 
 const HISTORY_POINTS: u64 = 60;
@@ -17,18 +18,14 @@ pub async fn show(
     Authenticated(user): Authenticated<User>,
     registry: Inject<AgentRegistry>,
     server: Server,
+    Query(query): Query<MetricsQuery>,
 ) -> laravel::Result<Json<Value>> {
     user.authorize(ServerPolicy::view, &server).await?;
 
-    let history = ServerMetric::query()
-        .filter(ServerMetric::server_id.eq(server.id))
-        .order_by(ServerMetric::id.desc())
-        .limit(HISTORY_POINTS)
-        .get()
-        .await?;
+    let history = history::server_history(&registry, &server, query.range, HISTORY_POINTS).await?;
 
     let live = registry.latest_metrics(server.id);
-    let latest = match (&live, history.first()) {
+    let latest = match (&live, history.samples.last()) {
         (Some(metrics), _) => Some(serde_json::to_value(metrics)?),
         (None, Some(row)) => Some(serde_json::to_value(row)?),
         (None, None) => None,
@@ -48,26 +45,26 @@ pub async fn show(
         "connected_at": server.agent_connected_at,
         "last_heartbeat_at": server.last_heartbeat_at,
         "metrics": latest,
-        "history": history.into_iter().rev().collect::<Vec<_>>(),
+        "history": history.samples,
+        "history_available": history.available,
     })))
 }
 
-pub async fn destroy(Authenticated(user): Authenticated<User>, mut server: Server) -> laravel::Result<Redirect> {
+pub async fn destroy(
+    Authenticated(user): Authenticated<User>,
+    registry: Inject<AgentRegistry>,
+    mut server: Server,
+) -> laravel::Result<Redirect> {
     user.authorize(ServerPolicy::update, &server).await?;
 
-    let mut note = "Agent disabled.".to_string();
-    if let Some(key_id) = server.ssh_key_id {
-        let key = SshKey::query().find_or_fail(key_id).await?;
-        user.authorize(SshKeyPolicy::view, &key).await?;
-
-        let removal = async {
-            let session = ssh_agent::connect(&server, &key).await?;
-            ssh_agent::uninstall(&session, &server).await
-        };
-        if let Err(error) = removal.await {
-            note = format!("Agent disabled in the panel, but removing the service failed: {error}");
+    let key = match server.ssh_key_id {
+        Some(key_id) => {
+            let key = SshKey::query().find_or_fail(key_id).await?;
+            user.authorize(SshKeyPolicy::view, &key).await?;
+            Some(key)
         }
-    }
+        None => None,
+    };
 
     let secret = agent::new_secret();
     update!(server {
@@ -77,6 +74,18 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, mut server: Serve
         agent_token: Some(secret.as_str()),
     })
     .await?;
+    registry.disconnect(server.id);
+
+    let mut note = "Agent disabled.".to_string();
+    if let Some(key) = key {
+        let removal = async {
+            let session = ssh_agent::connect(&server, &key).await?;
+            ssh_agent::uninstall(&session, &server).await
+        };
+        if let Err(error) = removal.await {
+            note = format!("Agent disabled in the panel, but removing the service failed: {error}");
+        }
+    }
 
     AuditRecorded::emit(
         &user,

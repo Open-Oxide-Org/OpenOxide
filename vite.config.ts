@@ -7,7 +7,8 @@ import { defineConfig, lazyPlugins } from 'vite-plus';
 
 export default defineConfig({
     lint: {
-        ignorePatterns: ['public/**', 'bootstrap/ssr/**', 'storage/**', 'target/**'],
+        // docs-site installs its own dependencies and is built by docs.yml.
+        ignorePatterns: ['public/**', 'bootstrap/ssr/**', 'storage/**', 'target/**', 'docs-site/**'],
         options: { denyWarnings: true, typeAware: true, typeCheck: true },
     },
     fmt: {

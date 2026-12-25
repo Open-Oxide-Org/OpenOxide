@@ -1,14 +1,28 @@
 //! Generated tonic bindings for `openoxide.agent.v1` plus shared constants.
 
 pub mod client;
+pub mod sever;
 pub mod tls;
+pub mod ws;
 
 pub mod v1 {
     tonic::include_proto!("openoxide.agent.v1");
 }
 
+pub use tonic::{Code, Status};
 pub use v1::agent_service_client::AgentServiceClient;
 pub use v1::agent_service_server::{AgentService, AgentServiceServer};
+
+/// `AgentInfoResponse.capabilities` entry of a host that records and serves `GetMetricsHistory`.
+pub const METRICS_HISTORY_CAPABILITY: &str = "metrics_history";
+/// Entry of a host that samples its databases and serves `DbInsights`.
+pub const DB_METRICS_CAPABILITY: &str = "db_metrics";
+/// Entry of a host that keeps detached commands alive across a dropped link (`AttachExec`).
+pub const DETACHED_EXEC_CAPABILITY: &str = "detached_exec";
+/// Entry of a host that can replace its own binary (`ApplyUpdate`).
+pub const APPLY_UPDATE_CAPABILITY: &str = "apply_update";
+/// Largest host binary `ApplyUpdate` accepts.
+pub const MAX_UPDATE_BYTES: u64 = 128 << 20;
 
 /// HTTP/2 PING cadence and how long a PING may stay unanswered before the link counts as dead. Generous
 /// enough for a busy link (module pushes), tight enough to notice a silently dropped NAT mapping.

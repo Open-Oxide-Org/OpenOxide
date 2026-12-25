@@ -1,0 +1,471 @@
+import { fullDate, lastChecked } from '../lib/deployment-format';
+import { Head, router } from '@inertiajs/react';
+import {
+    Activity,
+    Boxes,
+    BrushCleaning,
+    Download,
+    LayoutDashboard,
+    MoreVertical,
+    Package,
+    RefreshCw,
+    ShieldCheck,
+    Terminal,
+    Trash2,
+    Wrench,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ServerTerminalModal } from '../components/lazy';
+import { ConfirmDialog, ToolbarButton } from '../components/ListKit';
+import { OsLogo } from '../components/OsLogo';
+import { ForceRemoveDialog } from '../components/servers/ForceRemoveDialog';
+//X from '../components/OsLogo';
+import { type MetricSample, percentOf } from '../components/servers/ServerMonitoring';
+import { type ServerApplication, StateDot } from '../components/servers/ServerSections';
+import { AppsSection } from '../components/servers/show/AppsSection';
+import { CleanupSection } from '../components/servers/show/CleanupSection';
+import { ContainersSection } from '../components/servers/show/ContainersSection';
+import { FirewallSection } from '../components/servers/show/FirewallSection';
+import { type MonitoringRange, MonitoringSection, RangeSwitcher } from '../components/servers/show/MonitoringSection';
+import { OverviewSection } from '../components/servers/show/OverviewSection';
+import { UpdatesSection } from '../components/servers/show/UpdatesSection';
+import { useLiveContainers } from '../components/shared/liveContainers';
+import { TestConnectionIcon } from '../components/shared/TestConnectionButton';
+import { Button } from '../components/ui/button';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuSeparator,
+    DropdownMenuTrigger,
+} from '../components/ui/dropdown';
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../components/ui/sheet';
+import { useLiveServerMetrics } from '../hooks/useLiveServerMetrics';
+import { setPageContext } from '../lib/pageContextNav';
+import { echoEnabled } from '../lib/reverb';
+import { cn } from '../lib/utils';
+import type { AgentStatus } from '../types/agent';
+
+interface ServerRecord {
+    id: number;
+    name: string;
+    host: string;
+    port: number;
+    username: string;
+    is_local: boolean | null;
+    status: 'pending' | 'online' | 'offline';
+    os_info: string | null;
+    docker_version: string | null;
+    agent_version: string | null;
+    agent_status: AgentStatus;
+    transport: 'auto' | 'agent' | 'ssh';
+    public_ip: string | null;
+    proxy_status: 'not_installed' | 'running' | 'stopped' | 'error';
+    swarm_state: string | null;
+    swarm_role: 'manager' | 'worker' | null;
+    last_checked_at: string | null;
+    cpu_percent: number | null;
+    memory_percent: number | null;
+    mem_used: number | null;
+    mem_total: number | null;
+}
+
+const SECTIONS = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard, description: null },
+    { id: 'services', label: 'Services', icon: Package, description: 'Services deployed on this server.' },
+    { id: 'containers', label: 'Containers', icon: Boxes, description: 'Docker containers running on this server.' },
+    { id: 'monitoring', label: 'Monitoring', icon: Activity, description: 'Resource usage and host metrics.' },
+    { id: 'firewall', label: 'Firewall', icon: ShieldCheck, description: 'Firewall rules and listening ports.' },
+    { id: 'updates', label: 'Updates', icon: Download, description: 'Pending system package updates.' },
+] as const;
+
+type SectionId = (typeof SECTIONS)[number]['id'];
+
+const isSection = (value: string): value is SectionId => SECTIONS.some((section) => section.id === value);
+
+const CLEANUP_HASH = '#cleanup';
+
+const replaceHash = (hash: string) => window.history.replaceState(window.history.state, '', hash);
+
+const SERVER_STATE = {
+    online: 'running',
+    offline: 'failed',
+    pending: 'idle',
+} as const;
+/** An hour of pushed samples. */
+const PUSHED_POINTS = 720;
+const SAMPLE_EVERY_MS = 5_000;
+const RELOAD_MS = 5_000;
+/** The server records one sample a minute. */
+const HISTORY_EVERY_MS = 60_000;
+
+function ServerShowPage({
+    server,
+    applications,
+    history,
+    historyAvailable,
+    range,
+}: {
+    server: ServerRecord;
+    applications: ServerApplication[];
+    history: MetricSample[];
+    historyAvailable: boolean;
+    range: MonitoringRange | null;
+}) {
+    const [section, setSection] = useState<SectionId>(() => {
+        const hash = window.location.hash.slice(1);
+        return isSection(hash) ? hash : 'overview';
+    });
+    const [terminal, setTerminal] = useState(false);
+    const [cleanup, setCleanup] = useState(() => window.location.hash === CLEANUP_HASH);
+    const [confirmDelete, setConfirmDelete] = useState(false);
+    const [confirmForce, setConfirmForce] = useState(false);
+    const [testing, setTesting] = useState(false);
+
+    const { metricsFor, feeds: metricFeeds } = useLiveServerMetrics([server.id]);
+    const { serverContainers, feeds: containerFeeds } = useLiveContainers([server.id]);
+    const liveMetrics = metricsFor(server.id);
+    const containers = serverContainers(server.id);
+
+    // Without a push channel the page asks for fresh figures instead.
+    useEffect(() => {
+        if (echoEnabled) return;
+        const timer = window.setInterval(
+            () => router.reload({ only: ['server', 'history', 'historyAvailable'] }),
+            RELOAD_MS,
+        );
+        return () => window.clearInterval(timer);
+    }, []);
+
+    const [pushed, setPushed] = useState<MetricSample[]>([]);
+    const lastSampled = useRef(0);
+    useEffect(() => {
+        if (!liveMetrics || Date.now() - lastSampled.current < SAMPLE_EVERY_MS) return;
+        lastSampled.current = Date.now();
+        setPushed((previous) => [
+            ...previous.slice(1 - PUSHED_POINTS),
+            { ...liveMetrics, recorded_at: new Date().toISOString() },
+        ]);
+    }, [liveMetrics]);
+    // Recorded history replaces the pushed readings, so the new minute takes the next one at once.
+    useEffect(() => {
+        lastSampled.current = 0;
+    }, [history]);
+    // Longer ranges are averaged server side, so live readings only extend the last hour.
+    const samples = useMemo(() => {
+        if (range !== null && range !== '1h') return history;
+        const newest = history.length ? Date.parse(history[history.length - 1].recorded_at) : 0;
+        return [...history, ...pushed.filter((sample) => Date.parse(sample.recorded_at) > newest)];
+    }, [history, pushed, range]);
+
+    const currentRange = range ?? '1h';
+    const [loadingHistory, setLoadingHistory] = useState(false);
+
+    // Pushed readings carry no traffic, so shown charts also fetch what the server has recorded since.
+    const refresh = useRef<{ cancel: () => void } | null>(null);
+    const charting = (section === 'overview' || section === 'monitoring') && echoEnabled && !loadingHistory;
+    useEffect(() => {
+        if (!charting) return;
+        const timer = window.setInterval(() => {
+            if (document.hidden) return;
+            router.reload({
+                only: ['history', 'historyAvailable', 'range'],
+                onCancelToken: (token) => (refresh.current = token),
+                onFinish: () => (refresh.current = null),
+            });
+        }, HISTORY_EVERY_MS);
+        return () => window.clearInterval(timer);
+    }, [charting]);
+
+    const loadHistory = (next: MonitoringRange) => {
+        // A late answer for the earlier range must not replace the new one.
+        refresh.current?.cancel();
+        router.get(
+            `/servers/${server.id}?range=${next}#monitoring`,
+            {},
+            {
+                only: ['server', 'history', 'historyAvailable', 'range'],
+                preserveState: true,
+                preserveScroll: true,
+                replace: true,
+                onStart: () => setLoadingHistory(true),
+                onFinish: () => setLoadingHistory(false),
+            },
+        );
+    };
+
+    const cpu = liveMetrics?.cpu_percent ?? server.cpu_percent;
+    const memUsed = liveMetrics?.mem_used ?? server.mem_used;
+    const memTotal = liveMetrics?.mem_total ?? server.mem_total;
+    const memory = memUsed != null && memTotal ? percentOf(memUsed, memTotal) : server.memory_percent;
+    // Some transports push zeroes for the disk, so fall back to the last real reading.
+    const diskReading = liveMetrics?.disk_total ? liveMetrics : samples.findLast((sample) => sample.disk_total > 0);
+    const diskUsed = diskReading?.disk_used ?? null;
+    const diskTotal = diskReading?.disk_total ?? null;
+    const disk = diskUsed != null && diskTotal ? percentOf(diskUsed, diskTotal) : null;
+    const running = containers?.filter((c) => c.state === 'running').length ?? liveMetrics?.containers_running ?? null;
+
+    const address = server.is_local ? 'This machine' : `${server.username}@${server.host}:${server.port}`;
+
+    // The breadcrumb already names the server, so only the overview repeats it.
+    const { label, description } = SECTIONS.find(({ id }) => id === section) ?? SECTIONS[0];
+    const title = section === 'overview' ? server.name : label;
+
+    const selectSection = useCallback((id: string) => {
+        if (!isSection(id)) return;
+        setSection(id);
+        replaceHash(`#${id}`);
+    }, []);
+
+    const toggleCleanup = (open: boolean) => {
+        setCleanup(open);
+        replaceHash(open ? CLEANUP_HASH : `#${section}`);
+    };
+
+    useEffect(() => {
+        setPageContext({
+            label: 'Server',
+            backHref: '/servers',
+            items: SECTIONS.map(({ id, label, icon }) => ({ id, label, icon })),
+            active: section,
+            breadcrumbs: [{ label: 'Servers', href: '/servers' }, { label: server.name }],
+            onSelect: selectSection,
+        });
+    }, [section, server.name, selectSection]);
+    useEffect(() => () => setPageContext(null), []);
+
+    const testConnection = () =>
+        router.post(
+            `/servers/${server.id}/test`,
+            {},
+            {
+                preserveScroll: true,
+                onStart: () => setTesting(true),
+                onFinish: () => setTesting(false),
+            },
+        );
+
+    return (
+        <>
+            <Head title={server.name} />
+            {metricFeeds}
+            {containerFeeds}
+            <div
+                data-slot="page-inset"
+                className={cn(
+                    'mx-auto flex h-full w-full max-w-[1920px] min-w-0 flex-col gap-5',
+                    // The charts grow the page and scroll with it; other sections scroll inside themselves.
+                    section === 'monitoring' ? 'min-h-fit' : 'min-h-0',
+                )}
+            >
+                <header className="flex shrink-0 items-center justify-between gap-4">
+                    <div className="flex min-w-0 items-center gap-3.5">
+                        {section === 'overview' && (
+                            <div className="shrink-0 [&>div]:size-9 [&>div]:rounded-none [&>div]:border-0 [&>div]:bg-transparent [&>div>*]:size-9">
+                                <OsLogo osInfo={server.os_info} />
+                            </div>
+                        )}
+                        <div className="min-w-0">
+                            <h2 className="truncate text-xl/7 font-semibold tracking-[-0.02em] text-foreground">
+                                {title}
+                            </h2>
+                            {description ? (
+                                <p className="truncate text-xs text-muted-foreground">{description}</p>
+                            ) : (
+                                <p className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                                    <StateDot state={SERVER_STATE[server.status]} label={server.status} />
+                                    <span aria-hidden="true">·</span>
+                                    <span className="truncate">{address}</span>
+                                    {server.last_checked_at && server.agent_status !== 'connected' && (
+                                        <>
+                                            <span aria-hidden="true">·</span>
+                                            <span className="shrink-0" title={fullDate(server.last_checked_at)}>
+                                                {lastChecked(server.last_checked_at)}
+                                            </span>
+                                        </>
+                                    )}
+                                </p>
+                            )}
+                        </div>
+                    </div>
+                    {section === 'monitoring' && (
+                        <div className="flex shrink-0 items-center gap-2">
+                            <RangeSwitcher
+                                range={currentRange}
+                                onChange={loadHistory}
+                                className="h-8 items-center bg-card max-sm:[&_button]:px-2"
+                            />
+                            <ToolbarButton
+                                icon={RefreshCw}
+                                aria-label="Refresh"
+                                title="Refresh"
+                                disabled={loadingHistory}
+                                onClick={() => loadHistory(currentRange)}
+                                className={cn('px-2.5', loadingHistory && '[&_svg]:animate-spin')}
+                            />
+                        </div>
+                    )}
+                    {section === 'overview' && (
+                        <div className="flex shrink-0 items-center gap-2">
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="size-8"
+                                aria-label="Test connection"
+                                title="Test connection"
+                                aria-busy={testing}
+                                onClick={testConnection}
+                                disabled={testing}
+                            >
+                                <TestConnectionIcon testing={testing} className="size-4" />
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="size-8"
+                                aria-label="Terminal"
+                                title="Terminal"
+                                onClick={() => setTerminal(true)}
+                            >
+                                <Terminal />
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="size-8"
+                                aria-label="Docker Cleanup"
+                                title="Docker Cleanup"
+                                onClick={() => toggleCleanup(true)}
+                            >
+                                <BrushCleaning />
+                            </Button>
+                            {!server.is_local && (
+                                <DropdownMenu>
+                                    <DropdownMenuTrigger
+                                        render={
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="icon"
+                                                className="size-8"
+                                                aria-label="More actions"
+                                                title="More actions"
+                                            >
+                                                <MoreVertical />
+                                            </Button>
+                                        }
+                                    />
+                                    <DropdownMenuContent align="end" className="w-44">
+                                        <DropdownMenuItem
+                                            className="gap-2 text-xs"
+                                            onClick={() => router.visit(`/servers?setup=${server.id}`)}
+                                        >
+                                            <Wrench className="size-3.5" /> Setup server
+                                        </DropdownMenuItem>
+                                        <DropdownMenuSeparator />
+                                        <DropdownMenuItem
+                                            variant="destructive"
+                                            className="gap-2 text-xs"
+                                            onClick={() =>
+                                                server.status === 'offline'
+                                                    ? setConfirmForce(true)
+                                                    : setConfirmDelete(true)
+                                            }
+                                        >
+                                            <Trash2 className="size-3.5" /> Delete
+                                        </DropdownMenuItem>
+                                    </DropdownMenuContent>
+                                </DropdownMenu>
+                            )}
+                        </div>
+                    )}
+                </header>
+
+                {section === 'overview' && (
+                    <OverviewSection
+                        server={server}
+                        applications={applications}
+                        containers={containers}
+                        runningContainers={running}
+                        samples={samples}
+                        range={currentRange}
+                        cpu={cpu}
+                        memory={memory}
+                        memUsed={memUsed}
+                        memTotal={memTotal}
+                        disk={disk}
+                        diskUsed={diskUsed}
+                        diskTotal={diskTotal}
+                        onSelectSection={selectSection}
+                    />
+                )}
+                {section === 'services' && <AppsSection applications={applications} />}
+                {section === 'containers' && <ContainersSection containers={containers} applications={applications} />}
+                {section === 'monitoring' && (
+                    <MonitoringSection
+                        samples={samples}
+                        cpu={cpu}
+                        memUsed={memUsed}
+                        memTotal={memTotal}
+                        diskUsed={diskUsed}
+                        diskTotal={diskTotal}
+                        range={currentRange}
+                        loading={loadingHistory}
+                        available={historyAvailable}
+                    />
+                )}
+                {/* Mounted once opened so the SSH lookups run only when someone asks for them. */}
+                <Lazy active={section === 'firewall'}>
+                    <FirewallSection serverId={server.id} active={section === 'firewall'} />
+                </Lazy>
+                <Lazy active={section === 'updates'}>
+                    <UpdatesSection serverId={server.id} active={section === 'updates'} />
+                </Lazy>
+            </div>
+
+            <Sheet open={cleanup} onOpenChange={toggleCleanup}>
+                <SheetContent
+                    side="right"
+                    className="overflow-hidden p-0 data-[side=right]:max-w-[calc(100vw-1.5rem)] sm:data-[side=right]:max-w-[min(920px,calc(100vw-1.5rem))]"
+                >
+                    <SheetHeader>
+                        <SheetTitle>Docker Cleanup</SheetTitle>
+                        <SheetDescription>Reclaim unused Docker disk space.</SheetDescription>
+                    </SheetHeader>
+                    <div className="flex min-h-0 flex-1 flex-col px-6 py-5">
+                        <CleanupSection serverId={server.id} active={cleanup} />
+                    </div>
+                </SheetContent>
+            </Sheet>
+            <ServerTerminalModal server={terminal ? server : null} onClose={() => setTerminal(false)} />
+            <ConfirmDialog
+                open={confirmDelete}
+                onClose={() => setConfirmDelete(false)}
+                onConfirm={() => router.delete(`/servers/${server.id}`)}
+                title="Delete Server"
+                description={`Are you sure you want to delete "${server.name}" (${server.host})?`}
+            />
+            <ForceRemoveDialog server={confirmForce ? server : null} onClose={() => setConfirmForce(false)} />
+        </>
+    );
+}
+
+function Lazy({ active, children }: { active: boolean; children: React.ReactNode }) {
+    const [opened, setOpened] = useState(active);
+    useEffect(() => {
+        if (active) setOpened(true);
+    }, [active]);
+
+    return opened || active ? (
+        <div hidden={!active} className="flex min-h-0 flex-1 flex-col">
+            {children}
+        </div>
+    ) : null;
+}
+
+export default function ServerShow(props: Parameters<typeof ServerShowPage>[0]) {
+    return <ServerShowPage key={props.server.id} {...props} />;
+}

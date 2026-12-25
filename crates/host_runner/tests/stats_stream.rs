@@ -21,6 +21,8 @@ struct Docker {
     opened: Mutex<HashMap<String, usize>>,
     /// Makes every open stats socket hang up once.
     hang_up: tokio::sync::Notify,
+    /// Reports one container change to whoever follows `/events`.
+    changed: tokio::sync::Notify,
 }
 
 impl Docker {
@@ -55,6 +57,16 @@ async fn serve(docker: Arc<Docker>, stream: UnixStream) {
         let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         stream.write_all(response.as_bytes()).await.unwrap();
         return;
+    }
+    if path.starts_with("/events?") {
+        let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        stream.write_all(header.as_bytes()).await.unwrap();
+        loop {
+            docker.changed.notified().await;
+            if stream.write_all(b"3\r\n{}\n\r\n").await.is_err() {
+                return;
+            }
+        }
     }
     let id = path
         .strip_prefix("/containers/")
@@ -115,9 +127,9 @@ async fn streaming_follows_containers_and_closes_sockets_with_the_viewer() {
             }
         }
     });
-    let mut host = start_host_with(false, |config| {
-        config.policy.unix_sockets = vec![socket.clone()];
-        config.policy.bin_dirs.clear();
+    let mut host = start_host_with(false, |policy| {
+        policy.unix_sockets = vec![socket.clone()];
+        policy.bin_dirs.clear();
     })
     .await;
 
@@ -146,7 +158,9 @@ async fn streaming_follows_containers_and_closes_sockets_with_the_viewer() {
 
     let reader = tokio::spawn(async move { while frames.message().await.is_ok_and(|frame| frame.is_some()) {} });
 
+    // Sooner than the listing interval, so only the event can explain it.
     docker.containers.lock().unwrap().push("bb22");
+    docker.changed.notify_one();
     eventually("an added container is followed", || docker.open("bb22") == 1).await;
 
     docker.hang_up.notify_waiters();
@@ -156,6 +170,7 @@ async fn streaming_follows_containers_and_closes_sockets_with_the_viewer() {
     .await;
 
     *docker.containers.lock().unwrap() = vec!["bb22"];
+    docker.changed.notify_one();
     eventually("a removed container is left", || docker.open("aa11") == 0).await;
 
     reader.abort();

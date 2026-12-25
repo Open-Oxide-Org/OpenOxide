@@ -5,7 +5,7 @@ use laravel::prelude::*;
 
 use crate::events::AuditRecorded;
 use crate::http::dto::tags::SaveTag;
-use crate::models::{Tag, TagPolicy, User, Workspace};
+use crate::models::{AuditChange, Tag, TagPolicy, User, Workspace};
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let workspace = Workspace::active(&user).await?;
@@ -48,6 +48,7 @@ pub async fn update(
     let name = form.name.as_str();
     let color = form.color.as_deref().unwrap_or("#3b82f6");
 
+    let before = tag.clone();
     update!(tag {
         name: name,
         color: color,
@@ -55,7 +56,16 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit(&user, "tag.updated", "settings", "tag", Some(&tag.name), None).await;
+    AuditRecorded::emit_changed(
+        &user,
+        "tag.updated",
+        "settings",
+        "tag",
+        Some(&tag.name),
+        None,
+        AuditChange::between(&before, &tag).await,
+    )
+    .await;
 
     Ok(redirect!(index).with("status", "Tag updated."))
 }

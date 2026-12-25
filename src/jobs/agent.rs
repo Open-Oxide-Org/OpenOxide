@@ -1,15 +1,15 @@
 use laravel::model::update;
 use laravel::queue::{Attempt, Queueable, job};
 use laravel::time::{Dates, Timestamp, ToSpan};
+use os::ssh::RusshSession;
 
 use crate::actions::server_leases;
 use crate::config::agent::Agent;
 use crate::events::{AgentStale, AgentStatusChanged};
+use crate::jobs::ProbeServerHealth;
 use crate::jobs::setup_server::expire_stale_setups;
-use crate::models::{
-    AgentCommand, AgentCommandStatus, AgentRelease, AgentStatus, Server, ServerMetric, ServerStatus, SshKey,
-};
-use crate::services::agent::releases;
+use crate::models::{AgentCommand, AgentCommandStatus, AgentRelease, AgentStatus, Server, ServerStatus, SshKey};
+use crate::services::agent::{history, releases};
 use crate::services::{agent, log_files, ssh_agent};
 
 const PENDING_COMMAND_TTL: u64 = 120;
@@ -23,8 +23,8 @@ fn needs_update(server: &Server, release: &AgentRelease) -> bool {
         && !releases::runs_release(server.agent_version.as_deref(), release)
 }
 
-/// Reinstalls `openoxide-host` over SSH (the host cannot replace its own binary); the install verifies
-/// that it dials back and rolls back otherwise.
+/// Upgrades `openoxide-host` over its tunnel when the host can replace itself, else reinstalls it over
+/// SSH. Either way a build that does not dial back is rolled back.
 #[derive(Queueable)]
 pub struct UpdateAgent {
     pub server_id: u64,
@@ -61,6 +61,11 @@ impl UpdateAgent {
         })
         .await?;
 
+        if agent::update::available(server.id).await? {
+            return agent::update::apply(&server, &release)
+                .await
+                .map_err(laravel::Error::msg);
+        }
         self.update_over_ssh(&mut server).await
     }
 
@@ -154,6 +159,8 @@ impl CheckAgentHeartbeat {
                 }
                 .dispatch()
                 .await;
+                // Recovery can take minutes or be skipped; reachability is answered now.
+                ProbeServerHealth { server_id: server.id }.dispatch().await?;
             }
 
             let attempts = server.recovery_attempts.saturating_add(1);
@@ -227,28 +234,33 @@ impl RecoverAgent {
             return Ok(());
         }
 
-        let reason = match self.restart_over_ssh(&server).await {
-            Ok(()) => {
-                let wait = *laravel::config().section::<Agent>().recovery_wait;
-                if agent::wait_until_connected(server.id, wait).await {
-                    return Ok(());
+        let (reason, ssh_reachable) = match self.connect_over_ssh(&server).await {
+            Err(error) => (error, false),
+            Ok(session) => match self.restart_over_ssh(&session, &server).await {
+                Ok(()) => {
+                    let wait = *laravel::config().section::<Agent>().recovery_wait;
+                    if agent::wait_until_connected(server.id, wait).await {
+                        return Ok(());
+                    }
+                    ("The host service restarted but did not reconnect to the panel (check `journalctl -u openoxide-host` on the host: TLS/certificate errors are logged there)".to_string(), true)
                 }
-                "The host service restarted but did not reconnect to the panel (check `journalctl -u openoxide-host` on the host: TLS/certificate errors are logged there)".to_string()
-            }
-            Err(error) => error,
+                Err(error) => (error, true),
+            },
         };
 
-        mark_down(&mut server, &reason).await
+        mark_down(&mut server, &reason, ssh_reachable).await
     }
 
-    async fn restart_over_ssh(&self, server: &Server) -> Result<(), String> {
+    async fn connect_over_ssh(&self, server: &Server) -> Result<RusshSession, String> {
         let key_id = server.ssh_key_id.ok_or("No SSH key is attached for recovery")?;
         let key = SshKey::find(key_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or("The SSH key no longer exists")?;
-        let session = ssh_agent::connect(server, &key).await?;
+        ssh_agent::connect(server, &key).await
+    }
 
+    async fn restart_over_ssh(&self, session: &RusshSession, server: &Server) -> Result<(), String> {
         // Restarting an outdated binary (e.g. one built before mTLS) would fail the same way forever.
         let outdated = match server.agent_arch.as_deref() {
             Some(arch) => releases::latest_for(arch)
@@ -257,16 +269,22 @@ impl RecoverAgent {
                 .is_some_and(|release| needs_update(server, &release)),
             None => false,
         };
-        match ssh_agent::service_state(&session, server).await? {
-            Some(_) if !outdated => ssh_agent::restart(&session, server, None).await,
-            _ => ssh_agent::install(&session, server, None).await.map(drop),
+        match ssh_agent::service_state(session, server).await? {
+            Some(_) if !outdated => ssh_agent::restart(session, server, None).await,
+            _ => ssh_agent::install(session, server, None).await.map(drop),
         }
     }
 }
 
-async fn mark_down(server: &mut Server, reason: &str) -> laravel::Result<()> {
+/// A server SSH still reaches stays `Online`; only its agent is down.
+async fn mark_down(server: &mut Server, reason: &str, ssh_reachable: bool) -> laravel::Result<()> {
+    let status = if ssh_reachable {
+        server.status
+    } else {
+        ServerStatus::Offline
+    };
     update!(server {
-        status: ServerStatus::Offline,
+        status: status,
         agent_status: AgentStatus::Unreachable,
         agent_error: Some(reason),
     })
@@ -292,27 +310,30 @@ async fn mark_down(server: &mut Server, reason: &str) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Deletes metric rows older than the retention window in small chunks.
+/// Averages finished intervals of the metric history into its coarser tiers.
+#[derive(Queueable)]
+pub struct RollUpMetrics;
+
+#[job(timeout = 5.minutes())]
+impl RollUpMetrics {
+    async fn handle(self) -> laravel::Result<()> {
+        history::roll_up().await?;
+        Ok(())
+    }
+}
+
+/// Deletes metric rows past their tier's retention, after rolling up what they still hold.
 #[derive(Queueable)]
 pub struct PruneServerMetrics;
 
 #[job(timeout = 5.minutes())]
 impl PruneServerMetrics {
     async fn handle(self) -> laravel::Result<()> {
-        let days = u64::from(laravel::config().section::<Agent>().metrics_retention_days);
-        let cutoff = agent::seconds_ago(days * 86_400);
-
-        loop {
-            let deleted = ServerMetric::query()
-                .filter(ServerMetric::recorded_at.lt(cutoff))
-                .order_by(ServerMetric::recorded_at.asc())
-                .limit(PRUNE_CHUNK)
-                .delete()
-                .await?;
-            if deleted == 0 {
-                return Ok(());
-            }
+        if history::roll_up().await? {
+            let days = u64::from(laravel::config().section::<Agent>().metrics_retention_days);
+            history::prune(days * 86_400).await?;
         }
+        Ok(())
     }
 }
 

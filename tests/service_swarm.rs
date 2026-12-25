@@ -1,7 +1,7 @@
 //! The Swarm settings, scale and rollback endpoints: who may call them, what they refuse before
 //! reaching Docker, and the shape of validation errors the settings sheet renders per field.
 
-use app::models::{DeployMode, Project, Server, Service, ServiceKind, User};
+use app::models::{DeployMode, Project, Server, Service, ServiceKind, ServiceMount, User};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -236,6 +236,142 @@ async fn databases_stay_on_one_replica_and_scaling_is_bounded(app: Application) 
         .json(json!({ "replicas": 5000 }))
         .await
         .assert_unprocessable();
+
+    // The other two ways to set a count refuse it as well, naming the field and the reason.
+    let advanced = app
+        .put(format!("/services/{}/swarm", db.service.id))
+        .acting_as(&db.owner)
+        .json(json!({ "settings": { "mode": { "Replicated": { "Replicas": 2 } } } }))
+        .await;
+    advanced.assert_unprocessable();
+    let message = advanced.json()["errors"]["mode.Replicated.Replicas"][0].to_string();
+    assert!(message.contains("one data directory"), "{message}");
+    app.patch(format!("/services/{}", db.service.id))
+        .acting_as(&db.owner)
+        .json(json!({ "replicas": 2 }))
+        .await
+        .assert_unprocessable();
+    assert_eq!(Service::find_or_fail(db.service.id).await?.replicas, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn advanced_and_the_service_share_one_replica_count(app: Application) -> laravel::Result<()> {
+    let f = fixture(ServiceKind::App, DeployMode::Swarm).await?;
+    let url = format!("/services/{}", f.service.id);
+
+    let saved = app
+        .put(format!("{url}/swarm"))
+        .acting_as(&f.owner)
+        .json(json!({ "settings": { "mode": { "Replicated": { "Replicas": 3 } } } }))
+        .await;
+    saved.assert_ok();
+    let service = Service::find_or_fail(f.service.id).await?;
+    assert_eq!(service.replicas, 3);
+    assert_eq!(
+        service.swarm().unwrap().take_replicas(),
+        None,
+        "no second count is stored"
+    );
+
+    app.patch(&url)
+        .acting_as(&f.owner)
+        .json(json!({ "replicas": 5 }))
+        .await
+        .assert_redirect();
+    let shown = app.get(format!("{url}/swarm")).acting_as(&f.owner).await;
+    assert_eq!(shown.json()["settings"]["mode"]["Replicated"]["Replicas"], 5);
+
+    // Saving something else keeps the count.
+    app.patch(format!("{url}/swarm/labels"))
+        .acting_as(&f.owner)
+        .json(json!({ "team": "a" }))
+        .await
+        .assert_ok();
+    assert_eq!(Service::find_or_fail(f.service.id).await?.replicas, 5);
+    Ok(())
+}
+
+#[laravel::test]
+async fn settings_show_what_a_deploy_applies_when_nothing_is_saved(app: Application) -> laravel::Result<()> {
+    let f = fixture(ServiceKind::App, DeployMode::Swarm).await?;
+    let mut service = Service::find_or_fail(f.service.id).await?;
+    update!(service {
+        restart_policy: Some("on-failure"),
+        container_labels: Some("team=core"),
+    })
+    .await?;
+    let url = format!("/services/{}/swarm", f.service.id);
+
+    let view = app.get(&url).acting_as(&f.owner).await.json();
+    assert!(view["settings"]["update_config"].is_null(), "{view}");
+    assert_eq!(view["defaults"]["update_config"]["Order"], "start-first");
+    assert_eq!(view["defaults"]["restart_policy"]["Condition"], "on-failure");
+    assert_eq!(view["defaults"]["labels"]["team"], "core");
+
+    create!(ServiceMount {
+        service_id: f.service.id,
+        mount_type: "volume",
+        source: "data",
+        target: "/data",
+        read_only: false,
+    })
+    .await?;
+    let view = app.get(&url).acting_as(&f.owner).await.json();
+    assert_eq!(view["defaults"]["update_config"]["Order"], "stop-first");
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_node_pin_stays_behind_when_the_service_leaves_its_cluster(app: Application) -> laravel::Result<()> {
+    let f = fixture(ServiceKind::App, DeployMode::Swarm).await?;
+    let mut servers = Vec::new();
+    for cluster in ["one", "one", "two"] {
+        let mut server = server_in_swarm(&f.owner, Some("manager")).await?;
+        update!(server {
+            swarm_cluster_id: Some(cluster)
+        })
+        .await?;
+        servers.push(server.id);
+    }
+    let mut service = Service::find_or_fail(f.service.id).await?;
+    update!(service {
+        server_id: Some(servers[0]),
+        swarm_settings: Some(json!({ "pinned_node": "node-a" }).to_string()),
+    })
+    .await?;
+
+    for (server, pinned) in [(servers[1], Some("node-a")), (servers[2], None)] {
+        app.patch(format!("/services/{}", service.id))
+            .acting_as(&f.owner)
+            .json(json!({ "server_id": server }))
+            .await
+            .assert_redirect();
+        let settings = Service::find_or_fail(service.id).await?.swarm().unwrap();
+        assert_eq!(settings.pinned_node.as_deref(), pinned);
+    }
+    Ok(())
+}
+
+#[path = "../database/migrations/2026_12_23_000100_move_swarm_replicas_to_services.rs"]
+mod move_swarm_replicas;
+
+#[laravel::test]
+async fn an_older_count_inside_the_mode_moves_to_the_service(_app: Application) -> laravel::Result<()> {
+    let f = fixture(ServiceKind::App, DeployMode::Swarm).await?;
+    let mut service = Service::find_or_fail(f.service.id).await?;
+    update!(service {
+        swarm_settings: Some(r#"{"mode":{"Replicated":{"Replicas":4}},"labels":{"team":"a"}}"#),
+    })
+    .await?;
+
+    laravel::db::transaction(async |tx| move_swarm_replicas::migrate(tx).await).await?;
+
+    let service = Service::find_or_fail(f.service.id).await?;
+    assert_eq!(service.replicas, 4);
+    let mut settings = service.swarm().unwrap();
+    assert_eq!(settings.take_replicas(), None);
+    assert_eq!(settings.labels.unwrap()["team"], "a");
     Ok(())
 }
 

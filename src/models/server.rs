@@ -68,8 +68,6 @@ pub struct Server {
     pub docker_version: Option<String>,
     pub os_info: Option<String>,
     pub agent_url: Option<String>,
-    /// Direct gRPC endpoint of a `host_runner`; empty for hosts that dial the tunnel listener.
-    pub grpc_endpoint: Option<String>,
     #[default]
     pub agent_protocol: String,
     #[serde(skip)]
@@ -103,6 +101,10 @@ pub struct Server {
     #[serde(skip)]
     pub next_recovery_at: Option<Timestamp>,
     pub last_checked_at: Option<Timestamp>,
+    /// Consecutive failed health probes.
+    #[default]
+    #[serde(skip)]
+    pub check_failures: i32,
     #[default]
     pub proxy_status: ProxyStatus,
     pub proxy_acme_email: Option<String>,
@@ -145,6 +147,24 @@ impl Server {
     /// Privileged commands over SSH go through `sudo -n` for every other login.
     pub fn needs_sudo(&self) -> bool {
         self.username != "root"
+    }
+
+    /// An address Let's Encrypt can be given: trimmed, with a dotted domain.
+    pub fn usable_acme_email(email: &str) -> Option<String> {
+        let email = email.trim();
+        let (local, domain) = email.split_once('@')?;
+        let usable =
+            !local.is_empty() && domain.contains('.') && !domain.contains('@') && !email.contains(char::is_whitespace);
+        usable.then(|| email.to_string())
+    }
+
+    /// The Let's Encrypt contact: the chosen one, else the login email of the server's owner.
+    pub async fn acme_contact(&self, chosen: Option<&str>) -> laravel::Result<Option<String>> {
+        if let Some(email) = chosen.map(str::trim).filter(|email| !email.is_empty()) {
+            return Ok(Some(email.to_string()));
+        }
+        let owner = User::find(self.user_id).await?;
+        Ok(owner.and_then(|owner| Self::usable_acme_email(&owner.email)))
     }
 
     pub fn swarm_manager(&self) -> bool {

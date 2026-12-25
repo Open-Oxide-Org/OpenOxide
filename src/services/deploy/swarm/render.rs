@@ -10,7 +10,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::settings::{
-    Context, ModeKind, SWARM_NETWORK, SettingsError, SwarmSettings, UpdateConfig, format_duration, is_token,
+    Context, ModeKind, SWARM_NETWORK, SettingsError, SwarmSettings, UpdateConfig, UpdateOrder, format_duration,
+    is_token,
 };
 
 #[derive(Debug, Clone)]
@@ -30,7 +31,7 @@ pub enum Mount {
 }
 
 impl Mount {
-    fn is_node_local(&self) -> bool {
+    pub fn is_node_local(&self) -> bool {
         !matches!(self, Self::Config { .. })
     }
 }
@@ -97,9 +98,10 @@ pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered,
         );
     }
 
+    let has_local_mounts = input.mounts.iter().any(Mount::is_node_local);
+    let keeps_local_data = input.context.is_database || has_local_mounts;
     let mut placement = placement(settings);
     if placement.constraints.is_empty() {
-        let has_local_mounts = input.mounts.iter().any(Mount::is_node_local);
         let node = settings.pinned_node.as_deref().or(input.first_deploy_node);
         match (node, has_local_mounts) {
             (Some(node), _) => placement.constraints.push(format!("node.hostname == {node}")),
@@ -275,11 +277,11 @@ pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered,
             placement: placement.into_out(),
             update_config: Some(update_out(
                 settings.update_config.as_ref(),
-                UpdateConfig::dokploy_update_default(),
+                UpdateConfig::update_default(keeps_local_data),
             )),
             rollback_config: Some(update_out(
                 settings.rollback_config.as_ref(),
-                UpdateConfig::dokploy_rollback_default(),
+                UpdateConfig::rollback_default(keeps_local_data),
             )),
             restart_policy: restart,
             resources: settings.resources.as_ref().map(resources_out),
@@ -341,19 +343,19 @@ pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered,
 
 impl UpdateConfig {
     /// Dokploy's `generateConfigContainer` defaults.
-    pub fn dokploy_update_default() -> Self {
+    /// What an unset `update_config` deploys with.
+    pub fn update_default(keeps_local_data: bool) -> Self {
         Self {
-            parallelism: Some(1),
-            order: Some("start-first".into()),
             failure_action: Some("rollback".into()),
-            ..Self::default()
+            ..Self::rollback_default(keeps_local_data)
         }
     }
 
-    pub fn dokploy_rollback_default() -> Self {
+    /// What an unset `rollback_config` deploys with.
+    pub fn rollback_default(keeps_local_data: bool) -> Self {
         Self {
             parallelism: Some(1),
-            order: Some("start-first".into()),
+            order: Some(UpdateOrder::default_for(keeps_local_data).as_str().into()),
             ..Self::default()
         }
     }
@@ -505,7 +507,7 @@ fn format_bytes(bytes: u64) -> String {
     const UNITS: [(u64, &str); 3] = [(1 << 30, "g"), (1 << 20, "m"), (1 << 10, "k")];
     UNITS
         .iter()
-        .find(|(size, _)| bytes >= *size && bytes % size == 0)
+        .find(|(size, _)| bytes >= *size && bytes.is_multiple_of(*size))
         .map_or_else(|| format!("{bytes}b"), |(size, unit)| format!("{}{unit}", bytes / size))
 }
 

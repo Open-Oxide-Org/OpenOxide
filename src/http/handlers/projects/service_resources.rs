@@ -15,11 +15,13 @@ use crate::http::dto::services::{
 use crate::http::handlers::projects::services as service_handlers;
 use crate::jobs::SyncRoutes;
 use crate::models::{
-    CertificateType, Destination, DestinationPolicy, ProxyStatus, Schedule, SchedulePolicy, Server, Service,
-    ServiceBackup, ServiceDomain, ServiceKind, ServiceMount, ServicePolicy, ServicePort, ServiceRedirect,
+    AuditChange, CertificateType, Destination, DestinationPolicy, ProxyStatus, Schedule, SchedulePolicy, Server,
+    Service, ServiceBackup, ServiceDomain, ServiceKind, ServiceMount, ServicePolicy, ServicePort, ServiceRedirect,
     ServiceSecurity, User,
 };
 use crate::services::deploy::{is_file_name, is_volume_name};
+use crate::services::dns::Dns;
+use crate::services::public_ip;
 use crate::services::routing::{valid_path, valid_reference};
 
 /// Applies a domain change to the proxy without waiting for the next deployment.
@@ -39,6 +41,27 @@ async fn load_service_for_update(user: &User, service_id: u64) -> laravel::Resul
     let service = Service::query().with(Service::project).find_or_fail(service_id).await?;
     user.authorize(ServicePolicy::update, &service).await?;
     Ok(service)
+}
+
+/// Creates the host's DNS record before the domain is saved, so a failure leaves nothing half done.
+async fn point_dns(
+    user: &User,
+    service: &Service,
+    form: &SaveServiceDomain,
+    gateway: &Dns,
+) -> laravel::Result<Option<String>> {
+    let Some(zone_id) = form.dns_zone_id else {
+        return Ok(None);
+    };
+    let Some(project) = service.project.try_loaded() else {
+        return Err(laravel::abort(404));
+    };
+    let server = match service.server_id {
+        Some(id) => Server::find(id).await?,
+        None => None,
+    };
+    let ip = server.as_ref().and_then(public_ip::server_public_ip);
+    actions::dns::point_host(user, project, gateway, zone_id, &form.host, ip).await
 }
 
 fn ensure_belongs_to(schedule: &Schedule, service: &Service) -> laravel::Result<()> {
@@ -142,12 +165,15 @@ fn domain_routing(form: &SaveServiceDomain) -> laravel::Result<DomainRouting> {
 pub async fn store_domain(
     Authenticated(user): Authenticated<User>,
     service: Service,
+    gateway: Inject<Dns>,
     Valid(form): Valid<SaveServiceDomain>,
 ) -> laravel::Result<Redirect> {
     let service = load_service_for_update(&user, service.id).await?;
     let host = form.host.as_str();
     let routing = domain_routing(&form)?;
     ensure_route_free(&service, host, &routing.path, None).await?;
+    // Boxed so its state is not held in the handler future, which tests poll on a small stack.
+    let dns_note = Box::pin(point_dns(&user, &service, &form, &gateway)).await?;
 
     create!(ServiceDomain {
         service_id: service.id,
@@ -186,6 +212,10 @@ pub async fn store_domain(
         }
         _ => "Domain added.",
     };
+    let status = match dns_note {
+        Some(note) => format!("{status} {note}"),
+        None => status.to_string(),
+    };
 
     Ok(redirect!(service_handlers::show, &service).with("status", status))
 }
@@ -193,6 +223,7 @@ pub async fn store_domain(
 pub async fn update_domain(
     Authenticated(user): Authenticated<User>,
     domain: ServiceDomain,
+    gateway: Inject<Dns>,
     Valid(form): Valid<SaveServiceDomain>,
 ) -> laravel::Result<Redirect> {
     let mut domain = ServiceDomain::find_or_fail(domain.id).await?;
@@ -201,7 +232,10 @@ pub async fn update_domain(
     let host = form.host.clone();
     let routing = domain_routing(&form)?;
     ensure_route_free(&service, &host, &routing.path, Some(domain.id)).await?;
+    // Boxed so its state is not held in the handler future, which tests poll on a small stack.
+    let dns_note = Box::pin(point_dns(&user, &service, &form, &gateway)).await?;
 
+    let before = domain.clone();
     update!(domain {
         host: &host,
         path: &routing.path,
@@ -218,17 +252,23 @@ pub async fn update_domain(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.domain_updated",
         "deployments",
         "service_domain",
         Some(&host),
         None,
+        AuditChange::between(&before, &domain).await,
     )
     .await;
 
-    Ok(redirect!(service_handlers::show, service_id).with("status", "Domain updated."))
+    let status = match dns_note {
+        Some(note) => format!("Domain updated. {note}"),
+        None => "Domain updated.".to_string(),
+    };
+
+    Ok(redirect!(service_handlers::show, service_id).with("status", status))
 }
 
 pub async fn destroy_domain(
@@ -363,6 +403,7 @@ pub async fn update_security(
         Some(password) => hash::make(password).await?.into_string(),
         None => security.password_hash.clone(),
     };
+    let before = security.clone();
     update!(security {
         username: &form.username,
         password_hash: &password_hash,
@@ -370,13 +411,14 @@ pub async fn update_security(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.security_updated",
         "deployments",
         "service",
         Some(&service.name),
         Some(&form.username),
+        AuditChange::between(&before, &security).await,
     )
     .await;
 
@@ -459,6 +501,7 @@ pub async fn update_port(
     validate_port(&form)?;
     let service_id = port.service_id;
 
+    let before = port.clone();
     update!(port {
         published_port: form.published_port,
         target_port: form.target_port,
@@ -467,13 +510,14 @@ pub async fn update_port(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.port_updated",
         "deployments",
         "service_port",
         Some(&format!("{}:{}", form.published_port, form.target_port)),
         None,
+        AuditChange::between(&before, &port).await,
     )
     .await;
 
@@ -546,6 +590,7 @@ pub async fn update_mount(
     let service_id = mount.service_id;
     let target = form.target.clone();
 
+    let before = mount.clone();
     update!(mount {
         mount_type: &form.mount_type,
         source: &form.source,
@@ -555,13 +600,14 @@ pub async fn update_mount(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.mount_updated",
         "deployments",
         "service_mount",
         Some(&target),
         None,
+        AuditChange::between(&before, &mount).await,
     )
     .await;
 
@@ -627,6 +673,7 @@ pub async fn update_redirect(
     let service_id = redirect_row.service_id;
     let regex = form.regex.clone();
 
+    let before = redirect_row.clone();
     update!(redirect_row {
         regex: &regex,
         replacement: &form.replacement,
@@ -635,13 +682,14 @@ pub async fn update_redirect(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.redirect_updated",
         "deployments",
         "service_redirect",
         Some(&regex),
         None,
+        AuditChange::between(&before, &redirect_row).await,
     )
     .await;
 
@@ -774,6 +822,7 @@ pub async fn update_backup(
     let fields = backup_fields(&user, &service, &form).await?;
     let service_id = backup.service_id;
 
+    let before = backup.clone();
     update!(backup {
         destination_id: form.destination_id,
         name: &form.name,
@@ -798,13 +847,14 @@ pub async fn update_backup(
         .await?;
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.backup_updated",
         "deployments",
         "service_backup",
         Some(&form.name),
         None,
+        AuditChange::between(&before, &backup).await,
     )
     .await;
 
@@ -820,7 +870,24 @@ pub async fn update_backup_enabled(
     load_service_for_update(&user, backup.service_id).await?;
     let service_id = backup.service_id;
 
+    let before = backup.clone();
     update!(backup { enabled: form.enabled }).await?;
+
+    let action = if form.enabled {
+        "service.backup_resumed"
+    } else {
+        "service.backup_paused"
+    };
+    AuditRecorded::emit_changed(
+        &user,
+        action,
+        "deployments",
+        "service_backup",
+        Some(&backup.name),
+        None,
+        AuditChange::between(&before, &backup).await,
+    )
+    .await;
 
     let status = if form.enabled {
         "Backup enabled."
@@ -924,6 +991,7 @@ pub async fn update_schedule(
 
     let shell_type = form.shell_type.unwrap_or(schedule.shell_type);
 
+    let before = schedule.clone();
     update!(schedule {
         name: &form.name,
         cron_expression: &form.cron_expression,
@@ -937,13 +1005,14 @@ pub async fn update_schedule(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "schedule.updated",
         "deployments",
         "schedule",
         Some(&form.name),
         Some(&form.cron_expression),
+        AuditChange::between(&before, &schedule).await,
     )
     .await;
 
@@ -959,7 +1028,7 @@ pub async fn update_schedule_enabled(
     let service = load_service_for_update(&user, service.id).await?;
     ensure_belongs_to(&schedule, &service)?;
     user.authorize(SchedulePolicy::update, &schedule).await?;
-    update!(schedule { enabled: form.enabled }).await?;
+    actions::schedules::set_enabled(&user, &mut schedule, form.enabled).await?;
 
     let status = if form.enabled {
         "Schedule enabled."

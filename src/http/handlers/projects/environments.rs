@@ -6,7 +6,7 @@ use laravel::validation::invalid;
 use crate::events::AuditRecorded;
 use crate::http::dto::environments::{SaveEnvironment, UpdateEnvironment};
 use crate::http::handlers::projects;
-use crate::models::{Environment, EnvironmentPolicy, Project, ProjectPolicy, Service, User};
+use crate::models::{AuditChange, Environment, EnvironmentPolicy, Project, ProjectPolicy, Service, User};
 
 pub async fn store(
     Authenticated(user): Authenticated<User>,
@@ -48,19 +48,21 @@ pub async fn update(
     user.authorize(EnvironmentPolicy::update, &env).await?;
     let project_id = env.project_id;
 
+    let before = env.clone();
     update!(env {
         name: &form.name,
         description: form.description.as_deref(),
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "environment.updated",
         "deployments",
         "environment",
         Some(&form.name),
         None,
+        AuditChange::between(&before, &env).await,
     )
     .await;
 

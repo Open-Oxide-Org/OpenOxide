@@ -1,15 +1,16 @@
 use hmac::{Hmac, Mac};
 use laravel::http::{Json, StatusCode};
-use laravel::model::update;
 use laravel::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::actions;
+use crate::events::GitPushed;
 use crate::http::dto::errors::ApiError;
-use crate::models::{Deployment, GitProvider, Project, Service, ServiceKind, User};
+use crate::models::{GitProvider, Project, Service, ServiceKind, User};
 use crate::services::deploy::repository_aliases;
+use crate::services::git;
 
 /// A delivery, reduced to what deciding on a deployment needs.
 struct Delivery {
@@ -302,19 +303,21 @@ async fn deploy(delivery: Delivery, proof: Proof, body: &[u8]) -> laravel::Resul
         return Err(unauthorized());
     }
 
-    let (mut queued, mut skipped) = (Vec::new(), Vec::new());
+    let (mut queued, mut pending, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for (service, user_id, commit) in matched {
         let owner = User::query().find_or_fail(user_id).await?;
+        let _ = GitPushed {
+            service_id: service.id,
+            branch: service.branch.clone(),
+            commit: commit.clone(),
+        }
+        .dispatch()
+        .await;
         // A redelivery returns the deployment it already created.
         let request_id = delivery.id.as_ref().map(|id| format!("{}:{id}", delivery.kind));
-        match actions::deployments::start(&owner, &service, request_id.as_deref()).await {
-            Ok(deployment) => {
-                update!(Deployment::query().filter(Deployment::id.eq(deployment.id)) {
-                    commit_sha: commit,
-                })
-                .await?;
-                queued.push(deployment.id);
-            }
+        match actions::deployments::push(&owner, &service, request_id.as_deref(), commit.as_deref()).await {
+            Ok(Some(deployment)) => queued.push(deployment.id),
+            Ok(None) => pending.push(service.id),
             Err(error) => {
                 tracing::warn!(service = service.id, %error, "webhook deploy was not queued");
                 skipped.push(service.id);
@@ -324,7 +327,7 @@ async fn deploy(delivery: Delivery, proof: Proof, body: &[u8]) -> laravel::Resul
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({ "deployments": queued, "skipped_services": skipped })),
+        Json(json!({ "deployments": queued, "pending_services": pending, "skipped_services": skipped })),
     ))
 }
 
@@ -392,6 +395,13 @@ pub async fn gitea(request: Request) -> laravel::Result<(StatusCode, Json<Value>
 }
 
 pub async fn bitbucket(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    if !git::BITBUCKET_ENABLED {
+        return Err(ApiError::response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "bitbucket_disabled",
+            git::BITBUCKET_DISABLED,
+        ));
+    }
     let proof = prefixed_signature(&request, "x-hub-signature").ok_or_else(unauthorized)?;
     let body = request.content().ok_or_else(unauthorized)?.to_vec();
     let pushes = match request.header("x-event-key") {

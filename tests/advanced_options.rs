@@ -325,7 +325,7 @@ async fn a_mount_needs_a_real_volume_name_and_its_own_container_path(app: Applic
 }
 
 #[laravel::test]
-async fn resolved_vault_secrets_reach_the_container_exactly_as_stored(app: Application) -> laravel::Result<()> {
+async fn resolved_vault_secrets_reach_the_container_exactly_as_stored(_app: Application) -> laravel::Result<()> {
     use app::services::vault::resolve_references;
 
     let user = create!(User {

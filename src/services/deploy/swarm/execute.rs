@@ -157,10 +157,13 @@ pub(crate) async fn deploy(
         }
     }
 
-    let has_local_mounts = swarm_plan
-        .mounts
-        .iter()
-        .any(|mount| !matches!(mount, Mount::Config { .. }));
+    let has_local_mounts = swarm_plan.mounts.iter().any(Mount::is_node_local);
+    // Explicit constraints choose the node themselves, so this one may not hold the data.
+    let placed_by_user = swarm_plan
+        .settings
+        .placement
+        .as_ref()
+        .is_some_and(|placement| !placement.constraints.is_empty());
     let input = RenderInput {
         service_id: container.service_id as i64,
         image: &image,
@@ -237,7 +240,7 @@ pub(crate) async fn deploy(
             service_version: before.version,
             update_state: converged.state,
             image_digest,
-            pinned_node: has_local_mounts.then(|| node.clone()).flatten(),
+            pinned_node: node.clone().filter(|_| has_local_mounts && !placed_by_user),
         }),
         ..Released::default()
     };

@@ -11,11 +11,16 @@ use serde::Serialize;
 pub mod analytics_syncs;
 pub mod backup_objects;
 pub mod backup_restores;
+pub mod db_studio;
 pub mod environment_variables;
 pub mod environments;
 pub mod service_analytics;
 pub mod service_bulk_actions;
+pub mod service_database_metrics;
+pub mod service_database_queries;
 pub mod service_domain_validations;
+pub mod service_domain_zone_syncs;
+pub mod service_domain_zones;
 pub mod service_drops;
 pub mod service_resources;
 pub mod service_scalings;
@@ -30,16 +35,16 @@ use crate::http::dto::environments::EnvironmentView;
 use crate::http::dto::projects::{ProjectCardView, SaveProject, ServiceSummary};
 use crate::http::dto::services::ServiceView;
 use crate::models::{
-    Deployment, DeploymentStatus, Environment, GitProvider, Project, ProjectPolicy, Registry, Server, Service, Tag,
-    User, VaultProvider, Workspace,
+    AuditChange, Deployment, DeploymentStatus, Environment, GitProvider, Project, ProjectPolicy, Registry, Server,
+    ServerStatus, Service, Tag, User, VaultProvider, Workspace,
 };
+use crate::services::topology;
 
 fn slugify(input: &str) -> String {
     let slug = input.slug();
     if slug.is_empty() { "project".to_string() } else { slug }
 }
 
-#[laravel::auth::page(home)]
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
@@ -58,14 +63,33 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
     )?;
 
     let project_ids: Vec<_> = projects.iter().map(|project| project.id).collect();
-    let mut services = Service::query()
+    let services = Service::query()
         .filter(Service::project_id.is_in(project_ids))
         .order_by(Service::id.asc())
         .get()
+        .await?;
+    let server_statuses: HashMap<u64, ServerStatus> = Server::query()
+        .filter(
+            Server::id.is_in(
+                services
+                    .iter()
+                    .filter_map(|service| service.server_id)
+                    .collect::<Vec<_>>(),
+            ),
+        )
+        .get()
         .await?
         .into_iter()
+        .map(|server| (server.id, server.status))
+        .collect();
+    let mut services = services
+        .into_iter()
         .fold(HashMap::<u64, Vec<ServiceSummary>>::new(), |mut grouped, service| {
-            grouped.entry(service.project_id).or_default().push(service.into());
+            let server_status = service.server_id.and_then(|id| server_statuses.get(&id).copied());
+            grouped
+                .entry(service.project_id)
+                .or_default()
+                .push(ServiceSummary::new(service, server_status));
             grouped
         });
     let projects: Vec<_> = projects
@@ -97,7 +121,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, project: Project) ->
             .order_by(Service::id.desc())
             .get(),
         Server::query()
-            .filter(crate::in_workspace!(Server, scope))
+            .filter(crate::workspace_servers!(scope))
             .order_by(Server::id.desc())
             .get(),
         project.environments().order_by(Environment::id.asc()).get(),
@@ -115,6 +139,15 @@ pub async fn show(Authenticated(user): Authenticated<User>, project: Project) ->
             .get(),
     )?;
 
+    let dependencies: Vec<_> = topology::project_edges(&services, &servers, &environments)
+        .await?
+        .into_iter()
+        .map(|edge| ProjectDependency {
+            source_service_id: edge.source_service_id,
+            target_service_id: edge.target_service_id,
+            env_key: edge.env_key,
+        })
+        .collect();
     let environment_views: Vec<EnvironmentView> = environments.into_iter().map(EnvironmentView::from).collect();
     let service_ids: Vec<_> = services.iter().map(|service| service.id).collect();
     let active_service_ids: HashSet<_> = Deployment::query()
@@ -127,7 +160,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, project: Project) ->
         .into_iter()
         .map(|service| ProjectServiceView {
             has_active_deployment: active_service_ids.contains(&service.id),
-            service: ServiceView::from(service),
+            service: ServiceView::new(service, &servers),
         })
         .collect();
 
@@ -136,9 +169,10 @@ pub async fn show(Authenticated(user): Authenticated<User>, project: Project) ->
         props! {
             project => project,
             services => service_views,
+            dependencies => dependencies,
             servers => servers,
             environments => environment_views,
-            gitProviders => git_providers.into_iter().map(crate::http::handlers::git_providers::to_view).collect::<Vec<_>>(),
+            gitProviders => crate::http::handlers::git_providers::to_views(git_providers),
             registries => registries,
             vaultProviders => vault_providers,
         },
@@ -150,6 +184,14 @@ struct ProjectServiceView {
     #[serde(flatten)]
     service: ServiceView,
     has_active_deployment: bool,
+}
+
+/// One service calling another, with the name (never the value) of the variable that links them.
+#[derive(Serialize)]
+struct ProjectDependency {
+    source_service_id: u64,
+    target_service_id: u64,
+    env_key: String,
 }
 
 async fn resolve_tag_ids(user_id: u64, tag_ids: &[u64], tag_names: &[String]) -> laravel::Result<Vec<u64>> {
@@ -263,6 +305,8 @@ pub async fn update(
         invalid!(name => "A project with this name already exists.");
     }
 
+    let before = project.clone();
+    let tags_before = project.tags().get().await?;
     db::transaction(async |_| {
         update!(project {
             name: &form.name,
@@ -282,13 +326,16 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit(
+    let mut changes = AuditChange::between(&before, &project).await;
+    changes.extend(AuditChange::tags(&tags_before, &project.tags().get().await?));
+    AuditRecorded::emit_changed(
         &user,
         "project.updated",
         "deployments",
         "project",
         Some(project.name.as_str()),
         None,
+        changes,
     )
     .await;
 

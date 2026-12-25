@@ -7,7 +7,7 @@ use laravel::validation::invalid;
 use crate::events::AuditRecorded;
 use crate::http::dto::services::SaveServiceDrop;
 use crate::http::handlers::projects::services;
-use crate::models::{Service, ServiceKind, ServicePolicy, User};
+use crate::models::{AuditChange, Service, ServiceKind, ServicePolicy, User};
 use crate::services::deploy::archive::{self, forget};
 
 const EXTENSIONS: [&str; 4] = [".zip", ".tar", ".tar.gz", ".tgz"];
@@ -61,6 +61,7 @@ pub async fn store(
 
     let previous = service.drop_archive_path.clone();
     let mut service = service;
+    let before = service.clone();
     update!(service {
         source_type: Some("DROP"),
         drop_build_path: build_path,
@@ -80,13 +81,14 @@ pub async fn store(
         }
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "service.drop_saved",
         "deployments",
         "service",
         Some(&service.name),
         None,
+        AuditChange::between(&before, &service).await,
     )
     .await;
 
@@ -99,6 +101,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, service: Service)
     user.authorize(ServicePolicy::update, &service).await?;
 
     if let Some(path) = service.drop_archive_path.clone() {
+        let before = service.clone();
         update!(service {
             drop_archive_path: None::<String>,
             drop_archive_name: None::<String>,
@@ -108,6 +111,17 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, service: Service)
         })
         .await?;
         forget(&path).await;
+
+        AuditRecorded::emit_changed(
+            &user,
+            "service.drop_removed",
+            "deployments",
+            "service",
+            Some(&service.name),
+            None,
+            AuditChange::between(&before, &service).await,
+        )
+        .await;
     }
 
     Ok(redirect!(services::show, &service).with("status", "Archive removed."))

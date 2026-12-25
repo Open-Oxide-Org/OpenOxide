@@ -165,7 +165,12 @@ fn serve(mut stream: UnixStream, daemon: Daemon, log: &Log) {
         other => (500, json!({"message": other})),
     };
     log.lock().unwrap().push((line, body, stdin));
-    let reply = reply.to_string();
+    // A 204 has no body. The client hangs up after its head, so writing one races with the close.
+    let reply = if status == 204 {
+        String::new()
+    } else {
+        reply.to_string()
+    };
     write!(
         stream,
         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::server_leases;
 use crate::events::{AuditRecorded, SwarmAction, SwarmFailureCode, SwarmOperationChanged, SwarmPhase};
-use crate::models::{Server, User};
+use crate::models::{Server, ServerStatus, User};
 use crate::services::swarm::{self, JoinError, MoveBlock, NodeChange, NodeChangeError, RemoveNodeError};
 use crate::services::swarm_snapshots;
 
@@ -162,7 +162,7 @@ impl RunSwarmOperation {
     /// Stores and pushes the fresh state of every cluster the operation touched, before its outcome is
     /// announced, so clients already show the result when they hear it. A failure may have changed a
     /// cluster halfway, so it is read too.
-    async fn publish_snapshots(&self, extra: &[u64]) {
+    async fn publish_snapshots(&self, extra: &[u64], cached: &[u64]) {
         let mut ids = vec![self.operation.server_id()];
         if let SwarmOperation::Join { manager_server_id, .. } = &self.operation {
             ids.push(*manager_server_id);
@@ -170,14 +170,15 @@ impl RunSwarmOperation {
         ids.extend_from_slice(extra);
         ids.sort_unstable();
         ids.dedup();
-        if let Err(error) = swarm_snapshots::capture(&ids).await {
+        if let Err(error) = swarm_snapshots::capture_with(&ids, cached).await {
             tracing::warn!(%error, "Could not refresh the Swarm snapshot after an operation");
         }
     }
 
     async fn settle(&self, outcome: Result<Done, Failure>) {
         let extra = outcome.as_ref().map(|done| done.refresh.clone()).unwrap_or_default();
-        self.publish_snapshots(&extra).await;
+        let cached = outcome.as_ref().map(|done| done.cached.clone()).unwrap_or_default();
+        self.publish_snapshots(&extra, &cached).await;
         let event = match outcome {
             Ok(done) => SwarmOperationChanged {
                 message: Some(done.message),
@@ -238,7 +239,7 @@ impl RunSwarmOperation {
     }
 
     async fn leave(&self, server_id: u64, force: bool) -> Result<Done, Failure> {
-        let mut server = load(server_id).await?;
+        let server = load(server_id).await?;
         let docker = docker(&server)?;
         let status = swarm::status(&docker).await.map_err(Failure::remote)?;
         if !force && swarm::is_last_manager(&status) && swarm::stack_count(&docker).await.map_err(Failure::remote)? > 0
@@ -249,21 +250,37 @@ impl RunSwarmOperation {
             ));
         }
         let previous_cluster_id = status.cluster_id.clone().or_else(|| server.swarm_cluster_id.clone());
-        let survivor = swarm::surviving_manager(&server).await;
-        if let (Some((_, survivor)), Some(node_id), true) = (&survivor, status.node_id.as_deref(), status.manager) {
+        let node_id = status.node_id.clone().or_else(|| server.swarm_node_id.clone());
+        // A manager recorded as online may not answer; the leave must not wait on it.
+        let survivor = match swarm::surviving_manager(&server).await {
+            Some((survivor, docker)) if swarm::status(&docker).await.is_ok_and(|status| status.manager) => {
+                Some((survivor, docker))
+            }
+            _ => None,
+        };
+        if let (Some((_, survivor)), Some(node_id), true) = (&survivor, node_id.as_deref(), status.manager) {
             swarm::demote_leaving(survivor, node_id).await;
         }
         // Docker only lets a manager leave when forced; the panel's own guard above is the safety net.
-        swarm::leave(&docker, force || status.manager)
-            .await
-            .map_err(Failure::remote)?;
-        if let (Some((_, survivor)), Some(node_id)) = (&survivor, status.node_id.as_deref()) {
+        if !(force && status.state == "inactive") {
+            swarm::leave(&docker, force || status.manager)
+                .await
+                .map_err(Failure::remote)?;
+        }
+        if let (Some((_, survivor)), Some(node_id)) = (&survivor, node_id.as_deref()) {
             swarm::forget_left_node(survivor, node_id).await;
         }
-        swarm::sync(&mut server).await.map_err(Failure::remote)?;
+        swarm::clear_swarm_fields(server.clone())
+            .await
+            .map_err(Failure::remote)?;
         self.audit(&server, "server.swarm_left").await;
 
-        let mut done = Done::new(format!("{} left the Swarm.", server.name)).in_cluster(status.cluster_id);
+        let mut done = Done::new(format!("{} left the Swarm.", server.name)).in_cluster(previous_cluster_id.clone());
+        if let (Some(cluster_id), Some(node_id)) = (previous_cluster_id.as_deref(), node_id.as_deref()) {
+            done.cached = swarm_snapshots::forget_node(server.user_id, cluster_id, node_id)
+                .await
+                .map_err(Failure::remote)?;
+        }
         if let Some((survivor, _)) = &survivor {
             done.refresh.push(survivor.id);
         }
@@ -408,6 +425,8 @@ struct Done {
     cluster_id: Option<String>,
     /// Other servers whose cluster changed and must be read again.
     refresh: Vec<u64>,
+    /// Servers whose stored snapshot changed without a read, for clients to apply.
+    cached: Vec<u64>,
 }
 
 impl Done {
@@ -417,6 +436,7 @@ impl Done {
             warnings: Vec::new(),
             cluster_id: None,
             refresh: Vec::new(),
+            cached: Vec::new(),
         }
     }
 
@@ -484,7 +504,9 @@ async fn cluster_managers(user_id: u64, cluster_id: Option<&str>, exclude: &[u64
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|server| server.swarm_manager() && !exclude.contains(&server.id))
+        .filter(|server| {
+            server.swarm_manager() && server.status == ServerStatus::Online && !exclude.contains(&server.id)
+        })
         .map(|server| server.id)
         .collect()
 }

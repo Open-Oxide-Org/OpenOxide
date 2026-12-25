@@ -25,6 +25,7 @@
 # Env variants (keep the example)
 .env.*
 !.env.example
+!.env.testing
 
 # SQLite databases
 *.sqlite

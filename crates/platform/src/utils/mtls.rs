@@ -161,8 +161,8 @@ fn rebuild_ca(ca_cert_pem: &str, ca_key_pem: &str) -> Result<(rcgen::Certificate
     Ok((ca, ca_key))
 }
 
-/// A leaf usable as both TLS server and TLS client: the agent serves direct gRPC with it and presents
-/// it when dialing the panel's tunnel; the panel does the same in the other direction.
+/// A leaf usable as both TLS server and TLS client: the agent presents it when dialing the panel's
+/// tunnel (and on its opt-in loopback listener); the panel presents its own on that tunnel.
 fn sign_dual_leaf(ca_cert_pem: &str, ca_key_pem: &str, cn: &str, sans: &[String]) -> Result<Pem, String> {
     let (ca, ca_key) = rebuild_ca(ca_cert_pem, ca_key_pem)?;
     let mut params = CertificateParams::new(Vec::new()).map_err(|e| format!("leaf params: {e}"))?;
@@ -207,7 +207,7 @@ pub fn sign_agent_leaf(
     sign_dual_leaf(ca_cert_pem, ca_key_pem, &agent_identity(server_id), &sans)
 }
 
-/// The panel's own certificate: serves the tunnel listener and is the client cert for direct dials.
+/// The panel's own certificate: serves the tunnel listener.
 pub fn sign_panel_identity(ca_cert_pem: &str, ca_key_pem: &str, sans: &[String]) -> Result<Pem, String> {
     let mut all: Vec<String> = ["openoxide-panel", "localhost", "127.0.0.1"].map(String::from).into();
     all.extend_from_slice(sans);

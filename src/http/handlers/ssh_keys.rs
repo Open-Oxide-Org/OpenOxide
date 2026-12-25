@@ -7,7 +7,7 @@ use laravel::validation::invalid;
 
 use crate::events::AuditRecorded;
 use crate::http::dto::ssh_keys::{GenerateSshKey, GeneratedKeyPair, SshKeyDetails, StoreSshKey, UpdateSshKey};
-use crate::models::{GitProvider, Server, SshKey, SshKeyPolicy, User, Workspace};
+use crate::models::{AuditChange, GitProvider, Server, SshKey, SshKeyPolicy, User, Workspace};
 
 // The RSA prime search is CPU-bound and would stall the async workers.
 async fn generate_keypair(key_type: &'static str) -> laravel::Result<(String, String)> {
@@ -119,6 +119,7 @@ pub async fn update(
     let scope = workspace.scope();
     user.authorize(SshKeyPolicy::update, &key).await?;
 
+    let before = key.clone();
     let new_private = form.private_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
     let new_public = form.public_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
 
@@ -160,13 +161,14 @@ pub async fn update(
         update!(key { name: &form.name }).await?;
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "ssh_key.updated",
         "infrastructure",
         "ssh_key",
         Some(&form.name),
         None,
+        AuditChange::between(&before, &key).await,
     )
     .await;
 

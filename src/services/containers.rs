@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::task::AbortOnDropHandle;
+use wasm_monitor::docker_stats::ContainerHealth;
 
 use crate::events::ContainersSampled;
 use crate::models::Server;
@@ -37,13 +38,18 @@ const SSH_RETRY_PAUSE: Duration = Duration::from_secs(10);
 /// How often the channel is checked for viewers while there are some.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 const IDLE_PAUSE: Duration = Duration::from_secs(2);
-/// How often states, restarts and added or removed containers are picked up.
-const LIST_EVERY: Duration = Duration::from_secs(2);
+/// How often the list is read while usage gives no hint that it changed; each read runs two
+/// `docker` commands on the server.
+const LIST_EVERY: Duration = Duration::from_secs(10);
+/// The soonest the list is read again when usage disagrees with it.
+const LIST_GAP: Duration = Duration::from_secs(2);
+/// Docker samples every second, so a running container this long silent has probably stopped.
+const SILENT_AFTER: Duration = Duration::from_secs(3);
 const PUBLISH_GAP: Duration = Duration::from_millis(500);
 const WARM_UP: Duration = Duration::from_secs(4);
 /// Usage older than this is no longer shown.
 const STALE_AFTER: Duration = Duration::from_secs(10);
-const LIST_STALE_AFTER: Duration = Duration::from_secs(10);
+const LIST_STALE_AFTER: Duration = Duration::from_secs(30);
 const VIEWER_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Keeps each broadcast under Reverb's 10 kB message limit.
 const CONTAINERS_PER_EVENT: usize = 25;
@@ -62,6 +68,12 @@ pub struct LiveContainer {
     pub mem_used: Option<u64>,
     /// The configured cap; `0` when the container is unlimited.
     pub mem_limit: u64,
+    /// Only known for a running container with a health check.
+    #[serde(default)]
+    pub health: Option<ContainerHealth>,
+    /// Only reported by a host link.
+    #[serde(default)]
+    pub restart_count: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +129,8 @@ impl LiveContainer {
             cpu_percent: None,
             mem_used: None,
             mem_limit: memory.parse().unwrap_or(0),
+            health: None,
+            restart_count: None,
         })
     }
 }
@@ -185,16 +199,35 @@ async fn ssh_snapshot(executor: &ServerExecutor) -> Result<Vec<ContainerStat>, S
 /// never builds a backlog.
 #[derive(Default)]
 struct Latest {
-    samples: Mutex<HashMap<String, (Instant, f64, u64)>>,
+    samples: Mutex<HashMap<String, (Instant, ContainerStat)>>,
     changed: Notify,
 }
 
 impl Latest {
     fn record(&self, stat: ContainerStat) {
         let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
-        samples.retain(|_, (at, ..)| at.elapsed() < STALE_AFTER);
-        samples.insert(stat.name, (Instant::now(), stat.cpu_percent, stat.mem_used));
+        samples.retain(|_, (at, _)| at.elapsed() < STALE_AFTER);
+        samples.insert(stat.name.clone(), (Instant::now(), stat));
         self.changed.notify_one();
+    }
+
+    /// Whether usage shows that containers started or stopped since `listed` was read.
+    fn disagrees_with(&self, listed: &[LiveContainer]) -> bool {
+        let samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let fell_silent = listed.iter().any(|container| {
+            container.state == "running"
+                && samples
+                    .get(&container.name)
+                    .is_some_and(|(at, _)| at.elapsed() >= SILENT_AFTER)
+        });
+        fell_silent
+            || samples.iter().any(|(name, (at, _))| {
+                at.elapsed() < SILENT_AFTER
+                    && panel_service_id(name).is_some()
+                    && !listed
+                        .iter()
+                        .any(|container| container.name == *name && !matches!(&*container.state, "exited" | "created"))
+            })
     }
 
     /// Fills in fresh usage; `false` while a running container has none.
@@ -203,9 +236,11 @@ impl Latest {
         let mut complete = true;
         for container in containers.iter_mut().filter(|container| container.state == "running") {
             match samples.get(&container.name) {
-                Some(&(at, cpu_percent, mem_used)) if at.elapsed() < STALE_AFTER => {
-                    container.cpu_percent = Some(cpu_percent);
-                    container.mem_used = Some(mem_used);
+                Some((at, stat)) if at.elapsed() < STALE_AFTER => {
+                    container.cpu_percent = Some(stat.cpu_percent);
+                    container.mem_used = Some(stat.mem_used);
+                    container.health = stat.health;
+                    container.restart_count = stat.restart_count;
                 }
                 _ => complete = false,
             }
@@ -430,7 +465,7 @@ async fn publish_while_watched<W, F, L, P>(
     let mut latest = Arc::new(Latest::default());
     let (mut source, mut listing) = (JoinSet::new(), JoinSet::new());
     let mut containers: Option<(Instant, Vec<LiveContainer>)> = None;
-    let (mut since, mut list_due) = (None, Instant::now());
+    let (mut since, mut list_due, mut listed_at) = (None, Instant::now(), Instant::now());
     let (mut check_due, mut publish_due) = (Instant::now(), Instant::now());
     let (mut changed, mut sequence) = (false, 0u64);
     loop {
@@ -450,8 +485,12 @@ async fn publish_while_watched<W, F, L, P>(
                 if source.is_empty() {
                     source.spawn(follow(latest.clone()));
                 }
+                if containers.as_ref().is_some_and(|(_, listed)| latest.disagrees_with(listed)) {
+                    list_due = list_due.min(listed_at + LIST_GAP);
+                }
                 if listing.is_empty() && Instant::now() >= list_due {
-                    list_due = Instant::now() + LIST_EVERY;
+                    listed_at = Instant::now();
+                    list_due = listed_at + LIST_EVERY;
                     listing.spawn(list());
                 }
             }

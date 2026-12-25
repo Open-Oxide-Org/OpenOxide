@@ -2,6 +2,7 @@
 
 use platform::utils::traefik::static_config::{AccessLog, StaticConfig};
 use serde::{Deserialize, Serialize};
+use wasm_monitor::docker_stats::ContainerHealth;
 
 pub const TRAEFIK_CONTAINER: &str = "openoxide-traefik";
 pub const TRAEFIK_NETWORK: &str = "openoxide";
@@ -40,6 +41,27 @@ pub struct ContainerStat {
     pub cpu_percent: f64,
     pub mem_used: u64,
     pub mem_limit: u64,
+    /// Cumulative bytes since the container started.
+    #[serde(default)]
+    pub net_rx: u64,
+    #[serde(default)]
+    pub net_tx: u64,
+    #[serde(default)]
+    pub block_read: u64,
+    #[serde(default)]
+    pub block_write: u64,
+    #[serde(default)]
+    pub health: Option<ContainerHealth>,
+    #[serde(default)]
+    pub restart_count: Option<u64>,
+}
+
+/// Compose names containers `<project>-<service>-<n>`, and the panel names projects after service ids.
+pub fn compose_project(container: &str) -> Option<&str> {
+    container
+        .split('-')
+        .next()
+        .filter(|project| project.parse::<u64>().is_ok() && container.matches('-').count() >= 2)
 }
 
 #[derive(Clone, Debug)]

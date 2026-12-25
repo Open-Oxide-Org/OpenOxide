@@ -731,3 +731,46 @@ async fn a_schedule_keeps_its_time_zone_and_description_and_refuses_unreadable_o
 
     Ok(())
 }
+
+#[laravel::test]
+async fn a_schedule_page_shows_its_run_history_to_its_owner_only(app: Application) -> laravel::Result<()> {
+    let owner = create!(User {
+        name: "Schedule Owner",
+        email: "owner@example.com",
+        password: "password123",
+    })
+    .await?;
+    let stranger = create!(User {
+        name: "Schedule Stranger",
+        email: "stranger@example.com",
+        password: "password123",
+    })
+    .await?;
+
+    app.post("/schedules")
+        .acting_as(&owner)
+        .json(serde_json::json!({
+            "name": "nightly",
+            "cron_expression": "0 0 * * *",
+            "script": "echo nightly",
+            "enabled": true,
+        }))
+        .await
+        .assert_redirect_to("/schedules");
+    let schedule = Schedule::query()
+        .filter(Schedule::user_id.eq(owner.id))
+        .first()
+        .await?
+        .expect("schedule should be created");
+
+    app.get(format!("/schedules/{}", schedule.id))
+        .acting_as(&owner)
+        .await
+        .assert_ok();
+    app.get(format!("/schedules/{}", schedule.id))
+        .acting_as(&stranger)
+        .await
+        .assert_forbidden();
+
+    Ok(())
+}

@@ -28,15 +28,31 @@ import {
 } from '../components/projects/VariablesSheetHeader';
 import { CreateServiceSheet, RESOURCE_PRESETS } from '../components/projects/CreateServiceSheet';
 import { ServiceCard, type ServiceCardData } from '../components/projects/ServiceCard';
-import { ServerTerminalModal } from '../components/lazy';
+import { VirtualCardGrid } from '../components/shared/VirtualCardGrid';
+import { revealScrollbar } from '../lib/revealScrollbar';
+import { ProjectCanvas, ServerTerminalModal } from '../components/lazy';
+import type { ProjectDependency } from '../components/projects/ProjectCanvas';
+import { ServiceTable } from '../components/projects/ServiceTable';
 import { terminalTarget } from '../components/shared/compose';
-import { type LiveContainer, liveStatus, sumUsage, useLiveContainers } from '../components/shared/liveContainers';
+import {
+    isStatusUnknown,
+    type LiveContainer,
+    liveStatus,
+    sumUsage,
+    useLiveContainers,
+} from '../components/shared/liveContainers';
 import { statsFromService } from '../components/shared/serviceStats';
 import { useRetained } from '../hooks/useRetained';
 import { TemplateGallerySheet } from '../components/projects/TemplateGallerySheet';
 import { WizardField } from '../components/shared/StepTimeline';
 import { ServiceLogViewer } from '../components/services/ServiceLogViewer';
-import { ConfirmDialog, ToolbarSearch } from '../components/ListKit';
+import {
+    type ArchitectureViewMode,
+    ConfirmDialog,
+    ToolbarSearch,
+    useViewMode,
+    ViewToggle,
+} from '../components/ListKit';
 import {
     type BulkAction,
     BulkActionsBar,
@@ -61,6 +77,7 @@ import { GitSourceFields } from '../components/shared/GitSourceFields';
 import { DockerIcon } from '../components/icons/BrandLogos';
 import { registryOption, serverOption } from '../components/shared/ResourceIcons';
 import { iconOption } from '../components/shared/OptionIcons';
+import { ShellEditor } from '../components/shared/ShellEditor';
 
 type ServiceKind = 'app' | 'compose' | 'database';
 
@@ -73,6 +90,7 @@ interface EnvironmentItem {
 }
 
 interface ServiceItem {
+    server_status?: string | null;
     id: number;
     project_id: number;
     environment_id: number | null;
@@ -158,6 +176,7 @@ interface ProjectShowProps {
     project: ProjectItem;
     environments: EnvironmentItem[];
     services: ServiceItem[];
+    dependencies: ProjectDependency[];
     servers: ServerItem[];
     gitProviders: GitProviderItem[];
     registries: RegistryItem[];
@@ -213,6 +232,7 @@ export default function ProjectShow({
     project,
     environments,
     services,
+    dependencies,
     servers,
     gitProviders,
     registries,
@@ -240,6 +260,12 @@ export default function ProjectShow({
         'newest',
         SORT_OPTIONS.map((option) => option.value),
     );
+    // 'architecture' is the shared toggle's name for the canvas.
+    const [view, setView] = useViewMode<ArchitectureViewMode>('project-services', 'grid', [
+        'grid',
+        'list',
+        'architecture',
+    ]);
     const [selectedIds, setSelectedIds] = useState<number[]>([]);
     const [confirmBulk, setConfirmBulk] = useState<BulkAction | null>(null);
     const [statusFilter, setStatusFilter] = useState('all');
@@ -272,14 +298,22 @@ export default function ProjectShow({
         [environments, selectedEnvId],
     );
 
-    const envServices = useMemo(() => {
-        if (!activeEnv) return services;
-        return services.filter((s) => s.environment_id === activeEnv.id || s.environment_id === null);
-    }, [services, activeEnv]);
+    const envServices = useMemo(
+        () =>
+            activeEnv
+                ? services.filter((s) => s.environment_id === activeEnv.id || s.environment_id === null)
+                : services,
+        [services, activeEnv],
+    );
+
+    const openLogs = (target: { id: number }) => setLogsTarget(target as ServiceItem);
 
     const liveServices = envServices.map((s) => ({
         ...s,
-        status: liveStatus(s.status, containersFor(s), s.has_active_deployment),
+        // An offline server's empty container list must not read as stopped; the card shows Unknown instead.
+        status: isStatusUnknown(s.status, s.server_status, containersFor(s))
+            ? s.status
+            : liveStatus(s.status, containersFor(s), s.has_active_deployment),
     }));
 
     const usageOf = (service: ServiceItem) => {
@@ -304,7 +338,8 @@ export default function ProjectShow({
                     : serverFilter !== 'all' && s.server_id !== Number(serverFilter)
             )
                 return false;
-            if (statusFilter !== 'all' && s.status.toLowerCase() !== statusFilter) return false;
+            const shown = isStatusUnknown(s.status, s.server_status, containersFor(s)) ? 'unknown' : s.status;
+            if (statusFilter !== 'all' && shown.toLowerCase() !== statusFilter) return false;
             return true;
         });
         return sortServices(matches, sort);
@@ -350,7 +385,8 @@ export default function ProjectShow({
         <>
             <Head title={project.name} />
             {feeds}
-            <div className="flex w-full flex-1 flex-col gap-6">
+            {/* Grid and List scroll inside themselves, so the page is held to the viewport. */}
+            <div className={cn('flex w-full flex-1 flex-col gap-6', view !== 'architecture' && 'min-h-0')}>
                 {/* SectionHeader matching openoxide */}
                 <div className="flex flex-col gap-3 pb-1 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0">
@@ -477,10 +513,14 @@ export default function ProjectShow({
                             <SortFilter value={sort} onChange={setSort} />
                         </div>
                     </div>
+
+                    <div className="ml-auto">
+                        <ViewToggle view={view} onChange={setView} architecture architectureLabel="Canvas view" />
+                    </div>
                 </div>
 
                 {
-                    /* Services Grid / Empty State */ envServices.length === 0 ? (
+                    /* Services / Empty State */ envServices.length === 0 ? (
                         <div className="flex flex-col items-center justify-center rounded-xl border bg-card py-20 backdrop-blur-[2px]">
                             <Box className="mb-3 size-12 text-muted-foreground/45" />
                             <h2 className="text-sm font-bold text-foreground">No services configured</h2>
@@ -503,27 +543,64 @@ export default function ProjectShow({
                                 No services match your filters
                             </p>
                         </div>
+                    ) : view === 'list' ? (
+                        // The bulk bar floats at the bottom, so it gets room below the pagination.
+                        <div
+                            onScrollCapture={revealScrollbar}
+                            className={cn(
+                                'scrollbar-while-scrolling flex min-h-64 flex-1 flex-col',
+                                selectedServices.length > 0 && 'pb-14',
+                            )}
+                        >
+                            <ServiceTable
+                                // A new query starts again at page 1.
+                                key={JSON.stringify([
+                                    activeEnv?.id,
+                                    searchQuery,
+                                    typeFilters,
+                                    serverFilter,
+                                    statusFilter,
+                                    sort,
+                                ])}
+                                services={filteredServices}
+                                servers={servers}
+                                containersFor={containersFor}
+                                selectedIds={selectedIds}
+                                onSelectionChange={setSelectedIds}
+                            />
+                        </div>
+                    ) : view === 'architecture' ? (
+                        <ProjectCanvas
+                            services={filteredServices}
+                            dependencies={dependencies}
+                            servers={servers}
+                            containersFor={(s) => containersFor(s as ServiceItem)}
+                            onOpenLogs={openLogs}
+                            onOpenTerminal={setTerminalTarget}
+                        />
                     ) : (
-                        <div className="grid animate-in grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))] gap-3 duration-200 fade-in">
-                            {filteredServices.map((srv) => (
+                        <VirtualCardGrid
+                            items={filteredServices}
+                            className={cn(selectedServices.length > 0 && 'pb-16 lg:pb-16')}
+                            renderItem={(srv) => (
                                 <ServiceCard
-                                    key={`${srv.kind}-${srv.id}`}
                                     service={srv}
                                     servers={servers}
                                     containers={containersFor(srv)}
                                     stats={usageOf(srv)}
-                                    onOpenLogs={(target) => setLogsTarget(target as ServiceItem)}
+                                    onOpenLogs={openLogs}
                                     onOpenTerminal={setTerminalTarget}
                                     selected={selectedIds.includes(srv.id)}
                                     selecting={selectedServices.length > 0}
                                     onToggleSelect={toggleSelected}
                                 />
-                            ))}
-                        </div>
+                            )}
+                        />
                     )
                 }
 
-                {selectedServices.length > 0 && (
+                {/* The canvas has no selection to show. */}
+                {view !== 'architecture' && selectedServices.length > 0 && (
                     <BulkActionsBar
                         count={selectedServices.length}
                         total={filteredServices.length}
@@ -679,7 +756,6 @@ function EditServiceForm({
     const [customMem, setCustomMem] = useState(service.memory_limit ?? '');
     // Env values are not in the page props; until they load, `env_vars` is left out of the save.
     const { secrets, failed: secretsFailed } = useServiceSecrets(service.id, true);
-    const savedEnv = secrets?.env_vars ?? '';
     const [envRows, setEnvRows] = useState<EnvRow[]>([]);
 
     const updateEnvRows = (updater: (prev: EnvRow[]) => EnvRow[]) => {
@@ -935,17 +1011,19 @@ function EditServiceForm({
                         </div>
                         <div className="grid grid-cols-2 gap-3">
                             <WizardField label="Build Command">
-                                <input
+                                <ShellEditor
+                                    singleLine
+                                    label="Build Command"
                                     value={form.data.build_command}
-                                    onChange={(e) => form.setData('build_command', e.target.value)}
-                                    className={cn(INPUT_CLS, 'font-mono')}
+                                    onChange={(value) => form.setData('build_command', value)}
                                 />
                             </WizardField>
                             <WizardField label="Start Command">
-                                <input
+                                <ShellEditor
+                                    singleLine
+                                    label="Start Command"
                                     value={form.data.start_command}
-                                    onChange={(e) => form.setData('start_command', e.target.value)}
-                                    className={cn(INPUT_CLS, 'font-mono')}
+                                    onChange={(value) => form.setData('start_command', value)}
                                 />
                             </WizardField>
                         </div>
@@ -1056,12 +1134,7 @@ function EditServiceForm({
                     }
                 >
                     {secrets ? (
-                        <EnvRowsCard
-                            rows={envRows}
-                            onRowsChange={updateEnvRows}
-                            fileName={`${service.name}.env`}
-                            isModified={serializeEnv(envRows) !== serializeEnv(parseEnv(savedEnv))}
-                        />
+                        <EnvRowsCard rows={envRows} onRowsChange={updateEnvRows} fileName={`${service.name}.env`} />
                     ) : (
                         <p className="text-xs text-muted-foreground">
                             {secretsFailed ? 'Could not load the environment variables.' : 'Loading…'}

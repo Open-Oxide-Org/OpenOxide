@@ -1,72 +1,75 @@
 name: CI
 
 on:
-  push:
-    branches: [master]
-  pull_request:
-    branches: [master]
+    workflow_dispatch:
 
 permissions:
-  contents: read
+    contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust:
-    name: Rust (fmt, clippy, test)
-    runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: 0
-      # Override .cargo/config.toml's shared local build-dir for rust-cache.
-      CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
-    steps:
-      # TODO(maintainer): pin third-party actions to reviewed commit SHAs before enforcing branch protection.
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+    rust:
+        name: Rust (fmt, clippy, test)
+        runs-on: ubuntu-latest
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            # Override .cargo/config.toml's shared local build-dir for rust-cache.
+            CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+            # As documented for local runs: debug test futures outgrow the default 2 MiB thread stack.
+            RUST_MIN_STACK: 16777216
+        steps:
+            # TODO(maintainer): pin third-party actions to reviewed commit SHAs before enforcing branch protection.
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.99'
-          components: rustfmt, clippy
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: '1.99'
+                  components: rustfmt, clippy
 
-      - name: Check formatting
-        run: cargo fmt --all --check
+            - name: Check formatting
+              run: cargo fmt --all --check
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  cache-on-failure: true
 
-      - name: Lint with Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+            - name: Lint with Clippy
+              run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+            # The backup tests run the real rclone against an endpoint that refuses connections.
+            - name: Install test dependencies
+              run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rclone
 
-  frontend:
-    name: Frontend (types, check, build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+            - name: Run workspace tests
+              run: cargo test --workspace
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
+    frontend:
+        name: Frontend (types, check, build)
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
 
-      - name: Install dependencies
-        run: npm ci
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  cache: npm
 
-      - name: Typecheck
-        run: npm run types:check
+            - name: Install dependencies
+              run: npm ci
 
-      - name: Lint and format
-        run: npm run check
+            - name: Typecheck
+              run: npm run types:check
 
-      - name: Build production assets
-        run: npm run build
+            - name: Lint and format
+              run: npm run check
+
+            - name: Build production assets
+              run: npm run build

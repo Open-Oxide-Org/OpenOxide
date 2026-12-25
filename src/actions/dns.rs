@@ -1,9 +1,120 @@
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 
 use laravel::db;
 use laravel::model::{create, update};
+use laravel::prelude::*;
+use laravel::validation::invalid;
+use serde_json::json;
 
-use crate::models::{DnsProvider, DnsRecord, DnsZone};
+use crate::events::AuditRecorded;
+use crate::models::{DnsProvider, DnsProviderPolicy, DnsRecord, DnsZone, Project, User};
+use crate::services::dns::Dns;
+use crate::services::domain_dns::{self, DnsState};
+
+/// Creates a record at the provider and audits it. The local cache is not refreshed.
+pub async fn create_record(
+    user: &User,
+    zone: &DnsZone,
+    client: &dyn dns::Provider,
+    record: &dns::RecordInput,
+) -> Result<(), String> {
+    client
+        .create_record(&zone.zone_id, record)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let details = json!({
+        "zone": zone.name,
+        "type": record.record_type,
+        "content": record.content,
+        "ttl": record.ttl,
+        "proxied": record.proxied,
+    });
+    AuditRecorded::emit(
+        user,
+        "dns.record_created",
+        "infrastructure",
+        "dns_record",
+        Some(&record.name),
+        Some(&details.to_string()),
+    )
+    .await;
+
+    Ok(())
+}
+
+/// Makes `host` reach `ip` through the chosen zone. A record is only ever added where the name has
+/// none, so anything already there is left alone or refused. Returns a note when one was created.
+pub async fn point_host(
+    user: &User,
+    project: &Project,
+    gateway: &Dns,
+    zone_id: u64,
+    host: &str,
+    ip: Option<Ipv4Addr>,
+) -> laravel::Result<Option<String>> {
+    let providers = domain_dns::providers(user, project).await?;
+    let zones = domain_dns::zones(&providers).await?;
+    let Some(option) = domain_dns::longest_zones(&zones, host)
+        .into_iter()
+        .find(|zone| zone.id == zone_id)
+    else {
+        invalid!(dns_zone_id => format!("{host} does not belong to the selected DNS zone."));
+    };
+    let Some(ip) = ip else {
+        invalid!(dns_zone_id => "This server has no public IPv4, so no DNS record can be created.");
+    };
+
+    let mut zone = DnsZone::find_or_fail(option.id).await?;
+    let provider = DnsProvider::find_or_fail(zone.dns_provider_id).await?;
+    user.authorize(DnsProviderPolicy::update, &provider).await?;
+    let client = match gateway.client(&provider) {
+        Ok(client) => client,
+        Err(error) => invalid!(dns_zone_id => error.to_string()),
+    };
+    // Providers differ on what a second create does, so the records are read live first.
+    if let Err(error) = sync_records(&mut zone, client.as_ref()).await? {
+        invalid!(dns_zone_id => format!("Could not read the records at {}: {error}", provider.name));
+    }
+    let records = DnsRecord::query()
+        .filter(DnsRecord::dns_zone_id.eq(zone.id))
+        .get()
+        .await?;
+
+    match domain_dns::assess(&records, &zone.name, host, Some(ip)).state {
+        DnsState::Matches | DnsState::Wildcard => return Ok(None),
+        DnsState::Conflict => {
+            invalid!(dns_zone_id => format!(
+                "{host} already has a DNS record pointing elsewhere. It was not changed; leave Create DNS record unchecked to save the domain anyway."
+            ))
+        }
+        DnsState::ReadOnly => {
+            invalid!(dns_zone_id => format!(
+                "The record for {host} is managed in the provider console. Leave Create DNS record unchecked to save the domain anyway."
+            ))
+        }
+        DnsState::Missing => {}
+    }
+
+    let record = dns::RecordInput {
+        record_type: "A".to_string(),
+        name: domain_dns::normalize(host),
+        content: ip.to_string(),
+        ttl: None,
+        proxied: false,
+    };
+    if let Err(error) = create_record(user, &zone, client.as_ref(), &record).await {
+        invalid!(dns_zone_id => format!("Could not create the DNS record at {}: {error}", provider.name));
+    }
+    // The record exists either way; a stale cache is corrected by the next sync.
+    let _ = sync_records(&mut zone, client.as_ref()).await?;
+
+    Ok(Some(format!(
+        "Created A record {} → {ip} at {}. If it doesn't resolve soon, check the domain's nameservers point there.",
+        record.name, provider.name
+    )))
+}
 
 /// Mirrors the provider's zones locally and returns how many there are.
 pub async fn sync_zones(

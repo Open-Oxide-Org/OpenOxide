@@ -6,11 +6,16 @@ use laravel::http::Json;
 use laravel::prelude::*;
 use serde::Serialize;
 
+use crate::actions;
 use crate::http::dto::services::ValidateServiceDomain;
 use crate::models::{DnsProvider, DnsRecord, DnsZone, Server, ServerPolicy, Service, ServicePolicy, User};
+use crate::services::dns::Dns;
+use crate::services::domain_diagnostics::{self, DomainCheck, Target};
+use crate::services::domain_dns::{self, Assessment, ZoneOption};
 use crate::services::public_ip;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const RECORD_MAX_AGE_SECONDS: i64 = 60;
 
 #[derive(Serialize)]
 pub struct DomainValidation {
@@ -18,12 +23,26 @@ pub struct DomainValidation {
     pub resolved_ips: Vec<String>,
     pub expected_ip: Option<String>,
     pub message: String,
+    /// Something that works today but sends some visitors elsewhere.
+    pub warning: Option<String>,
+    pub checks: Vec<DomainCheck>,
+    /// What the host's DNS zone holds, when the workspace manages one.
+    pub dns: Option<DomainDns>,
+    pub dns_error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct DomainDns {
+    pub zone: ZoneOption,
+    #[serde(flatten)]
+    pub assessment: Assessment,
 }
 
 /// Checks that a host's DNS records point at the server that will serve the domain.
 pub async fn store(
     Authenticated(user): Authenticated<User>,
     service: Service,
+    gateway: Inject<Dns>,
     Valid(form): Valid<ValidateServiceDomain>,
 ) -> laravel::Result<Json<DomainValidation>> {
     let service = Service::query().with(Service::project).find_or_fail(service.id).await?;
@@ -39,22 +58,87 @@ pub async fn store(
     };
     let expected = server.as_ref().and_then(public_ip::server_public_ip);
     let resolved = resolve(&form.host).await;
-    let proxied = proxied_records(user.id, &form.host).await?;
+    let Some(project) = service.project.try_loaded() else {
+        return Err(laravel::abort(404));
+    };
+    let providers = domain_dns::providers(&user, project).await?;
+    let proxied = proxied_records(&providers, &form.host).await?;
 
-    Ok(Json(assess(&form.host, &resolved, expected, &proxied)))
+    let mut validation = assess(&form.host, &resolved, expected, &proxied);
+    if form.https {
+        validation.checks = domain_diagnostics::diagnose(Target {
+            host: &form.host,
+            certificate_type: form.certificate_type,
+            custom_entrypoint: form.custom_entrypoint.as_deref().is_some_and(|name| !name.is_empty()),
+            server: server.as_ref(),
+            origin: expected,
+            resolved: &resolved,
+            dns_valid: validation.valid,
+            cloudflare: !resolved.is_empty() && resolved.iter().all(is_cloudflare),
+        })
+        .await;
+    } else if let Some(server) = server.as_ref() {
+        validation.checks = vec![domain_diagnostics::server_proxy_check(server).await];
+    }
+    match zone_records(&providers, &gateway, &form.host, form.dns_zone_id, expected).await? {
+        Some(Ok(dns)) => validation.dns = Some(dns),
+        Some(Err(error)) => validation.dns_error = Some(error),
+        None => {}
+    }
+
+    Ok(Json(validation))
 }
 
-/// The user's synced records that put `host` behind Cloudflare's proxy. A CNAME is followed
-/// once, to the address records it names.
-async fn proxied_records(user_id: u64, host: &str) -> laravel::Result<Vec<DnsRecord>> {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let providers: Vec<u64> = DnsProvider::query()
-        .filter(DnsProvider::user_id.eq(user_id))
+/// Judges the host against the picked zone, or the only one that holds it, re-reading records that
+/// have gone stale.
+async fn zone_records(
+    providers: &[DnsProvider],
+    gateway: &Dns,
+    host: &str,
+    picked: Option<u64>,
+    expected: Option<Ipv4Addr>,
+) -> laravel::Result<Option<Result<DomainDns, String>>> {
+    let zones = domain_dns::zones(providers).await?;
+    let covering = domain_dns::longest_zones(&zones, host);
+    let option = match picked {
+        Some(id) => covering.into_iter().find(|zone| zone.id == id),
+        None if covering.len() == 1 => covering.first().copied(),
+        None => None,
+    };
+    let Some(option) = option.cloned() else {
+        return Ok(None);
+    };
+
+    let mut zone = DnsZone::find_or_fail(option.id).await?;
+    let fresh_after = (laravel::now() - RECORD_MAX_AGE_SECONDS.seconds()).into();
+    if zone.last_synced_at.is_none_or(|at| at < fresh_after) {
+        let Some(provider) = providers.iter().find(|provider| provider.id == zone.dns_provider_id) else {
+            return Ok(None);
+        };
+        let synced = match gateway.client(provider) {
+            Ok(client) => actions::dns::sync_records(&mut zone, client.as_ref()).await?,
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = synced {
+            return Ok(Some(Err(format!("{}: {error}", provider.name))));
+        }
+    }
+    let records = DnsRecord::query()
+        .filter(DnsRecord::dns_zone_id.eq(zone.id))
         .get()
-        .await?
-        .into_iter()
-        .map(|provider| provider.id)
-        .collect();
+        .await?;
+
+    Ok(Some(Ok(DomainDns {
+        assessment: domain_dns::assess(&records, &zone.name, host, expected),
+        zone: option,
+    })))
+}
+
+/// The workspace's synced records that put `host` behind Cloudflare's proxy. A CNAME is followed
+/// once, to the address records it names.
+async fn proxied_records(providers: &[DnsProvider], host: &str) -> laravel::Result<Vec<DnsRecord>> {
+    let host = domain_dns::normalize(host);
+    let providers: Vec<u64> = providers.iter().map(|provider| provider.id).collect();
     let zones: Vec<u64> = DnsZone::query()
         .filter(DnsZone::dns_provider_id.is_in(&providers))
         .get()
@@ -100,17 +184,33 @@ async fn resolve(host: &str) -> Vec<IpAddr> {
     ips
 }
 
-fn assess(host: &str, resolved: &[IpAddr], expected: Option<Ipv4Addr>, proxied: &[DnsRecord]) -> DomainValidation {
+pub fn assess(host: &str, resolved: &[IpAddr], expected: Option<Ipv4Addr>, proxied: &[DnsRecord]) -> DomainValidation {
     let resolved_ips: Vec<String> = resolved.iter().map(IpAddr::to_string).collect();
     let expected_ip = expected.map(|ip| ip.to_string());
+    let mut warning = None;
 
     let (valid, message) = if resolved.is_empty() {
         (false, format!("{host} does not resolve to any IP address yet."))
     } else if let Some(expected) = expected {
         if resolved.contains(&IpAddr::V4(expected)) {
+            warning = extra_addresses(
+                host,
+                resolved
+                    .iter()
+                    .filter(|ip| **ip != IpAddr::V4(expected))
+                    .map(IpAddr::to_string),
+            );
             (true, format!("{host} resolves to {expected}, this server's public IP."))
         } else if resolved.iter().all(is_cloudflare) {
-            assess_proxied(host, expected, proxied)
+            let expected = expected.to_string();
+            let origins = proxied
+                .iter()
+                .filter(|record| record.record_type != "CNAME")
+                .map(|record| record.content.clone());
+            if proxied.iter().any(|record| record.content == expected) {
+                warning = extra_addresses(host, origins.filter(|origin| *origin != expected));
+            }
+            assess_proxied(host, &expected, proxied)
         } else {
             (
                 false,
@@ -135,11 +235,25 @@ fn assess(host: &str, resolved: &[IpAddr], expected: Option<Ipv4Addr>, proxied: 
         resolved_ips,
         expected_ip,
         message,
+        warning,
+        checks: Vec::new(),
+        dns: None,
+        dns_error: None,
     }
 }
 
-/// Cloudflare answers for a proxied host, so the origin is read from the user's records instead.
-fn assess_proxied(host: &str, expected: Ipv4Addr, records: &[DnsRecord]) -> (bool, String) {
+fn extra_addresses(host: &str, others: impl Iterator<Item = String>) -> Option<String> {
+    let others: Vec<String> = others.collect();
+    (!others.is_empty()).then(|| {
+        format!(
+            "{host} also points to {}. Some visitors, and Let's Encrypt, may reach another server; remove any A or AAAA record that is not this server's.",
+            others.join(", ")
+        )
+    })
+}
+
+/// Cloudflare answers for a proxied host, so the origin is read from the workspace's records instead.
+fn assess_proxied(host: &str, expected: &str, records: &[DnsRecord]) -> (bool, String) {
     if records.is_empty() {
         return (
             false,
@@ -159,7 +273,7 @@ fn assess_proxied(host: &str, expected: Ipv4Addr, records: &[DnsRecord]) -> (boo
             true,
             format!("{host} is proxied through Cloudflare. The address behind the proxy could not be checked."),
         )
-    } else if origins.contains(&expected.to_string().as_str()) {
+    } else if origins.contains(&expected) {
         (
             true,
             format!("{host} is proxied through Cloudflare to {expected}, this server's public IP."),

@@ -327,3 +327,15 @@ pub async fn has_previous_spec(docker: &DockerCli, service: &str) -> Result<bool
         .map_err(|e| format!("docker service inspect failed: {e}"))?;
     Ok(!raw["PreviousSpec"].is_null())
 }
+
+/// The replica count Docker currently holds for `service`; `None` for global services and jobs.
+pub async fn spec_replicas(docker: &DockerCli, service: &str) -> Result<Option<i32>, String> {
+    let raw = docker
+        .services()
+        .inspect_raw(service)
+        .await
+        .map_err(|e| format!("docker service inspect failed: {e}"))?;
+    Ok(raw["Spec"]["Mode"]["Replicated"]["Replicas"]
+        .as_i64()
+        .and_then(|replicas| i32::try_from(replicas).ok()))
+}

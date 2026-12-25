@@ -3,7 +3,12 @@
 #   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash                 # Docker Swarm (default)
 #   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --docker  # plain Docker Compose
 #   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --binary  # binary + systemd
+#   curl -sSL .../install.sh | OPENOXIDE_JOIN_TOKEN=oxj_... bash -s -- --agent https://panel.example.com  # join a panel
 #
+#   --agent <panel-url>
+#              Installs only `openoxide-host` on this machine and enrolls it with a one-time join token from the panel
+#              (OPENOXIDE_JOIN_TOKEN). The panel needs no SSH access. Plain http:// is refused except on loopback,
+#              because the reply carries this server's private key; OPENOXIDE_ALLOW_INSECURE_ENROLL=1 overrides.
 # Modes:
 #   (default)  Docker Swarm, same as --swarm. Installs Docker if missing (get.docker.com), initializes Swarm when this
 #              host is not in one, creates the `openoxide-swarm` and `openoxide-internal` overlay networks and the
@@ -29,32 +34,332 @@
 #   OPENOXIDE_VERSION (latest), OPENOXIDE_DIR (/opt/openoxide for binary; ~/openoxide, or the running install, for
 #   docker outside a checkout), OPENOXIDE_IMAGE. Set ones are saved in .env, so later re-runs keep them.
 # With `curl ... | bash` put them after the pipe: `curl ... | PORT=9000 bash`.
+# Command output goes to /var/log/openoxide-install.log (or $TMPDIR/openoxide-install.log); NO_COLOR=1 turns off color.
 # `a && b || c` is used on purpose throughout.
 # shellcheck disable=SC2015
 set -Eeuo pipefail
-# shellcheck disable=SC2154  # rc is assigned inside the trap
-trap 'rc=$?; echo "error: install.sh failed (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
-
 repo="Open-Oxide-Org/openoxide"
 raw="https://raw.githubusercontent.com/${repo}/master"
 mode="${OPENOXIDE_INSTALL_MODE:-}"
 migrate_compose=0
+panel_url=""
 
-for arg in "$@"; do
+while [ $# -gt 0 ]; do
+    arg="$1"
+    shift
     case "$arg" in
+        --agent) mode=agent; panel_url="${1:-}"; [ $# -eq 0 ] || shift ;;
         --docker) mode=docker ;;
         --binary) mode=binary ;;
         --swarm) mode=swarm ;;
         --sqlite) ;;
         --migrate-from-compose) migrate_compose=1 ;;
-        -h|--help) sed -n '2,31p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true; exit 0 ;;
+        -h|--help) sed -n '2,37p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true; exit 0 ;;
         *) echo "unknown argument: $arg (use --swarm, --docker or --binary)" >&2; exit 2 ;;
     esac
 done
 
-die() { echo "error: $*" >&2; exit 1; }
+# ---- terminal UI -------------------------------------------------------------------------------------------------
+# Color and animation only on a real terminal; pipes, CI and NO_COLOR get one plain line per step.
+spinning=0 c_ok="" c_fail="" c_warn="" c_dim="" c_bold="" c_link="" c_off=""
+if [ -t 1 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-}" != dumb ]; then
+    spinning=1
+    c_ok=$'\033[32m' c_fail=$'\033[31m' c_warn=$'\033[33m' c_dim=$'\033[2m' c_bold=$'\033[1m' c_link=$'\033[36m' c_off=$'\033[0m'
+fi
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *[Uu][Tt][Ff]8*|*[Uu][Tt][Ff]-8*) frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) ;;
+    *) frames=('|' '/' '-' "\\") ;;
+esac
+
+step_total=0 step_index=0 step_label="" step_started=0 spinner_pid="" install_started=$SECONDS
+die_message="" err_line="" err_cmd="" tmp_dir="" log="" notes=()
+
+# /var/log when writable, else the temp directory; never through a symlink or into another user's file.
+open_log() {
+    local f
+    for f in /var/log/openoxide-install.log "${TMPDIR:-/tmp}/openoxide-install.log"; do
+        [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -O "$f" ]; } || continue
+        if (umask 077; : > "$f") 2>/dev/null; then log="$f"; return 0; fi
+    done
+    log="$(mktemp "${TMPDIR:-/tmp}/openoxide-install.XXXXXX" 2>/dev/null)" || log=/dev/null
+}
+
+duration() {
+    local s="$1"
+    if [ "$s" -ge 60 ]; then printf '%dm %ds' $((s / 60)) $((s % 60)); else printf '%ds' "$s"; fi
+}
+
+spin() {
+    local i=0
+    # Stops by itself if the installer is killed outright.
+    while kill -0 $$ 2>/dev/null; do
+        printf '\r  %s[%d/%d]%s %s%s%s %-32s%s%s%s\033[K' "$c_dim" "$step_index" "$step_total" "$c_off" \
+            "$c_link" "${frames[i % ${#frames[@]}]}" "$c_off" "$1" "$c_dim" "$(duration $((SECONDS - step_started)))" "$c_off"
+        i=$((i + 1))
+        sleep 0.1
+    done
+}
+
+spinner_stop() {
+    [ -n "$spinner_pid" ] || return 0
+    kill "$spinner_pid" 2>/dev/null || true
+    wait "$spinner_pid" 2>/dev/null || true
+    spinner_pid=""
+    printf '\r\033[K\033[?25h' >&3
+}
+
+# Starts step "$1". Until step_done, everything written to stdout or stderr goes to the log. The work itself runs in
+# this shell (only the spinner is backgrounded), so it can set variables and `set -e` still applies to it.
+step() {
+    step_index=$((step_index + 1))
+    step_label="$1"
+    step_started=$SECONDS
+    exec 3>&1 4>&2
+    printf '\n==> [%d/%d] %s\n' "$step_index" "$step_total" "$step_label" >> "$log"
+    if [ "$spinning" = 1 ]; then
+        printf '\033[?25l'
+        spin "$step_label" &
+        spinner_pid=$!
+    fi
+    exec >> "$log" 2>&1
+}
+
+step_line() {
+    local mark="$1" color="$2" detail="$3" took=$((SECONDS - step_started))
+    local elapsed=""
+    [ "$took" -lt 1 ] || elapsed="  ${c_dim}$(duration "$took")${c_off}"
+    printf '  %s[%d/%d]%s %s%s%s %-32s%s%s\n' "$c_dim" "$step_index" "$step_total" "$c_off" \
+        "$color" "$mark" "$c_off" "$step_label" "$detail" "$elapsed"
+}
+
+flush_notes() {
+    local n
+    for n in ${notes[@]+"${notes[@]}"}; do
+        case "$n" in
+            warning:*) printf '        %s%s%s\n' "$c_warn" "$n" "$c_off" >&2 ;;
+            *) printf '        %s%s%s\n' "$c_dim" "$n" "$c_off" ;;
+        esac
+    done
+    notes=()
+}
+
+step_done() {
+    spinner_stop
+    exec >&3 2>&4 3>&- 4>&-
+    step_line "✓" "$c_ok" "${1:-}"
+    step_label=""
+    flush_notes
+}
+
+# Messages the operator must see: held back while a step is running so they don't collide with the spinner.
+note() {
+    [ -z "$log" ] || printf '%s\n' "$*" >> "$log"
+    notes+=("$*")
+    [ -n "$step_label" ] || flush_notes
+}
+warn() { note "warning: $*"; }
+
+die() {
+    die_message="$*"
+    # Also into the log, which is all that survives when this runs inside a subshell.
+    [ -z "$step_label" ] || printf 'error: %s\n' "$*"
+    exit 1
+}
+
+on_exit() {
+    local rc=$?
+    trap - EXIT ERR
+    set +e
+    spinner_stop
+    if [ -n "$step_label" ]; then
+        exec >&3 2>&4 3>&- 4>&-
+        [ "$rc" = 0 ] || step_line "✗" "$c_fail" ""
+        flush_notes
+    fi
+    if [ "$rc" != 0 ]; then
+        case "$rc" in
+            129|130|143) printf '\n  %sInterrupted.%s Full output: %s\n' "$c_warn" "$c_off" "$log" >&2 ;;
+            *)
+                printf '\n%serror:%s %s\n' "$c_fail" "$c_off" "${die_message:-install.sh failed}" >&2
+                printf '  exit code %s\n' "$rc" >&2
+                [ -n "$die_message" ] || [ -z "$err_cmd" ] || printf '  command (line %s): %s\n' "$err_line" "$err_cmd" >&2
+                if [ "$step_index" -gt 0 ] && [ -s "$log" ]; then
+                    printf '\n  %sLast 30 lines of the log:%s\n' "$c_dim" "$c_off" >&2
+                    tail -n 30 "$log" | sed 's/^/    /' >&2
+                fi
+                [ -z "$log" ] || printf '\n  Full output: %s\n' "$log" >&2 ;;
+        esac
+    fi
+    [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"
+    exit "$rc"
+}
+
+# A sudo password prompt would be painted over by the spinner, so ask before one starts.
+prime_sudo() {
+    [ "$spinning" = 1 ] && [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 || return 0
+    sudo -n true 2>/dev/null && return 0
+    printf '  %ssudo is needed to continue%s\n' "$c_dim" "$c_off"
+    sudo -v || true
+    # Without cached credentials every later call prompts again: stay on plain lines then.
+    sudo -n true 2>/dev/null || spinning=0
+}
+
+# Docker modes only need sudo for a daemon this user cannot reach, or for the local Host's SSH setup.
+prime_sudo_for_docker() {
+    if docker info >/dev/null 2>&1; then
+        { [ "${OPENOXIDE_LOCAL_HOST:-1}" != 0 ] && [ "$(uname -s)" = Linux ]; } || return 0
+    fi
+    prime_sudo
+}
+
+banner() {
+    open_log
+    printf '\n  %sOpenOxide installer%s\n  %sFull output: %s%s\n\n' "$c_bold" "$c_off" "$c_dim" "$log" "$c_off"
+}
+
+system_summary() {
+    local name
+    name="$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d "\"'")"
+    printf '%s, %s' "${name:-$(uname -s)}" "$(uname -m)"
+}
+
+# Display only: what gets installed is still decided by OPENOXIDE_VERSION / OPENOXIDE_IMAGE / "latest".
+version=""
+resolve_version() {
+    local url
+    if [ -n "${OPENOXIDE_VERSION:-}" ]; then
+        version="$OPENOXIDE_VERSION"; version_detail="$version (pinned)"
+        return 0
+    fi
+    if [ "$mode" != binary ] && [ -n "${OPENOXIDE_IMAGE:-}" ]; then
+        version_detail="custom image"
+        return 0
+    fi
+    url="$(curl -fsSLI --max-time 5 -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" || true)"
+    case "$url" in
+        */releases/tag/*) version="${url##*/}"; version_detail="$version (latest stable)" ;;
+        *) version_detail="latest" ;;
+    esac
+}
+
+# The release images carry their version in the environment.
+image_version() {
+    local found
+    found="$("$@" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^OPENOXIDE_VERSION=//p' || true)"
+    [ -z "$found" ] || version="$found"
+}
+
+installed_banner() {
+    case "$version" in [0-9]*) version="v$version" ;; esac
+    printf '\n  %s✓ %s is installed%s  %s%stook %s%s\n' "$c_ok" "$1" "$c_off" "$c_dim" "${version:+$version, }" \
+        "$(duration $((SECONDS - install_started)))" "$c_off"
+}
+
+# Dashboard address "$1", web port "$2", tunnel port "$3".
+access_summary() {
+    printf '\n    %-21s%s%s%s\n' "Open the dashboard" "$c_link" "$1" "$c_off"
+    if [ -n "$lan_ip" ] && [ "$lan_ip" != "$host" ]; then
+        printf '    %-21s%s%s%s\n' "On the same network" "$c_link" "$(url_of "$lan_ip" "$2")" "$c_off"
+    fi
+    printf '\n    %sNot loading? Open TCP %s in the firewall / cloud security group (also %s for remote hosts, 80 and 443 for app domains).%s\n' \
+        "$c_dim" "$2" "$3" "$c_off"
+}
+
+summary_footer() { printf '\n    %sFull output: %s%s\n\n' "$c_dim" "$log" "$c_off"; }
+
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# The first failure is the interesting one; the trap fires again in every caller.
+trap '[ -n "$err_cmd" ] || { err_line=$LINENO; err_cmd=$BASH_COMMAND; }' ERR
+
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required: $2"; }
 random() { openssl rand -hex "$1" 2>/dev/null || head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
+# Enrolls this machine as a server of an existing panel. DESTDIR stages the files under another root
+# and leaves systemd alone, for packaging and tests.
+install_agent() {
+    local dest="${DESTDIR:-}" sudo="" arch
+    step_total=5
+    [ -z "$dest" ] || step_total=4
+    step "Checking system requirements"
+    [ "$(uname -s)" = Linux ] || die "the host agent supports Linux only"
+    need curl "install curl"; need base64 "install coreutils"; need sha256sum "install coreutils"
+    [ -n "${OPENOXIDE_JOIN_TOKEN:-}" ] || die "set OPENOXIDE_JOIN_TOKEN to a join token from the panel"
+    case "$OPENOXIDE_JOIN_TOKEN" in *[!A-Za-z0-9_]*) die "the join token has unexpected characters" ;; esac
+    panel_url="${panel_url%/}"
+    case "$panel_url" in
+        https://*|http://127.0.0.1:*|http://localhost:*) ;;
+        http://*) [ "${OPENOXIDE_ALLOW_INSECURE_ENROLL:-0}" = 1 ] \
+            || die "refusing to enroll over plain http (the reply carries a private key); use https or set OPENOXIDE_ALLOW_INSECURE_ENROLL=1" ;;
+        *) die "usage: install.sh --agent https://panel.example.com" ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64) arch=x86_64 ;;
+        aarch64|arm64) arch=aarch64 ;;
+        *) die "unsupported architecture: $(uname -m)" ;;
+    esac
+    if [ -z "$dest" ]; then
+        command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "the host agent needs systemd"
+        if [ "$(id -u)" -ne 0 ]; then need sudo "run as root or install sudo"; sudo="sudo"; fi
+    fi
+    step_done "$(system_summary)"
+    [ -z "$sudo" ] || prime_sudo
+
+    step "Enrolling with the panel"
+    local tmp; tmp="$(mktemp -d)"
+    tmp_dir="$tmp"
+    umask 077
+    echo "Enrolling with $panel_url"
+    # The token travels on stdin so it never shows in the process list.
+    printf '{"token":"%s","arch":"%s"}' "$OPENOXIDE_JOIN_TOKEN" "$arch" \
+        | curl -fsS -H 'Content-Type: application/json' -H 'Accept: application/json' --data-binary @- \
+            "$panel_url/api/v1/agent/enroll" -o "$tmp/bundle" \
+        || die "enrollment failed: the token may be expired or already used; create a new one in the panel"
+    bundle_value() { sed -n "s/^$1=//p" "$tmp/bundle"; }
+    local part
+    for part in ENV UNIT CA CERT KEY; do bundle_value "$part" | base64 -d > "$tmp/$part"; done
+    [ -s "$tmp/ENV" ] && [ -s "$tmp/UNIT" ] || die "the panel sent an incomplete reply"
+    step_done "$panel_url"
+
+    step "Downloading openoxide-host"
+    printf 'header = "Authorization: Bearer %s"\n' "$(bundle_value AGENT_TOKEN)" \
+        | curl -fsS -K - "$panel_url/api/v1/agent/binary?arch=$arch" -o "$tmp/openoxide-host" \
+        || die "could not download openoxide-host; create a new join token and retry"
+    echo "$(bundle_value SHA256)  $tmp/openoxide-host" | sha256sum -c - >/dev/null || die "sha256 verification failed"
+    step_done "sha256 verified"
+
+    step "Installing openoxide-host"
+    $sudo mkdir -p "$dest/usr/local/bin" "$dest/etc/openoxide/certs" "$dest/etc/systemd/system" \
+        "$dest/var/lib/openoxide" "$dest/opt/openoxide"
+    $sudo install -m 600 "$tmp/ENV" "$dest/etc/openoxide/agent.env"
+    if [ -s "$tmp/CERT" ]; then
+        $sudo install -m 644 "$tmp/CA" "$dest/etc/openoxide/certs/ca.crt"
+        $sudo install -m 600 "$tmp/CERT" "$dest/etc/openoxide/certs/agent.crt"
+        $sudo install -m 600 "$tmp/KEY" "$dest/etc/openoxide/certs/agent.key"
+    fi
+    $sudo install -m 644 "$tmp/UNIT" "$dest/etc/systemd/system/openoxide-host.service"
+    $sudo install -m 755 "$tmp/openoxide-host" "$dest/usr/local/bin/openoxide-host.new"
+    $sudo mv -f "$dest/usr/local/bin/openoxide-host.new" "$dest/usr/local/bin/openoxide-host"
+    step_done "${dest:+staged under $dest}"
+    if [ -z "$dest" ]; then
+        step "Starting openoxide-host"
+        $sudo systemctl daemon-reload
+        $sudo systemctl enable openoxide-host
+        $sudo systemctl restart openoxide-host 3>&- 4>&-
+        step_done "started"
+    fi
+    installed_banner openoxide-host
+    printf '\n    It shows as connected in the panel shortly.\n'
+    summary_footer
+}
+
+if [ "$mode" = agent ]; then
+    banner
+    install_agent
+    exit 0
+fi
 
 # A checkout means this script sits next to compose.yml (never true when piped into bash).
 src_dir=""
@@ -73,19 +378,23 @@ detect_existing_install() {
     if [ "${#d[@]}" -gt 0 ] && [ -n "$("${d[@]}" ps -aq --filter label=com.docker.compose.project=openoxide --filter label=com.docker.compose.service=panel 2>/dev/null | head -n1)" ]; then
         echo docker; return
     fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files openoxide.service 2>/dev/null | grep -q '^openoxide\.service'; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files openoxide.service 2>/dev/null | grep '^openoxide\.service' >/dev/null; then
         echo binary
     fi
 }
+found_existing=""
 if [ -z "$mode" ]; then
     mode="$(detect_existing_install)"
     if [ -n "$mode" ]; then
-        echo "==> Found an existing $mode install; upgrading it in place (pass --swarm to switch; see --migrate-from-compose)."
+        found_existing="$mode"
     else
         mode=swarm
     fi
 fi
 case "$mode" in docker|binary|swarm) ;; *) die "unknown mode '$mode' (swarm, docker or binary)";; esac
+banner
+[ -z "$found_existing" ] \
+    || note "Found an existing $found_existing install; upgrading it in place (pass --swarm to switch; see --migrate-from-compose)."
 
 # Address the panel is reached on (APP_URL, sslip.io domains, remote hosts dialing back).
 # Prefer the public IP (cloud VMs behind 1:1 NAT only expose a private IP locally), then LAN IP, then localhost.
@@ -107,18 +416,21 @@ lookup_ip() {
     done
 }
 
-lan_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n1 || true)"
-host="${OPENOXIDE_HOST:-}"
-host="${host#[}"; host="${host%]}"
-case "$host" in */*|*" "*) die "OPENOXIDE_HOST is a bare IP or domain, without http:// or a path" ;; esac
-! grep -Eq '^[^:]+:[0-9]+$' <<<"$host" || die "OPENOXIDE_HOST must not include a port; use PORT=..."
-if [ -z "$host" ] && command -v curl >/dev/null 2>&1; then
-    host="$(lookup_ip -4 is_ip https://api.ipify.org https://checkip.amazonaws.com https://ifconfig.me)"
-    [ -n "$host" ] || host="$(lookup_ip -6 is_ipv6 https://api6.ipify.org https://icanhazip.com)"
-fi
-[ -n "$host" ] || host="$lan_ip"
-[ -n "$host" ] || host="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-host="${host:-localhost}"
+lan_ip="" host=""
+detect_address() {
+    lan_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n1 || true)"
+    host="${OPENOXIDE_HOST:-}"
+    host="${host#[}"; host="${host%]}"
+    case "$host" in */*|*" "*) die "OPENOXIDE_HOST is a bare IP or domain, without http:// or a path" ;; esac
+    ! grep -Eq '^[^:]+:[0-9]+$' <<<"$host" || die "OPENOXIDE_HOST must not include a port; use PORT=..."
+    if [ -z "$host" ] && command -v curl >/dev/null 2>&1; then
+        host="$(lookup_ip -4 is_ip https://api.ipify.org https://checkip.amazonaws.com https://ifconfig.me)"
+        [ -n "$host" ] || host="$(lookup_ip -6 is_ipv6 https://api6.ipify.org https://icanhazip.com)"
+    fi
+    [ -n "$host" ] || host="$lan_ip"
+    [ -n "$host" ] || host="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    host="${host:-localhost}"
+}
 
 wait_http() {
     for _ in $(seq 1 60); do
@@ -183,7 +495,7 @@ install_engine() {
         amzn|opencloudos) as_root "$pm" install -y docker ;;
         alpine) as_root apk add --no-cache docker docker-cli-compose && { as_root rc-update add docker default || true; } ;;
         arch|archarm|manjaro) as_root pacman -S --noconfirm docker docker-compose ;;
-        *) need curl "install curl"; echo "==> Downloading the Docker install script (get.docker.com)"; curl -fSL --progress-bar https://get.docker.com | as_root sh ;;
+        *) need curl "install curl"; echo "Downloading the Docker install script (get.docker.com)"; curl -fsSL https://get.docker.com | as_root sh ;;
     esac
 }
 
@@ -193,9 +505,9 @@ install_compose_plugin() {
     ! "${docker_cmd[@]}" compose version >/dev/null 2>&1 || return 0
     need curl "install curl"
     local bin=/usr/local/lib/docker/cli-plugins/docker-compose
-    echo "==> Downloading the docker compose plugin"
+    echo "Downloading the docker compose plugin"
     as_root mkdir -p "${bin%/*}" \
-        && as_root curl -fSL --progress-bar "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o "$bin.new" \
+        && as_root curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o "$bin.new" \
         && as_root chmod 755 "$bin.new" && as_root mv "$bin.new" "$bin" \
         || die "could not install the docker compose plugin: https://docs.docker.com/compose/install/linux/"
 }
@@ -209,9 +521,9 @@ ensure_docker() {
     fi
     if ! docker info >/dev/null 2>&1 && ! as_root docker info >/dev/null 2>&1; then
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-            as_root systemctl enable --now docker || true
+            as_root systemctl enable --now docker 3>&- 4>&- || true
         else
-            as_root service docker start || true
+            as_root service docker start 3>&- 4>&- || true
         fi
         for _ in $(seq 1 15); do as_root docker info >/dev/null 2>&1 && break; sleep 1; done
     fi
@@ -220,15 +532,23 @@ ensure_docker() {
     elif as_root docker info >/dev/null 2>&1; then docker_cmd=(sudo docker)
     else die "cannot reach the Docker daemon (is it running?)"; fi
     if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
-        echo "warning: Docker from snap is not supported for server setup; replace it with Docker Engine (snap remove docker)." >&2
+        warn "Docker from snap is not supported for server setup; replace it with Docker Engine (snap remove docker)."
     fi
     install_compose_plugin
     "${docker_cmd[@]}" compose version || die "the docker compose plugin is missing: https://docs.docker.com/compose/install/linux/"
     # Non-root users: join the docker group for future shells (this run keeps using sudo docker).
     if [ "$(id -u)" -ne 0 ] && [ "${docker_cmd[0]}" = sudo ] && getent group docker >/dev/null 2>&1 && [[ " $(id -nG) " != *" docker "* ]]; then
         as_root usermod -aG docker "${USER:-$(id -un)}" \
-            && echo "Added ${USER:-$(id -un)} to the docker group (takes effect on next login)." || true
+            && note "Added ${USER:-$(id -un)} to the docker group (takes effect on next login)." || true
     fi
+}
+
+docker_step() {
+    local found=" already installed"
+    command -v docker >/dev/null 2>&1 || found=" installed"
+    step "Installing Docker"
+    ensure_docker
+    step_done "$("${docker_cmd[@]}" version --format '{{.Server.Version}}' 2>/dev/null || true)$found"
 }
 
 port_in_use() {
@@ -355,35 +675,36 @@ provision_local_host() {
     [ "$mode" != binary ] || { address=127.0.0.1; key_path="$keydir/id_ed25519"; }
     # Swarm's stack deploy ignores extra_hosts, so containers reach sshd through the docker_gwbridge gateway instead.
     [ "$mode" != swarm ] || address="$(swarm_host_gateway)"
+    local_ssh_detail=skipped
     [ "${OPENOXIDE_LOCAL_HOST:-1}" != 0 ] || return 0
-    [ "$(uname -s)" = Linux ] || { echo "Skipping local Host SSH setup (Linux only); add this machine under Servers."; return 0; }
+    [ "$(uname -s)" = Linux ] || { note "Skipping local Host SSH setup (Linux only); add this machine under Servers."; return 0; }
     if in_container && [ "${OPENOXIDE_LOCAL_HOST:-}" != 1 ]; then
-        echo "Skipping local Host SSH setup inside a container (force with OPENOXIDE_LOCAL_HOST=1)."
+        note "Skipping local Host SSH setup inside a container (force with OPENOXIDE_LOCAL_HOST=1)."
         return 0
     fi
     # as_root would exit the whole install, and this step is optional.
     if [ "$(id -u)" -ne 0 ] && ! { command -v sudo >/dev/null 2>&1 && { sudo -n true 2>/dev/null || sudo -v; }; }; then
-        echo "warning: no root or sudo access; skipping local Host SSH setup." >&2
+        warn "no root or sudo access; skipping local Host SSH setup."
         return 0
     fi
 
-    install_ssh_server || { echo "warning: could not install openssh-server; add the local Host manually under Servers." >&2; return 0; }
-    command -v ssh-keygen >/dev/null 2>&1 || { echo "warning: ssh-keygen missing; skipping local Host SSH setup." >&2; return 0; }
+    install_ssh_server || { warn "could not install openssh-server; add the local Host manually under Servers."; return 0; }
+    command -v ssh-keygen >/dev/null 2>&1 || { warn "ssh-keygen missing; skipping local Host SSH setup."; return 0; }
     local sshd; sshd="$(sshd_bin)" || true
-    [ -n "$sshd" ] || { echo "warning: sshd not found; skipping local Host SSH setup." >&2; return 0; }
+    [ -n "$sshd" ] || { warn "sshd not found; skipping local Host SSH setup."; return 0; }
 
     as_root mkdir -p /run/sshd
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        as_root systemctl enable --now ssh || as_root systemctl enable --now sshd || true
+        as_root systemctl enable --now ssh 3>&- 4>&- || as_root systemctl enable --now sshd 3>&- 4>&- || true
     else
-        as_root service ssh start || as_root service sshd start || true
+        as_root service ssh start 3>&- 4>&- || as_root service sshd start 3>&- 4>&- || true
     fi
     # Read sshd -T fully before filtering: `| awk '...; exit'` makes sshd die of SIGPIPE, which pipefail turns into a silent exit.
     local sshd_conf; sshd_conf="$(as_root "$sshd" -T || true)"
 
     local user
     user="$(detect_ssh_user "$sshd")" || {
-        echo "warning: sshd accepts neither root nor your user (PermitRootLogin, AllowUsers); re-run with sudo from a sudo account or set OPENOXIDE_CURRENT_HOST_USER." >&2
+        warn "sshd accepts neither root nor your user (PermitRootLogin, AllowUsers); re-run with sudo from a sudo account or set OPENOXIDE_CURRENT_HOST_USER."
         return 0
     }
 
@@ -393,14 +714,14 @@ provision_local_host() {
     as_root test -s "$keydir/id_ed25519" || {
         as_root rm -f "$keydir/id_ed25519" "$keydir/id_ed25519.pub"
         as_root ssh-keygen -t ed25519 -N '' -C openoxide-local -f "$keydir/id_ed25519"
-    } || { echo "warning: could not create the local Host SSH key." >&2; return 0; }
+    } || { warn "could not create the local Host SSH key."; return 0; }
     as_root chmod 600 "$keydir/id_ed25519"
 
     local pub
     pub="$(as_root ssh-keygen -y -f "$keydir/id_ed25519")" \
-        || { echo "warning: could not read the local Host SSH key." >&2; return 0; }
-    authorize_key "$user" "$pub" || { echo "warning: could not authorize the panel's SSH key for $user." >&2; return 0; }
-    join_docker_group "$user" || echo "warning: could not add $user to the docker group." >&2
+        || { warn "could not read the local Host SSH key."; return 0; }
+    authorize_key "$user" "$pub" || { warn "could not authorize the panel's SSH key for $user."; return 0; }
+    join_docker_group "$user" || warn "could not add $user to the docker group."
 
     # Containers reach sshd through the docker bridge; ufw drops that unless allowed (loopback always passes).
     local ssh_port
@@ -426,6 +747,7 @@ provision_local_host() {
         env_set "$envfile" OPENOXIDE_CURRENT_HOST_USER "$user"
     fi
     echo "Local Host SSH ready (key login as $user on port $ssh_port)."
+    local_ssh_detail="key login as $user on port $ssh_port"
 }
 
 local_host_configured() {
@@ -458,33 +780,40 @@ verify_local_host() {
         -p "${port:-22}" "$user@$address" "${check[@]}" </dev/null; then
         echo "Local Host reachable from $from as $user."
     elif [ "$user" = root ]; then
-        echo "warning: $from could not SSH to the host (port ${port:-22}); check sshd and the firewall." >&2
+        warn "$from could not SSH to the host (port ${port:-22}); check sshd and the firewall."
     else
-        echo "warning: $from could not SSH to the host and run sudo as $user (port ${port:-22})." >&2
-        echo "         The panel needs passwordless sudo: echo '$user ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/openoxide" >&2
+        warn "$from could not SSH to the host and run sudo as $user (port ${port:-22})."
+        warn "the panel needs passwordless sudo: echo '$user ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/openoxide"
     fi
 }
 
 # Sets the local Host up (Docker, agent, Traefik) and waits for it, so it is already online when the first account
 # registers. On re-runs this retries a local host agent that never connected. Takes the command that runs `host:local`.
 setup_local_agent() {
+    local_agent_detail=skipped
     local_host_configured || return 0
-    "$@" host:local </dev/null \
-        || echo "warning: the local Host setup did not complete; after registering, open Servers and run Setup Server." >&2
-}
-
-# Public addresses are often blocked by a cloud firewall, or unreachable from the LAN behind NAT.
-access_notes() {
-    if [ -n "$lan_ip" ] && [ "$lan_ip" != "$host" ]; then
-        printf 'On the same network: %s\n' "$(url_of "$lan_ip" "$1")"
-    fi
-    printf 'Not loading? Open TCP %s in the firewall / cloud security group (also %s for remote hosts, 80 and 443 for app domains).' "$1" "$2"
+    local_agent_detail=ready
+    "$@" host:local </dev/null || {
+        local_agent_detail="not completed"
+        warn "the local Host setup did not complete; after registering, open Servers and run Setup Server."
+    }
 }
 
 install_docker() {
+    step_total=8
+    step "Resolving OpenOxide version"
+    resolve_version
+    step_done "$version_detail"
+    step "Checking system requirements"
+    detect_address
+    step_done "$(system_summary)"
+    prime_sudo_for_docker
+
     docker_cmd=(docker)
-    ensure_docker
+    docker_step
     local d=("${docker_cmd[@]}")
+
+    step "Writing configuration"
 
     local dir
     if [ -n "$src_dir" ]; then
@@ -498,8 +827,8 @@ install_docker() {
             || die "cannot write to $dir (OpenOxide was installed there by another user; re-run as that user or with sudo)"
         # A source checkout's compose.yml is the operator's; never overwrite it.
         if [ ! -f "$dir/Dockerfile" ]; then
-            echo "==> Downloading compose.yml"
-            curl -fSL --progress-bar "$raw/compose.yml" -o "$dir/compose.yml.new"
+            echo "Downloading compose.yml"
+            curl -fsSL "$raw/compose.yml" -o "$dir/compose.yml.new"
             mv "$dir/compose.yml.new" "$dir/compose.yml"
         fi
     fi
@@ -530,15 +859,15 @@ install_docker() {
             die "port $p is already in use; free it or set PORT=... (web) / TUNNEL_PORT=... (host tunnel)"
         fi
     done
-    # The local Host's server setup runs Traefik (80, 443) and the host agent (50051) here.
+    # The local Host's server setup runs Traefik (80, 443) here.
     if [ "${OPENOXIDE_LOCAL_HOST:-1}" != 0 ]; then
         for p in "$port" "$tunnel"; do
-            case "$p" in 80|443|50051) echo "warning: port $p is needed by the local Host (Traefik / agent); choose another one." >&2 ;; esac
+            case "$p" in 80|443) warn "port $p is needed by the local Host (Traefik); choose another one." ;; esac
         done
         if [ -z "$("${d[@]}" ps -q --filter name=openoxide-traefik)" ]; then
             for p in 80 443; do
                 ! port_in_use "$p" \
-                    || echo "warning: port $p is taken (nginx, apache, another proxy?); Traefik cannot start until it is free." >&2
+                    || warn "port $p is taken (nginx, apache, another proxy?); Traefik cannot start until it is free."
             done
         fi
     fi
@@ -567,9 +896,14 @@ ENV
         env_set .env OPENOXIDE_PUBLIC_IP "$host"
         echo "Recorded OPENOXIDE_PUBLIC_IP=$host in $dir/.env."
     fi
-    # Optional extra: a failure here must never stop the panel from starting.
-    provision_local_host "$dir/local-ssh" || echo "warning: local Host SSH setup did not complete; add this machine manually under Servers." >&2
+    step_done "$dir/.env"
 
+    step "Setting up local Host SSH"
+    # Optional extra: a failure here must never stop the panel from starting.
+    provision_local_host "$dir/local-ssh" || warn "local Host SSH setup did not complete; add this machine manually under Servers."
+    step_done "$local_ssh_detail"
+
+    step "Pulling the OpenOxide image"
     local image
     image="${OPENOXIDE_IMAGE:-$(env_get .env OPENOXIDE_IMAGE)}"
     image="${image:-dubeyanand/openoxide:latest}"
@@ -581,28 +915,37 @@ ENV
     local arch
     arch="$("${d[@]}" image inspect --format '{{.Architecture}}' "$image" 2>/dev/null || true)"
     case "$(uname -m):$arch" in
-        aarch64:amd64|arm64:amd64) echo "warning: $image is built for x86_64 only and may not start on this ARM machine (set OPENOXIDE_IMAGE to an arm64 build)." >&2 ;;
+        aarch64:amd64|arm64:amd64) warn "$image is built for x86_64 only and may not start on this ARM machine (set OPENOXIDE_IMAGE to an arm64 build)." ;;
     esac
+    image_version "${d[@]}" image inspect "$image"
+    step_done "$image"
+
+    step "Starting OpenOxide"
     if ! "${d[@]}" compose -f compose.yml up -d --no-build --wait; then
         "${d[@]}" compose -f compose.yml logs --tail 40 panel >&2 || true
-        die "the panel did not start or become healthy (see the logs above), then re-run this installer"
+        die "the panel did not start or become healthy (see the log), then re-run this installer"
     fi
     verify_local_host
+    step_done ready
+
+    step "Setting up the local Host"
     setup_local_agent "${d[@]}" compose -f compose.yml exec -T panel openoxide-entrypoint
+    step_done "$local_agent_detail"
 
     local url
     url="$(env_get .env APP_URL)"
+    installed_banner OpenOxide
+    access_summary "${url:-http://localhost:${port}}" "$port" "$tunnel"
     cat <<MSG
 
-OpenOxide is running: ${url:-http://localhost:${port}}
-Open it and register the first account.
-$(access_notes "$port" "$tunnel")
+    Open it and register the first account.
 
-  logs:    docker compose -f $dir/compose.yml logs -f
-  stop:    docker compose -f $dir/compose.yml stop
-  remove:  docker compose -f $dir/compose.yml down        (add -v to delete all data)
-  update:  re-run this installer
+    logs:    docker compose -f $dir/compose.yml logs -f
+    stop:    docker compose -f $dir/compose.yml stop
+    remove:  docker compose -f $dir/compose.yml down        (add -v to delete all data)
+    update:  re-run this installer
 MSG
+    summary_footer
 }
 
 # Creates the Docker secret `$1` from stdin unless it exists; an existing secret is never replaced.
@@ -624,10 +967,21 @@ ensure_overlay() {
 }
 
 install_swarm() {
-    docker_cmd=(docker)
-    ensure_docker
-    local d=("${docker_cmd[@]}")
+    step_total=10
+    step "Resolving OpenOxide version"
+    resolve_version
+    step_done "$version_detail"
+    step "Checking system requirements"
+    detect_address
     need curl "install curl"
+    step_done "$(system_summary)"
+    prime_sudo_for_docker
+
+    docker_cmd=(docker)
+    docker_step
+    local d=("${docker_cmd[@]}")
+
+    step "Initializing Docker Swarm"
 
     local compose_panel
     compose_panel="$("${d[@]}" ps -aq --filter label=com.docker.compose.project=openoxide --filter label=com.docker.compose.service=panel | head -n1)"
@@ -648,7 +1002,7 @@ install_swarm() {
     [ "$port" != "$tunnel" ] || die "PORT and TUNNEL_PORT are both $port"
 
     if [ "$("${d[@]}" info --format '{{.Swarm.LocalNodeState}}')" != active ]; then
-        echo "==> Initializing Docker Swarm"
+        echo "Initializing Docker Swarm"
         local advertise=()
         is_ip "$host" && advertise=(--advertise-addr "$host")
         "${d[@]}" swarm init ${advertise[@]+"${advertise[@]}"} >/dev/null
@@ -656,15 +1010,21 @@ install_swarm() {
     [ "$("${d[@]}" info --format '{{.Swarm.ControlAvailable}}')" = true ] \
         || die "this node is a Swarm worker; run the installer on a manager"
 
-    echo "==> Creating the overlay networks (the legacy openoxide bridge is left alone)"
+    echo "Creating the overlay networks (the legacy openoxide bridge is left alone)"
     ensure_overlay openoxide-swarm --attachable
     ensure_overlay openoxide-internal --opt encrypted
+    step_done "manager, overlay networks ready"
+
+    step "Pulling the OpenOxide image"
 
     local image="${OPENOXIDE_IMAGE:-dubeyanand/openoxide:${OPENOXIDE_VERSION:-latest}}"
     "${d[@]}" pull "$image" >/dev/null || "${d[@]}" image inspect "$image" >/dev/null 2>&1 \
         || die "could not pull $image"
+    image_version "${d[@]}" image inspect "$image"
+    step_done "$image"
 
-    echo "==> Creating the Docker secrets"
+    step "Writing secrets and config"
+    echo "Creating the Docker secrets"
     ensure_secret openoxide_reverb_secret < <(random 16)
     if ! "${d[@]}" secret inspect openoxide_app_key >/dev/null 2>&1; then
         "${d[@]}" run --rm "$image" key:generate --show | tr -d '\n' | "${d[@]}" secret create openoxide_app_key - >/dev/null
@@ -683,11 +1043,16 @@ ENV
         apply_address .env "$port"
     fi
     is_public_ipv4 "$host" && [ -z "$(env_get .env OPENOXIDE_PUBLIC_IP)" ] && env_set .env OPENOXIDE_PUBLIC_IP "$host"
+    step_done "$dir/.env"
 
-    provision_local_host "$dir/local-ssh" || echo "warning: local Host SSH setup did not complete; add this machine manually under Servers." >&2
+    step "Setting up local Host SSH"
+    provision_local_host "$dir/local-ssh" || warn "local Host SSH setup did not complete; add this machine manually under Servers."
+    step_done "$local_ssh_detail"
+
+    step "Deploying the stack"
 
     if [ -n "$compose_panel" ]; then
-        echo "==> Copying the Compose install's SQLite storage into the Swarm volume"
+        note "Copying the Compose install's SQLite storage into the Swarm volume."
         local source_volume
         source_volume="$("${d[@]}" inspect --format '{{range .Mounts}}{{if eq .Destination "/app/storage"}}{{.Name}}{{end}}{{end}}' "$compose_panel")"
         [ -n "$source_volume" ] || die "the Compose panel has no storage volume"
@@ -701,7 +1066,7 @@ ENV
     "${d[@]}" run --rm "$image" swarm:stack "${flags[@]}" > swarm-stack.yml.new
     mv swarm-stack.yml.new swarm-stack.yml
 
-    echo "==> Deploying the openoxide-panel stack"
+    echo "Deploying the openoxide-panel stack"
     # `sudo docker` resets the environment, so hand the .env values over as env arguments instead of sourcing them.
     local env_args=() line key value
     while IFS= read -r line || [ -n "$line" ]; do
@@ -717,27 +1082,43 @@ ENV
     local deploy=("${d[@]}")
     if [ "${d[0]}" = sudo ]; then deploy=(sudo env "${env_args[@]}" "${d[@]:1}"); else deploy=(env "${env_args[@]}" "${d[@]}"); fi
     "${deploy[@]}" stack deploy -c swarm-stack.yml --with-registry-auth openoxide-panel
-    wait_http "$(url_of 127.0.0.1 "$port")/up" \
-        || { "${d[@]}" service logs --tail 40 openoxide-panel_panel >&2 || true; die "the panel did not become healthy (see the logs above)"; }
+    step_done openoxide-panel
 
+    step "Starting OpenOxide"
+    wait_http "$(url_of 127.0.0.1 "$port")/up" \
+        || { "${d[@]}" service logs --tail 40 openoxide-panel_panel >&2 || true; die "the panel did not become healthy (see the log)"; }
+
+    step_done ready
+
+    step "Setting up the local Host"
     # The stack runs on this manager, so its task container is local; `host:local` moves the saved Host to the configured address.
     local panel_task
     panel_task="$("${d[@]}" ps -q --filter name=openoxide-panel_panel | head -n1)"
+    local_agent_detail=skipped
     [ -z "$panel_task" ] || setup_local_agent "${d[@]}" exec "$panel_task" openoxide-entrypoint
+    step_done "$local_agent_detail"
 
+    installed_banner OpenOxide
+    access_summary "$(env_get .env APP_URL)" "$port" "$tunnel"
     cat <<MSG
 
-OpenOxide is running on Swarm: $(env_get .env APP_URL)
-Open it and register the first account, then add this machine under Servers.
+    Open it and register the first account, then add this machine under Servers.
 
-  status:  docker stack ps openoxide-panel
-  logs:    docker service logs -f openoxide-panel_panel
-  remove:  docker stack rm openoxide-panel        (volumes and secrets are kept)
-  update:  Settings > Updates, or re-run this installer
+    status:  docker stack ps openoxide-panel
+    logs:    docker service logs -f openoxide-panel_panel
+    remove:  docker stack rm openoxide-panel        (volumes and secrets are kept)
+    update:  Settings > Updates, or re-run this installer
 MSG
+    summary_footer
 }
 
 install_binary() {
+    step_total=8
+    step "Resolving OpenOxide version"
+    resolve_version
+    step_done "$version_detail"
+    step "Checking system requirements"
+    detect_address
     [ "$(uname -s)" = Linux ] || die "binary mode supports Linux only; use --docker"
     command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "binary mode needs systemd; use --docker"
     need curl "install curl"; need tar "install tar"; need sha256sum "install coreutils"
@@ -753,23 +1134,30 @@ install_binary() {
         sudo="sudo"
     fi
 
-    local dir="${OPENOXIDE_DIR:-/opt/openoxide}" name="openoxide-linux-${arch}" version="${OPENOXIDE_VERSION:-}"
+    local dir="${OPENOXIDE_DIR:-/opt/openoxide}" name="openoxide-linux-${arch}" requested="${OPENOXIDE_VERSION:-}"
     case "$dir" in /*) ;; *) die "OPENOXIDE_DIR must be an absolute path" ;; esac
     [ -z "${PORT:-}" ] || valid_port PORT "$PORT"
     local base
-    if [ -n "$version" ]; then base="https://github.com/${repo}/releases/download/${version}"
+    if [ -n "$requested" ]; then base="https://github.com/${repo}/releases/download/${requested}"
     else base="https://github.com/${repo}/releases/latest/download"; fi
 
+    step_done "$(system_summary)"
+    prime_sudo
+
+    step "Downloading the release"
     local tmp; tmp="$(mktemp -d)"
-    # shellcheck disable=SC2064  # expand now: tmp is local and gone by the time the trap runs
-    trap "rm -rf '$tmp'" EXIT
-    echo "Downloading ${name} (${version:-latest})..."
-    curl -fSL --progress-bar "$base/${name}.tar.gz" -o "$tmp/${name}.tar.gz" || die "download failed (no such release for ${version:-latest}?); try --docker"
-    echo "==> Verifying checksum"; curl -fsSL "$base/${name}.tar.gz.sha256" -o "$tmp/${name}.tar.gz.sha256" || die "checksum download failed"
+    tmp_dir="$tmp"
+    echo "Downloading ${name} (${requested:-latest})..."
+    curl -fsSL "$base/${name}.tar.gz" -o "$tmp/${name}.tar.gz" || die "download failed (no such release for ${requested:-latest}?); try --docker"
+    echo "Verifying checksum"; curl -fsSL "$base/${name}.tar.gz.sha256" -o "$tmp/${name}.tar.gz.sha256" || die "checksum download failed"
     (cd "$tmp" && sha256sum -c "${name}.tar.gz.sha256") || die "sha256 verification failed"
     tar -C "$tmp" -xzf "$tmp/${name}.tar.gz"
     local pkg="$tmp/$name"
     [ -x "$pkg/openoxide-laravel" ] || die "release tarball has no openoxide-laravel binary"
+    [ ! -s "$pkg/VERSION" ] || version="$(head -n1 "$pkg/VERSION")"
+    step_done "sha256 verified"
+
+    step "Installing files"
 
     # .env is root's: read and edit a private copy, then write it back.
     envfile="$tmp/env"
@@ -803,6 +1191,9 @@ install_binary() {
     $sudo rm -rf "$dir/storage/app/agent"
     $sudo mkdir -p "$dir/storage/app"
     $sudo cp -r "$pkg/storage/app/agent" "$dir/storage/app/agent"
+    step_done "$dir"
+
+    step "Writing configuration"
 
     if [ "$existing" = 0 ]; then
         local key
@@ -831,6 +1222,7 @@ REVERB_PORT=8080
 REVERB_SCHEME=http
 REVERB_SERVER_HOST=127.0.0.1
 REVERB_SERVER_PORT=8080
+REVERB_INTERNAL_URL=http://127.0.0.1:8080
 OPENOXIDE_TUNNEL_LISTEN=0.0.0.0:7443
 ENV
         echo "Created $dir/.env (APP_URL=$(url_of "$host" "$port"))."
@@ -844,9 +1236,15 @@ ENV
         env_set "$envfile" OPENOXIDE_PUBLIC_IP "$host"
         echo "Recorded OPENOXIDE_PUBLIC_IP=$host in $dir/.env."
     fi
-    provision_local_host "$dir/storage/app/local-ssh" || echo "warning: local Host SSH setup did not complete; add this machine manually under Servers." >&2
+    step_done "$dir/.env"
+
+    step "Setting up local Host SSH"
+    provision_local_host "$dir/storage/app/local-ssh" || warn "local Host SSH setup did not complete; add this machine manually under Servers."
     $sudo tee "$dir/.env" < "$envfile" >/dev/null
     $sudo touch "$dir/storage/database.sqlite"
+    step_done "$local_ssh_detail"
+
+    step "Starting OpenOxide"
 
     $sudo tee /etc/systemd/system/openoxide.service >/dev/null <<UNIT
 [Unit]
@@ -871,25 +1269,31 @@ UNIT
     echo "Running migrations..."
     run_panel "$dir" migrate --force || die "migrate failed"
     $sudo systemctl daemon-reload
-    $sudo systemctl enable --now openoxide
+    $sudo systemctl enable --now openoxide 3>&- 4>&-
 
     local url
     url="$(env_get "$envfile" APP_URL)"
     echo "Waiting for the panel..."
     wait_http "http://127.0.0.1:${port}/up" || die "the panel did not become healthy; see: journalctl -u openoxide -n 50"
     verify_local_host
+    step_done ready
+
+    step "Setting up the local Host"
     setup_local_agent run_panel "$dir"
+    step_done "$local_agent_detail"
+
+    installed_banner OpenOxide
+    access_summary "${url:-$(url_of "$host" "$port")}" "$port" "${listen##*:}"
     cat <<MSG
 
-OpenOxide is running: ${url:-$(url_of "$host" "$port")}
-Open it and register the first account.
-$(access_notes "$port" "${listen##*:}")
+    Open it and register the first account.
 
-  status:  systemctl status openoxide
-  logs:    journalctl -u openoxide -f
-  stop:    sudo systemctl stop openoxide
-  update:  re-run this installer (keeps $dir/.env and $dir/storage)
+    status:  systemctl status openoxide
+    logs:    journalctl -u openoxide -f
+    stop:    sudo systemctl stop openoxide
+    update:  re-run this installer (keeps $dir/.env and $dir/storage)
 MSG
+    summary_footer
 }
 
 case "$mode" in

@@ -2,6 +2,7 @@ import { Link, router, usePage } from '@inertiajs/react';
 import { Check, Code2, Copy, FileArchive, FileText, Maximize2, Minimize2, Trash2, UploadCloud } from 'lucide-react';
 import { type ComponentType, type DragEvent, type ReactNode, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useBitbucketEnabled } from '../../lib/gitProviders';
 import { cn } from '../../lib/utils';
 import { BitbucketIcon, DockerIcon, GiteaIcon, GithubIcon, GitIcon, GitlabIcon } from '../icons/BrandLogos';
 import { FormErrors } from '../shared/FormErrors';
@@ -13,6 +14,7 @@ import { BuildFields, useBuildForm } from './BuildFields';
 import { SettingsSheet, SheetField } from './SettingsSheet';
 import { baseUpdatePayload, type GitProviderItem, INPUT_CLS, type RegistryItem, type ServiceDetail } from './types';
 import { registryOption } from '../shared/ResourceIcons';
+import { ShellEditor } from '../shared/ShellEditor';
 
 type SourceOption = {
     id: string;
@@ -45,6 +47,11 @@ const COMPOSE_SOURCES: SourceOption[] = [
     ...REPOSITORY_SOURCES,
     { id: 'RAW', label: 'Raw YML', icon: Code2, accent: '#f59e0b' },
 ];
+
+function useSourceOptions(options: SourceOption[]) {
+    const bitbucketEnabled = useBitbucketEnabled();
+    return bitbucketEnabled ? options : options.filter((s) => s.id !== 'BITBUCKET');
+}
 
 /** A service saved without a source type takes the tile of its Git account. */
 function repositorySource(service: ServiceDetail, providers: GitProviderItem[]) {
@@ -479,8 +486,11 @@ export function SourceSettingsSheet({
     open: boolean;
     onOpenChange: (open: boolean) => void;
 }) {
-    const initialSource = () =>
-        service.source_type || (service.image ? 'DOCKER' : repositorySource(service, gitProviders));
+    const options = useSourceOptions(APP_SOURCES);
+    const initialSource = () => {
+        const saved = service.source_type || (service.image ? 'DOCKER' : repositorySource(service, gitProviders));
+        return options.some((s) => s.id === saved) ? saved : 'GIT';
+    };
     const [source, setSource] = useState(initialSource);
     const [repoUrl, setRepoUrl] = useState(service.repo_url || '');
     const [branch, setBranch] = useState(service.branch || 'main');
@@ -539,7 +549,7 @@ export function SourceSettingsSheet({
             }}
         >
             <SourceGroup
-                options={APP_SOURCES}
+                options={options}
                 value={source}
                 onChange={(id) => {
                     setSource(id);
@@ -609,8 +619,11 @@ export function ComposeSourceSheet({
     open: boolean;
     onOpenChange: (open: boolean) => void;
 }) {
-    const initialSource = () =>
-        service.source_type || (service.repo_url ? repositorySource(service, gitProviders) : 'RAW');
+    const options = useSourceOptions(COMPOSE_SOURCES);
+    const initialSource = () => {
+        const saved = service.source_type || (service.repo_url ? repositorySource(service, gitProviders) : 'RAW');
+        return options.some((s) => s.id === saved) ? saved : 'GIT';
+    };
     const [source, setSource] = useState(initialSource);
     const [composeYaml, setComposeYaml] = useState(service.compose_yaml || '');
     const [repoUrl, setRepoUrl] = useState(service.repo_url || '');
@@ -657,7 +670,7 @@ export function ComposeSourceSheet({
             }
         >
             <SourceGroup
-                options={COMPOSE_SOURCES}
+                options={options}
                 value={source}
                 fill={source === 'RAW'}
                 onChange={(id) => {
@@ -669,11 +682,12 @@ export function ComposeSourceSheet({
                     <>
                         <ComposeEditor value={composeYaml} onChange={setComposeYaml} fileName="docker-compose.yml" />
                         <SheetField label="Deploy command" className="shrink-0">
-                            <input
+                            <ShellEditor
+                                singleLine
+                                label="Deploy command"
                                 value={startCommand}
-                                onChange={(e) => setStartCommand(e.target.value)}
+                                onChange={setStartCommand}
                                 placeholder="Optional — docker compose up -d --build"
-                                className={cn(INPUT_CLS, 'font-mono')}
                             />
                         </SheetField>
                     </>

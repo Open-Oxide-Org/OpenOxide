@@ -1,5 +1,5 @@
 pub use create::VolumeCreate;
-pub use lifecycle::{VolumePrune, VolumeRmBuilder};
+pub use lifecycle::{DockerVolumePruneBuilder, VolumeRmBuilder};
 pub use query::VolumeQuery;
 pub use resource::{VolumeRemoveBuilder, VolumeResource};
 

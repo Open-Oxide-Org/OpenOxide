@@ -44,6 +44,7 @@ import {
 } from '../components/ui/table';
 import { NotificationChannelSheet } from '../components/notifications/NotificationChannelSheet';
 import {
+    type MailProviderChoice,
     type NotificationChannelItem,
     PROVIDERS,
     ProviderIcon,
@@ -53,7 +54,13 @@ import { connectionTestFeedback, savedStatusToTestStatus, type TestStatus } from
 import { TestConnectionIcon } from '../components/shared/TestConnectionButton';
 import { allOption } from '../components/shared/OptionIcons';
 
-export default function Notifications({ channels }: { channels: NotificationChannelItem[] }) {
+export default function Notifications({
+    channels,
+    mail_providers: mailProviders,
+}: {
+    channels: NotificationChannelItem[];
+    mail_providers: MailProviderChoice[];
+}) {
     const [view, setView] = useViewMode('notifications', 'grid');
     const [search, setSearch] = useState('');
     const [providerFilter, setProviderFilter] = useState<string>('all');
@@ -274,7 +281,12 @@ export default function Notifications({ channels }: { channels: NotificationChan
                 )}
             </ListRegion>
 
-            <NotificationChannelSheet open={sheetOpen} editing={editing} onClose={() => setSheetOpen(false)} />
+            <NotificationChannelSheet
+                open={sheetOpen}
+                editing={editing}
+                mailProviders={mailProviders}
+                onClose={() => setSheetOpen(false)}
+            />
 
             <ConfirmDialog
                 open={!!deleteTarget}

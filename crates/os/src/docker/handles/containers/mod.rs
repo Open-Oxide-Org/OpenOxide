@@ -11,7 +11,7 @@ pub use lifecycle::{
     ContainerUnpauseBuilder, ContainerUpdateBuilder, ContainerWaitBuilder,
 };
 pub use logs::LogsBuilder;
-pub use prune::ContainerPrune;
+pub use prune::DockerContainerPruneBuilder;
 pub use query::{ContainerQuery, RestartPolicy};
 pub use resource::ContainerResource;
 pub use socat::{
@@ -41,8 +41,8 @@ impl<'a> ContainerHandle<'a> {
     pub fn stats(&self, id: impl Into<String>) -> StatsBuilder<'_> {
         StatsBuilder::new(self.0, id)
     }
-    pub fn prune(&self) -> ContainerPrune<'_> {
-        ContainerPrune::new(self.0)
+    pub fn prune(&self) -> DockerContainerPruneBuilder<'_> {
+        DockerContainerPruneBuilder::new(self.0)
     }
 
     pub fn start(&self, id: impl Into<String>) -> ContainerStartBuilder<'_> {

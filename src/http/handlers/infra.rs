@@ -16,7 +16,7 @@ use crate::http::dto::errors::ApiError;
 use crate::http::dto::infra::{
     ApplyProxyInput, InfraQuery, TraefikFileContentQuery, TraefikFileInput, UpdateProxyConfigInput,
 };
-use crate::models::{Certificate, ProxyStatus, Server, ServerPolicy, Service, User, Workspace};
+use crate::models::{AuditChange, Certificate, ProxyStatus, Server, ServerPolicy, Service, User, Workspace};
 use crate::services::agent::types::{TRAEFIK_CONTAINER_DIR, TRAEFIK_HOST_DIR, render_traefik_config};
 use crate::services::proxy::{self, ProxyLifecycle};
 
@@ -24,7 +24,7 @@ pub async fn index(Authenticated(user): Authenticated<User>, Query(query): Query
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
     let servers = Server::query()
-        .filter(crate::in_workspace!(Server, scope))
+        .filter(crate::workspace_servers!(scope))
         .order_by(Server::id.asc())
         .get()
         .await?;
@@ -186,12 +186,13 @@ pub async fn apply(
 ) -> laravel::Result<Redirect> {
     user.authorize(ServerPolicy::update, &server).await?;
 
-    let email = input.acme_email.clone();
+    let email = server.acme_contact(input.acme_email.as_deref()).await?;
     let custom_yml = match input.config_yml.present() {
         Some(sent) => sent.clone(),
         None => server.proxy_config_yml.clone(),
     };
 
+    let before = server.clone();
     update!(server {
         proxy_acme_email: email.as_deref(),
         proxy_https_enabled: input.https_enabled,
@@ -215,13 +216,14 @@ pub async fn apply(
                 proxy_last_checked_at: Some(laravel::now()),
             })
             .await?;
-            AuditRecorded::emit(
+            AuditRecorded::emit_changed(
                 &user,
                 "infra.proxy_applied",
                 "infrastructure",
                 "server",
                 Some(&server.name),
                 None,
+                AuditChange::between(&before, &server).await,
             )
             .await;
             "Traefik proxy applied and running.".to_string()
@@ -267,6 +269,7 @@ pub async fn update_config(
         .copied()
         .unwrap_or(server.proxy_http_redirect);
 
+    let before = server.clone();
     update!(server {
         proxy_acme_email: email.as_deref(),
         proxy_https_enabled: https_enabled,
@@ -275,13 +278,14 @@ pub async fn update_config(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "infra.proxy_config_updated",
         "infrastructure",
         "server",
         Some(&server.name),
         None,
+        AuditChange::between(&before, &server).await,
     )
     .await;
 

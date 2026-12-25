@@ -50,7 +50,10 @@ function Tooltip({
 const SHOW_DELAY = 350;
 const GAP = 8;
 
-type Active = { text: string; rect: DOMRect };
+/** `beside` is set for items in a `data-tooltip-beside` list, whose neighbours a tooltip above would hide. */
+type Active = { text: string; rect: DOMRect; beside: DOMRect | undefined };
+
+const BESIDE_DELAY = 400;
 
 function findTitled(target: EventTarget | null): HTMLElement | null {
     if (!(target instanceof Element)) {
@@ -82,7 +85,15 @@ function TooltipBubble({ active }: { active: Active }) {
             return;
         }
         const { width, height } = node.getBoundingClientRect();
-        const { rect } = active;
+        const { rect, beside } = active;
+        if (beside) {
+            const right = beside.right + GAP;
+            setPos({
+                left: right + width + GAP <= window.innerWidth ? right : Math.max(GAP, beside.left - width - GAP),
+                top: Math.max(GAP, Math.min(rect.top, window.innerHeight - height - GAP)),
+            });
+            return;
+        }
         let top = rect.top - height - GAP;
         if (top < GAP) {
             top = rect.bottom + GAP;
@@ -134,11 +145,19 @@ function GlobalTitleTooltips() {
             current = el;
             saved = el.getAttribute('title') ?? '';
             el.removeAttribute('title');
-            timer = window.setTimeout(() => {
-                if (current === el && el.isConnected) {
-                    setActive({ text: saved, rect: el.getBoundingClientRect() });
-                }
-            }, delay);
+            const list = el.closest('[data-tooltip-beside]');
+            timer = window.setTimeout(
+                () => {
+                    if (current === el && el.isConnected) {
+                        setActive({
+                            text: saved,
+                            rect: el.getBoundingClientRect(),
+                            beside: list?.getBoundingClientRect(),
+                        });
+                    }
+                },
+                list && delay ? BESIDE_DELAY : delay,
+            );
         };
 
         const onOver = (event: PointerEvent) => {

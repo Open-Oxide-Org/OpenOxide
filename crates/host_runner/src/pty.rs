@@ -1,11 +1,12 @@
 //! Host PTY bridge: spawn a program on a pseudo-terminal, stream its output, accept input/resize.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub enum PtyEvent {
@@ -13,10 +14,25 @@ pub enum PtyEvent {
     Exit(i32),
 }
 
+/// Writes waiting for the terminal; a program that stops reading fills this and then slows its sender.
+const INPUT_QUEUE: usize = 8;
+
 pub struct Pty {
-    writer: Mutex<File>,
-    child: Arc<Mutex<Child>>,
+    input: mpsc::Sender<Vec<u8>>,
+    master: File,
+    session: Arc<Mutex<Session>>,
 }
+
+/// The shell. Only the reading thread reaps it, and until then its pid cannot be anyone else's.
+struct Session {
+    child: Child,
+    reaped: bool,
+}
+
+/// How often a quiet terminal is checked for a shell that has already exited.
+const POLL_MS: i32 = 100;
+/// How long output is still collected once the shell has exited, if something keeps writing.
+const AFTER_EXIT: Duration = Duration::from_millis(500);
 
 impl Pty {
     pub fn spawn(
@@ -44,55 +60,165 @@ impl Pty {
                 Ok(())
             });
         }
-        let child = Arc::new(Mutex::new(cmd.spawn()?));
+        let session = Arc::new(Mutex::new(Session {
+            child: cmd.spawn()?,
+            reaped: false,
+        }));
         drop(cmd); // closes our copies of the slave fd
-        let reader_file = File::from(master.try_clone()?);
-        let writer = File::from(master);
-        let (tx, rx) = mpsc::channel(64);
-        let waiter = child.clone();
-        std::thread::spawn(move || {
-            let mut r = reader_file;
-            let mut buf = [0u8; 4096];
-            // EIO once the slave side closes.
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 || tx.blocking_send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
-                    break;
-                }
+        match Self::bridge(master, session.clone()) {
+            Ok(bridged) => Ok(bridged),
+            Err(error) => {
+                let mut session = session.lock().expect("lock");
+                let _ = session.child.kill();
+                let _ = session.child.wait();
+                Err(error)
             }
-            let code = loop {
-                match waiter.lock().expect("lock").try_wait() {
-                    Ok(Some(s)) => break s.code().unwrap_or(-1),
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
-                    Err(_) => break -1,
-                }
-            };
-            let _ = tx.blocking_send(PtyEvent::Exit(code));
-        });
-        Ok((
-            Pty {
-                writer: Mutex::new(writer),
-                child,
-            },
-            rx,
-        ))
+        }
     }
 
-    pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
-        self.writer.lock().expect("lock").write_all(data)
+    fn bridge(master: OwnedFd, session: Arc<Mutex<Session>>) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
+        // Non-blocking, so that neither thread can be held by a process that keeps the slave open.
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let reader = File::from(master.try_clone()?);
+        let master = File::from(master);
+        let writer = master.try_clone()?;
+        let (input, queued) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
+        let watched = session.clone();
+        // A full terminal buffer stalls the write, so it has a thread of its own.
+        std::thread::Builder::new().spawn(move || write_input(writer, queued, &watched))?;
+        let (tx, rx) = mpsc::channel(64);
+        let waited = session.clone();
+        std::thread::Builder::new().spawn(move || read_output(reader, &tx, &waited))?;
+        Ok((Pty { input, master, session }, rx))
+    }
+
+    pub async fn write(&self, data: Vec<u8>) -> std::io::Result<()> {
+        self.input
+            .send(data)
+            .await
+            .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
-        set_winsize(self.writer.lock().expect("lock").as_raw_fd(), cols, rows)
+        set_winsize(self.master.as_raw_fd(), cols, rows)
     }
 
+    /// Kills the shell and everything still in its session, `nohup` jobs included.
     pub fn kill(&self) {
-        let _ = self.child.lock().expect("lock").kill();
+        let mut session = self.session.lock().expect("lock");
+        if !session.reaped {
+            kill_session(session.child.id() as i32);
+            let _ = session.child.kill();
+        }
     }
 }
 
 impl Drop for Pty {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+/// Waits for the descriptor to be ready; `false` when the time ran out.
+fn ready(file: &File, events: i16) -> bool {
+    let mut entry = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: one valid entry.
+    unsafe { libc::poll(&mut entry, 1, POLL_MS) != 0 }
+}
+
+/// Whether the shell has exited, leaving it to be reaped.
+fn exited(session: &Mutex<Session>) -> bool {
+    let session = session.lock().expect("lock");
+    if session.reaped {
+        return true;
+    }
+    // SAFETY: a zeroed `siginfo_t` is valid, and `WNOWAIT` leaves the child as it was.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    let result = unsafe { libc::waitid(libc::P_PID, session.child.id(), &mut info, options) };
+    result != 0 || unsafe { info.si_pid() } != 0
+}
+
+fn write_input(mut writer: File, mut queued: mpsc::Receiver<Vec<u8>>, session: &Mutex<Session>) {
+    while let Some(data) = queued.blocking_recv() {
+        let mut rest = data.as_slice();
+        while !rest.is_empty() {
+            match writer.write(rest) {
+                Ok(n) => rest = &rest[n..],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if !ready(&writer, libc::POLLOUT) && session.lock().expect("lock").reaped {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// Forwards output until the terminal closes, then reaps the shell and reports its status.
+fn read_output(mut reader: File, tx: &mpsc::Sender<PtyEvent>, session: &Mutex<Session>) {
+    let mut buf = [0u8; 4096];
+    let mut exited_at = None;
+    loop {
+        let readable = ready(&reader, libc::POLLIN);
+        if readable {
+            match reader.read(&mut buf) {
+                // EIO once the slave side closes.
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.blocking_send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => break,
+            }
+        }
+        // A process that left the session can hold the terminal open long after the shell is gone.
+        if exited(session) {
+            let since = *exited_at.get_or_insert_with(Instant::now);
+            if !readable || since.elapsed() >= AFTER_EXIT {
+                break;
+            }
+        }
+    }
+    while !exited(session) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let code = {
+        let mut session = session.lock().expect("lock");
+        // Before reaping: afterwards the pid, and with it the session id, may be reused.
+        kill_session(session.child.id() as i32);
+        let status = session.child.wait();
+        session.reaped = true;
+        status.ok().and_then(|status| status.code()).unwrap_or(-1)
+    };
+    let _ = tx.blocking_send(PtyEvent::Exit(code));
+}
+
+/// Job control gives background jobs their own process groups, so each member is signalled.
+fn kill_session(leader: i32) {
+    // SAFETY: plain signal delivery; `leader` is the session id created by `setsid` above.
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for pid in processes
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+    {
+        if unsafe { libc::getsid(pid) } == leader {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
 }
 
@@ -109,20 +235,29 @@ fn set_winsize(fd: i32, cols: u16, rows: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Like `openpty`, with close-on-exec from the start: a command spawned by another thread must not
+/// inherit a terminal and keep it alive.
 fn open_pair(cols: u16, rows: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let (mut m, mut s) = (0, 0);
-    let ws = libc::winsize {
-        ws_row: rows.max(1),
-        ws_col: cols.max(1),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
+    const FLAGS: i32 = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let owned = |fd: i32| {
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a fresh descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     };
-    if unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) } < 0 {
+    let master = owned(unsafe { libc::posix_openpt(FLAGS) })?;
+    let mut name = [0 as libc::c_char; 64];
+    // SAFETY: `master` is open and `name` is passed with its length.
+    let named = unsafe {
+        libc::grantpt(master.as_raw_fd()) == 0
+            && libc::unlockpt(master.as_raw_fd()) == 0
+            && libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) == 0
+    };
+    if !named {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: openpty returned fresh descriptors we now own; mark close-on-exec on the master.
-    unsafe {
-        libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC);
-        Ok((OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)))
-    }
+    let slave = owned(unsafe { libc::open(name.as_ptr(), FLAGS) })?;
+    set_winsize(master.as_raw_fd(), cols.max(1), rows.max(1))?;
+    Ok((master, slave))
 }

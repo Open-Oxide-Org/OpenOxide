@@ -1,4 +1,4 @@
-use app::models::{Environment, Project, Service, ServiceKind, Tag, User};
+use app::models::{Environment, Project, Server, Service, ServiceKind, Tag, User};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 
@@ -215,5 +215,62 @@ async fn an_environment_with_services_cannot_be_deleted(app: Application) -> lar
         .assert_invalid(&["environment"]);
     assert!(Environment::find(staging.id).await?.is_some());
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_project_page_links_services_by_variable_name_without_its_value(app: Application) -> laravel::Result<()> {
+    let owner = create!(User {
+        name: "Owner",
+        email: "dependency-owner@example.com",
+        password: "password123",
+    })
+    .await?;
+    let project = create!(Project {
+        user_id: owner.id,
+        name: "linked-stack",
+        slug: "linked-stack",
+    })
+    .await?;
+    let environment = create!(Environment {
+        project_id: project.id,
+        name: "production",
+    })
+    .await?;
+    let server = create!(Server {
+        user_id: owner.id,
+        name: "node",
+        host: "203.0.113.9",
+    })
+    .await?;
+    let database = create!(Service {
+        project_id: project.id,
+        environment_id: Some(environment.id),
+        server_id: Some(server.id),
+        name: "main-db",
+        kind: ServiceKind::Database,
+        db_kind: Some("postgres"),
+    })
+    .await?;
+    let web = create!(Service {
+        project_id: project.id,
+        environment_id: Some(environment.id),
+        server_id: Some(server.id),
+        name: "web",
+        kind: ServiceKind::App,
+        env_vars_encrypted: Some("DATABASE_URL=postgres://app:hunter2@main-db:5432/app"),
+    })
+    .await?;
+
+    let response = app.get(format!("/projects/{}", project.id)).acting_as(&owner).await;
+    response.assert_ok().assert_dont_see("hunter2");
+    response.assert_inertia().component("ProjectShow").equals(
+        "dependencies",
+        serde_json::json!([{
+            "source_service_id": web.id,
+            "target_service_id": database.id,
+            "env_key": "DATABASE_URL",
+        }]),
+    );
     Ok(())
 }

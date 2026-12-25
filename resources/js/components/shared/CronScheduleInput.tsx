@@ -22,9 +22,15 @@ export function CronScheduleInput({
     timezone?: string;
 }) {
     const [open, setOpen] = useState(false);
-    const suggestions = suggestionsFor(value);
+    // A saved expression is no search: only what was typed since opening narrows the list.
+    const [typed, setTyped] = useState(false);
+    const suggestions = typed ? suggestionsFor(value) : CRON_PRESETS;
     const error = cronError(value);
     const description = describeCron(value, timezone);
+    const openAll = () => {
+        setTyped(false);
+        setOpen(true);
+    };
 
     return (
         <div className="flex flex-col gap-1.5">
@@ -34,13 +40,21 @@ export function CronScheduleInput({
                 itemToStringValue={(preset: Preset) => preset.expr}
                 value={value}
                 // Base UI clears the input on Escape once the list is closed; keep what was typed.
-                onValueChange={(next, { reason }) => reason !== 'escape-key' && onChange(next)}
+                onValueChange={(next, { reason }) => {
+                    if (reason === 'escape-key') return;
+                    setTyped(reason === 'input-change');
+                    onChange(next);
+                }}
                 open={open && suggestions.length > 0}
-                onOpenChange={setOpen}
+                onOpenChange={(next, { reason }) => {
+                    if (next && reason !== 'input-change') openAll();
+                    else setOpen(next);
+                }}
             >
                 <Autocomplete.Input
                     render={<Input />}
-                    onFocus={() => setOpen(true)}
+                    onFocus={openAll}
+                    onClick={openAll}
                     placeholder="minute hour day month weekday"
                     aria-label="Cron expression"
                     aria-invalid={error !== null}
@@ -49,7 +63,7 @@ export function CronScheduleInput({
                     className={cn('font-mono', error && 'border-destructive focus:border-destructive')}
                 />
                 <Autocomplete.Portal>
-                    <Autocomplete.Positioner align="start" sideOffset={4} className="isolate z-50 outline-none">
+                    <Autocomplete.Positioner align="start" sideOffset={4} className="isolate z-[70] outline-none">
                         <Autocomplete.Popup className="popup-motion max-h-[min(18rem,var(--available-height))] w-(--anchor-width) min-w-56 overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-[0_1px_1px_rgba(0,0,0,0.02),0_8px_16px_-4px_rgba(0,0,0,0.06),0_24px_32px_-8px_rgba(0,0,0,0.08)] outline-none">
                             <Autocomplete.List>
                                 {(preset: Preset) => (

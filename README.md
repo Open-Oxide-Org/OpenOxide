@@ -40,7 +40,6 @@ flowchart LR
         S --- X
     end
 
-    X -- "mTLS gRPC (direct)" --> H
     X -- "mTLS gRPC (dial-out tunnel :7443)" --> H
     X -. "SSH (russh) bootstrap / fallback" .-> H
 
@@ -65,7 +64,7 @@ flowchart LR
 | `crates/builder` | Typed build and deploy plans |
 | `crates/dns` | DNS provider clients |
 
-**Transports.** `ServerExecutor` (`src/services/server_executor.rs`) is the single place that decides how a command reaches a server. A live host carries `exec`, `exec_stream`, `upload` and `shell` over gRPC. A host behind NAT dials the panel's tunnel listener; a reachable host can be dialed through the server's `grpc_endpoint`. Otherwise the same calls run over SSH. Deployments, the Traefik proxy and the browser terminal all use it.
+**Transports.** `ServerExecutor` (`src/services/server_executor.rs`) is the single place that decides how a command reaches a server. A live host carries `exec`, `exec_stream`, `upload` and `shell` over gRPC. Every host dials the panel's tunnel listener, so it needs no inbound agent port. Without a live link the same calls run over SSH. Deployments, the Traefik proxy and the browser terminal all use it.
 
 **Agent lifecycle.** "Setup Server" installs Docker, uploads the published binary (SHA-256 verified) and starts the `openoxide-host` service. Upgrades keep the previous binary as `*.prev` and roll back automatically if the new build does not start or reconnect; `laravel agent:rollback <server>` does it by hand. The server needs systemd.
 
@@ -96,6 +95,30 @@ flowchart LR
 
 ![Right-click menu on the architecture canvas opening logs and a terminal](docs/screenshots/architecture-rightclick-demo.gif)
 *Right-clicking a service on the canvas to open its logs or a terminal.*
+
+## Run it locally
+
+To work on OpenOxide. To run it on a server, use the [one-line install](#one-line-install).
+
+**Native** (Linux). You need [Rust 1.99+ via rustup](https://rustup.rs), Node.js 22.18+ or 24.11+, and a C compiler (`build-essential` on Debian/Ubuntu, `gcc` on Fedora).
+
+```sh
+git clone https://github.com/Open-Oxide-Org/openoxide.git && cd openoxide
+just setup   # checks tools, creates .env, installs, compiles, migrates
+just dev     # panel, queue workers, scheduler, Reverb and Vite with live reload
+```
+
+[`just`](https://github.com/casey/just) is optional: `npm run setup && npm run dev` does the same, and `just` alone lists the other recipes.
+
+Open the printed URL (default <http://localhost:8000>) and register. The first account is the admin. The first compile takes several minutes. Setup is safe to re-run and never overwrites a filled-in `.env`; if something fails, run `npm run doctor`. Docker is needed only to deploy apps and to run the container tests.
+
+**Docker** (also the way to go on macOS, where the native build is untested). You need Docker with Compose, plus npm for the shortcut:
+
+```sh
+npm run dev:docker   # no npm install needed; open http://127.0.0.1:18000
+```
+
+The command creates `.env`, `node_modules/`, `target/`, `storage/` and `public/` as your user before Docker can create them as root. It leaves `.env` empty, which `npm run setup` treats as missing if you switch to the native path later. The dev stack publishes its ports on all interfaces with well-known development credentials; on an untrusted network set `OPENOXIDE_DEV_BIND=127.0.0.1`. `OPENOXIDE_DEV_CPUS` and `OPENOXIDE_DEV_MEMORY` cap the container (no limit by default).
 
 ## Quick Start
 
@@ -181,13 +204,9 @@ To rotate the key, put the new public key in `deploy/release.pub` and publish on
 
 ## Development & Building `openoxide-host`
 
-Live-reload dev container (web server, queue worker, scheduler, Vite):
+For the native and Docker dev setups, see [Run it locally](#run-it-locally).
 
-```sh
-docker compose -f compose.dev.yml up   # panel on http://127.0.0.1:18000
-```
-
-Build the static host agent and the WASM monitor (needs `rustup target add x86_64-unknown-linux-musl wasm32-unknown-unknown` and a C compiler):
+Build the static host agent and the WASM monitor (needs `rustup target add x86_64-unknown-linux-musl wasm32-unknown-unknown` and either `musl-gcc` or `zig`):
 
 ```sh
 scripts/build-host.sh [x86_64|aarch64] [--publish]

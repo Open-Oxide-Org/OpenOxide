@@ -125,6 +125,7 @@ impl SetupServer {
             os_info: Some(probe.os_info),
             docker_version: probe.docker_version,
             last_checked_at: Some(laravel::now()),
+            check_failures: 0,
         })
         .await?;
 
@@ -194,7 +195,7 @@ pub async fn ensure_swarm(server: &Server, setup: &mut ServerSetup, output: &mut
             "==> Warning: Swarm setup failed: {error}\n==> The server stays a standalone Docker host; open its Swarm panel to retry.\n"
         )),
     }
-    save_output(setup, &output).await?;
+    save_output(setup, output).await?;
 
     Ok(())
 }
@@ -206,7 +207,7 @@ pub async fn ensure_traefik(
     output: &mut String,
 ) -> laravel::Result<bool> {
     output.push_str("==> Setting up Traefik...\n");
-    save_output(setup, &output).await?;
+    save_output(setup, output).await?;
 
     let outcome = tokio::time::timeout(TRAEFIK_WAIT, proxy::ensure(server))
         .await
@@ -226,7 +227,7 @@ pub async fn ensure_traefik(
     };
     output.push_str(&line);
     output.push('\n');
-    save_output(setup, &output).await?;
+    save_output(setup, output).await?;
     update!(server {
         proxy_status: status,
         proxy_last_checked_at: Some(laravel::now()),

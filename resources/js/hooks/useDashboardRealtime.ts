@@ -1,5 +1,5 @@
 import { router, usePage } from '@inertiajs/react';
-import { echo, echoIsConfigured } from '@laravel/echo-react';
+import { echo, echoIsConfigured, useChannel } from '@laravel/echo-react';
 import { createContext, useEffect, useEffectEvent, useState } from 'react';
 
 type Scope =
@@ -29,6 +29,12 @@ interface Invalidation {
 type PageScopes = Partial<Record<Scope, string[]>>;
 
 const PAGE_SCOPES: Record<string, PageScopes> = {
+    Overview: {
+        servers: ['servers', 'selectedServer', 'history'],
+        projects: ['projects', 'environmentCount', 'services'],
+        services: ['services'],
+        deployments: ['deployments', 'activity', 'services'],
+    },
     Projects: { projects: ['projects'], services: ['projects'], tags: ['tags', 'projects'] },
     ProjectShow: {
         projects: ['project', 'environments'],
@@ -91,8 +97,19 @@ interface DashboardProps {
 
 const DEBOUNCE_MS = 150;
 const EVENT = '.dashboard.invalidated';
+const REVOKED = '.workspace.revoked';
 
 export const DashboardRealtimeConnected = createContext(false);
+
+/**
+ * Counts the shell as a holder of `user.{id}`, so a page that leaves the channel with `useEcho` when
+ * it unmounts doesn't unsubscribe the whole app. Never pair this with a raw `leaveChannel`.
+ */
+function useHeldUserChannel(userId: number | undefined) {
+    // `configureEcho` runs once, before the first render, so the hook order never changes.
+    if (!echoIsConfigured()) return;
+    useChannel(userId == null ? 'guest' : `user.${userId}`, userId == null ? 'public' : 'private');
+}
 
 export function useDashboardRealtime(userId: number | undefined) {
     const { component, url, props } = usePage<DashboardProps>();
@@ -116,12 +133,13 @@ export function useDashboardRealtime(userId: number | undefined) {
 
     const getPageUrl = useEffectEvent(() => url);
 
+    useHeldUserChannel(userId);
+
     useEffect(() => {
         if (userId == null || !echoIsConfigured()) return;
 
         const client = echo<'reverb'>();
-        const name = `user.${userId}`;
-        const channel = client.private(name);
+        const channel = client.private(`user.${userId}`);
         let pending: { url: string; only: Set<string> } | undefined;
         let timer: ReturnType<typeof setTimeout> | undefined;
         let reloading = false;
@@ -163,23 +181,35 @@ export function useDashboardRealtime(userId: number | undefined) {
         const unsubscribe = client.connector.onConnectionChange((status) => {
             if (status !== 'connected') setSubscribedUser(undefined);
         });
+        // The page on screen belongs to a workspace this user can no longer see.
+        function leaveWorkspace() {
+            pending = undefined;
+            router.flushAll();
+            router.visit('/overview', { replace: true });
+        }
         channel.listen(EVENT, invalidate);
-        channel.subscribed(() => {
-            if (!active) return;
+        channel.listen(REVOKED, leaveWorkspace);
+        // Subscription confirmation also fires after reconnect, once missed events can be recovered.
+        function onSubscribed() {
             setSubscribedUser(userId);
-            // Subscription confirmation also fires after reconnect, once missed events can be recovered.
             invalidate();
-        });
-        channel.error(() => {
-            if (active) setSubscribedUser(undefined);
-        });
+        }
+        function onError() {
+            setSubscribedUser(undefined);
+        }
+        channel.subscribed(onSubscribed);
+        channel.error(onError);
+        // A page may have subscribed the channel before this effect ran.
+        if (channel.subscription.subscribed) setSubscribedUser(userId);
 
         return () => {
             active = false;
             clearTimeout(timer);
             unsubscribe();
             channel.stopListening(EVENT, invalidate);
-            client.leaveChannel(`private-${name}`);
+            channel.stopListening(REVOKED, leaveWorkspace);
+            channel.subscription.unbind('pusher:subscription_succeeded', onSubscribed);
+            channel.subscription.unbind('pusher:subscription_error', onError);
             setSubscribedUser(undefined);
         };
     }, [userId]);

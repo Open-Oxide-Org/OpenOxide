@@ -6,6 +6,7 @@ use laravel::inertia::{self, Page, props};
 use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::url;
+use laravel::validation::invalid;
 use serde::Serialize;
 
 use crate::events::AuditRecorded;
@@ -15,7 +16,7 @@ use crate::http::dto::git_providers::{
     UpdateGitProvider,
 };
 use crate::http::handlers::{git_provider_oauth, servers};
-use crate::models::{GitProvider, GitProviderPolicy, Service, SshKey, User, Workspace};
+use crate::models::{AuditChange, GitProvider, GitProviderPolicy, Service, SshKey, User, Workspace};
 use crate::services::git::{self, is_github_base_url};
 use crate::services::git_listing::{self, Repository};
 use crate::services::git_oauth;
@@ -78,6 +79,22 @@ pub(crate) fn to_view(p: GitProvider) -> GitProviderView {
     }
 }
 
+/// The providers to offer in the UI; a disabled kind stays stored but unlisted.
+pub(crate) fn to_views(providers: Vec<GitProvider>) -> Vec<GitProviderView> {
+    providers
+        .into_iter()
+        .filter(|provider| !git::is_disabled(&provider.provider_type))
+        .map(to_view)
+        .collect()
+}
+
+pub(crate) fn ensure_enabled(kind: &str) -> laravel::Result<()> {
+    if git::is_disabled(kind) {
+        invalid!(provider_type => git::BITBUCKET_DISABLED);
+    }
+    Ok(())
+}
+
 fn github_install_url(url: Option<&str>, slug: &str) -> Option<String> {
     let base = git::base_url("github", url)?;
     Some(format!("{base}/apps/{}/installations/new", urlencoding::encode(slug)))
@@ -105,8 +122,6 @@ pub async fn index(Authenticated(user): Authenticated<User>, session: Session) -
         .get()
         .await?;
 
-    let views: Vec<GitProviderView> = providers.into_iter().map(to_view).collect();
-
     let ssh_keys: Vec<SshKeyOption> = SshKey::query()
         .filter(crate::in_workspace!(SshKey, scope) & SshKey::is_local.is_null())
         .order_by(SshKey::name.asc())
@@ -124,7 +139,7 @@ pub async fn index(Authenticated(user): Authenticated<User>, session: Session) -
     Ok(inertia::render(
         "GitProviders",
         props! {
-            providers => views,
+            providers => to_views(providers),
             sshKeys => ssh_keys,
             manifestState => state,
             oauthRedirectUri => url::to(git_provider_oauth::CALLBACK_PATH),
@@ -139,6 +154,7 @@ pub async fn store(
 ) -> laravel::Result<Redirect> {
     let workspace = Workspace::active(&user).await?;
     let provider_type = form.provider_type.as_deref().unwrap_or("github").to_ascii_lowercase();
+    ensure_enabled(&provider_type)?;
     let mut name = match form.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => name.to_string(),
         None => default_name(user.id, &provider_type).await?,
@@ -149,10 +165,11 @@ pub async fn store(
         servers::selectable_key(&user, key_id).await?;
     }
 
-    if provider_type == "github" && cfg.get("access_token").is_some_and(|token| !token.trim().is_empty()) {
-        if let Some(login) = fetch_github_account(form.url.as_deref(), &mut cfg).await {
-            name = available_name(user.id, 0, &login, &name).await?;
-        }
+    if provider_type == "github"
+        && cfg.get("access_token").is_some_and(|token| !token.trim().is_empty())
+        && let Some(login) = fetch_github_account(form.url.as_deref(), &mut cfg).await
+    {
+        name = available_name(user.id, 0, &login, &name).await?;
     }
 
     create!(GitProvider {
@@ -193,6 +210,8 @@ pub async fn update(
         .as_deref()
         .unwrap_or(&git_provider.provider_type)
         .to_ascii_lowercase();
+    ensure_enabled(&git_provider.provider_type)?;
+    ensure_enabled(&provider_type)?;
 
     let mut existing = (*git_provider.config_json).clone();
     let incoming = parse_config_map(form.config_json.as_deref().unwrap_or("{}"));
@@ -226,6 +245,7 @@ pub async fn update(
 
     let configured = is_configured(&provider_type, &existing);
 
+    let before = git_provider.clone();
     update!(git_provider {
         name: &name,
         provider_type: &provider_type,
@@ -238,7 +258,16 @@ pub async fn update(
     })
     .await?;
 
-    audit(&user, "git_provider.updated", &name).await;
+    AuditRecorded::emit_changed(
+        &user,
+        "git_provider.updated",
+        "infrastructure",
+        "git_provider",
+        Some(&name),
+        None,
+        AuditChange::between(&before, &git_provider).await,
+    )
+    .await;
 
     Ok(redirect!(index).with("status", "Git provider updated."))
 }
@@ -412,6 +441,7 @@ pub async fn test_raw(
     Valid(form): Valid<TestGitProviderInput>,
 ) -> laravel::Result<Json<ConnectionTest>> {
     let provider_type = form.provider_type.as_deref().unwrap_or("github").to_ascii_lowercase();
+    ensure_enabled(&provider_type)?;
     let cfg = parse_config_map(form.config_json.as_deref().unwrap_or("{}"));
 
     let outcome = git::probe_provider(&provider_type, form.url.as_deref(), &cfg).await;
@@ -424,6 +454,7 @@ pub async fn test_saved(
     mut git_provider: GitProvider,
 ) -> laravel::Result<Json<ConnectionTest>> {
     user.authorize(GitProviderPolicy::update, &git_provider).await?;
+    ensure_enabled(&git_provider.provider_type)?;
 
     let outcome = match git_oauth::ensure_fresh(&mut git_provider).await {
         Ok(()) => {
@@ -441,10 +472,10 @@ pub async fn test_saved(
     let mut name = git_provider.name.clone();
     if git_provider.provider_type == "github" && result.status() == "succeeded" {
         let first_fetch = config.get("account_login").is_none_or(|login| login.trim().is_empty());
-        if let Some(login) = fetch_github_account(git_provider.url.as_deref(), &mut config).await {
-            if first_fetch {
-                name = available_name(git_provider.user_id, git_provider.id, &login, &name).await?;
-            }
+        if let Some(login) = fetch_github_account(git_provider.url.as_deref(), &mut config).await
+            && first_fetch
+        {
+            name = available_name(git_provider.user_id, git_provider.id, &login, &name).await?;
         }
     }
     update!(git_provider {
@@ -487,6 +518,7 @@ pub async fn repos(
     mut git_provider: GitProvider,
 ) -> laravel::Result<Json<Listing<Repository>>> {
     user.authorize(GitProviderPolicy::view, &git_provider).await?;
+    ensure_enabled(&git_provider.provider_type)?;
 
     let result = match git_oauth::ensure_fresh(&mut git_provider).await {
         Ok(()) => git_listing::repositories(&git_provider).await,
@@ -502,6 +534,7 @@ pub async fn branches(
     Query(query): Query<BranchesQuery>,
 ) -> laravel::Result<Json<Listing<String>>> {
     user.authorize(GitProviderPolicy::view, &git_provider).await?;
+    ensure_enabled(&git_provider.provider_type)?;
 
     let repo = query
         .repo

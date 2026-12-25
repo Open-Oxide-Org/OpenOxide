@@ -2,13 +2,15 @@ use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::http::middleware::PreventRequestForgery;
 use laravel::prelude::*;
 
-use crate::http::handlers::{auth, password_resets, webhooks, welcome};
-use crate::routes::webhook_limit;
+use crate::http::handlers::{
+    auth, invitation_accepts, invitation_accounts, invitation_sessions, password_resets, webhooks, welcome,
+    workflow_webhooks,
+};
+use crate::routes::{invitation_limit, webhook_limit};
 
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
-    route.redirect("/dashboard", "/projects");
-    route.redirect("/overview", "/projects");
+    route.redirect("/dashboard", "/overview");
     // Authenticated by the payload's signature or token rather than a session.
     route
         .post("/webhooks/github", webhooks::github)
@@ -27,7 +29,18 @@ pub fn routes(route: &mut Router) {
         .middleware(webhook_limit())
         .without_middleware::<PreventRequestForgery>();
 
+    route
+        .post("/webhooks/workflows/{hash}", workflow_webhooks::store)
+        .middleware(webhook_limit())
+        .without_middleware::<PreventRequestForgery>();
+
+    route.get("/invitations/{token}", invitation_accepts::show);
+
     route.middleware(RedirectIfAuthenticated).group(|route| {
+        route
+            .post("/invitations/{token}/account", invitation_accounts::store)
+            .middleware(invitation_limit());
+        route.post("/invitations/{token}/session", invitation_sessions::store);
         route.get("/login", auth::show_login);
         route.post("/login", auth::login);
         route.get("/register", auth::show_register);
@@ -52,6 +65,7 @@ pub fn routes(route: &mut Router) {
             route.get("/dev/db", dev_db::index);
             route.get("/dev/db/tables/{name}", dev_db::show);
             route.post("/dev/db/query", dev_db::query);
+            route.post("/dev/db/decrypt", dev_db::decrypt);
         }
     });
 

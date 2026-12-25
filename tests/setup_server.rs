@@ -52,7 +52,7 @@ async fn host(server_id: u64, reply: impl Fn(&str) -> (i32, &'static str)) {
         if let Some(mut command) = pending {
             let (code, output) = reply(&command.payload);
             let log_path = LogKind::AgentCommand.path(command.id);
-            log_files::write(&log_path, &output).await.unwrap();
+            log_files::write(&log_path, output).await.unwrap();
             update!(command {
                 status: AgentCommandStatus::Succeeded,
                 exit_code: Some(code),

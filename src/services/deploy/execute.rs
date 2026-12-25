@@ -11,6 +11,7 @@ use os::git::types::GitAuth;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::{self, ArchiveKind, MAX_ARCHIVE_BYTES};
+use super::compose_restore::{self, wait_until_up};
 use super::detect;
 use super::plan::{ComposePlan, ComposeSource, ContainerPlan, DeployPlan, DropSource, Released};
 use super::registry::RegistryLogin;
@@ -221,7 +222,12 @@ async fn report_compose(docker: &DockerCli, plan: &ComposePlan, log: &mut Deploy
     }
 }
 
-async fn compose_up(docker: &DockerCli, compose: &ComposePlan, log: &mut DeployLog) -> Result<(), String> {
+pub(super) async fn compose_up(
+    docker: &DockerCli,
+    compose: &ComposePlan,
+    pull: bool,
+    log: &mut DeployLog,
+) -> Result<(), String> {
     let compose_cli = docker.compose();
     if compose.command.is_empty() {
         log.step("Running docker compose up").await;
@@ -239,7 +245,7 @@ async fn compose_up(docker: &DockerCli, compose: &ComposePlan, log: &mut DeployL
             if matches!(compose.source, ComposeSource::Git { .. }) {
                 up = up.build();
             }
-            if compose.pull {
+            if pull {
                 up = up.pull_always();
             }
             up
@@ -282,16 +288,21 @@ async fn compose_up(docker: &DockerCli, compose: &ComposePlan, log: &mut DeployL
         log.output(&out.stderr);
     }
 
+    let up = wait_until_up(docker, compose, log).await;
     report_compose(docker, compose, log).await;
+    up?;
     log.step("Compose stack started").await;
     Ok(())
 }
 
 fn ready_summary(plan: &ContainerPlan) -> String {
-    let host = plan.publish.host_ip.unwrap_or("0.0.0.0");
+    let Some(publish) = &plan.publish else {
+        return format!("Ready: {} is up, no host port published", plan.name);
+    };
+    let host = publish.host_ip.unwrap_or("0.0.0.0");
     format!(
         "Ready: {} is up, {host}:{} -> container port {}",
-        plan.name, plan.publish.host, plan.publish.container
+        plan.name, publish.host, publish.container
     )
 }
 
@@ -366,6 +377,60 @@ pub(super) async fn fetch_and_build(
         .map_err(|e| format!("{builder} build failed: {e}"))
 }
 
+/// Puts the compose file, variables and config files of this deployment on the host.
+async fn prepare_compose(
+    compose: &ComposePlan,
+    cli: &OsCli<'_>,
+    auth: Option<&RepositoryAuth>,
+    log: &mut DeployLog,
+) -> Result<(), String> {
+    ensure_dir(cli, &compose.dir).await?;
+    write_remote_file(cli, &compose.env_path, &compose.env_file).await?;
+    match &compose.source {
+        ComposeSource::Raw { yaml } => {
+            log.step(format!("Writing docker-compose.yml and .env to {}", compose.dir))
+                .await;
+            write_remote_file(cli, &compose.file, yaml).await?;
+        }
+        ComposeSource::Git {
+            repo_url,
+            branch,
+            checkout,
+            submodules,
+        } => {
+            log.step(format!("Fetching branch {branch} into {checkout}")).await;
+            ensure_dir(cli, checkout).await?;
+            let git_auth = git_auth(cli, auth).await?;
+            let url = repository_url(repo_url, auth);
+            sync_repository(cli, checkout, url, branch, *submodules, git_auth.as_ref(), log).await?;
+            if let Some(revision) = &compose.revision {
+                log.step(format!("Checking out commit {revision}")).await;
+                Clone::clone(&cli.git())
+                    .with_repository(checkout.as_str())
+                    .checkout()
+                    .force()
+                    .create_or_reset(branch)
+                    .start_point(revision)
+                    .run()
+                    .await
+                    .map_err(|e| format!("git checkout failed: {e}"))?;
+            }
+            write_adjacent_env(cli, compose).await?;
+        }
+    }
+
+    if !compose.files.is_empty() {
+        let files = format!("{}/files", compose.dir);
+        log.step(format!("Writing config files to {files}")).await;
+        ensure_dir(cli, &files).await?;
+        for (name, content) in &compose.files {
+            write_remote_file(cli, &format!("{files}/{name}"), content).await?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Logs as it goes, so a failed step still shows what ran before it.
 pub(crate) async fn execute(
     plan: &DeployPlan,
@@ -387,55 +452,22 @@ pub(crate) async fn execute(
             log.step(ready_summary(container)).await;
         }
         DeployPlan::Compose(compose) => {
-            ensure_dir(&cli, &compose.dir).await?;
-            write_remote_file(&cli, &compose.env_path, &compose.env_file).await?;
-            match &compose.source {
-                ComposeSource::Raw { yaml } => {
-                    log.step(format!("Writing docker-compose.yml and .env to {}", compose.dir))
-                        .await;
-                    write_remote_file(&cli, &compose.file, yaml).await?;
+            // Read before anything is overwritten.
+            let previous = compose_restore::snapshot(&cli, &docker, uploader, compose).await;
+            if let Err(error) = prepare_compose(compose, &cli, auth, log).await {
+                if let Some(previous) = &previous {
+                    previous.write_back(&cli, compose).await?;
                 }
-                ComposeSource::Git {
-                    repo_url,
-                    branch,
-                    checkout,
-                    submodules,
-                } => {
-                    log.step(format!("Fetching branch {branch} into {checkout}")).await;
-                    ensure_dir(&cli, checkout).await?;
-                    let git_auth = git_auth(&cli, auth).await?;
-                    let url = repository_url(repo_url, auth);
-                    sync_repository(&cli, checkout, url, branch, *submodules, git_auth.as_ref(), log).await?;
-                    if let Some(revision) = &compose.revision {
-                        log.step(format!("Checking out commit {revision}")).await;
-                        Clone::clone(&cli.git())
-                            .with_repository(checkout.as_str())
-                            .checkout()
-                            .force()
-                            .create_or_reset(branch)
-                            .start_point(revision)
-                            .run()
-                            .await
-                            .map_err(|e| format!("git checkout failed: {e}"))?;
-                    }
-                    write_adjacent_env(&cli, compose).await?;
-                }
-            }
-
-            if !compose.files.is_empty() {
-                let files = format!("{}/files", compose.dir);
-                log.step(format!("Writing config files to {files}")).await;
-                ensure_dir(&cli, &files).await?;
-                for (name, content) in &compose.files {
-                    write_remote_file(&cli, &format!("{files}/{name}"), content).await?;
-                }
+                return Err(error);
             }
 
             if compose.stack {
                 stack::deploy(&docker, compose, log).await?;
             } else {
                 stack::remove_previous(&docker, &compose.project, log).await?;
-                compose_up(&docker, compose, log).await?;
+                if let Err(error) = compose_up(&docker, compose, compose.pull, log).await {
+                    return Err(compose_restore::restore(previous, &cli, &docker, compose, error, log).await);
+                }
             }
         }
         DeployPlan::Image { container } => {
@@ -461,6 +493,7 @@ pub(crate) async fn execute(
         DeployPlan::Database { data_dir, container } => {
             log.step(format!("Preparing data directory {data_dir}")).await;
             ensure_dir(&cli, data_dir).await?;
+            ensure_network(&docker).await?;
             // Pulled before the rollout so the old container keeps serving during the download.
             pull_image(&docker, &container.image, log).await;
             write_mount_files(&cli, container).await?;
@@ -489,11 +522,17 @@ pub(super) async fn detect_runtime_in(server: &ServerExecutor, cli: &OsCli<'_>, 
 }
 
 async fn read_manifest(server: &ServerExecutor, cli: &OsCli<'_>, dir: &str, name: &str) -> Option<String> {
-    let read = cli
-        .file_api()
-        .file(format!("{dir}/{name}"))
-        .read()
-        .max_bytes(MANIFEST_BYTES);
+    read_remote_file(server, cli, dir, &format!("{dir}/{name}")).await
+}
+
+/// `None` when the file is missing or unreadable. `dir` must contain `path`.
+pub(super) async fn read_remote_file(
+    server: &ServerExecutor,
+    cli: &OsCli<'_>,
+    dir: &str,
+    path: &str,
+) -> Option<String> {
+    let read = cli.file_api().file(path).read().max_bytes(MANIFEST_BYTES);
     let out = match server.route() {
         Route::Ssh => read.execute().await,
         // The gRPC host only runs allow-listed programs, so the file is read in a throwaway container.

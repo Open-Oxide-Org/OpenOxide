@@ -21,6 +21,6 @@ pub async fn stack(
         domain: domain.as_deref(),
         https,
     };
-    console.line(&stack.render());
+    console.line(stack.render());
     Ok(0)
 }

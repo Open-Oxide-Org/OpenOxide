@@ -9,6 +9,8 @@ use crate::services::log_files::{self, LogKind};
 const MASK: &str = "********";
 const FLUSH_EVERY: Duration = Duration::from_millis(250);
 const FLUSH_BYTES: usize = 4096;
+/// Keeps each broadcast small, whatever a step printed at once.
+const EVENT_BYTES: usize = 4096;
 
 /// The log of one running deployment: saved at every step so the page can follow along, and
 /// stripped of secrets whenever it is read.
@@ -101,14 +103,20 @@ impl DeployLog {
             && contents.len() > self.sent
             && contents.is_char_boundary(self.sent)
         {
-            let event = DeploymentLogAppended {
-                user_id,
-                deployment_id: self.deployment_id,
-                offset: self.sent,
-                text: contents[self.sent..].to_string(),
-            };
-            if let Err(error) = event.dispatch().await {
-                tracing::warn!(deployment_id = self.deployment_id, %error, "could not broadcast deployment log");
+            let mut offset = self.sent;
+            while offset < contents.len() {
+                let end = contents.floor_char_boundary(offset + EVENT_BYTES);
+                let event = DeploymentLogAppended {
+                    user_id,
+                    deployment_id: self.deployment_id,
+                    offset,
+                    text: contents[offset..end].to_string(),
+                };
+                if let Err(error) = event.dispatch().await {
+                    tracing::warn!(deployment_id = self.deployment_id, %error, "could not broadcast deployment log");
+                    break;
+                }
+                offset = end;
             }
         }
         self.sent = contents.len();

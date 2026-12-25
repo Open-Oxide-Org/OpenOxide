@@ -7,15 +7,27 @@ import {
     MoreVertical,
     Network,
     Pencil,
+    Plus,
     Search,
     Trash2,
     X,
     type LucideIcon,
 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import {
+    Children,
+    isValidElement,
+    useCallback,
+    useEffect,
+    useLayoutEffect,
+    useRef,
+    useState,
+    type ComponentProps,
+    type ReactNode,
+} from 'react';
 import { statusDotClass, testStatusLabel } from '../lib/connectionTest';
 import { formatWhen, fullDate } from '../lib/deployment-format';
 import { cn } from '../lib/utils';
+import { Button } from './ui/button';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -24,6 +36,7 @@ import {
     DropdownMenuTrigger,
 } from './ui/dropdown';
 import { allOption, dotOption } from './shared/OptionIcons';
+import { VirtualCardGrid } from './shared/VirtualCardGrid';
 import { SearchSelect, type SearchSelectOption } from './ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from './ui/sheet';
 
@@ -63,6 +76,16 @@ export function Toolbar({ children, action }: { children?: ReactNode; action?: R
 
 const toolbarControl =
     'flex h-8 shrink-0 cursor-pointer items-center gap-[7px] rounded-lg border border-border bg-card pr-3 pl-2.5 text-[13px] font-medium tracking-[-0.01em] whitespace-nowrap transition-colors duration-150 hover:border-foreground/25 hover:bg-card hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring';
+
+/** The `+ New` button in the page header's right corner; `label` names what it creates. */
+export function HeaderCreate({ label, onClick }: { label: string; onClick: () => void }) {
+    return (
+        <Button type="button" className="h-9 gap-1.5" aria-label={label} title={label} onClick={onClick}>
+            <Plus className="size-3.5" />
+            New
+        </Button>
+    );
+}
 
 /** Titlebar button: leading icon, label, optional chevron when it opens a menu. */
 export function ToolbarButton({
@@ -209,11 +232,17 @@ export function ToolbarSearch({
     onChange,
     placeholder = 'Search...',
     shortcut = true,
+    hint = shortcut,
+    clearable = false,
 }: {
     value: string;
     onChange: (value: string) => void;
     placeholder?: string;
     shortcut?: boolean;
+    /** The `/` key cap; turn it off where it crowds the neighbouring controls. */
+    hint?: boolean;
+    /** Shows a button that empties the field once something is typed. */
+    clearable?: boolean;
 }) {
     const ref = useRef<HTMLInputElement>(null);
 
@@ -244,7 +273,21 @@ export function ToolbarSearch({
                 aria-label={placeholder}
                 className="h-full min-w-0 grow bg-transparent text-[13px] tracking-[-0.005em] text-foreground outline-none placeholder:text-muted-foreground"
             />
-            {shortcut && (
+            {clearable && value !== '' && (
+                <button
+                    type="button"
+                    aria-label="Clear search"
+                    title="Clear search"
+                    onClick={() => {
+                        onChange('');
+                        ref.current?.focus();
+                    }}
+                    className="shrink-0 cursor-pointer rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+                >
+                    <X className="size-3.5" />
+                </button>
+            )}
+            {hint && (
                 <kbd aria-hidden="true" className="shrink-0 text-[11px] text-muted-foreground select-none">
                     /
                 </kbd>
@@ -360,15 +403,17 @@ export function ViewToggle<T extends ArchitectureViewMode = ViewMode>({
     view,
     onChange,
     architecture = false,
+    architectureLabel = 'Architecture view',
 }: {
     view: T;
     onChange: (view: T) => void;
     architecture?: boolean;
+    architectureLabel?: string;
 }) {
     const options = [
         { value: 'grid', label: 'Grid view', icon: LayoutGrid },
         { value: 'list', label: 'List view', icon: List },
-        ...(architecture ? [{ value: 'architecture', label: 'Architecture view', icon: Network }] : []),
+        ...(architecture ? [{ value: 'architecture', label: architectureLabel, icon: Network }] : []),
     ] as { value: ArchitectureViewMode; label: string; icon: typeof List }[];
     return (
         <SlidingGroup
@@ -490,8 +535,20 @@ export const CARD_SURFACE =
     'card-hover group relative flex w-full min-w-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/60';
 
 /** Grid card — the row's counterpart. Compose with CardHeader, CardBody and CardFooter. */
-export function ViewCard({ children, className }: { children: ReactNode; className?: string }) {
-    return <div className={cn(CARD_SURFACE, className)}>{children}</div>;
+export function ViewCard({
+    children,
+    className,
+    onClick,
+}: {
+    children: ReactNode;
+    className?: string;
+    onClick?: () => void;
+}) {
+    return (
+        <div className={cn(CARD_SURFACE, onClick && 'cursor-pointer', className)} onClick={onClick}>
+            {children}
+        </div>
+    );
 }
 
 /** Card header: tile/avatar, title + subtitle, and an optional trailing slot (usually CardMenu). */
@@ -591,9 +648,19 @@ export function TestStatusLabel({ status }: { status: Parameters<typeof statusDo
     );
 }
 
+/** The resource card grid: scrolls inside the height left by the header and toolbar. */
 export function ViewGrid({ children }: { children: ReactNode }) {
+    // `toArray` drops empty children and keys the rest, which the virtual rows are built from.
+    const items = Children.toArray(children)
+        .filter(isValidElement)
+        .map((node) => ({ id: node.key!, node }));
+
     return (
-        <div className="grid w-full grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))] gap-4">{children}</div>
+        <VirtualCardGrid
+            items={items}
+            renderItem={(item) => item.node}
+            gridClassName="grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))] gap-4"
+        />
     );
 }
 
@@ -632,12 +699,14 @@ export function ConfirmDialog({
     confirmLabel = 'Delete',
     typeToConfirm,
     tone = 'destructive',
+    children,
 }: {
     open: boolean;
     onClose: () => void;
     onConfirm: () => void;
     title: string;
     description: string;
+    children?: ReactNode;
     confirmLabel?: string;
     /** When set, the confirm button stays disabled until this exact text is typed. */
     typeToConfirm?: string;
@@ -660,6 +729,7 @@ export function ConfirmDialog({
                     <DialogPrimitive.Description className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
                         {description}
                     </DialogPrimitive.Description>
+                    {children}
                     {typeToConfirm !== undefined && (
                         <label className="mt-3 block space-y-1.5 text-xs text-muted-foreground">
                             <span>

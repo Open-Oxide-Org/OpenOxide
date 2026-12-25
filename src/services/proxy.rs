@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use laravel::model::update;
 use os::OsCli;
 use os::docker::DockerCli;
 use os::docker::core::types::NodeRole;
@@ -538,9 +539,19 @@ pub async fn ensure(server: &Server) -> Result<bool, String> {
             lifecycle(server, ProxyLifecycle::Start).await?;
         }
         _ => {
+            let email = server
+                .acme_contact(server.proxy_acme_email.as_deref())
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut stored = server.clone();
+            update!(stored {
+                proxy_acme_email: email.as_deref(),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
             apply(
                 server,
-                server.proxy_acme_email.as_deref(),
+                email.as_deref(),
                 server.proxy_https_enabled,
                 server.proxy_http_redirect,
                 server.proxy_config_yml.as_deref(),

@@ -89,6 +89,7 @@ fn gemini_base_url_strips_version_suffix() {
 async fn gemini_live() {
     // Mirror main.rs: reqwest's rustls build needs a crypto provider
     // installed once before any TLS client is built.
+    #[allow(deprecated)] // ring provider, as in production
     let _ = rustls::crypto::ring::default_provider().install_default();
     let key = std::env::var("GEMINI_API_KEY").expect("set GEMINI_API_KEY to run this ignored test");
     let config = AiProviderConfig {

@@ -40,6 +40,10 @@ pub struct Finished {
 }
 
 impl Finished {
+    pub fn failed_with(output: impl Into<String>) -> Self {
+        Self::failed(output)
+    }
+
     fn failed(output: impl Into<String>) -> Self {
         Self {
             status: ScheduleStatus::Failed,
@@ -79,7 +83,7 @@ impl Finished {
         }
     }
 
-    fn from_exec(result: ExecResult<ExecOutput>) -> Self {
+    pub fn from_exec(result: ExecResult<ExecOutput>) -> Self {
         match result {
             Ok(out) => Self {
                 status: if out.status.success() {
@@ -203,7 +207,7 @@ async fn run(schedule: &Schedule, run_id: &str) -> laravel::Result<Option<Finish
         return failed("The schedule has no server to run on.".to_string());
     };
     let executor = match ServerExecutor::new(&server) {
-        Ok(executor) => executor.ssh_command_executor().await,
+        Ok(executor) => executor.script_executor().await,
         Err(error) => Err(error),
     };
     let executor = match executor {
@@ -315,7 +319,7 @@ async fn swarm_task_executors(
                 .await?
                 .ok_or_else(|| format!("Add node {node} as a server to run schedules in its containers."))?
         };
-        let executor = ServerExecutor::new(&target)?.ssh_command_executor().await?;
+        let executor = ServerExecutor::new(&target)?.script_executor().await?;
         executors.push((node, executor));
     }
     Ok(executors)
@@ -343,7 +347,7 @@ async fn run_on_targets(
 }
 
 /// Signals the command's whole process group on the server.
-async fn kill_on_host(executor: &CommandExecutor, pid_file: &str) {
+pub async fn kill_on_host(executor: &CommandExecutor, pid_file: &str) {
     if let CommandExecutor::Remote(remote) = executor
         && let Err(error) = remote.kill_pid_file(pid_file).await
     {

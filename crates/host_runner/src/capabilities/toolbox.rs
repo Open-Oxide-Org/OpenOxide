@@ -2,11 +2,10 @@
 //! container, so the host itself needs nothing but Docker.
 
 use super::exec::{ExecError, ExecRequest, Pipe, Policy, Sink};
-use super::http::{self, HttpRequest};
+use super::http::{self, HttpError, HttpRequest};
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,6 +14,8 @@ pub const DEFAULT_CONTAINER: &str = "openoxide-toolbox";
 const CONTAINER_SOCKET: &str = "/var/run/docker.sock";
 const POLL: Duration = Duration::from_millis(50);
 const CLEANUP_BUDGET: Duration = Duration::from_secs(5);
+const MAX_PULL_LINE_BYTES: usize = 64 * 1024;
+const MAX_HEAD_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toolbox {
@@ -176,11 +177,7 @@ impl Engine<'_> {
             timeout_ms: None,
         };
         let (head, body, _) =
-            http::request_body(self.policy, &request, self.deadline, cancelled).map_err(|e| match e.as_str() {
-                "timeout" => ExecError::Timeout,
-                "cancelled" => ExecError::Cancelled,
-                _ => ExecError::Spawn(format!("docker: {e}")),
-            })?;
+            http::request_body(self.policy, &request, self.deadline, cancelled).map_err(exec_error)?;
         Ok((head.status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
     }
 
@@ -196,8 +193,13 @@ impl Engine<'_> {
         };
         let mut line = Vec::new();
         let mut stream_error: Option<String> = None;
+        let mut overlong = false;
         let head = http::request(self.policy, &request, self.deadline, cancelled, &mut |chunk| {
             for &byte in chunk {
+                if line.len() > MAX_PULL_LINE_BYTES {
+                    overlong = true;
+                    return false;
+                }
                 if byte == b'\n' {
                     if let Ok(val) = serde_json::from_slice::<Value>(&line)
                         && let Some(err) = val["error"].as_str()
@@ -211,11 +213,10 @@ impl Engine<'_> {
             }
             stream_error.is_none()
         })
-        .map_err(|e| match e.as_str() {
-            "timeout" => ExecError::Timeout,
-            "cancelled" => ExecError::Cancelled,
-            _ => ExecError::Spawn(format!("docker: {e}")),
-        })?;
+        .map_err(exec_error)?;
+        if overlong {
+            return Err(ExecError::Spawn("toolbox pull failed: progress line too long".into()));
+        }
         if !line.is_empty()
             && let Ok(val) = serde_json::from_slice::<Value>(&line)
             && let Some(err) = val["error"].as_str()
@@ -229,6 +230,14 @@ impl Engine<'_> {
             return Err(ExecError::Spawn(format!("toolbox pull failed ({})", head.status)));
         }
         Ok(())
+    }
+}
+
+fn exec_error(error: HttpError) -> ExecError {
+    match error {
+        HttpError::Timeout => ExecError::Timeout,
+        HttpError::Cancelled => ExecError::Cancelled,
+        other => ExecError::Spawn(format!("docker: {other}")),
     }
 }
 
@@ -309,6 +318,7 @@ pub(crate) fn run(
         socket: socket(policy),
         deadline: Instant::now() + timeout,
     };
+    sink.set_deadline(engine.deadline);
     ensure(&engine, toolbox, &|| sink.cancelled())?;
     let body = toolbox.exec_body_with_env(policy, req, env, cwd);
     let id = create_exec(&engine, &toolbox.container, body, &|| sink.cancelled())?;
@@ -331,9 +341,10 @@ fn check(deadline: Instant, sink: &dyn Sink) -> Result<(), ExecError> {
 }
 
 /// Starts the exec on a hijacked connection and forwards its multiplexed output until EOF.
-fn attach(engine: &Engine, id: &str, stdin: Option<&str>, sink: &mut dyn Sink) -> Result<(), ExecError> {
+fn attach(engine: &Engine, id: &str, stdin: Option<&[u8]>, sink: &mut dyn Sink) -> Result<(), ExecError> {
     let io = |e: std::io::Error| ExecError::Spawn(format!("docker exec stream: {e}"));
-    let mut stream = UnixStream::connect(&engine.socket).map_err(io)?;
+    let mut stream =
+        http::connect_unix(Path::new(&engine.socket), engine.deadline, &|| sink.cancelled()).map_err(exec_error)?;
     stream.set_read_timeout(Some(POLL)).map_err(io)?;
     stream.set_write_timeout(Some(CLEANUP_BUDGET)).map_err(io)?;
     let body = json!({"Detach": false, "Tty": false}).to_string();
@@ -359,23 +370,32 @@ fn attach(engine: &Engine, id: &str, stdin: Option<&str>, sink: &mut dyn Sink) -
             pending.drain(..end + 4);
             started = true;
             if let Some(data) = stdin {
-                let data = data.to_string();
+                let data = data.to_vec();
                 let mut input = stream.try_clone().map_err(io)?;
                 input.set_write_timeout(None).map_err(io)?;
-                writer = Some(std::thread::spawn(move || {
-                    let _ = input.write_all(data.as_bytes());
+                let written = std::thread::Builder::new().spawn(move || {
+                    let _ = input.write_all(&data);
                     let _ = input.shutdown(Shutdown::Write);
-                }));
+                });
+                match written {
+                    Ok(handle) => writer = Some(handle),
+                    Err(error) => break Err(io(error)),
+                }
             }
         }
         if started && let Err(e) = forward(&mut pending, sink) {
-            break Err(e);
+            // A sink that gave up because time ran out is a timeout, not an output limit.
+            break Err(check(engine.deadline, sink).err().unwrap_or(e));
+        }
+        if !started && pending.len() > MAX_HEAD_BYTES {
+            break Err(ExecError::Spawn("docker response head too large".into()));
         }
         if let Err(e) = check(engine.deadline, sink) {
             break Err(e);
         }
         match stream.read(&mut buf) {
-            Ok(0) if started => break Ok(()),
+            Ok(0) if started && pending.is_empty() => break Ok(()),
+            Ok(0) if started => break Err(ExecError::Spawn("docker cut the exec stream mid-frame".into())),
             Ok(0) => break Err(ExecError::Spawn("docker closed the exec stream".into())),
             Ok(n) => pending.extend_from_slice(&buf[..n]),
             Err(e)
@@ -415,6 +435,8 @@ fn forward(pending: &mut Vec<u8>, sink: &mut dyn Sink) -> Result<(), ExecError> 
 }
 
 fn exit_code(engine: &Engine, id: &str, sink: &dyn Sink) -> Result<i32, ExecError> {
+    // Each look is a connection of its own, so a process that lingers is asked less and less often.
+    let mut pause = Duration::from_millis(5);
     loop {
         let (status, info) = engine.call("GET", format!("/exec/{id}/json"), None, &|| sink.cancelled())?;
         if status != 200 {
@@ -424,7 +446,8 @@ fn exit_code(engine: &Engine, id: &str, sink: &dyn Sink) -> Result<i32, ExecErro
             return Ok(info["ExitCode"].as_i64().unwrap_or(-1) as i32);
         }
         check(engine.deadline, sink)?;
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(250));
     }
 }
 

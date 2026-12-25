@@ -1,12 +1,15 @@
+use laravel::http::middleware::Timeout;
 use laravel::prelude::*;
 use laravel::routing::resource;
 
 use crate::http::handlers::servers::{
-    agent, agent_commands, agent_upgrades, setup, swarm, swarm_join_tokens, swarm_joins, swarm_nodes,
+    agent, agent_commands, agent_upgrades, cleanups, container_metrics, firewalls, setup, swarm, swarm_join_tokens,
+    swarm_joins, swarm_nodes, updates,
 };
 use crate::http::handlers::{
     certificate_installations, certificate_regenerations, certificates, infra, proxy_modes, schedule_cancellations,
-    schedule_runs, schedules, servers, ssh_keys, swarm_overview, swarm_syncs, tags,
+    schedule_runs, schedules, servers, ssh_keys, swarm_overview, swarm_syncs, tags, workflow_exports, workflow_imports,
+    workflow_runs, workflow_templates, workflow_webhook_rotations, workflows,
 };
 use crate::http::middleware::terminal_proxy;
 use crate::routes::{connection_test_limit, setup_limit};
@@ -56,9 +59,25 @@ pub fn routes(route: &mut Router) {
     route.post("/servers/{server}/proxy/modes", proxy_modes::store);
 
     route.get("/servers/{server}/containers", servers::containers::index);
+    route.get("/servers/{server}/container-metrics", container_metrics::index);
+    route.get("/servers/{server}/firewall", firewalls::show);
+    route.get("/servers/{server}/updates", updates::show);
+    // `docker system df` alone can pass the default 30 seconds on a full host, and pruning runs longer.
+    route
+        .get("/servers/{server}/cleanup", cleanups::show)
+        .middleware(Timeout::after(2.minutes()));
+    route.put("/servers/{server}/cleanup/settings", cleanups::update);
+    route
+        .post("/servers/{server}/cleanup/run", cleanups::run)
+        .middleware(Timeout::after(35.minutes()));
     route.get("/servers/{server}/agent", agent::show);
     route.post("/servers/{server}/agent/upgrades", agent_upgrades::store);
     route.delete("/servers/{server}/agent", agent::destroy);
+    route.post("/servers/{server}/agent/join-token", servers::agent_join_tokens::store);
+    route.delete(
+        "/servers/{server}/agent/join-token",
+        servers::agent_join_tokens::destroy,
+    );
     resource!(servers::schedules::{store});
     resource!(servers::agent_commands::{index, store, show}).shallow();
     route.get("/agent-commands/{agent_command}/output", agent_commands::output::show);
@@ -68,6 +87,18 @@ pub fn routes(route: &mut Router) {
     route.post("/schedules/{schedule}/run", schedules::run_now);
     route.get("/schedules/{schedule}/runs", schedule_runs::index);
     route.post("/schedules/{schedule}/cancellations", schedule_cancellations::store);
+
+    resource!(workflows);
+    route.post("/workflows/import", workflow_imports::store);
+    route.post("/workflow-templates", workflow_templates::store);
+    route.get("/workflows/{workflow}/export", workflow_exports::show);
+    route.post(
+        "/workflows/{workflow}/rotate-webhook",
+        workflow_webhook_rotations::store,
+    );
+    route.post("/workflows/{workflow}/run", workflow_runs::store);
+    route.get("/workflow-runs/{workflow_run}/log", workflow_runs::show);
+    route.post("/workflow-runs/{workflow_run}/cancel", workflow_runs::cancel);
 
     route.get("/infra", infra::index);
     route.get("/infra/servers/{server}/status", infra::status);

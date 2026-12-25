@@ -1,0 +1,39 @@
+use laravel::auth::Authenticated;
+use laravel::http::Json;
+use laravel::prelude::*;
+
+use crate::actions;
+use crate::http::handlers::projects::service_domain_zones::{DomainZones, ProviderError};
+use crate::models::{Service, ServicePolicy, User};
+use crate::services::dns::Dns;
+use crate::services::domain_dns;
+
+/// Re-reads the zone list of every provider in the service's workspace.
+pub async fn store(
+    Authenticated(user): Authenticated<User>,
+    service: Service,
+    gateway: Inject<Dns>,
+) -> laravel::Result<Json<DomainZones>> {
+    let service = Service::query().with(Service::project).find_or_fail(service.id).await?;
+    user.authorize(ServicePolicy::update, &service).await?;
+    let Some(project) = service.project.try_loaded() else {
+        return Err(laravel::abort(404));
+    };
+    let mut providers = domain_dns::providers(&user, project).await?;
+
+    let mut errors = Vec::new();
+    for provider in &mut providers {
+        let synced = match gateway.client(provider) {
+            Ok(client) => actions::dns::sync_zones(provider, client.as_ref()).await?,
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(message) = synced {
+            errors.push(ProviderError {
+                provider_name: provider.name.clone(),
+                message,
+            });
+        }
+    }
+
+    Ok(Json(DomainZones::of(&providers, errors).await?))
+}

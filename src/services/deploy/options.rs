@@ -7,7 +7,7 @@ use super::plan::{ContainerPlan, DeployPlan, SwarmPlan, memory_limit, non_blank}
 use super::swarm::Mount as SwarmMount;
 use super::swarm::settings::{
     EndpointPort, EndpointSpec, Healthcheck as SwarmHealthcheck, LogDriver, NANOS_PER_SECOND, ResourceSpec, Resources,
-    RestartPolicy as SwarmRestart, SwarmSettings,
+    RestartPolicy as SwarmRestart, SwarmSettings, UpdateConfig,
 };
 use crate::models::{Service, ServiceKind, ServiceMount, ServicePort};
 
@@ -19,6 +19,8 @@ pub const LOG_DRIVERS: [&str; 5] = ["json-file", "local", "journald", "syslog", 
 pub struct RuntimeOptions {
     pub ports: Vec<Port>,
     pub mounts: Vec<Mount>,
+    /// A volume or bind mount, whose data two containers must not open at once.
+    pub stateful: bool,
     /// Host path and content, written before the container starts.
     pub files: Vec<(String, String)>,
     pub restart: Option<RestartPolicy>,
@@ -124,6 +126,7 @@ fn publish(row: &ServicePort) -> Result<Port, String> {
 fn attach_mounts(container: &mut ContainerPlan, mounts: &[ServiceMount]) {
     for row in mounts {
         let (source, target) = (row.source.as_str(), row.target.as_str());
+        container.options.stateful |= row.mount_type != "file";
         let mount = match row.mount_type.as_str() {
             "file" => {
                 let path = format!("/opt/openoxide/mounts/{}/{}", container.service_id, row.id);
@@ -151,7 +154,7 @@ fn ns(seconds: i32) -> Option<u64> {
 }
 
 /// Resources built from the Advanced tab's CPU/memory columns, if any are set.
-pub fn legacy_resources(service: &Service) -> Result<Option<Resources>, String> {
+fn legacy_resources(service: &Service) -> Result<Option<Resources>, String> {
     let spec = |limit: Option<&str>, cpu: Option<&str>| -> Result<Option<ResourceSpec>, String> {
         let memory = memory_limit(limit)?.map(|memory| memory.as_bytes());
         let nano = cpu
@@ -232,13 +235,35 @@ fn swarm_defaults(settings: &mut SwarmSettings, service: &Service, ports: &[Serv
                             u16::try_from(row.published_port)
                                 .map_err(|_| format!("Invalid port {}.", row.published_port))?,
                         ),
-                        publish_mode: Some(row.publish_mode.clone()).filter(|mode| !mode.is_empty()),
+                        publish_mode: Some(row.publish_mode.to_ascii_lowercase()).filter(|mode| !mode.is_empty()),
                     })
                 })
                 .collect::<Result<_, String>>()?,
         });
     }
     Ok(())
+}
+
+/// Whether tasks open files that exist on one node only; every database has a data directory there.
+fn keeps_local_data(service: &Service, mounts: &[ServiceMount]) -> bool {
+    service.kind == ServiceKind::Database || mounts.iter().any(|row| row.mount_type != "file")
+}
+
+/// What a deployment applies for each section left unset in `settings`.
+pub fn fill_swarm_defaults(
+    settings: &mut SwarmSettings,
+    service: &Service,
+    ports: &[ServicePort],
+    mounts: &[ServiceMount],
+) -> Result<(), String> {
+    let local_data = keeps_local_data(service, mounts);
+    settings
+        .update_config
+        .get_or_insert_with(|| UpdateConfig::update_default(local_data));
+    settings
+        .rollback_config
+        .get_or_insert_with(|| UpdateConfig::rollback_default(local_data));
+    swarm_defaults(settings, service, ports)
 }
 
 /// Swarm mounts: file mounts become Docker configs so they exist on every node.
@@ -289,12 +314,9 @@ fn attach_swarm(
         .swarm()
         .map_err(|e| format!("The saved Swarm settings are unreadable: {e}"))?;
     let is_database = service.kind == ServiceKind::Database;
-    swarm_defaults(&mut settings, service, ports)?;
-    let replicas = if is_database {
-        1
-    } else {
-        u64::try_from(service.replicas).unwrap_or(1)
-    };
+    settings.take_replicas();
+    fill_swarm_defaults(&mut settings, service, ports, mounts)?;
+    let replicas = service.desired_replicas();
     let mut plan = SwarmPlan::new(container.service_id, settings, replicas, is_database);
     swarm_mounts(&mut plan, container, mounts);
     container.swarm = Some(plan);

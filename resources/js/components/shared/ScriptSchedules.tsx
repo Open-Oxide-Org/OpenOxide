@@ -15,8 +15,9 @@ import { Chip, DataTable, PaginationFooter, StatusBadge, TableEmpty, Td, Th, Tr,
 import { CronScheduleInput } from './CronScheduleInput';
 import { TimezoneSelect } from './TimezoneSelect';
 import { FormErrors } from './FormErrors';
-import { cancelSchedule, isScheduleActive, ScheduleHistorySheet } from './ScheduleHistorySheet';
+import { cancelSchedule, isScheduleActive } from './ScheduleHistorySheet';
 import { WizardField } from './StepTimeline';
+import { ShellEditor } from './ShellEditor';
 
 export interface ScriptSchedule {
     id: number;
@@ -42,9 +43,6 @@ export interface ScheduleTarget {
 
 const INPUT_CLS =
     'flex h-9 w-full rounded-md border border-input bg-card px-3 text-sm text-foreground shadow-[0_1px_1px_rgba(0,0,0,0.02)] transition-colors duration-150 outline-none placeholder:text-muted-foreground focus:border-foreground/40 focus:ring-2 focus:ring-ring/30';
-const TEXTAREA_CLS =
-    'flex w-full rounded-md border border-input bg-card px-3 py-2 font-mono text-xs text-foreground shadow-[0_1px_1px_rgba(0,0,0,0.02)] transition-colors duration-150 outline-none placeholder:text-muted-foreground focus:border-foreground/40 focus:ring-2 focus:ring-ring/30';
-
 const LAST_RUN_TONE = {
     succeeded: 'success',
     failed: 'danger',
@@ -81,7 +79,6 @@ export function ScriptSchedules({
     const [sheetOpen, setSheetOpen] = useState(false);
     const [editing, setEditing] = useState<ScriptSchedule | null>(null);
     const [deleteTarget, setDeleteTarget] = useState<ScriptSchedule | null>(null);
-    const [historyId, setHistoryId] = useState<number | null>(null);
     const pagination = usePagination(schedules, 'schedules');
     const { data, setData, transform, processing, errors, reset, clearErrors, post, patch } = useForm({
         name: '',
@@ -171,7 +168,7 @@ export function ScriptSchedules({
             >
                 <Pause className="size-3.5" /> {item.enabled ? 'Pause' : 'Enable'}
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => setHistoryId(item.id)} className="gap-2 text-xs">
+            <DropdownMenuItem onClick={() => router.visit(`/schedules/${item.id}`)} className="gap-2 text-xs">
                 <History className="size-3.5" /> Run history
             </DropdownMenuItem>
         </>
@@ -200,7 +197,7 @@ export function ScriptSchedules({
                               ? 'Failed'
                               : 'Active';
                         return (
-                            <ViewCard key={item.id}>
+                            <ViewCard key={item.id} onClick={() => router.visit(`/schedules/${item.id}`)}>
                                 <CardHeader
                                     icon={
                                         <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.05] text-foreground">
@@ -265,7 +262,7 @@ export function ScriptSchedules({
                     {pagination.paged.map((item) => {
                         const tone = LAST_RUN_TONE[item.last_status as keyof typeof LAST_RUN_TONE] ?? 'warning';
                         return (
-                            <Tr key={item.id} onClick={() => openEdit(item)}>
+                            <Tr key={item.id} onClick={() => router.visit(`/schedules/${item.id}`)}>
                                 <Td first>
                                     <span className="truncate text-sm font-medium text-foreground">{item.name}</span>
                                 </Td>
@@ -457,13 +454,12 @@ export function ScriptSchedules({
                         </WizardField>
 
                         <WizardField label="Script" required>
-                            <textarea
-                                required
-                                rows={8}
+                            <ShellEditor
+                                label="Script"
+                                heightClass="h-56"
                                 placeholder={'#!/bin/sh\ndocker system prune -af'}
                                 value={data.script}
-                                onChange={(e) => setData('script', e.target.value)}
-                                className={TEXTAREA_CLS}
+                                onChange={(script) => setData('script', script)}
                             />
                         </WizardField>
 
@@ -509,11 +505,6 @@ export function ScriptSchedules({
                     </SheetFooter>
                 </SheetContent>
             </Sheet>
-
-            <ScheduleHistorySheet
-                schedule={schedules.find((s) => s.id === historyId) ?? null}
-                onClose={() => setHistoryId(null)}
-            />
 
             <ConfirmDialog
                 open={!!deleteTarget}

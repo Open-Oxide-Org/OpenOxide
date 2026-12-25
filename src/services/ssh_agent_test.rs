@@ -143,12 +143,20 @@ fn generated_scripts_are_valid_shell() {
 
 #[test]
 fn host_env_enables_shell_and_tunnel_when_configured() {
-    let env = host_env_file("7.secret", Some("10.0.0.1:7443"), true, false);
+    let env = host_env_file(
+        "7.secret",
+        Some("10.0.0.1:7443"),
+        Some("wss://panel.example.com/agent-tunnel"),
+        true,
+        false,
+    );
     assert!(env.contains("OPENOXIDE_TOKEN=7.secret\n"));
+    assert!(env.contains("OPENOXIDE_GRPC_LISTEN=off\n"));
     assert!(env.contains("OPENOXIDE_TUNNEL_URL=10.0.0.1:7443\n"));
+    assert!(env.contains("OPENOXIDE_TUNNEL_FALLBACK_URL=wss://panel.example.com/agent-tunnel\n"));
     assert!(env.contains("OPENOXIDE_ALLOW_SHELL=1\n"));
 
-    let bare = host_env_file("7.secret", None, false, false);
+    let bare = host_env_file("7.secret", None, None, false, false);
     assert!(!bare.contains("TUNNEL") && !bare.contains("ALLOW_SHELL"));
 }
 

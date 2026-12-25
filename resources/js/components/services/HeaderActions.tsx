@@ -149,7 +149,7 @@ export function HeaderActions({
                         </DropdownMenuItem>
                     )}
                     {(editSource || editBuild || editCredentials) && <DropdownMenuSeparator />}
-                    {isRunning ? (
+                    {isRunning || st === 'UNKNOWN' ? (
                         <DropdownMenuItem
                             className={`${item} text-red-600 dark:text-red-400`}
                             disabled={busy !== null || isDeploying}

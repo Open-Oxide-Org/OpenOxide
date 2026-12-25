@@ -1,12 +1,12 @@
 use laravel::auth::Auth;
 use laravel::prelude::*;
 
-use crate::http::handlers::{auth, projects};
+use crate::http::handlers::{auth, overview};
 use crate::models::User;
 
 pub async fn show(auth: Auth<User>) -> laravel::Result<Redirect> {
     if auth.check().await? {
-        Ok(redirect!(projects::index))
+        Ok(redirect!(overview::show))
     } else if !User::has_account().await? {
         Ok(redirect!(auth::show_register))
     } else {

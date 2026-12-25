@@ -27,7 +27,7 @@ async fn servers_by_hostname(user: &User, docker: &os::docker::DockerCli) -> Has
     };
     let ids: Vec<String> = nodes.iter().map(|node| node.id.clone()).collect();
     let Ok(servers) = Server::query()
-        .filter(crate::in_workspace!(Server, scope) & Server::swarm_node_id.is_in(&ids))
+        .filter(crate::workspace_servers!(scope) & Server::swarm_node_id.is_in(&ids))
         .get()
         .await
     else {

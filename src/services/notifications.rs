@@ -2,7 +2,8 @@ use laravel::notification::{self, ReceivesSlack};
 use laravel::slack::{self, Message, Route, Section};
 use serde::Serialize;
 
-use crate::models::NotificationChannel;
+use crate::mail::ChannelAlert;
+use crate::models::{MailProvider, MailProviderKind, NotificationChannel};
 use crate::services::{mail, notification_providers};
 
 /// The alert kinds a channel can be subscribed to.
@@ -39,7 +40,7 @@ fn enabled() -> bool {
 
 /// Per-channel event toggles. Channels saved before toggles existed carry none and receive every event.
 #[laravel::input]
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NotificationEvents {
     #[serde(default = "enabled")]
     pub app_deploy: bool,
@@ -86,7 +87,7 @@ impl NotificationEvents {
 }
 
 #[laravel::input]
-#[derive(Clone, Debug, Default, Serialize, laravel::db::Json)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, laravel::db::Json)]
 pub struct CustomHeader {
     pub key: String,
     pub value: Option<String>,
@@ -103,7 +104,7 @@ pub struct Alert<'a> {
 }
 
 #[laravel::input]
-#[derive(Clone, Debug, Default, Serialize, laravel::db::Json)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, laravel::db::Json)]
 pub struct NotificationChannelConfig {
     // Resend / SMTP
     pub api_key: Option<String>,
@@ -330,12 +331,7 @@ pub async fn probe_channel(kind: &str, cfg: &NotificationChannelConfig) -> Resul
         "smtp" => mail::probe_smtp(cfg).await,
         // The same path alerts take, so a passing test means alerts arrive...
         _ => {
-            let alert = Alert {
-                event: None,
-                subject: "OpenOxide — test notification",
-                body: "This channel is connected and will receive OpenOxide alerts.",
-            };
-            deliver(kind, cfg, &alert).await?;
+            deliver(kind, cfg, &test_alert()).await?;
 
             Ok(format!("Test message sent via {label}."))
         }
@@ -374,7 +370,94 @@ async fn deliver(kind: &str, cfg: &NotificationChannelConfig, alert: &Alert<'_>)
     }
 }
 
+impl NotificationChannelConfig {
+    fn recipients(&self) -> impl Iterator<Item = &str> {
+        let raw = self.to_addresses.as_deref().unwrap_or_default();
+        raw.split(',').map(str::trim).filter(|address| !address.is_empty())
+    }
+
+    /// Whether an email channel still carries the credentials it was saved with.
+    fn can_send_itself(&self, transport: MailProviderKind) -> bool {
+        let own = match transport {
+            MailProviderKind::Smtp => &self.smtp_host,
+            MailProviderKind::Resend => &self.api_key,
+        };
+        own.as_deref().is_some_and(|value| !value.trim().is_empty())
+    }
+}
+
+/// The channel's mail provider, only ever one from the channel's own workspace.
+async fn provider_of(channel: &NotificationChannel, id: u64) -> Result<MailProvider, String> {
+    MailProvider::find(id)
+        .await
+        .map_err(|error| format!("Could not load the mail provider: {error}"))?
+        .filter(|provider| channel.workspace_id.is_some() && provider.workspace_id == channel.workspace_id)
+        .ok_or_else(|| "This channel's mail provider is not available. Pick another one.".to_string())
+}
+
+async fn send_email(provider: &MailProvider, cfg: &NotificationChannelConfig, alert: &Alert<'_>) -> Result<(), String> {
+    let email = laravel::mail::render(ChannelAlert::new(alert.subject, alert.body))
+        .map_err(|error| format!("Could not build the email: {error}"))?;
+    let sends = cfg.recipients().map(|to| mail::send_through(provider, to, &email));
+
+    futures_util::future::join_all(sends).await.into_iter().collect()
+}
+
+/// Sends through the channel's mail provider when it names one, else with its own settings.
+async fn deliver_to(channel: &NotificationChannel, alert: &Alert<'_>) -> Result<(), String> {
+    let cfg = &channel.config_encrypted;
+    if let Some(id) = channel.mail_provider_id {
+        return send_email(&provider_of(channel, id).await?, cfg, alert).await;
+    }
+    if MailProviderKind::of_channel(&channel.kind).is_some_and(|transport| !cfg.can_send_itself(transport)) {
+        return Err("Pick a Mail / SMTP provider for this channel.".to_string());
+    }
+
+    deliver(&channel.kind, cfg, alert).await
+}
+
+fn test_alert() -> Alert<'static> {
+    Alert {
+        event: None,
+        subject: "OpenOxide — test notification",
+        body: "This channel is connected and will receive OpenOxide alerts.",
+    }
+}
+
+pub async fn probe_mail_channel(provider: &MailProvider, cfg: &NotificationChannelConfig) -> Result<String, String> {
+    notification_providers::validate_recipients(cfg).map_err(|(_, message)| message)?;
+    send_email(provider, cfg, &test_alert()).await?;
+    let to = cfg.recipients().collect::<Vec<_>>().join(", ");
+
+    Ok(format!("Test email sent through {} to {to}.", provider.name))
+}
+
+pub async fn probe_saved_channel(channel: &NotificationChannel) -> Result<String, String> {
+    let cfg = &channel.config_encrypted;
+    if let Some(id) = channel.mail_provider_id {
+        return probe_mail_channel(&provider_of(channel, id).await?, cfg).await;
+    }
+    if MailProviderKind::of_channel(&channel.kind).is_some_and(|transport| !cfg.can_send_itself(transport)) {
+        return Err("Pick a Mail / SMTP provider for this channel.".to_string());
+    }
+
+    probe_channel(&channel.kind, cfg).await
+}
+
 /// Sends to one channel regardless of its event toggles.
+pub async fn send_to_channel(channel: &NotificationChannel, subject: &str, body: &str) -> Result<(), String> {
+    deliver_to(
+        channel,
+        &Alert {
+            event: None,
+            subject,
+            body,
+        },
+    )
+    .await
+}
+
+/// Sends with a channel's own settings.
 pub async fn send_alert(kind: &str, cfg: &NotificationChannelConfig, subject: &str, body: &str) -> Result<(), String> {
     deliver(
         kind,
@@ -454,12 +537,9 @@ pub async fn dispatch_alert(user_id: u64, event: NotificationEvent, subject: &st
     }
     // Together, so a channel that hangs delays the job that raised the alert by one limit, not one per channel.
     futures_util::future::join_all(targets.into_iter().map(|channel| async {
-        let delivered = tokio::time::timeout(
-            DELIVERY_LIMIT,
-            deliver(&channel.kind, &channel.config_encrypted, &alert),
-        )
-        .await
-        .unwrap_or_else(|_| Err("the channel did not answer in time".to_string()));
+        let delivered = tokio::time::timeout(DELIVERY_LIMIT, deliver_to(channel, &alert))
+            .await
+            .unwrap_or_else(|_| Err("the channel did not answer in time".to_string()));
         if let Err(err) = delivered {
             tracing::warn!(channel = %channel.name, error = %err, "Alert delivery failed");
         }

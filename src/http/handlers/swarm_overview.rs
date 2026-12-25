@@ -12,7 +12,7 @@ pub async fn index(
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
     let servers = Server::query()
-        .filter(crate::in_workspace!(Server, scope))
+        .filter(crate::workspace_servers!(scope))
         .order_by(Server::id.asc())
         .get()
         .await?;
@@ -34,7 +34,18 @@ pub async fn index(
     for server_id in &scope {
         swarm_snapshots::request(*server_id, false).await?;
     }
-    let initial_snapshots = swarm_snapshots::cached(&scope).await?;
+    let hidden: Vec<Server> = Server::query()
+        .filter(Server::user_id.eq(user.id))
+        .get()
+        .await?
+        .into_iter()
+        .filter(|owned| !servers.iter().any(|server| server.id == owned.id))
+        .collect();
+    let initial_snapshots: Vec<_> = swarm_snapshots::cached(&scope)
+        .await?
+        .into_iter()
+        .map(|snapshot| swarm_snapshots::annotate(swarm_snapshots::conceal_nodes(snapshot, &hidden), &servers))
+        .collect();
 
     Ok(inertia::render(
         "Swarm",

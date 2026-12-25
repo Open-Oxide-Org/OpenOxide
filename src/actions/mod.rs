@@ -7,3 +7,4 @@ pub mod schedules;
 pub mod server_leases;
 pub mod services;
 pub mod system_update;
+pub mod workflows;

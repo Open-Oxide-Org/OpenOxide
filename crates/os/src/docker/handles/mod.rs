@@ -2,28 +2,30 @@ pub use compose::ComposeHandle;
 pub use configs::ConfigsHandle;
 pub use containers::{
     ContainerCopyBuilder, ContainerCreate, ContainerHandle, ContainerInspectBuilder, ContainerKillBuilder,
-    ContainerPauseBuilder, ContainerPortBuilder, ContainerPrune, ContainerQuery, ContainerRemoveBuilder,
-    ContainerRenameBuilder, ContainerResource, ContainerRestartBuilder, ContainerRmBuilder, ContainerStartBuilder,
-    ContainerStopBuilder, ContainerTopBuilder, ContainerUnpauseBuilder, ContainerUpdateBuilder, ContainerWaitBuilder,
-    ExecBuilder, LogsBuilder, RestartPolicy, StatsBuilder,
+    ContainerPauseBuilder, ContainerPortBuilder, ContainerQuery, ContainerRemoveBuilder, ContainerRenameBuilder,
+    ContainerResource, ContainerRestartBuilder, ContainerRmBuilder, ContainerStartBuilder, ContainerStopBuilder,
+    ContainerTopBuilder, ContainerUnpauseBuilder, ContainerUpdateBuilder, ContainerWaitBuilder,
+    DockerContainerPruneBuilder, ExecBuilder, LogsBuilder, RestartPolicy, StatsBuilder,
 };
 pub use images::{
-    BuildBuilder, ImageHandle, ImageHistoryBuilder, ImageImportBuilder, ImageLoadBuilder, ImagePrune, ImagePushBuilder,
-    ImageQuery, ImageRemoveBuilder, ImageResource, ImageRmBuilder, ImageSaveBuilder, ImageTagBuilder, PullBuilder,
+    BuildBuilder, DockerImagePruneBuilder, ImageHandle, ImageHistoryBuilder, ImageImportBuilder, ImageLoadBuilder,
+    ImagePushBuilder, ImageQuery, ImageRemoveBuilder, ImageResource, ImageRmBuilder, ImageSaveBuilder, ImageTagBuilder,
+    PullBuilder,
 };
 pub use nodes::NodesHandle;
 pub use resources::{
-    NetworkConnectBuilder, NetworkCreate, NetworkDisconnectBuilder, NetworkHandle, NetworkInspectBuilder, NetworkPrune,
-    NetworkQuery, NetworkRemoveBuilder, NetworkResource, NetworkRmBuilder, VolumeCreate, VolumeHandle, VolumePrune,
-    VolumeQuery, VolumeRemoveBuilder, VolumeResource, VolumeRmBuilder,
+    DockerNetworkPruneBuilder, DockerVolumePruneBuilder, NetworkConnectBuilder, NetworkCreate,
+    NetworkDisconnectBuilder, NetworkHandle, NetworkInspectBuilder, NetworkQuery, NetworkRemoveBuilder,
+    NetworkResource, NetworkRmBuilder, VolumeCreate, VolumeHandle, VolumeQuery, VolumeRemoveBuilder, VolumeResource,
+    VolumeRmBuilder,
 };
 pub use secrets::SecretsHandle;
 pub use services::{ServiceInspectBuilder, ServicesHandle};
 pub use stacks::StacksHandle;
 pub use swarm::{SwarmActiveBuilder, SwarmHandle};
 pub use system::{
-    SystemDfBuilder, SystemEventsBuilder, SystemHandle, SystemInfoBuilder, SystemLoginBuilder, SystemLogoutBuilder,
-    SystemPruneBuilder,
+    DockerBuildCachePruneBuilder, DockerSystemDfBuilder, DockerSystemPruneBuilder, SystemEventsBuilder, SystemHandle,
+    SystemInfoBuilder, SystemLoginBuilder, SystemLogoutBuilder,
 };
 
 pub mod compose;

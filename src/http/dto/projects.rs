@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::models::{Project, Service, ServiceKind, ServiceStatus};
+use crate::models::{Project, ServerStatus, Service, ServiceKind, ServiceStatus};
 
 #[laravel::input]
 #[validate(authenticated)]
@@ -29,6 +29,7 @@ pub struct ServiceSummary {
     pub name: String,
     pub kind: ServiceKind,
     pub status: ServiceStatus,
+    pub server_status: Option<ServerStatus>,
     pub db_kind: Option<String>,
     pub image: Option<String>,
     pub template_id: Option<String>,
@@ -36,13 +37,14 @@ pub struct ServiceSummary {
     pub runtime: Option<String>,
 }
 
-impl From<Service> for ServiceSummary {
-    fn from(service: Service) -> Self {
+impl ServiceSummary {
+    pub fn new(service: Service, server_status: Option<ServerStatus>) -> Self {
         Self {
             id: service.id,
             name: service.name,
             kind: service.kind,
             status: service.status,
+            server_status,
             db_kind: service.db_kind,
             image: service.image,
             template_id: service.template_id,

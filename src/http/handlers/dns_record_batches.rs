@@ -2,7 +2,7 @@ use laravel::auth::Authenticated;
 use laravel::prelude::*;
 
 use crate::http::dto::dns::DeleteDnsRecords;
-use crate::http::handlers::dns_records::{client, refreshed};
+use crate::http::handlers::dns_records::{audit_deleted, client, refreshed};
 use crate::models::{DnsRecord, DnsZone, User};
 use crate::services::dns::Dns;
 
@@ -28,6 +28,7 @@ pub async fn destroy(
             .await
         {
             Ok(()) => {
+                audit_deleted(&user, &dns_zone, &record).await;
                 record.delete().await?;
                 deleted += 1;
             }

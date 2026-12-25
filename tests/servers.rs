@@ -368,6 +368,7 @@ async fn user_can_manage_servers(app: Application) -> laravel::Result<()> {
         .expect("server should exist");
 
     assert_eq!(server.name, "prod-node-1");
+    assert_eq!(server.proxy_acme_email, Server::usable_acme_email(&user.email));
     assert_eq!(server.host, "10.0.0.5");
 
     app.patch(format!("/servers/{}", server.id))
@@ -521,4 +522,15 @@ async fn the_host_takes_the_users_own_key_and_nothing_in_use_can_be_deleted(app:
     assert!(Server::find(server.id).await?.is_some());
 
     Ok(())
+}
+
+#[test]
+fn only_addresses_lets_encrypt_accepts_become_the_default_contact() {
+    assert_eq!(
+        Server::usable_acme_email(" ops@openoxide.dev "),
+        Some("ops@openoxide.dev".to_string())
+    );
+    for email in ["", "admin", "admin@localhost", "@openoxide.dev", "a b@openoxide.dev"] {
+        assert_eq!(Server::usable_acme_email(email), None, "{email}");
+    }
 }

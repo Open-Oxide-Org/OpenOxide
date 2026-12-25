@@ -28,7 +28,7 @@ pub async fn remove_from_host(
         remove_compose(&docker, service, remove_volumes).await?;
     } else {
         let name = container_name(service.id);
-        for container in [format!("{name}-previous"), name] {
+        for container in [format!("{name}-previous"), format!("{name}-candidate"), name] {
             let mut remove = docker.container(&container).remove().force();
             // Anonymous volumes an image declares for itself.
             if remove_volumes {

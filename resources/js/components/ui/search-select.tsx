@@ -9,6 +9,8 @@ export type SearchSelectOption = {
     detail?: string;
     /** Render `detail` on the same row, right-aligned (e.g. a count), instead of under the label. */
     inlineDetail?: boolean;
+    /** Marker beside an inline `detail`, repeated on the trigger; the check moves to the row's end. */
+    detailIcon?: ReactNode;
     icon?: ReactNode;
     /** Row buttons shown in place of the check on hover; they close the list without selecting. */
     actions?: { label: string; icon: ReactNode; destructive?: boolean; onClick: () => void }[];
@@ -29,6 +31,7 @@ export function SearchSelect({
     onValueChange,
     placeholder = 'Select…',
     searchPlaceholder = 'Search…',
+    emptyText = 'No matches.',
     id,
     className,
     disabled,
@@ -43,6 +46,8 @@ export function SearchSelect({
     onValueChange: (value: string) => void;
     placeholder?: string;
     searchPlaceholder?: string;
+    /** Shown when the search matches no option. */
+    emptyText?: string;
     id?: string;
     className?: string;
     disabled?: boolean;
@@ -109,6 +114,7 @@ export function SearchSelect({
                             <span className={cn('truncate', !selected && 'text-muted-foreground')}>
                                 {selected?.label ?? placeholder}
                             </span>
+                            {selected?.detailIcon}
                         </span>
                         <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground opacity-70" />
                     </>
@@ -130,12 +136,12 @@ export function SearchSelect({
                         )}
                         <Combobox.Empty>
                             <p className="px-3 py-6 text-center text-[13px] text-muted-foreground">
-                                {options.length ? 'No matches.' : 'Nothing to select yet.'}
+                                {options.length ? emptyText : 'Nothing to select yet.'}
                             </p>
                         </Combobox.Empty>
                         <Combobox.List className="flex min-h-0 flex-col gap-px overflow-y-auto p-1 data-empty:p-0">
                             {(option: SearchSelectOption) => {
-                                const inline = Boolean(option.detail && option.inlineDetail);
+                                const inline = Boolean(option.detail && option.inlineDetail && !option.detailIcon);
                                 return (
                                     <Combobox.Item
                                         key={option.value}
@@ -167,7 +173,8 @@ export function SearchSelect({
                                             </Combobox.ItemIndicator>
                                         )}
                                         {option.detail && option.inlineDetail && (
-                                            <span className="ml-3 shrink-0 text-right text-[11px] text-muted-foreground tabular-nums">
+                                            <span className="ml-3 flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                                                {option.detailIcon}
                                                 {option.detail}
                                             </span>
                                         )}

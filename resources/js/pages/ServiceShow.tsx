@@ -1,16 +1,20 @@
 import { Head, router } from '@inertiajs/react';
 import {
+    Activity,
     Archive,
     ChartColumn,
     Clock,
+    DatabaseZap,
     Globe,
     HardDrive,
     type LucideIcon,
     Network,
     Layers,
+    ListTree,
     Rocket,
     ScrollText,
     Settings2,
+    SquareTerminal,
     Wrench,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -18,18 +22,23 @@ import { AdvancedTab } from '../components/services/AdvancedTab';
 import { AnalyticsTab } from '../components/services/AnalyticsTab';
 import { ArchitectureTab } from '../components/services/ArchitectureTab';
 import { BackupsTab } from '../components/services/BackupsTab';
+import { DatabaseMetricsTab } from '../components/services/DatabaseMetrics';
+import { DatabaseQueriesTab } from '../components/services/DatabaseQueries';
+import { DatabaseStudioTab } from '../components/services/DatabaseStudioTab';
 import { ConfirmDialog } from '../components/ListKit';
 import { DeploymentsTab } from '../components/services/DeploymentsTab';
 import { DomainsTab } from '../components/services/DomainsTab';
 import { GeneralTab } from '../components/services/GeneralTab';
 import { LogsTab } from '../components/services/LogsTab';
 import { SchedulesTab } from '../components/services/SchedulesTab';
+import { ServiceMonitoringTab } from '../components/services/ServiceMonitoringTab';
 import { SwarmTasksTab } from '../components/services/SwarmTasksTab';
 import {
     type DeploymentItem,
     type DestinationItem,
     type EnvironmentItem,
     type GitProviderItem,
+    hasInsights,
     type ProjectItem,
     type RegistryItem,
     type ScheduleItem,
@@ -44,13 +53,14 @@ import {
     type ServiceRedirectItem,
     type ServiceSecurityItem,
     type ServiceTabId,
+    type StudioTarget,
     tabsForService,
 } from '../components/services/types';
 import { ContainerStatesContext } from '../components/services/containerStates';
-import { liveStatus, sumUsage, useLiveContainers } from '../components/shared/liveContainers';
+import { liveStatus, sumUsage, useLiveContainers, isStatusUnknown } from '../components/shared/liveContainers';
 import { useDeploymentFallbackPolling } from '../hooks/useDeploymentFallbackPolling';
 import { deploymentTone, serviceStatusForDeployment, TONE_STYLE } from '../lib/deployment-format';
-import { setPageContext } from '../lib/pageContextNav';
+import { type ContextGroupId, setPageContext } from '../lib/pageContextNav';
 import { requestId } from '../lib/requestId';
 import { ServiceIcon } from '../components/shared/ServiceIcon';
 
@@ -72,10 +82,15 @@ interface ServiceShowProps {
     deployments: DeploymentItem[];
     schedules: ScheduleItem[];
     dependencies: ServiceDependency[];
+    /** `null` for a stack whose compose file lives in its repository: its containers have to be asked. */
+    studioTargets: StudioTarget[] | null;
 }
 
 const TAB_ICONS: Record<ServiceTabId, LucideIcon> = {
     General: Settings2,
+    Studio: SquareTerminal,
+    'DB Metrics': DatabaseZap,
+    Queries: ListTree,
     Architecture: Network,
     Domains: Globe,
     Deployments: Rocket,
@@ -84,14 +99,47 @@ const TAB_ICONS: Record<ServiceTabId, LucideIcon> = {
     Backups: Archive,
     'Volume Backups': HardDrive,
     Logs: ScrollText,
+    Monitoring: Activity,
     Analytics: ChartColumn,
     Advanced: Wrench,
 };
 
-function readInitialTab(tabs: readonly ServiceTabId[]): ServiceTabId {
+const TAB_GROUPS: Partial<Record<ServiceTabId, ContextGroupId>> = {
+    Analytics: 'observability',
+    Monitoring: 'observability',
+    'DB Metrics': 'observability',
+    Queries: 'observability',
+};
+
+/** The databases of a stack the panel holds no compose file for, as its containers show them. */
+function useDiscoveredTargets(serviceId: number | null): StudioTarget[] | null {
+    const [targets, setTargets] = useState<StudioTarget[] | null>(null);
+    useEffect(() => {
+        if (serviceId === null) return;
+        const controller = new AbortController();
+        fetch(`/services/${serviceId}/studio/targets`, {
+            headers: { Accept: 'application/json' },
+            credentials: 'same-origin',
+            signal: controller.signal,
+        })
+            .then((response) => (response.ok ? response.json() : []))
+            .then((found: StudioTarget[]) => setTargets(found))
+            .catch(() => {
+                if (!controller.signal.aborted) setTargets([]);
+            });
+        return () => controller.abort();
+    }, [serviceId]);
+    return serviceId === null ? null : targets;
+}
+
+function readInitialTab(tabs: readonly ServiceTabId[], awaitingTargets: boolean): ServiceTabId {
     if (typeof window === 'undefined') return 'General';
     const param = new URLSearchParams(window.location.search).get('tab');
-    if (param && tabs.includes(param as ServiceTabId)) {
+    if (
+        param &&
+        (tabs.includes(param as ServiceTabId) ||
+            (awaitingTargets && ['Studio', 'DB Metrics', 'Queries'].includes(param)))
+    ) {
         return param as ServiceTabId;
     }
     return 'General';
@@ -115,6 +163,7 @@ export default function ServiceShow({
     deployments,
     schedules,
     dependencies: recordedDependencies,
+    studioTargets: declaredTargets,
 }: ServiceShowProps) {
     const [deployRequestPending, setDeployRequestPending] = useState(false);
     const [confirmDeploy, setConfirmDeploy] = useState(false);
@@ -139,16 +188,16 @@ export default function ServiceShow({
         loadedService.server_id,
         ...recordedDependencies.map((dependency) => dependency.server_id),
     ]);
+    const dependencyStatus = (dependency: ServiceDependency) => {
+        const live = containersFor({ id: dependency.service_id, server_id: dependency.server_id });
+        return isStatusUnknown(dependency.status, dependency.server_status, live)
+            ? 'unknown'
+            : liveStatus(dependency.status, live);
+    };
     // Neighbours are judged by their own containers, the same source as this service, not by the recorded status.
     const dependencies = recordedDependencies.map((dependency) => ({
         ...dependency,
-        status: liveStatus(
-            dependency.status,
-            containersFor({
-                id: dependency.service_id,
-                server_id: dependency.server_id,
-            }),
-        ) as ServiceDependency['status'],
+        status: dependencyStatus(dependency) as ServiceDependency['status'],
     }));
     // Builds and failures only reach the recorded status, so keep it fresh while neighbours are shown.
     useEffect(() => {
@@ -163,7 +212,8 @@ export default function ServiceShow({
     const recordedService = deployStatus ? { ...loadedService, status: deployStatus } : loadedService;
     const latestFailed = !activeDeployment && deploymentTone(deployments[0]?.status) === 'failed';
     const settledStatus = liveStatus(loadedService.status, containers, !!activeDeployment);
-    const service: ServiceDetail = containers
+    const unknown = !activeDeployment && isStatusUnknown(loadedService.status, loadedService.server_status, containers);
+    const observed: ServiceDetail = containers
         ? {
               ...recordedService,
               // A failed latest deploy only outranks the containers when none of them is still serving.
@@ -175,11 +225,28 @@ export default function ServiceShow({
               stats_at: usage ? new Date().toISOString() : null,
           }
         : recordedService;
-    const tabs = tabsForService(service);
-    const [activeTab, setActiveTabState] = useState<ServiceTabId>(() => readInitialTab(tabs));
+    const service: ServiceDetail = unknown ? { ...observed, status: 'unknown', stats_at: null } : observed;
+    const discovered = useDiscoveredTargets(declaredTargets === null ? service.id : null);
+    const targets = declaredTargets ?? discovered;
+    const studioTargets = (targets ?? []).map((target) => {
+        if (target.database_service_id !== null) {
+            const linked = dependencies.find((item) => item.service_id === target.database_service_id);
+            return { ...target, state: !linked || linked.status === 'unknown' ? null : linked.status };
+        }
+        const replicas = containers?.filter((container) => container.service === target.key);
+        const replica = replicas?.find((container) => container.state === 'running') ?? replicas?.[0];
+        return { ...target, state: replica?.state ?? (containers ? 'removed' : null) };
+    });
+    const tabs = tabsForService(
+        service,
+        studioTargets.length > 0,
+        studioTargets.some((target) => hasInsights(target.engine)),
+    );
+    const [activeTab, setActiveTabState] = useState<ServiceTabId>(() => readInitialTab(tabs, targets === null));
 
     const effectiveTab = tabs.includes(activeTab) ? activeTab : 'General';
     const fillsHeight = [
+        'Studio',
         'Domains',
         'Deployments',
         'Swarm Tasks',
@@ -189,7 +256,16 @@ export default function ServiceShow({
         'Logs',
         'Architecture',
     ].includes(effectiveTab);
-    const fillClass = fillsHeight ? 'min-h-0 flex-1' : '';
+    // Below lg the Studio stacks taller than the viewport, so its wrappers must grow with it.
+    // Monitoring, DB Metrics and Queries fill the page when there is room and grows past it when there is not.
+    const fillClass =
+        effectiveTab === 'Studio'
+            ? 'min-h-fit flex-1 lg:min-h-0'
+            : ['Monitoring', 'DB Metrics', 'Queries'].includes(effectiveTab)
+              ? 'min-h-fit flex-1'
+              : fillsHeight
+                ? 'min-h-0 flex-1'
+                : '';
 
     const setActiveTab = (next: ServiceTabId) => {
         setActiveTabState(next);
@@ -205,10 +281,11 @@ export default function ServiceShow({
     };
 
     useEffect(() => {
-        if (!tabs.includes(activeTab)) {
+        // A deep link to a database tab waits for discovery before it can be ruled out.
+        if (targets !== null && !tabs.includes(activeTab)) {
             setActiveTabState('General');
         }
-    }, [activeTab, tabs]);
+    }, [activeTab, tabs, targets]);
 
     const contextLabel = service.kind === 'compose' ? 'Compose' : service.kind === 'database' ? 'Database' : 'Service';
 
@@ -221,6 +298,7 @@ export default function ServiceShow({
                 id: tab,
                 label: tab,
                 icon: TAB_ICONS[tab] ?? Wrench,
+                group: TAB_GROUPS[tab],
             })),
             active: effectiveTab,
             breadcrumbs: [
@@ -244,7 +322,7 @@ export default function ServiceShow({
             {feeds}
             <ContainerStatesContext value={containers}>
                 <div className={`mx-auto flex w-full min-w-0 max-w-[1920px] flex-1 flex-col gap-6 ${fillClass}`}>
-                    <div className={`flex flex-col ${fillsHeight ? 'min-h-0 flex-1' : ''}`}>
+                    <div className={`flex flex-col ${fillClass}`}>
                         <div className={`flex min-w-0 flex-1 flex-col ${fillClass}`}>
                             {effectiveTab === 'General' && (
                                 <GeneralTab
@@ -261,6 +339,15 @@ export default function ServiceShow({
                                     onDeploy={deploy}
                                     onOpenArchitecture={() => setActiveTab('Architecture')}
                                 />
+                            )}
+                            {effectiveTab === 'Studio' && (
+                                <DatabaseStudioTab key={service.id} service={service} targets={studioTargets} />
+                            )}
+                            {effectiveTab === 'DB Metrics' && (
+                                <DatabaseMetricsTab key={service.id} service={service} targets={studioTargets} />
+                            )}
+                            {effectiveTab === 'Queries' && (
+                                <DatabaseQueriesTab key={service.id} service={service} targets={studioTargets} />
                             )}
                             {effectiveTab === 'Architecture' && (
                                 <ArchitectureTab
@@ -306,6 +393,9 @@ export default function ServiceShow({
                             )}
                             {effectiveTab === 'Swarm Tasks' && <SwarmTasksTab service={service} servers={servers} />}
                             {effectiveTab === 'Logs' && <LogsTab service={service} />}
+                            {effectiveTab === 'Monitoring' && (
+                                <ServiceMonitoringTab key={service.id} service={service} />
+                            )}
                             {effectiveTab === 'Analytics' && <AnalyticsTab service={service} />}
                             {effectiveTab === 'Schedules' && <SchedulesTab service={service} schedules={schedules} />}
                             {effectiveTab === 'Advanced' && (

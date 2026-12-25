@@ -8,7 +8,9 @@ use crate::services::update;
 /// While an update is unproven its database may still be restored, so nothing may be written to it.
 pub async fn update_hold(request: Request, next: Next) -> Response {
     let reads = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if reads || !update::store().is_held() {
+    // Browsers reconnect during an update, and channel auth only signs a channel name.
+    let signs_channel = request.uri().path() == "/broadcasting/auth";
+    if reads || signs_channel || !update::store().is_held() {
         return next.run(request).await;
     }
 

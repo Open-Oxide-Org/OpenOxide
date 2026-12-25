@@ -33,6 +33,13 @@ pub struct RunQuery {
     pub sql: String,
 }
 
+#[laravel::input]
+#[validate(authenticated)]
+pub struct DecryptValue {
+    #[validate(required, max_length(1000000))]
+    pub value: String,
+}
+
 #[derive(Serialize)]
 struct TableSummary {
     name: String,
@@ -340,4 +347,17 @@ pub async fn query(
     };
     payload["elapsedMs"] = json!(started.elapsed().as_secs_f64() * 1000.0);
     Ok(Json(payload))
+}
+
+/// Decrypts a stored cell with the app key. A value that is not a valid payload is a normal outcome, not a server error.
+pub async fn decrypt(
+    Authenticated(_user): Authenticated<User>,
+    Valid(body): Valid<DecryptValue>,
+) -> laravel::Result<Json<Value>> {
+    Ok(Json(match laravel::crypt::decrypt_string(body.value.trim()) {
+        Ok(plaintext) => json!({ "ok": true, "plaintext": plaintext }),
+        Err(_) => {
+            json!({ "ok": false, "error": "Not an encrypted value, or it was encrypted with a different app key." })
+        }
+    }))
 }

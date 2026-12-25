@@ -53,8 +53,9 @@ fn spawn_workers(
     stop: tokio::sync::watch::Receiver<bool>,
     updates: Store,
 ) {
-    // Keep deploys on separate workers so periodic jobs cannot starve them.
-    for queue in ["--queue=deploys", "--queue=default"] {
+    // Keep deploys on separate workers so periodic jobs cannot starve them. Workflow runs hold a slot
+    // while they wait for deploy and backup jobs, so they must never share one with those.
+    for queue in ["--queue=deploys", "--queue=default", "--queue=workflows"] {
         let (worker, mut worker_stop, held) = (invoke.clone(), stop.clone(), updates.clone());
         members.spawn(async move {
             if wait_for_release(&held, &mut worker_stop).await {

@@ -28,6 +28,11 @@ function highlight(line: string): ReactNode[] {
     return out;
 }
 
+/** The same highlighting for a value shown on one line, such as a table cell. */
+export function JsonInline({ value }: { value: string }) {
+    return <>{highlight(value)}</>;
+}
+
 /** Read-only, line-numbered, syntax-highlighted JSON. */
 export function JsonCode({ value, className }: { value: string; className?: string }) {
     const lines = value.split('\n');

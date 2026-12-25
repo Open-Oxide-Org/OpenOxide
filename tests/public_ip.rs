@@ -169,3 +169,32 @@ async fn a_public_ipv4_host_is_its_own_detected_ip(_app: Application) -> laravel
     assert_eq!(detect("8.8.4.4", true).await.unwrap().to_string(), "8.8.4.4");
     Ok(())
 }
+
+#[laravel::test]
+async fn https_validation_returns_typed_tls_checks(app: Application) -> laravel::Result<()> {
+    let (user, service) = service_on("host.docker.internal", Some(true)).await?;
+    let url = format!("/services/{}/domains/validate", service.id);
+    // With no server there is nothing to dial over SSH.
+    let mut stored = Service::find_or_fail(service.id).await?;
+    laravel::model::update!(stored { server_id: None::<u64> }).await?;
+
+    let plain = app
+        .post(&url)
+        .acting_as(&user)
+        .json(json!({ "host": "app.localhost" }))
+        .await;
+    assert_eq!(plain.json()["checks"], json!([]));
+
+    let secure = app
+        .post(&url)
+        .acting_as(&user)
+        .json(json!({ "host": "app.localhost", "https": true, "certificate_type": "letsencrypt" }))
+        .await;
+    secure.assert_ok();
+    let checks = secure.json()["checks"].clone();
+    assert_eq!(checks[0]["kind"], "public_host");
+    assert_eq!(checks[0]["status"], "failed");
+    assert_eq!(checks[1]["kind"], "certificate");
+    assert_eq!(checks[1]["status"], "warning");
+    Ok(())
+}

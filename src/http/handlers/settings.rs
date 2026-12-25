@@ -6,7 +6,8 @@ use laravel::prelude::*;
 
 use crate::events::AuditRecorded;
 use crate::http::dto::settings::{UpdatePassword, UpdateProfile};
-use crate::models::{AuditLog, Project, Service, User, Workspace};
+use crate::http::handlers::workspaces::WorkspaceSettings;
+use crate::models::{AuditChange, AuditLog, Project, Service, User, Workspace};
 
 async fn recent_audit_logs(user: &User) -> laravel::Result<Vec<AuditLog>> {
     let scope = Workspace::active(user).await?.scope();
@@ -35,34 +36,51 @@ async fn audited_services(user: &User, logs: &[AuditLog]) -> laravel::Result<Vec
         .await
 }
 
-async fn render_settings(user: &User, initial_tab: &str) -> laravel::Result<Page> {
-    let audit_logs = recent_audit_logs(user).await?;
-    let audit_services = audited_services(user, &audit_logs).await?;
+/// `/settings` itself has no content; it opens on the first of its pages.
+pub async fn index() -> Redirect {
+    redirect!(sessions)
+}
 
+pub async fn sessions(_: Authenticated<User>) -> Page {
+    inertia::render("settings/Sessions", props! {})
+}
+
+pub async fn tokens(_: Authenticated<User>) -> Page {
+    inertia::render("settings/Tokens", props! {})
+}
+
+pub async fn mcp(_: Authenticated<User>) -> Page {
+    inertia::render("settings/Mcp", props! {})
+}
+
+pub async fn members(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     Ok(inertia::render(
-        "Settings",
+        "settings/Members",
         props! {
-            user => user,
-            auditLogs => audit_logs,
-            auditServices => audit_services,
-            initialTab => initial_tab,
-            panelOnSwarm => crate::actions::system_update::swarm_install(),
+            workspaceSettings => WorkspaceSettings::load(&user).await?,
         },
     ))
 }
 
-pub async fn show(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
-    render_settings(&user, "account").await
-}
-
 pub async fn audit_logs(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
-    render_settings(&user, "audit").await
+    let audit_logs = recent_audit_logs(&user).await?;
+    let audit_services = audited_services(&user, &audit_logs).await?;
+
+    Ok(inertia::render(
+        "AuditLogs",
+        props! {
+            user => user,
+            auditLogs => audit_logs,
+            auditServices => audit_services,
+        },
+    ))
 }
 
 pub async fn update_profile(
     Authenticated(mut user): Authenticated<User>,
     Valid(form): Valid<UpdateProfile>,
 ) -> laravel::Result<Redirect> {
+    let before = user.clone();
     update!(user {
         name: &form.name,
         email: &form.email,
@@ -70,13 +88,14 @@ pub async fn update_profile(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "account.profile_updated",
         "access",
         "user",
         Some(&form.name),
         Some(&format!("Updated profile email to {}", form.email)),
+        AuditChange::between(&before, &user).await,
     )
     .await;
 
@@ -89,14 +108,16 @@ pub async fn update_password(
     Valid(form): Valid<UpdatePassword>,
 ) -> laravel::Result<Redirect> {
     auth.update_password(&form.password).await?;
+    let updated = User::find_or_fail(user.id).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::emit_changed(
         &user,
         "account.password_changed",
         "access",
         "user",
         Some(&user.email),
         Some("Password updated via Settings"),
+        AuditChange::between(&user, &updated).await,
     )
     .await;
 

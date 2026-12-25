@@ -86,6 +86,8 @@ pub struct ClusterSnapshot {
     /// Why the latest read failed; the overview is then the last good one, if any.
     pub error: Option<String>,
     pub synced_at: Option<Timestamp>,
+    /// Whether a manager of the cluster answers, as far as the last read and server checks know.
+    pub manager_reachable: bool,
 }
 
 /// The Swarm columns of a panel server, so open pages restyle cards without reloading.

@@ -5,6 +5,28 @@ use laravel::time::Timestamp;
 
 use crate::models::{User, can_use};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailProviderKind {
+    Smtp,
+    Resend,
+}
+
+impl MailProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smtp => "smtp",
+            Self::Resend => "resend",
+        }
+    }
+
+    /// The transport a notification channel kind names, if it is an email one.
+    pub fn of_channel(kind: &str) -> Option<Self> {
+        [Self::Smtp, Self::Resend]
+            .into_iter()
+            .find(|transport| transport.as_str() == kind)
+    }
+}
+
 #[model]
 pub struct MailProvider {
     pub id: u64,
@@ -35,6 +57,15 @@ pub struct MailProvider {
 
     #[belongs_to]
     pub user: BelongsTo<User>,
+}
+
+impl MailProvider {
+    pub fn transport(&self) -> MailProviderKind {
+        match self.kind.as_str() {
+            "resend" => MailProviderKind::Resend,
+            _ => MailProviderKind::Smtp,
+        }
+    }
 }
 
 pub struct MailProviderPolicy;

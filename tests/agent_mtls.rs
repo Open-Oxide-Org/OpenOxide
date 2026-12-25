@@ -13,7 +13,10 @@ use host_runner::tunnel::TunnelMtls;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use platform::utils::mtls::{generate_ca, sign_agent_leaf, sign_panel_identity};
-use support::{mtls_tunnel_listener, spawn_host_with, wait_until_live};
+use support::{issued_identity, mtls_tunnel_listener, serve_panel, spawn_host_with, wait_until_live, ws_tunnel_app};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Error;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 async fn server(name: &str) -> laravel::Result<Server> {
     let user = create!(User {
@@ -115,4 +118,100 @@ fn provisioned_hosts_require_client_certificates_and_dial_with_them() {
     assert!(mtls::peer_matches(7, &["openoxide-agent-7".into()]));
     assert!(!mtls::peer_matches(7, &["openoxide-agent-8".into(), "other".into()]));
     assert!(!mtls::peer_matches(7, &[]));
+}
+
+/// The route's answer to a plain upgrade: 101, or the status it refused with.
+async fn upgrade_status(panel: &str, origin: Option<&str>) -> u16 {
+    let mut request = format!("ws://{panel}/agent-tunnel").into_client_request().unwrap();
+    if let Some(origin) = origin {
+        request.headers_mut().insert("origin", origin.parse().unwrap());
+    }
+    match connect_async(request).await {
+        Ok((_, response)) => response.status().as_u16(),
+        Err(Error::Http(response)) => response.status().as_u16(),
+        Err(error) => panic!("no answer: {error}"),
+    }
+}
+
+async fn stays_offline(server: &Server) -> laravel::Result<bool> {
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let current = Server::query().find_or_fail(server.id).await?;
+    Ok(!app::services::agent::grpc::is_grpc_live(&current))
+}
+
+#[laravel::test(app = ws_tunnel_app)]
+async fn a_host_connects_over_a_websocket_with_mtls_inside(app: Application) -> laravel::Result<()> {
+    let server = server("ws-mtls").await?;
+    let panel = serve_panel(&app).await;
+    let _host = spawn_host_with(
+        format!("ws://{panel}/agent-tunnel"),
+        format!("{}.s3cret", server.id),
+        "ws-1",
+        HostConfig::default(),
+        Some(issued_identity(&server)),
+    );
+
+    let live = wait_until_live(server.id).await;
+    assert_eq!(live.agent_instance_id.as_deref(), Some("ws-1"));
+    Ok(())
+}
+
+#[laravel::test(app = ws_tunnel_app)]
+async fn wrong_client_certificates_are_refused_over_a_websocket(app: Application) -> laravel::Result<()> {
+    let server = server("ws-wrong-cert").await?;
+    let mut other = server.clone();
+    other.id += 1000;
+    let panel = serve_panel(&app).await;
+    let endpoint = format!("ws://{panel}/agent-tunnel");
+    let token = format!("{}.s3cret", server.id);
+
+    // Signed by the panel, but for another server.
+    let _another = spawn_host_with(
+        endpoint.clone(),
+        token.clone(),
+        "ws-other-server",
+        HostConfig::default(),
+        Some(issued_identity(&other)),
+    );
+    // Signed by a CA the panel never heard of, while still trusting the panel's own.
+    let stranger = host_identity(&ca(), server.id as i64);
+    let _stranger = spawn_host_with(
+        endpoint,
+        token,
+        "ws-stranger",
+        HostConfig::default(),
+        Some(TunnelMtls {
+            identity: stranger.identity,
+            ..issued_identity(&server)
+        }),
+    );
+
+    assert!(stays_offline(&server).await?);
+    Ok(())
+}
+
+#[laravel::test(app = ws_tunnel_app)]
+async fn a_request_with_a_browser_origin_is_refused(app: Application) {
+    let panel = serve_panel(&app).await;
+    assert_eq!(upgrade_status(&panel, None).await, 101);
+    assert_eq!(upgrade_status(&panel, Some("https://panel.example.com")).await, 403);
+    assert_eq!(upgrade_status(&panel, Some("null")).await, 403);
+}
+
+fn ws_without_mtls_app() -> Application {
+    app::testing::configure()
+        .with_envs([("OPENOXIDE_TUNNEL_WS", "on"), ("OPENOXIDE_AGENT_MTLS", "false")])
+        .create()
+}
+
+#[laravel::test(app = ws_without_mtls_app)]
+async fn there_is_no_websocket_route_without_mtls(app: Application) {
+    let panel = serve_panel(&app).await;
+    assert_eq!(upgrade_status(&panel, None).await, 404);
+}
+
+#[laravel::test]
+async fn the_websocket_route_is_off_unless_switched_on(app: Application) {
+    let panel = serve_panel(&app).await;
+    assert_eq!(upgrade_status(&panel, None).await, 404);
 }

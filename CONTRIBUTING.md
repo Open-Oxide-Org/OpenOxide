@@ -11,6 +11,8 @@ Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). Report s
 
 ## Local setup
 
+Follow [Run it locally](README.md#run-it-locally) in the README: `npm run setup && npm run dev` natively, or `npm run dev:docker` for the dev container. Docker is also needed to exercise deployments.
+
 Requirements: Rust 1.99 or newer (edition 2024), Node.js (`^22.18.0 || ^24.11.0 || >=26.0.0`, matching `package.json`) with npm, and Docker (for the dev container and for exercising deployments).
 
 ```sh

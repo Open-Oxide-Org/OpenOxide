@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actions::backups::{logical_dump, target, volume_source};
 use crate::actions::deployments::operation_lock;
+use crate::events::BackupFailed;
 use crate::models::{
     Deployment, DeploymentStatus, InAppNotification, NotificationLevel, Project, ScheduleStatus, Server, Service,
     ServiceBackup, ServiceBackupRun, ServiceKind,
@@ -169,7 +170,7 @@ impl RunServiceBackup {
             let mut executor = server.command_executor().await?;
             // A compose database has no directory shared with the host, so its dump has to be piped.
             if logical && backup.compose_service.is_some() && matches!(executor, CommandExecutor::Agent(_)) {
-                executor = server.ssh_command_executor().await?;
+                executor = server.script_executor().await?;
             }
             let s3 = destination.s3();
             destination.readable(&object_key)?;
@@ -437,6 +438,15 @@ impl RunServiceBackup {
             ScheduleStatus::Succeeded => (NotificationLevel::Success, "succeeded"),
             _ => (NotificationLevel::Error, "failed"),
         };
+        if status != ScheduleStatus::Succeeded && self.operation == BackupOperation::Backup {
+            let _ = BackupFailed {
+                service_id: service.id,
+                backup_id: backup.id,
+                output: output.to_string(),
+            }
+            .dispatch()
+            .await;
+        }
         let title = format!("{noun} {} {verb} ({})", backup.name, service.name);
         InAppNotification::push(
             project.user_id,
@@ -751,10 +761,7 @@ async fn swarm_backup_server(service: &Service, server: Server, logical: bool) -
         return Ok(server);
     }
     let settings = service.swarm()?;
-    if crate::services::deploy::swarm::distribute::spreads_across_nodes(
-        &settings,
-        u64::try_from(service.replicas).unwrap_or(1),
-    ) {
+    if crate::services::deploy::swarm::distribute::spreads_across_nodes(&settings, service.desired_replicas()) {
         return Err("A Swarm service can only be backed up with a single replica; scale it to 1 first.".into());
     }
     let control = server.control_server().await?;

@@ -13,6 +13,8 @@ export type ApiResult<T> =
 export interface SwarmSettingsView {
     deploy_mode: 'standalone' | 'swarm';
     settings: SwarmSettings;
+    /** What a deploy applies for each section `settings` leaves unset. */
+    defaults: SwarmSettings;
     replicas: number;
     registry_id: number | null;
     last_update_state: string | null;

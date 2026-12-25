@@ -3,9 +3,9 @@
 //! Bearer tokens stay on top of this as a second factor.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
-use agent_grpc::tls::{ClientMtls, TunnelAcceptor};
+use agent_grpc::tls::TunnelAcceptor;
 use platform::utils::mtls::{self, PanelPki};
 
 use super::releases;
@@ -31,6 +31,9 @@ pub fn enabled() -> bool {
 
 fn pki() -> Result<&'static PanelPki, String> {
     static PKI: OnceLock<PanelPki> = OnceLock::new();
+    // Two threads writing a new CA at once share temporary file names, and both fail.
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _loading = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(pki) = PKI.get() {
         return Ok(pki);
     }
@@ -68,30 +71,13 @@ pub fn tunnel_acceptor() -> Result<Option<TunnelAcceptor>, String> {
     TunnelAcceptor::new(&pki.ca_cert, &pki.panel.cert, &pki.panel.key).map(Some)
 }
 
-/// The panel's side of a direct `https://` dial. `None` when mTLS is disabled.
-pub fn client_mtls() -> Result<Option<ClientMtls>, String> {
-    if !enabled() {
-        return Ok(None);
-    }
-    let pki = pki()?;
-    Ok(Some(ClientMtls {
-        ca_pem: pki.ca_cert.clone(),
-        cert_pem: pki.panel.cert.clone(),
-        key_pem: pki.panel.key.clone(),
-        domain: None,
-    }))
-}
-
 /// A fresh certificate for this server, valid for the names the panel reaches it by. `None` when mTLS is disabled.
 pub fn issue_agent_certs(server: &Server) -> Result<Option<AgentCerts>, String> {
     if !enabled() {
         return Ok(None);
     }
     let pki = pki()?;
-    let mut sans = vec![server.host.clone()];
-    if let Some(host) = server.grpc_endpoint.as_deref().and_then(releases::host_of) {
-        sans.push(host.to_string());
-    }
+    let sans = [server.host.clone()];
     let leaf = mtls::sign_agent_leaf(&pki.ca_cert, &pki.ca_key, server.id as i64, &sans)?;
     Ok(Some(AgentCerts {
         ca_cert: pki.ca_cert.clone(),

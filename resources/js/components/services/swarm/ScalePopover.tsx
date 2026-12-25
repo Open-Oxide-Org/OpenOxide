@@ -8,14 +8,19 @@ import { scaleService } from './api';
 
 /** The Replicas badge of a Swarm service; opens a field that scales it in place. */
 export function ScalePopover({ service, onScaled }: { service: ServiceDetail; onScaled?: (replicas: number) => void }) {
+    const max = service.kind === 'database' ? 1 : 1000;
     const [value, setValue] = useState(String(service.replicas));
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
     const apply = async () => {
         const replicas = Number(value);
-        if (!Number.isInteger(replicas) || replicas < 0 || replicas > 1000) {
-            setError('Enter a whole number from 0 to 1000.');
+        if (!Number.isInteger(replicas) || replicas < 0 || replicas > max) {
+            setError(
+                max === 1
+                    ? 'A database runs at most 1 replica: more would corrupt its data.'
+                    : `Enter a whole number from 0 to ${max}.`,
+            );
             return;
         }
         setBusy(true);
@@ -31,7 +36,7 @@ export function ScalePopover({ service, onScaled }: { service: ServiceDetail; on
     };
 
     return (
-        <Popover>
+        <Popover onOpenChange={(open) => open && setValue(String(service.replicas))}>
             <PopoverTrigger
                 render={
                     <button
@@ -50,7 +55,7 @@ export function ScalePopover({ service, onScaled }: { service: ServiceDetail; on
                     <input
                         type="number"
                         min={0}
-                        max={1000}
+                        max={max}
                         value={value}
                         onChange={(event) => setValue(event.target.value)}
                         className={INPUT_CLS}

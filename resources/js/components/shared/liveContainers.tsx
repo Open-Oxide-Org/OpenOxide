@@ -14,6 +14,10 @@ export interface LiveContainer {
     mem_used: number | null;
     /** `0` when unlimited. */
     mem_limit: number;
+    /** Only for a running container with a health check. */
+    health?: 'starting' | 'healthy' | 'unhealthy' | null;
+    /** Only reported by a host link. */
+    restart_count?: number | null;
 }
 
 interface Sample {
@@ -130,4 +134,22 @@ export function liveStatus(status: string, containers: LiveContainer[] | null, d
     if (containers.some((c) => c.state === 'restarting')) return 'restarting';
     // One-off compose containers exit successfully and leave the stack partly running.
     return running > 0 ? 'running' : 'stopped';
+}
+
+export const SERVER_OFFLINE_HINT = 'Server offline';
+
+/**
+ * Whether a recorded "running" can no longer be trusted: the server is offline and no container still
+ * reports in. It is unknown rather than stopped, since Swarm tasks may run on other nodes.
+ */
+export function isStatusUnknown(
+    status: string,
+    serverStatus: string | null | undefined,
+    containers: LiveContainer[] | null,
+): boolean {
+    return (
+        serverStatus === 'offline' &&
+        /running|active|healthy/.test(status.toLowerCase()) &&
+        !containers?.some((c) => c.state === 'running')
+    );
 }

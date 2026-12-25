@@ -1,12 +1,13 @@
 use laravel::model::update;
 use laravel::prelude::*;
 use laravel::validation::invalid;
+use serde_json::json;
 
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::ChangeMemberRole;
-use crate::http::handlers::projects;
-use crate::models::{User, Workspace, WorkspaceMember, WorkspaceRole};
+use crate::http::handlers::{overview, workspaces};
+use crate::models::{AuditChange, User, Workspace, WorkspaceMember, WorkspaceRole};
 
 pub async fn update(
     Authenticated(user): Authenticated<User>,
@@ -25,15 +26,20 @@ pub async fn update(
     if form.role == WorkspaceRole::Admin && active.role != WorkspaceRole::Owner {
         return Err(laravel::abort(403));
     }
+    let before = member.clone();
     update!(member { role: form.role }).await?;
 
-    AuditRecorded::emit(
+    let whose = User::find(member.user_id)
+        .await?
+        .map(|member| json!({ "member": member.email }).to_string());
+    AuditRecorded::emit_changed(
         &user,
         "workspace.member_role_changed",
         "access",
         "workspace",
         Some(&active.workspace.name),
-        None,
+        whose.as_deref(),
+        AuditChange::between(&before, &member).await,
     )
     .await;
 
@@ -57,10 +63,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
 
     let removed = member.user_id;
     member.delete().await?;
-    update!(User::query().filter(User::id.eq(removed) & User::active_workspace_id.eq(active.id())) {
-        active_workspace_id: None::<u64>,
-    })
-    .await?;
+    workspaces::revoke(&active.workspace, removed).await?;
 
     AuditRecorded::emit(
         &user,
@@ -73,7 +76,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
     .await;
 
     if leaving {
-        return Ok(redirect!(projects::index).with("status", "You left the workspace."));
+        return Ok(redirect!(overview::show).with("status", "You left the workspace."));
     }
 
     Ok(Redirect::back().with("status", "Member removed."))

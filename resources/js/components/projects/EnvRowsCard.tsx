@@ -46,9 +46,12 @@ export const serializeEnv = (rows: EnvRow[]): string =>
         .join('\n');
 
 // The column labels and every row share these tracks, so the rule between Key and Value runs unbroken.
-const COLUMNS = 'grid grid-cols-[minmax(0,1fr)_5rem] @sm:grid-cols-[36%_minmax(0,1fr)_5rem]';
+// Row actions sit at the end of the Value cell rather than in a column of their own.
+const COLUMNS = 'grid grid-cols-[minmax(0,1fr)_auto] @sm:grid-cols-[36%_minmax(0,1fr)]';
 const FIELD =
     'h-9 w-full min-w-0 border-0 bg-transparent font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset @sm:h-11';
+
+const TOOLBAR_BUTTON = 'hover:text-foreground data-[active]:bg-muted data-[active]:text-foreground disabled:opacity-40';
 
 function ToolButton({
     label,
@@ -66,7 +69,6 @@ export function EnvRowsCard({
     rows,
     onRowsChange,
     flush = false,
-    isModified = false,
 }: {
     rows: EnvRow[];
     onRowsChange: (updater: (prev: EnvRow[]) => EnvRow[]) => void;
@@ -74,7 +76,6 @@ export function EnvRowsCard({
     /** Span a side panel edge to edge, fill its height, and drop the side borders it already has. */
     flush?: boolean;
     /** Marks unsaved edits where the surrounding panel does not. */
-    isModified?: boolean;
 }) {
     const [showValues, setShowValues] = useState(false);
     const [revealed, setRevealed] = useState<ReadonlySet<number>>(new Set());
@@ -188,10 +189,11 @@ export function EnvRowsCard({
         setTimeout(() => setCopied(false), 1500);
     };
 
-    const inset = flush ? 'px-6' : 'px-3';
-    const cellStart = flush ? 'pl-6' : 'pl-3';
+    const inset = flush ? 'px-4' : 'px-3';
+    const actionEnd = flush ? 'pr-4' : 'pr-3';
+    const cellStart = flush ? 'pl-4' : 'pl-3';
     // The button pads its own label, so it starts that much further out to line up with the keys.
-    const addInset = flush ? 'px-4' : 'px-1';
+    const addInset = flush ? 'px-2' : 'px-1';
 
     return (
         <div
@@ -205,15 +207,10 @@ export function EnvRowsCard({
             <div
                 className={cn(
                     'flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border',
-                    'py-2.5',
+                    'py-2',
                     inset,
                 )}
             >
-                <span className="text-xs text-muted-foreground tabular-nums">
-                    {needle ? `${visibleRows.length} of ` : ''}
-                    {named} {named === 1 ? 'variable' : 'variables'}
-                    {isModified && ' · Unsaved'}
-                </span>
                 {(duplicates.size > 0 || unnamed > 0) && (
                     <span className="text-xs text-warning" role="status">
                         {duplicates.size > 0 &&
@@ -223,8 +220,8 @@ export function EnvRowsCard({
                     </span>
                 )}
 
-                <div className="relative ml-auto min-w-36 flex-1 @sm:max-w-64">
-                    <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <div className="relative min-w-36 flex-1">
+                    <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                     <input
                         ref={searchRef}
                         value={query}
@@ -240,7 +237,7 @@ export function EnvRowsCard({
                         }}
                         aria-label="Find variable by key"
                         placeholder="Find by key"
-                        className="h-8 w-full rounded-md border border-border bg-transparent pr-14 pl-8 text-[13px] text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
+                        className="h-8 w-full rounded-lg border border-border bg-card pr-14 pl-8 text-[13px] text-foreground transition-colors duration-150 outline-none placeholder:text-muted-foreground hover:border-foreground/25 focus:border-foreground/30"
                     />
                     <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 font-mono text-[11px] text-muted-foreground select-none">
                         Ctrl+F
@@ -250,16 +247,22 @@ export function EnvRowsCard({
                 <div
                     role="toolbar"
                     aria-label="Variable actions"
-                    className="flex items-center gap-1 text-muted-foreground"
+                    className="flex shrink-0 items-center gap-1 text-muted-foreground"
                 >
                     <ToolButton
                         label={showValues ? 'Hide all values' : 'Reveal all values'}
                         onClick={toggleAll}
-                        className={cn(showValues && 'bg-muted text-foreground')}
+                        className={TOOLBAR_BUTTON}
+                        data-active={showValues || undefined}
                     >
                         {showValues ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
                     </ToolButton>
-                    <ToolButton label="Copy .env" disabled={!named} onClick={() => void handleExportCopy()}>
+                    <ToolButton
+                        label="Copy .env"
+                        disabled={!named}
+                        onClick={() => void handleExportCopy()}
+                        className={TOOLBAR_BUTTON}
+                    >
                         {copied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
                     </ToolButton>
                 </div>
@@ -344,9 +347,15 @@ export function EnvRowsCard({
                                         FIELD,
                                         cellStart,
                                         'col-span-2 row-start-2 pr-2 @sm:col-span-1 @sm:col-start-2 @sm:row-start-1 @sm:border-l @sm:border-border @sm:pl-3',
+                                        '@sm:pr-20',
                                     )}
                                 />
-                                <div className="col-start-2 row-start-1 flex items-center justify-end gap-1 pr-2 text-muted-foreground @sm:col-start-3">
+                                <div
+                                    className={cn(
+                                        'col-start-2 row-start-1 flex items-center justify-end gap-0.5 self-center text-muted-foreground @sm:justify-self-end',
+                                        actionEnd,
+                                    )}
+                                >
                                     {vault && (
                                         <span
                                             title="Resolved from the Vault on deploy"
@@ -361,7 +370,7 @@ export function EnvRowsCard({
                                             label={`${visible ? 'Hide' : 'Show'} value of ${name}`}
                                             disabled={showValues}
                                             onClick={() => toggleAt(index)}
-                                            className="[@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 focus-visible:opacity-100"
+                                            className="hover:text-foreground"
                                         >
                                             {visible ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
                                         </ToolButton>
@@ -369,7 +378,7 @@ export function EnvRowsCard({
                                     <ToolButton
                                         label={`Remove ${name}`}
                                         onClick={() => removeAt(index)}
-                                        className="hover:bg-danger-bg hover:text-danger"
+                                        className="text-destructive/70 hover:bg-destructive/10 hover:text-destructive"
                                     >
                                         <Trash2 className="size-3.5" />
                                     </ToolButton>
