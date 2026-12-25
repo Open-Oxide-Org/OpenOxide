@@ -10,7 +10,7 @@ COPY resources ./resources
 COPY public ./public
 RUN npm run build
 
-FROM rust:1.99-trixie AS build
+FROM rust:1.100-trixie AS build
 ARG CARGO_BUILD_JOBS=4
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 # The release tag the panel reports; unset builds report the crate version.
