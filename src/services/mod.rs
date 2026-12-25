@@ -30,6 +30,7 @@ pub mod s3;
 pub mod server_cleanup;
 pub mod server_executor;
 pub mod server_inspection;
+pub mod service_links;
 pub mod ssh;
 pub mod ssh_agent;
 pub mod studio_targets;

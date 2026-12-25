@@ -28,6 +28,7 @@ import type { LiveContainer } from '../shared/liveContainers';
 import { ServiceIcon } from '../shared/ServiceIcon';
 import { TONE_DOT } from '../services/serviceStatus';
 import { type ServiceCardData, type ServiceCardItem, type ServiceCardServer, useServiceMenu } from './ServiceCard';
+import { ServiceLinkDialog } from './ServiceLinkDialog';
 import { type ServiceSummary, summarizeService } from './serviceSummary';
 
 const NODE_WIDTH = 288;
@@ -41,7 +42,12 @@ const GROUP_GAP_X = 180;
 const SECTION_GAP = 112;
 /** The default layout adds columns only while the cards stay readable at this zoom. */
 const READABLE_ZOOM = 0.45;
+/** How far a drag dot sticks out of a card's side. */
+const DOT_RADIUS = 6;
 const FIT = { padding: 0.18, minZoom: 0.2, maxZoom: 1 };
+/** The hit area stays finger-sized while the dot itself stays small. */
+const HANDLE =
+    '!size-3 !border-2 !border-card !bg-muted-foreground after:absolute after:-inset-2.5 [&.valid]:!bg-foreground';
 
 type ServiceActions = {
     onOpenLogs: (service: ServiceCardItem) => void;
@@ -114,9 +120,19 @@ function ProjectServiceNode({ data: { service, summary, onOpenLogs, onOpenTermin
                 <div className="absolute top-2 right-2.5">{menu.trigger}</div>
             </div>
             {menu.overlays}
-            {/* React Flow only draws edges between handles; DependencyEdge picks the real sides. */}
-            <Handle type="target" position={Position.Left} isConnectable={false} className="invisible" />
-            <Handle type="source" position={Position.Right} isConnectable={false} className="invisible" />
+            {/* Drag from the right dot to what the service uses; DependencyEdge picks the sides it draws from. */}
+            <Handle
+                type="target"
+                position={Position.Left}
+                className={HANDLE}
+                aria-label={`Link another service to ${service.name}`}
+            />
+            <Handle
+                type="source"
+                position={Position.Right}
+                className={HANDLE}
+                aria-label={`Link ${service.name} to another service`}
+            />
         </>
     );
 }
@@ -276,7 +292,7 @@ function DependencyEdge({ source, target, markerEnd, style }: EdgeProps) {
     const anchor = ({ x, y }: { x: number; y: number }, forward: boolean) =>
         sideways
             ? {
-                  x: x + (forward ? NODE_WIDTH : 0),
+                  x: x + (forward ? NODE_WIDTH + DOT_RADIUS : -DOT_RADIUS),
                   y: y + NODE_HEIGHT / 2,
                   position: forward ? Position.Right : Position.Left,
               }
@@ -348,6 +364,9 @@ function CanvasInner({
     const [moved, setMoved] = useState(() => loadPositions(positionsKey));
     const [raised, setRaised] = useState<string>();
     const [arrangement, setArrangement] = useState(0);
+    const [link, setLink] = useState<{ source: number; target: number }>();
+    const linkSource = services.find((service) => service.id === link?.source);
+    const linkTarget = services.find((service) => service.id === link?.target);
 
     const onNodesChange: OnNodesChange<ServiceNode> = (changes) => {
         const next = { ...moved };
@@ -422,7 +441,8 @@ function CanvasInner({
                 edgesFocusable={false}
                 nodeTypes={nodeTypes}
                 onNodesChange={onNodesChange}
-                nodesConnectable={false}
+                isValidConnection={({ source, target }) => source !== target}
+                onConnect={({ source, target }) => setLink({ source: Number(source), target: Number(target) })}
                 nodesFocusable={false}
                 elementsSelectable={false}
                 minZoom={FIT.minZoom}
@@ -438,6 +458,9 @@ function CanvasInner({
                     </ControlButton>
                 </Controls>
             </ReactFlow>
+            {linkSource && linkTarget && (
+                <ServiceLinkDialog source={linkSource} target={linkTarget} onClose={() => setLink(undefined)} />
+            )}
         </div>
     );
 }

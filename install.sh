@@ -799,6 +799,26 @@ setup_local_agent() {
     }
 }
 
+# Installs the `openoxide` command from the release, given a command that prints it. Optional: it never fails an install.
+install_cli() {
+    cli_hint=""
+    local target=/usr/local/bin/openoxide script as=()
+    script="$(mktemp)" || return 0
+    if ! "$@" > "$script" 2>/dev/null || [ ! -s "$script" ]; then
+        note "This release has no openoxide command; panel commands still run inside the panel."
+    elif [ -e "$target" ] && ! grep -q '^# OpenOxide command line' < <(head -n2 "$target"); then
+        warn "$target already exists and is not OpenOxide's; left it alone."
+    else
+        [ "$(id -u)" -eq 0 ] || as=(sudo -n)
+        if ${as[@]+"${as[@]}"} install -m 0755 "$script" "$target"; then
+            cli_hint=$'\n    password: openoxide reset-password'
+        else
+            warn "could not write $target; run the installer as root to add the openoxide command."
+        fi
+    fi
+    rm -f "$script"
+}
+
 install_docker() {
     step_total=8
     step "Resolving OpenOxide version"
@@ -926,6 +946,7 @@ ENV
         die "the panel did not start or become healthy (see the log), then re-run this installer"
     fi
     verify_local_host
+    install_cli "${d[@]}" run --rm --entrypoint cat "$image" /usr/local/share/openoxide/openoxide
     step_done ready
 
     step "Setting up the local Host"
@@ -943,7 +964,7 @@ ENV
     logs:    docker compose -f $dir/compose.yml logs -f
     stop:    docker compose -f $dir/compose.yml stop
     remove:  docker compose -f $dir/compose.yml down        (add -v to delete all data)
-    update:  re-run this installer
+    update:  re-run this installer${cli_hint}
 MSG
     summary_footer
 }
@@ -1087,6 +1108,7 @@ ENV
     step "Starting OpenOxide"
     wait_http "$(url_of 127.0.0.1 "$port")/up" \
         || { "${d[@]}" service logs --tail 40 openoxide-panel_panel >&2 || true; die "the panel did not become healthy (see the log)"; }
+    install_cli "${d[@]}" run --rm --entrypoint cat "$image" /usr/local/share/openoxide/openoxide
 
     step_done ready
 
@@ -1107,7 +1129,7 @@ ENV
     status:  docker stack ps openoxide-panel
     logs:    docker service logs -f openoxide-panel_panel
     remove:  docker stack rm openoxide-panel        (volumes and secrets are kept)
-    update:  Settings > Updates, or re-run this installer
+    update:  Settings > Updates, or re-run this installer${cli_hint}
 MSG
     summary_footer
 }
@@ -1276,6 +1298,7 @@ UNIT
     echo "Waiting for the panel..."
     wait_http "http://127.0.0.1:${port}/up" || die "the panel did not become healthy; see: journalctl -u openoxide -n 50"
     verify_local_host
+    install_cli cat "$pkg/openoxide"
     step_done ready
 
     step "Setting up the local Host"
@@ -1291,7 +1314,7 @@ UNIT
     status:  systemctl status openoxide
     logs:    journalctl -u openoxide -f
     stop:    sudo systemctl stop openoxide
-    update:  re-run this installer (keeps $dir/.env and $dir/storage)
+    update:  re-run this installer (keeps $dir/.env and $dir/storage)${cli_hint}
 MSG
     summary_footer
 }

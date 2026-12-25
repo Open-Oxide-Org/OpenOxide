@@ -58,6 +58,7 @@ jobs:
                   stage="dist/${name}"
                   mkdir -p "$stage/storage/app" "$stage/storage/logs"
                   install -m 0755 target/release/openoxide-laravel "$stage/openoxide-laravel"
+                  install -m 0755 deploy/openoxide "$stage/openoxide"
                   cp -r public resources database "$stage/"
                   cp -r storage/app/agent "$stage/storage/app/agent"
                   cp .env.example "$stage/.env.example"

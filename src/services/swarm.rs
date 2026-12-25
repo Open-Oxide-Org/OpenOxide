@@ -346,6 +346,8 @@ pub enum RemoveNodeError {
     LastManager,
     /// The node is the one the panel talks to; it can only leave the Swarm itself.
     CurrentNode,
+    /// The node is the machine the panel runs on.
+    PanelHost,
     Remote(String),
 }
 
@@ -361,6 +363,21 @@ pub fn registered_server<'a>(servers: &'a [Server], node: &SwarmNode) -> Option<
                     || server.host == node.hostname
             })
         })
+}
+
+pub const PANEL_HOST_LEAVE_REFUSED: &str = "Cannot leave Docker Swarm on the panel host (localhost). The panel runs on this machine, so leaving could destroy its own Swarm and lock you out.";
+
+pub fn is_panel_host(server: &Server) -> bool {
+    server.is_local == Some(true)
+}
+
+/// Whether `node` is the panel's machine. A `down` entry that only matches by address is a leftover
+/// from an earlier membership, so it can still be cleared.
+pub fn is_panel_node(servers: &[Server], node: &SwarmNode) -> bool {
+    servers
+        .iter()
+        .any(|server| is_panel_host(server) && server.swarm_node_id.as_deref() == Some(node.id.as_str()))
+        || (node.status != NodeState::Down && registered_server(servers, node).is_some_and(is_panel_host))
 }
 
 /// Whether `node` is the only manager while workers still depend on it.
@@ -380,6 +397,14 @@ pub async fn remove_node_cleanly(manager: &Server, docker: &DockerCli, node_id: 
         .await
         .map_err(RemoveNodeError::Remote)?;
     if let Some(node) = listed.iter().find(|node| node.id == node_id) {
+        let servers = Server::query()
+            .filter(Server::user_id.eq(manager.user_id) | Server::is_local.eq(Some(true)))
+            .get()
+            .await
+            .map_err(|error| RemoveNodeError::Remote(error.to_string()))?;
+        if (node.current && is_panel_host(manager)) || is_panel_node(&servers, node) {
+            return Err(RemoveNodeError::PanelHost);
+        }
         if is_last_manager_of_others(&listed, node) {
             return Err(RemoveNodeError::LastManager);
         }
@@ -387,11 +412,6 @@ pub async fn remove_node_cleanly(manager: &Server, docker: &DockerCli, node_id: 
             return leave_current(manager, docker, node, listed.len() == 1).await;
         }
         if node.status == NodeState::Ready {
-            let servers = Server::query()
-                .filter(Server::user_id.eq(manager.user_id))
-                .get()
-                .await
-                .map_err(|error| RemoveNodeError::Remote(error.to_string()))?;
             // A server that has since joined another cluster is not this cluster's member any more.
             let in_this_cluster = |server: &&Server| {
                 server.swarm_cluster_id.is_none() || server.swarm_cluster_id == manager.swarm_cluster_id

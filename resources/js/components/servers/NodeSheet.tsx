@@ -8,7 +8,7 @@ import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
-import { nodeTitle, unknownReason } from './swarmShared';
+import { PANEL_HOST_LOCK, nodeTitle, unknownReason } from './swarmShared';
 import { labelChange, labelError, type NodeChange, type SwarmNode } from './swarmTypes';
 
 interface LabelRow {
@@ -40,6 +40,7 @@ export function NodeSheet({
     onUpdate,
     onLeave,
     onSelfLeave,
+    panelHost = false,
 }: {
     node: SwarmNode | null;
     /** The registered OpenOxide server this node maps to. */
@@ -54,6 +55,8 @@ export function NodeSheet({
     onLeave?: (server: { id: number; name: string }) => void;
     /** Set when the node's server can only leave on its own, without a manager. */
     onSelfLeave?: () => void;
+    /** The node is the machine the panel runs on, so leaving and removing are locked. */
+    panelHost?: boolean;
 }) {
     const node = useRetained(current);
     const [rows, setRows] = useState<LabelRow[]>([]);
@@ -190,10 +193,29 @@ export function NodeSheet({
                                     />
                                 </div>
                             </Field>
+                            {panelHost && (
+                                <p
+                                    id="panel-host-lock"
+                                    className="rounded-md border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground"
+                                >
+                                    {PANEL_HOST_LOCK}
+                                </p>
+                            )}
                         </div>
 
                         <SheetFooter className="sm:justify-between">
-                            {onSelfLeave ? (
+                            {panelHost ? (
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    className="h-10 px-4 text-destructive"
+                                    disabled
+                                    aria-describedby="panel-host-lock"
+                                >
+                                    <LogOut className="size-3.5" />
+                                    Remove from Swarm
+                                </Button>
+                            ) : onSelfLeave ? (
                                 <Button
                                     type="button"
                                     variant="outline"

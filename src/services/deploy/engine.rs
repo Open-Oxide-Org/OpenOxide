@@ -203,6 +203,8 @@ impl<'a> Sqld<'a> {
         let mut env = vec![("SQLD_NODE".to_string(), self.node.to_string())];
         if let Some(url) = self.primary_url {
             env.push(("SQLD_PRIMARY_URL".to_string(), url.to_string()));
+            // The image's entrypoint, which turns the line above into a flag, is replaced by `command`.
+            env.push(("SQLD_PRIMARY_GRPC_URL".to_string(), url.to_string()));
         }
         if let Some(password) = password {
             let credentials = format!("{}:{password}", user.unwrap_or("admin"));
@@ -220,9 +222,13 @@ impl<'a> Sqld<'a> {
     /// Run through a shell, as the image's entrypoint is replaced with `/bin/sh -c`.
     pub(super) fn command(&self, custom: Option<&str>, arguments: Option<&str>) -> Vec<String> {
         let mut line = custom.map(str::to_string).unwrap_or_else(|| {
+            // sqld refuses to start when a replica is also told to serve replication.
+            let grpc = match self.primary_url {
+                Some(_) => String::new(),
+                None => format!(" --grpc-listen-addr 0.0.0.0:{}", Self::GRPC_PORT),
+            };
             format!(
-                "sqld --db-path iku.db --http-listen-addr 0.0.0.0:8080 --grpc-listen-addr 0.0.0.0:{} --admin-listen-addr 0.0.0.0:{}",
-                Self::GRPC_PORT,
+                "sqld --db-path iku.db --http-listen-addr 0.0.0.0:8080{grpc} --admin-listen-addr 0.0.0.0:{}",
                 Self::ADMIN_PORT
             )
         });

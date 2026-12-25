@@ -20,10 +20,8 @@ export default function ForgotPassword({ mail_configured }: { mail_configured: b
                     {!mail_configured && (
                         <p role="note" className="text-xs leading-5 text-muted-foreground">
                             This panel has no mail provider set up. Ask the administrator to run{' '}
-                            <code className="font-mono text-foreground">
-                                laravel user:reset-password --email &lt;address&gt;
-                            </code>{' '}
-                            on the server.
+                            <code className="font-mono text-foreground">openoxide reset-password &lt;email&gt;</code> on
+                            the server.
                         </p>
                     )}
                     {status && (

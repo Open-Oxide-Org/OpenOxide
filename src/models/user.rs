@@ -86,11 +86,14 @@ impl User {
     /// Only the instance owner may change the installation: the configured Host owner, else the
     /// first account registered.
     pub async fn is_panel_admin(&self) -> laravel::Result<bool> {
+        Ok(Self::panel_admin().await?.is_some_and(|owner| owner.id == self.id))
+    }
+
+    pub async fn panel_admin() -> laravel::Result<Option<User>> {
         if let Some(owner) = laravel::config().section::<Servers>().current_host_owner_id {
-            return Ok(self.id == owner);
+            return User::find(owner).await;
         }
-        let first = User::query().order_by(User::id.asc()).first().await?;
-        Ok(first.is_some_and(|first| first.id == self.id))
+        User::query().order_by(User::id.asc()).first().await
     }
 }
 

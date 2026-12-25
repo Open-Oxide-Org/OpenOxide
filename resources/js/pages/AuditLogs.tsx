@@ -114,6 +114,7 @@ function formatWhen(iso: string): string {
 const ACTION_LABELS: Record<string, string> = {
     'account.profile_updated': 'Updated account profile',
     'account.password_changed': 'Changed account password',
+    'account.password_reset': 'Reset password from the server',
     'auth.registered': 'Registered account',
     'project.created': 'Created project',
     'project.updated': 'Updated project',
@@ -220,7 +221,7 @@ function humanizeAction(action: string): { label: string; dot: string } {
     else if (/updated|restarted|renewed|rotated|applied|executed|run|command|setup|changed|triggered|back/.test(verb))
         dot = 'bg-sky-500';
     else if (/stopped|cleared|paused/.test(verb)) dot = 'bg-amber-500';
-    if (action === 'account.password_changed') dot = 'bg-amber-500';
+    if (action === 'account.password_changed' || action === 'account.password_reset') dot = 'bg-amber-500';
     return { label, dot };
 }
 

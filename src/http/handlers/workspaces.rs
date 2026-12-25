@@ -4,10 +4,11 @@ use laravel::prelude::*;
 use laravel::validation::invalid;
 use serde::Serialize;
 
+use crate::actions::account_sessions;
 use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope, WorkspaceRevoked};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::SaveWorkspace;
-use crate::http::handlers::{account_sessions, overview};
+use crate::http::handlers::overview;
 use crate::models::{
     ApiToken, AuditChange, InvitationStatus, MailProvider, User, Workspace, WorkspaceInvitation, WorkspaceMember,
     WorkspaceRole,
