@@ -1,24 +1,7 @@
 name: Docker
 
 on:
-    pull_request:
-        branches: [master]
-        paths:
-            - Dockerfile
-            - docker/**
-            - Cargo.toml
-            - Cargo.lock
-            - package.json
-            - package-lock.json
-            - src/**
-            - crates/**
-            - resources/**
-            - scripts/build-host.sh
-    push:
-        branches: [master]
-        paths:
-            - Dockerfile
-            - docker/**
+    workflow_dispatch:
 
 permissions:
     contents: read
