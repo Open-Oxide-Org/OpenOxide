@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Production image: panel + queue worker + scheduler + Reverb in one container.
 #   docker build -t openoxide .
-FROM node:24-trixie-slim AS web
+FROM node:26-trixie-slim AS web
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline
