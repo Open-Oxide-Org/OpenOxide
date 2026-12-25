@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
 
-use crate::models::{Environment, Server, Service, ServiceDomain, ServicePort};
+use crate::models::{Environment, Server, Service, ServiceDomain, ServiceKind, ServicePort};
 use crate::services::deploy::{compose_service_names, merge_env};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -85,6 +85,7 @@ pub async fn project_edges(
             .filter(|port| port.service_id == service.id)
             .map(|port| port.published_port)
             .chain(service.external_port)
+            .chain(service.external_grpc_port)
             .filter_map(|port| u16::try_from(port).ok())
             .collect();
         ports.sort_unstable();
@@ -97,8 +98,11 @@ pub async fn project_edges(
                 name: service.name.clone(),
                 server_id: service.server_id,
                 env: merge_env(
-                    shared_env(service),
-                    service.env_vars_encrypted.as_ref().map(|vars| vars.as_str()),
+                    Some(&merge_env(
+                        shared_env(service),
+                        service.env_vars_encrypted.as_ref().map(|vars| vars.as_str()),
+                    )),
+                    replica_link(service).as_deref(),
                 ),
                 container_names: service
                     .compose_yaml
@@ -128,6 +132,13 @@ pub async fn project_edges(
         .values()
         .flat_map(|group| detect_edges(group, &addresses))
         .collect())
+}
+
+/// A libSQL replica's primary is a setting of the service rather than one of its variables.
+fn replica_link(service: &Service) -> Option<String> {
+    let url = service.sqld_primary_url.as_deref()?.trim();
+    (service.kind == ServiceKind::Database && service.sqld_node == "replica" && !url.is_empty())
+        .then(|| format!("SQLD_PRIMARY_URL={url}"))
 }
 
 pub fn detect_edges(endpoints: &[Endpoint], addresses: &[Address]) -> Vec<Edge> {

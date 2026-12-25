@@ -98,6 +98,14 @@ async fn a_replica_needs_a_primary_url_and_only_a_replica_may_have_one(_app: App
         plan.env.get("SQLD_PRIMARY_URL").map(String::as_str),
         Some("http://primary:8080")
     );
+    assert_eq!(
+        plan.env.get("SQLD_PRIMARY_GRPC_URL").map(String::as_str),
+        Some("http://primary:8080")
+    );
+    assert_eq!(
+        plan.command[1],
+        "sqld --db-path iku.db --http-listen-addr 0.0.0.0:8080 --admin-listen-addr 0.0.0.0:5000"
+    );
 
     service.sqld_node = "primary".to_string();
     assert!(plan_deploy(&service, "", 1).is_err());

@@ -22,6 +22,7 @@ pub mod service_domain_validations;
 pub mod service_domain_zone_syncs;
 pub mod service_domain_zones;
 pub mod service_drops;
+pub mod service_links;
 pub mod service_resources;
 pub mod service_scalings;
 pub mod service_swarm;

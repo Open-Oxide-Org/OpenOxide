@@ -53,6 +53,7 @@ pub fn routes(route: &mut Router) {
         )
         .middleware(deploy_limit());
     route.post("/services/{service}/scalings", projects::service_scalings::store);
+    route.post("/services/{service}/links", projects::service_links::store);
     route.post("/services/{service}/stop", projects::services::stop);
     route.post("/services/{service}/restart", projects::services::restart);
     route.get("/services/{service}/logs", projects::services::logs);

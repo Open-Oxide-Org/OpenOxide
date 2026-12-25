@@ -598,3 +598,14 @@ pub struct ServiceDependency {
     pub server_status: Option<ServerStatus>,
     pub server_name: Option<String>,
 }
+
+/// A wire drawn from one service to the one it should use.
+#[laravel::input]
+#[validate(authenticated)]
+pub struct LinkService {
+    #[validate(required)]
+    pub target_service_id: u64,
+    /// The variable to add; a libSQL replica follows its primary without one.
+    #[validate(max_length(120))]
+    pub env_key: Option<String>,
+}
