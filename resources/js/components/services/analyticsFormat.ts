@@ -63,6 +63,7 @@ export interface Report {
     countries: Ranked[];
     regions: Ranked[];
     paths: Ranked[];
+    geoip: 'db_ip' | 'custom' | null;
 }
 
 /** Steps of the traffic map in the Monitoring charts' colors, from few requests to many. */
@@ -77,6 +78,17 @@ export const TRAFFIC_LEVELS = [
 export function trafficLevel(requests: number, peak: number) {
     const step = Math.round(Math.sqrt(requests / Math.max(1, peak)) * TRAFFIC_LEVELS.length);
     return TRAFFIC_LEVELS[Math.min(TRAFFIC_LEVELS.length, Math.max(1, step)) - 1];
+}
+
+/** Why no request could be placed, from the values the panel stored instead of a country. */
+export function unplacedReason(unlocated: Ranked[], geoip: Report['geoip']): string {
+    if (unlocated.length > 0 && unlocated.every((row) => row.value === 'Private')) {
+        return 'Every request came from a private address, such as this machine, your LAN or a Docker network.';
+    }
+    if (!geoip) {
+        return 'No GeoIP database yet. It downloads with the next log sync, and requests after that are placed.';
+    }
+    return 'No request in this range could be placed on the map.';
 }
 
 const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });

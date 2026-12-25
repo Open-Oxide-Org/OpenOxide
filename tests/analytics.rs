@@ -3,6 +3,8 @@ use app::models::{Project, Server, Service, ServiceDomain, ServiceTrafficBucket,
 use app::services::analytics::access_log;
 use app::services::analytics::collector::{self, Position};
 use app::services::analytics::geo::Geo;
+use app::services::analytics::geoip_database;
+use laravel::http::client;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -291,6 +293,99 @@ async fn live_visitors_counts_unique_clients_of_the_last_five_minutes(app: Appli
         .assert_ok()
         .assert_json_path("live_visitors", 0)
         .assert_json_path("summary.requests", 3);
+
+    Ok(())
+}
+
+/// The smallest MaxMind database: every IPv4 address is in India.
+fn country_database() -> Vec<u8> {
+    fn text(out: &mut Vec<u8>, value: &str) {
+        out.push(0x40 | value.len() as u8);
+        out.extend(value.bytes());
+    }
+    // One tree node whose two records both point at the first data record.
+    let mut out = vec![0, 0, 17, 0, 0, 17];
+    out.extend([0; 16]);
+    out.push(0xe1);
+    text(&mut out, "country");
+    out.push(0xe1);
+    text(&mut out, "iso_code");
+    text(&mut out, "IN");
+    out.extend(b"\xab\xcd\xefMaxMind.com");
+    out.push(0xe9);
+    for (key, value) in [("node_count", 1), ("record_size", 24), ("ip_version", 4)] {
+        text(&mut out, key);
+        // `node_count` is a uint32, the others uint16.
+        let kind = if key == "node_count" { 0xc1 } else { 0xa1 };
+        out.extend([kind, value]);
+    }
+    for key in ["binary_format_major_version", "binary_format_minor_version"] {
+        text(&mut out, key);
+        out.extend([0xa1, if key.contains("major") { 2 } else { 0 }]);
+    }
+    text(&mut out, "build_epoch");
+    out.extend([0x01, 0x02, 1]);
+    text(&mut out, "database_type");
+    text(&mut out, "Test");
+    text(&mut out, "languages");
+    out.extend([0x00, 0x04]);
+    text(&mut out, "description");
+    out.push(0xe0);
+    out
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut encoder, bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[laravel::test]
+async fn a_downloaded_database_places_public_addresses(_app: Application) -> laravel::Result<()> {
+    let http = client::fake().with(
+        "download.db-ip.com/*",
+        client::response().body(gzip(&country_database())),
+    );
+    let directory = tempfile::tempdir()?;
+    let target = directory.path().join("geoip/country.mmdb");
+
+    geoip_database::download(&target).await.unwrap();
+
+    let geo = Geo::open(target.to_str());
+    let location = geo.locate(None, &["8.8.8.8".parse().unwrap()]);
+    assert_eq!(location.country, "IN");
+    http.assert_sent(|request| request.url().to_string().ends_with(".mmdb.gz"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_broken_download_keeps_the_database_that_was_there(_app: Application) -> laravel::Result<()> {
+    let _http = client::fake().with("download.db-ip.com/*", client::response().body(gzip(b"not a database")));
+    let directory = tempfile::tempdir()?;
+    let target = directory.path().join("country.mmdb");
+    std::fs::write(&target, country_database())?;
+
+    assert!(geoip_database::download(&target).await.is_err());
+    assert_eq!(std::fs::read(&target)?, country_database());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_report_lists_every_country_for_the_map(app: Application) -> laravel::Result<()> {
+    let Fixture { owner, server, service } = fixture().await?;
+    let log: String = ["AE", "AU", "BR", "CA", "DE", "FR", "GB", "IN", "JP", "NL", "SG", "US"]
+        .iter()
+        .map(|code| line("x@docker", "shop.example.com", "/", 200).replace("\"IN\"", &format!("\"{code}\"")))
+        .collect();
+    ingest(&server, &log).await?;
+
+    app.get(format!("/services/{}/analytics?range=1h", service.id))
+        .acting_as(&owner)
+        .await
+        .assert_ok()
+        .assert_json_count_at("countries", 12);
 
     Ok(())
 }

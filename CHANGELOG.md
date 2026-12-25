@@ -2,6 +2,11 @@
 
 Notable changes per release. Dates are tag dates (UTC). Release assets and notes are on the [Releases page](https://github.com/open-Oxide-Org/OpenOxide/releases). Entries are summarized from the tagged commit messages. Versions follow `v0.x.y` while the project is pre-1.0.
 
+## [v0.1.23] - 2026-12-25
+
+- fix: the Analytics world map stayed empty; the panel now downloads DB-IP's free country database (`OPENOXIDE_GEOIP_DOWNLOAD`, `OPENOXIDE_GEOIP_DB`)
+- fix: the map colors every country instead of the top 10, and says why when it is empty
+
 ## [v0.1.22] - 2026-12-25
 
 - feat: server firewall controls (firewalld and ufw, with guards against locking yourself out)

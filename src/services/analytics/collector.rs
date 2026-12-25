@@ -19,6 +19,7 @@ use crate::models::{AccessLogCursor, Server, Service, ServiceDomain};
 use crate::services::agent::types::{TRAEFIK_ACCESS_LOG, TRAEFIK_IMAGE};
 use crate::services::analytics::access_log::{self, Entry};
 use crate::services::analytics::geo::Geo;
+use crate::services::analytics::geoip_database;
 use crate::services::server_executor::{Route, ServerExecutor};
 
 /// Below the 256 KiB an agent mailbox keeps of a command's output.
@@ -384,7 +385,11 @@ pub async fn ingest(server_id: u64, path: &str, chunk: &[u8]) -> laravel::Result
     }
 
     let directory = Directory::load(server_id).await?;
-    let geo = Geo::open(laravel::config().section::<Analytics>().geoip_db.as_deref());
+    let geo = Geo::open(
+        geoip_database::path()
+            .to_str()
+            .filter(|_| geoip_database::source().is_some()),
+    );
     let mut batch = Batch::default();
     for entry in lines.iter().filter_map(|line| access_log::parse(line)) {
         // Routed before filtering, so a disabled service's requests never count for another.

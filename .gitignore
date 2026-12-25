@@ -38,6 +38,7 @@
 # Runtime storage
 /storage/app/agent-ca/
 /storage/app/private/
+/storage/app/geoip/
 /storage/logs/*
 /storage/*.sqlite
 !/storage/logs/.gitkeep

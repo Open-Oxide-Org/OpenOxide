@@ -2,7 +2,7 @@ use laravel::queue::{Queueable, job};
 
 use crate::config::analytics::Analytics;
 use crate::models::{Server, ServiceTrafficBreakdown, ServiceTrafficBucket};
-use crate::services::analytics::collector;
+use crate::services::analytics::{collector, geoip_database};
 
 const PRUNE_CHUNK: u64 = 1000;
 
@@ -17,6 +17,8 @@ impl SyncAccessLogs {
         let Some(server) = Server::find(self.server_id).await? else {
             return Ok(());
         };
+        // Before reading: a request's country is only resolved once, as it is ingested.
+        geoip_database::ensure().await?;
         // The next minute's run picks up from the same position.
         if let Err(error) = collector::sync(&server).await {
             tracing::warn!(server = self.server_id, %error, "access log was not read");

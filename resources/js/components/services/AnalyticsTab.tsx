@@ -266,6 +266,7 @@ function AnalyticsDashboard({
                         countries={current.countries}
                         regions={current.regions}
                         total={summary.requests}
+                        geoip={current.geoip}
                     />
                 </div>
             )}

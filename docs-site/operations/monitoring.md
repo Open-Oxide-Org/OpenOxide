@@ -14,6 +14,9 @@ OpenOxide provides live infrastructure visibility without requiring a separate o
 ## Access-Log Analytics
 
 - Per-service access-log analytics (with GeoIP via `maxminddb`) are synced via `POST /services/{service}/analytics/syncs` and displayed on each service page.
+- A request's country comes from Cloudflare's `CF-IPCountry` header, otherwise from a GeoIP database. The panel downloads [DB-IP's free country database](https://db-ip.com) (CC BY 4.0) to `storage/app/geoip` on the first log sync and refreshes it monthly. Set `OPENOXIDE_GEOIP_DB` to use your own `.mmdb`, or `OPENOXIDE_GEOIP_DOWNLOAD=false` to turn the download off.
+- Requests from private addresses (localhost, LAN, Docker networks) have no country. Docker's userland proxy hides the client address on some paths, such as IPv6 to an IPv4-only network; those count as private too.
+- Countries are resolved as requests are ingested and client addresses are not stored, so requests ingested without a database stay `Unknown`.
 
 ## Notifications & Alerts
 
