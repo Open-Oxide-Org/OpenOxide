@@ -32,4 +32,4 @@ docker compose up -d
 ## Rollback
 
 - **Panel:** Restore the previous image tag (`dubeyanand/openoxide:vX.Y.Z`) or tarball, plus the pre-upgrade SQLite backup from `storage/app/updates/` or your S3 backup destination.
-- **Host agent:** `laravel agent:rollback <server>` restores the previous `*.prev` binary.
+- **Host agent:** `openoxide agent:rollback <server>` restores the previous `*.prev` binary.

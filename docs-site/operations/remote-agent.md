@@ -26,10 +26,10 @@ Subcommands, flags, writable prefixes (`/opt/openoxide`, `/var/lib/openoxide`), 
 scripts/build-host.sh x86_64    # or aarch64
 
 # Rotate a server's bearer token
-laravel agent:token <server>
+openoxide agent:token <server>
 
 # Roll back an agent binary to *.prev
-laravel agent:rollback <server>
+openoxide agent:rollback <server>
 ```
 
 ## Disabling Browser Root Shell

@@ -9,7 +9,8 @@ use crate::http::handlers::auth;
 use crate::models::User;
 
 const SENT: &str = "If that email has an account, we've sent it a reset link.";
-const NO_MAIL: &str = "This panel can't send email. Ask the administrator to run `laravel user:reset-password --email <address>` on the server.";
+const NO_MAIL: &str =
+    "This panel can't send email. Ask the administrator to run `openoxide reset-password <email>` on the server.";
 
 #[laravel::input]
 #[validate(anyone)]

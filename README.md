@@ -66,7 +66,7 @@ flowchart LR
 
 **Transports.** `ServerExecutor` (`src/services/server_executor.rs`) is the single place that decides how a command reaches a server. A live host carries `exec`, `exec_stream`, `upload` and `shell` over gRPC. Every host dials the panel's tunnel listener, so it needs no inbound agent port. Without a live link the same calls run over SSH. Deployments, the Traefik proxy and the browser terminal all use it.
 
-**Agent lifecycle.** "Setup Server" installs Docker, uploads the published binary (SHA-256 verified) and starts the `openoxide-host` service. Upgrades keep the previous binary as `*.prev` and roll back automatically if the new build does not start or reconnect; `laravel agent:rollback <server>` does it by hand. The server needs systemd.
+**Agent lifecycle.** "Setup Server" installs Docker, uploads the published binary (SHA-256 verified) and starts the `openoxide-host` service. Upgrades keep the previous binary as `*.prev` and roll back automatically if the new build does not start or reconnect; `openoxide agent:rollback <server>` does it by hand. The server needs systemd.
 
 ## Features
 
@@ -168,6 +168,30 @@ Key `.env` / Compose variables:
 - Data (database, `storage/`, and the `agent-ca/` certificate authority) lives in the `openoxide_storage` volume. `docker compose down` keeps it; `docker compose down -v` deletes it.
 - Logs: `docker compose logs -f`. Stop: `docker compose stop`. Update: use the dashboard or re-run the installer. `docker compose pull && docker compose up -d` also works, except after a dashboard update, which pins a local `openoxide-managed` image that cannot be pulled; re-running the installer removes the pin.
 
+## Command line
+
+The installer adds `openoxide`, which runs inside whichever install (Swarm, Compose or systemd) is on the machine:
+
+```sh
+openoxide reset-password [email]   # new password for that account (default: the panel owner)
+openoxide reset-password you@example.com --prompt
+openoxide user:list
+openoxide server:list
+openoxide status
+openoxide version
+openoxide logs -f
+```
+
+Without the wrapper, run the command in the panel itself:
+
+```sh
+docker exec -it "$(docker ps -q --filter label=com.docker.swarm.service.name=openoxide-panel_panel | head -n1)" openoxide-entrypoint reset-password you@example.com
+docker compose -f compose.yml exec panel openoxide-entrypoint reset-password you@example.com
+sudo sh -c 'cd /opt/openoxide && ./openoxide-laravel reset-password you@example.com'
+```
+
+Removing OpenOxide? Also delete `/usr/local/bin/openoxide`.
+
 ## Updates
 
 The sidebar shows the running version and an **Update** badge when a newer stable release is published. The panel admin (the first registered user, or `OPENOXIDE_CURRENT_HOST_OWNER_ID`) opens it, reads the changelog and clicks **Update Now**. The updater runs outside the panel (its own systemd unit, or a Docker sidecar), so it survives the restart. It verifies the release, backs up the database, migrates, checks health and rolls back if the new panel is not healthy. The panel is read-only until that check passes. Connected agents are then updated, each with its own result.
@@ -232,7 +256,7 @@ Tests live in `tests/` and in separate `*_test.rs` files (wired via `#[cfg(test)
 ## Security (mTLS)
 
 - Panel and hosts authenticate with mTLS; the panel runs its own certificate authority (`agent-ca/` in the storage volume).
-- The host token is `{server_id}.{secret}`, compared in constant time. Rotate it with `laravel agent:token <server>`.
+- The host token is `{server_id}.{secret}`, compared in constant time. Rotate it with `openoxide agent:token <server>`.
 - The host enforces an exec allow-list (`EXEC_ALLOWED_PROGRAMS` in `crates/agent_grpc/src/lib.rs`) covering 17 binaries: `docker`, `git`, `mkdir`, `test`, `tee`, `tar`, `unzip`, `rm`, `env`, `nixpacks`, `railpack`, `pack`, `rclone`, `openssl`, `install`, `dd`, and `mv`. No shell is invoked; `crates/host_runner/src/capabilities/exec.rs` restricts subcommands, flags, argument forms, writable path prefixes (rejecting symlinks on `install`/`dd`/`mv`), `env` wrappers (validating the wrapped program and blocking variables such as `LD_*`, `GIT_*`, `DOCKER_*`, `PATH`, `HOME`, `SHELL`, `BASH_ENV`, `ENV`, and `IFS`), and upload roots.
 - The service runs as root, so the host token and the browser terminal give root on the server. The terminal is on by default; set `OPENOXIDE_AGENT_ALLOW_SHELL=false` to turn it off.
 - Remote operations use typed builders rather than interpolated shell strings.

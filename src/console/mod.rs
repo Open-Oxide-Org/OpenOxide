@@ -1,5 +1,7 @@
 mod agent;
 mod serve_all;
+mod server;
+mod status;
 mod swarm;
 mod update;
 mod user;

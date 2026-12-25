@@ -45,6 +45,7 @@ COPY --from=web /app/public ./public
 COPY resources ./resources
 COPY database ./database
 COPY --chmod=755 docker/prod/entrypoint.sh /usr/local/bin/openoxide-entrypoint
+COPY --chmod=755 deploy/openoxide /usr/local/share/openoxide/openoxide
 
 # Few runtime threads and DB connections, and eager allocator purging, keep the single process small; raise them for heavy traffic.
 ENV TOKIO_WORKER_THREADS=2 \

@@ -70,7 +70,7 @@ pub use service_resources::{
 pub use ssh_key::{SshKey, SshKeyPolicy};
 pub use swarm_snapshot::SwarmSnapshot;
 pub use tag::{Tag, TagPolicy};
-pub use user::{User, UserFactory};
+pub use user::{RESERVED_OWNER_EMAIL, User, UserFactory};
 pub use vault_provider::{VaultProvider, VaultProviderPolicy};
 pub use workflow::{
     RunSignal, Workflow, WorkflowPolicy, WorkflowRun, WorkflowRunStatus, WorkflowRunStep, WorkflowStepKind,

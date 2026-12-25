@@ -1,0 +1,88 @@
+#!/bin/sh
+# OpenOxide command line: runs a panel command inside whichever install this machine has.
+set -eu
+
+die() { echo "openoxide: $*" >&2; exit 1; }
+
+usage() {
+    cat <<'TXT'
+Usage: openoxide <command> [options]
+
+  reset-password [email]   Set a new password (default: the panel owner)
+  user:list                List accounts
+  server:list              List servers and their agents
+  status                   Panel version and health
+  version                  Installed release
+  logs [-f] [--tail N]     Panel logs
+  list                     Every panel command
+  help <command>           Help for one command
+
+OPENOXIDE_INSTALL_MODE=swarm|docker|binary picks an install when several run here.
+TXT
+}
+
+docker_cli() {
+    if [ "$docker_sudo" = 1 ]; then sudo docker "$@"; else docker "$@"; fi
+}
+
+as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
+
+panel_container() { docker_cli ps -q --filter status=running "$@" | head -n1; }
+
+find_install() {
+    swarm="" compose="" binary="" container="" docker_sudo=0
+    if command -v docker >/dev/null 2>&1; then
+        if ! docker info >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then docker_sudo=1; fi
+        swarm="$(panel_container --filter label=com.docker.swarm.service.name=openoxide-panel_panel || true)"
+        compose="$(panel_container --filter label=com.docker.compose.project=openoxide --filter label=com.docker.compose.service=panel || true)"
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        binary="$(systemctl show openoxide.service -p WorkingDirectory --value 2>/dev/null || true)"
+        [ -n "$binary" ] && [ -x "$binary/openoxide-laravel" ] || binary=""
+    fi
+
+    mode="${OPENOXIDE_INSTALL_MODE:-}"
+    if [ -z "$mode" ]; then
+        [ -z "$swarm" ] || mode="$mode swarm"
+        [ -z "$compose" ] || mode="$mode docker"
+        [ -z "$binary" ] || mode="$mode binary"
+        mode="${mode# }"
+    fi
+    case "$mode" in
+        swarm) container="$swarm" ;;
+        docker) container="$compose" ;;
+        binary) [ -n "$binary" ] || die "no systemd install found here"; return ;;
+        "") die "no running panel on this machine (Swarm: run this on the node shown by 'docker service ps openoxide-panel_panel')" ;;
+        *" "*) die "found several installs ($mode); set OPENOXIDE_INSTALL_MODE to one of them" ;;
+        *) die "OPENOXIDE_INSTALL_MODE must be swarm, docker or binary, not '$mode'" ;;
+    esac
+    [ -n "$container" ] || die "the $mode panel is not running"
+}
+
+# The entrypoint loads APP_KEY from its secret file or the volume; the bare binary would not have it.
+run_panel() {
+    if [ "$mode" = binary ]; then
+        # shellcheck disable=SC2016  # expands in the inner shell
+        as_root sh -c 'cd "$1" && shift && exec ./openoxide-laravel "$@"' _ "$binary" "$@"
+    elif [ -t 0 ] && [ -t 1 ]; then
+        docker_cli exec -it "$container" openoxide-entrypoint "$@"
+    else
+        docker_cli exec -i "$container" openoxide-entrypoint "$@"
+    fi
+}
+
+case "${1:-}" in
+    # Without a command the entrypoint would boot a second panel on the same database.
+    ""|-h|--help|help) [ $# -gt 1 ] || { usage; exit 0; } ;;
+    -*) die "put the command first: openoxide <command> [options]" ;;
+    serve|serve:all|queue:work|schedule:run|schedule:work|reverb:start|update:run)
+        die "'$1' is run by the panel itself" ;;
+esac
+
+find_install
+case "$1" in
+    logs)
+        shift
+        if [ "$mode" = binary ]; then as_root journalctl -u openoxide "$@"; else docker_cli logs "$@" "$container"; fi ;;
+    *) run_panel "$@" ;;
+esac

@@ -26,8 +26,8 @@ journalctl -u openoxide -f
    journalctl -u openoxide-host -n 100
    ```
 2. Verify outbound TCP connectivity to the panel's tunnel port (`OPENOXIDE_TUNNEL_PORT` / `7443`) if the server is behind NAT.
-3. Verify the host token hasn't drifted (rotate with `laravel agent:token <server>` if needed).
-4. Roll back a failed agent upgrade with `laravel agent:rollback <server>`.
+3. Verify the host token hasn't drifted (rotate with `openoxide agent:token <server>` if needed).
+4. Roll back a failed agent upgrade with `openoxide agent:rollback <server>`.
 
 ## Container Terminal Fails Over SSH
 
