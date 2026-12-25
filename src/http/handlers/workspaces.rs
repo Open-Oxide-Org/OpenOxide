@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope, WorkspaceRevoked};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::SaveWorkspace;
-use crate::http::handlers::overview;
+use crate::http::handlers::{account_sessions, overview};
 use crate::models::{
     ApiToken, AuditChange, InvitationStatus, MailProvider, User, Workspace, WorkspaceInvitation, WorkspaceMember,
     WorkspaceRole,
@@ -208,11 +208,24 @@ pub(super) async fn revoke(workspace: &Workspace, user_id: u64) -> laravel::Resu
             .await;
         return Ok(());
     }
-    if let Err(error) = broadcast::event(WorkspaceRevoked::new(user_id)).to_others().await {
-        tracing::warn!(%error, "Could not broadcast the revoked workspace");
-    }
+    announce(WorkspaceRevoked::new(user_id)).await;
 
     Ok(())
+}
+
+/// Removes someone's access on another person's say, which also ends all their sessions.
+pub(super) async fn expel(workspace: &Workspace, user_id: u64) -> laravel::Result<()> {
+    workspace.release(user_id).await?;
+    account_sessions::sign_out(user_id).await?;
+    announce(WorkspaceRevoked::signed_out(user_id)).await;
+
+    Ok(())
+}
+
+async fn announce(event: WorkspaceRevoked) {
+    if let Err(error) = broadcast::event(event).to_others().await {
+        tracing::warn!(%error, "Could not broadcast the revoked workspace");
+    }
 }
 
 pub(super) async fn managed(user: &User, id: u64) -> laravel::Result<(Workspace, WorkspaceRole)> {

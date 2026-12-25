@@ -1,12 +1,16 @@
 use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
+use crate::package::PackageManager;
 
 pub mod command;
 pub mod exists;
+pub mod reboot;
+pub mod sshd;
 pub mod usage;
 
 pub use command::SystemCommandBuilder;
 pub use exists::CommandExistsBuilder;
+pub use reboot::RebootRequiredBuilder;
 
 pub struct SystemCli<'a> {
     pub(crate) executor: &'a CommandExecutor,
@@ -24,6 +28,10 @@ impl<'a> SystemCli<'a> {
     }
     pub fn set_hostname(&self, name: impl IntoCommand) -> SystemCommandBuilder<'a> {
         SystemCommandBuilder::new(self.executor, "hostname", vec![name.build_str()])
+    }
+    /// The effective `sshd` configuration; `sshd::parse_ports` reads it. Needs root.
+    pub fn sshd_config(&self) -> SystemCommandBuilder<'a> {
+        SystemCommandBuilder::new(self.executor, "sshd", vec!["-T".into()])
     }
     pub fn kernel(&self) -> SystemCommandBuilder<'a> {
         SystemCommandBuilder::new(self.executor, "uname", vec!["-r".to_string()])
@@ -76,6 +84,20 @@ impl<'a> SystemCli<'a> {
     }
     pub fn reboot(&self) -> SystemCommandBuilder<'a> {
         SystemCommandBuilder::new(self.executor, "reboot", vec![])
+    }
+    /// Reboots after `minutes`, so the reply gets back and [`cancel_shutdown`](Self::cancel_shutdown) can still stop it.
+    pub fn reboot_in(&self, minutes: u32) -> SystemCommandBuilder<'a> {
+        SystemCommandBuilder::new(self.executor, "shutdown", vec!["-r".into(), format!("+{minutes}")])
+    }
+    pub fn cancel_shutdown(&self) -> SystemCommandBuilder<'a> {
+        SystemCommandBuilder::new(self.executor, "shutdown", vec!["-c".into()])
+    }
+    /// Changes on every boot.
+    pub fn boot_id(&self) -> SystemCommandBuilder<'a> {
+        SystemCommandBuilder::new(self.executor, "cat", vec!["/proc/sys/kernel/random/boot_id".into()])
+    }
+    pub fn reboot_required(&self, manager: PackageManager) -> RebootRequiredBuilder<'a> {
+        RebootRequiredBuilder::new(self.executor, manager)
     }
     pub fn shutdown(&self) -> SystemCommandBuilder<'a> {
         SystemCommandBuilder::new(self.executor, "shutdown", vec!["-h".to_string(), "now".to_string()])

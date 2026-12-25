@@ -1,5 +1,5 @@
 use app::models::{Project, Server, ServerTransport, Service, ServiceKind, User};
-use app::services::server_inspection::{PortProtocol, UpdateManager, parse_listening, parse_ufw, parse_updates};
+use app::services::server_inspection::{PortProtocol, UpdateManager, parse_listening, parse_updates};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 
@@ -106,19 +106,6 @@ async fn inspections_report_an_unreachable_host_instead_of_failing(app: Applicat
     }
 
     Ok(())
-}
-
-#[test]
-fn ufw_rules_are_read_from_the_table_under_the_ruler() {
-    let output = "Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\n\
-                  To                         Action      From\n--                         ------      ----\n\
-                  22/tcp                     ALLOW IN    Anywhere\n443                        ALLOW IN    10.0.0.0/8\n";
-    let rules = parse_ufw(output);
-
-    assert_eq!(rules.len(), 2);
-    assert_eq!(rules[0].to, "22/tcp");
-    assert_eq!(rules[0].action, "ALLOW IN");
-    assert_eq!(rules[1].from, "10.0.0.0/8");
 }
 
 #[test]

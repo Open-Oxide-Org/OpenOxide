@@ -658,3 +658,83 @@ async fn read_only_records_cannot_be_changed_or_deleted(app: Application) -> lar
     assert!(sent.iter().all(|request| request.method.as_str() == "GET"));
     Ok(())
 }
+
+async fn delete_refused(server: &MockServer, record_id: &str) {
+    Mock::given(method("DELETE"))
+        .and(path(format!("/zones/z1/dns_records/{record_id}")))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "success": false,
+            "errors": [{ "code": 81044, "message": "Record does not exist." }],
+        })))
+        .mount(server)
+        .await;
+}
+
+#[laravel::test]
+async fn deleting_a_record_already_gone_at_the_provider_removes_it_here(app: Application) -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    app.swap(Dns::at(server.uri()));
+    cloudflare(&server, "GET", "/zones/z1/dns_records", json!([])).await;
+    delete_refused(&server, "r1").await;
+    delete_refused(&server, "r2").await;
+    let user = user("gone@example.com").await?;
+    let zone = zone(&provider(&user).await?, "z1").await?;
+    let first = cached_record(&zone, "r1", "A", "1.2.3.4").await?;
+    let second = cached_record(&zone, "r2", "A", "1.2.3.5").await?;
+
+    app.delete(format!("/dns-records/{}", first.id))
+        .acting_as(&user)
+        .await
+        .assert_redirect_to("/");
+    assert!(DnsRecord::find(first.id).await?.is_none());
+
+    app.delete(format!("/dns-zones/{}/records", zone.id))
+        .acting_as(&user)
+        .json(json!({ "ids": [second.id] }))
+        .await;
+    assert!(DnsRecord::find(second.id).await?.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_refused_delete_keeps_a_record_the_provider_still_lists(app: Application) -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    app.swap(Dns::at(server.uri()));
+    cloudflare(
+        &server,
+        "GET",
+        "/zones/z1/dns_records",
+        json!([{ "id": "r1", "type": "A", "name": "example.com", "content": "1.2.3.4", "ttl": 1 }]),
+    )
+    .await;
+    delete_refused(&server, "r1").await;
+    let user = user("refused@example.com").await?;
+    let zone = zone(&provider(&user).await?, "z1").await?;
+    let record = cached_record(&zone, "r1", "A", "1.2.3.4").await?;
+
+    app.delete(format!("/dns-records/{}", record.id)).acting_as(&user).await;
+
+    assert!(DnsRecord::find(record.id).await?.is_some());
+    Ok(())
+}
+
+#[laravel::test]
+async fn deleting_a_record_twice_does_not_404(app: Application) -> laravel::Result<()> {
+    let server = MockServer::start().await;
+    app.swap(Dns::at(server.uri()));
+    cloudflare(&server, "GET", "/zones/z1/dns_records", json!([])).await;
+    cloudflare(&server, "DELETE", "/zones/z1/dns_records/r1", json!({})).await;
+    let user = user("twice@example.com").await?;
+    let zone = zone(&provider(&user).await?, "z1").await?;
+    let record = cached_record(&zone, "r1", "A", "1.2.3.4").await?;
+
+    for _ in 0..2 {
+        app.delete(format!("/dns-records/{}", record.id))
+            .acting_as(&user)
+            .await
+            .assert_redirect_to("/");
+    }
+
+    Ok(())
+}

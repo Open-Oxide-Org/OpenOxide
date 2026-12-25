@@ -17,9 +17,11 @@ pub async fn show(
     user.authorize(ServerPolicy::view, &server).await?;
 
     // Shared by every tab: each look is an SSH round trip.
-    let inspected = cache::remember(&format!("servers.{}.updates", server.id), SAMPLE_TTL, async || {
-        Ok(server_inspection::updates(&server).await)
-    })
+    let inspected = cache::remember(
+        &server_inspection::updates_cache_key(server.id),
+        SAMPLE_TTL,
+        async || Ok(server_inspection::updates(&server).await),
+    )
     .await?;
 
     Ok(Json(inspected))

@@ -1,4 +1,5 @@
-use super::{PackageManager, detect_manager};
+use super::command::words;
+use super::{PackageCommand, PackageManager, detect_manager};
 use crate::escape_arg;
 use crate::exec::script::{IntoCommand, sh};
 use crate::exec::{CommandExecutor, ExecOutput, ExecResult};
@@ -13,6 +14,7 @@ pub struct PackageRemoveBuilder<'a> {
     name: String,
     manager: Option<PackageManager>,
     yes: bool,
+    no_autoremove: bool,
 }
 
 impl<'a> PackageRemoveBuilder<'a> {
@@ -22,6 +24,7 @@ impl<'a> PackageRemoveBuilder<'a> {
             name,
             manager: None,
             yes: true,
+            no_autoremove: false,
         }
     }
     pub fn manager(mut self, mgr: PackageManager) -> Self {
@@ -31,6 +34,29 @@ impl<'a> PackageRemoveBuilder<'a> {
     pub fn yes(mut self, val: bool) -> Self {
         self.yes = val;
         self
+    }
+
+    /// Leaves dependencies that become unused. apt does so unless asked otherwise.
+    pub fn no_autoremove(mut self) -> Self {
+        self.no_autoremove = true;
+        self
+    }
+
+    /// The unattended removal; `None` for managers the panel does not change.
+    pub fn command(&self) -> Option<PackageCommand> {
+        match self.manager? {
+            PackageManager::Apt => Some(PackageCommand::apt(words(["remove", "-y", &self.name]))),
+            PackageManager::Dnf => {
+                // Spelled as a setting because dnf4 and dnf5 name the flag differently.
+                let keep = self
+                    .no_autoremove
+                    .then_some("--setopt=clean_requirements_on_remove=False");
+                Some(PackageCommand::dnf(words(
+                    ["remove", "-y"].into_iter().chain(keep).chain([self.name.as_str()]),
+                )))
+            }
+            _ => None,
+        }
     }
 
     pub async fn run(self) -> ExecResult<ExecOutput> {

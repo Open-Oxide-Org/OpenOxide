@@ -36,6 +36,28 @@ pub struct UpdateVaultProvider {
     pub config_json: Sometimes<Option<String>>,
 }
 
+#[laravel::query]
+pub struct SecretKeysQuery {
+    #[validate(max_length(512))]
+    pub path: Option<String>,
+    #[validate(max_length(512))]
+    pub secret: Option<String>,
+}
+
+#[laravel::query]
+pub struct ReferenceProvidersQuery {
+    /// The project whose variables are being edited.
+    pub project: u64,
+}
+
+/// A provider a reference can be picked from.
+#[derive(serde::Serialize)]
+pub struct ReferenceProvider {
+    pub id: u64,
+    pub name: String,
+    pub provider_type: String,
+}
+
 unique_name_per_user!(
     UpdateVaultProvider,
     VaultProvider,

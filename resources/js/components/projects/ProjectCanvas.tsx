@@ -3,6 +3,7 @@ import {
     Background,
     BackgroundVariant,
     BaseEdge,
+    ControlButton,
     Controls,
     type Edge,
     type EdgeProps,
@@ -19,7 +20,7 @@ import {
     useReactFlow,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { Globe } from 'lucide-react';
+import { Globe, LayoutGrid } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '../../lib/utils';
 import { CANVAS_CLS, CANVAS_VARS, NODE_SHADOW } from '../shared/canvasTheme';
@@ -31,8 +32,16 @@ import { type ServiceSummary, summarizeService } from './serviceSummary';
 
 const NODE_WIDTH = 288;
 const NODE_HEIGHT = 102;
-const GAP = 48;
-const FIT = { padding: 0.12, minZoom: 0.2, maxZoom: 1 };
+/** Between cards that are not linked. */
+const GAP_X = 96;
+const GAP_Y = 56;
+/** Between linked columns, long enough for an arrow to read. */
+const LINK_GAP = 132;
+const GROUP_GAP_X = 180;
+const SECTION_GAP = 112;
+/** The default layout adds columns only while the cards stay readable at this zoom. */
+const READABLE_ZOOM = 0.45;
+const FIT = { padding: 0.18, minZoom: 0.2, maxZoom: 1 };
 
 type ServiceActions = {
     onOpenLogs: (service: ServiceCardItem) => void;
@@ -122,6 +131,140 @@ function loadPositions(key: string): Positions {
     }
 }
 
+type Relation = { source: string; target: string };
+
+/** Services that reach each other through any chain of links, in the order the services are listed. */
+function linkedGroups(ids: string[], links: Relation[]): string[][] {
+    const seen = new Set<string>();
+    return ids.flatMap((id) => {
+        if (seen.has(id)) return [];
+        seen.add(id);
+        const group = [id];
+        for (const member of group) {
+            for (const { source, target } of links) {
+                const other = source === member ? target : target === member ? source : null;
+                if (other === null || seen.has(other)) continue;
+                seen.add(other);
+                group.push(other);
+            }
+        }
+        return group.length > 1 ? [group] : [];
+    });
+}
+
+/** Lays one group out left to right, each service one column before what it uses. */
+function arrangeGroup(group: string[], links: Relation[]) {
+    const inside = links.filter(({ source }) => group.includes(source));
+    // Dropping the link that closes a cycle leaves an order every other link points forward in.
+    const order: string[] = [];
+    const forward: Relation[] = [];
+    const state = new Map<string, 'open' | 'done'>();
+    const visit = (id: string) => {
+        state.set(id, 'open');
+        for (const link of inside) {
+            if (link.source !== id || state.get(link.target) === 'open') continue;
+            forward.push(link);
+            if (!state.has(link.target)) visit(link.target);
+        }
+        state.set(id, 'done');
+        order.unshift(id);
+    };
+    for (const id of group) if (!state.has(id)) visit(id);
+
+    const depth = new Map(order.map((id) => [id, 0]));
+    for (const id of order) {
+        for (const { source, target } of forward) {
+            if (source === id) depth.set(target, Math.max(depth.get(target)!, depth.get(id)! + 1));
+        }
+    }
+    // Whatever uses nothing else lines up in the last column, and each source sits next to what it uses.
+    const last = Math.max(...depth.values());
+    for (const id of group) {
+        if (!forward.some((link) => link.source === id)) depth.set(id, last);
+    }
+    for (const id of group) {
+        if (forward.some((link) => link.target === id)) continue;
+        const targets = forward.filter((link) => link.source === id).map((link) => depth.get(link.target)!);
+        if (targets.length > 0) depth.set(id, Math.min(...targets) - 1);
+    }
+
+    // A link that skips a column holds an empty slot there, so its arrow does not run through a card.
+    const columns: string[][] = Array.from({ length: Math.max(...depth.values()) + 1 }, () => []);
+    for (const id of group) columns[depth.get(id)!].push(id);
+    const parents = new Map<string, string[]>(group.map((id) => [id, []]));
+    let skips = false;
+    for (const { source, target } of forward) {
+        let previous = source;
+        for (let column = depth.get(source)! + 1; column < depth.get(target)!; column++) {
+            const slot = `${source}>${target}@${column}`;
+            columns[column].unshift(slot);
+            parents.set(slot, [previous]);
+            previous = slot;
+            skips = true;
+        }
+        parents.get(target)!.push(previous);
+    }
+
+    const row = new Map<string, number>();
+    for (const column of columns) {
+        const wanted = (id: string) => {
+            // A card at the end of a held slot takes its row, which keeps that long arrow straight.
+            const slot = parents.get(id)!.find((parent) => parent.includes('>'));
+            if (slot) return row.get(slot)!;
+            const rows = parents.get(id)!.map((parent) => row.get(parent)!);
+            return rows.reduce((sum, value) => sum + value, 0) / (rows.length || 1);
+        };
+        column.sort((a, b) => wanted(a) - wanted(b)).forEach((id, index) => row.set(id, index));
+    }
+
+    const rows = Math.max(...columns.map((column) => column.length));
+    const positions: Positions = {};
+    columns.forEach((column, x) => {
+        // Centring would move a held slot out of line with the arrow it was kept for.
+        const offset = skips ? 0 : (rows - column.length) / 2;
+        for (const id of column) {
+            if (!group.includes(id)) continue;
+            positions[id] = { x: x * (NODE_WIDTH + LINK_GAP), y: (row.get(id)! + offset) * (NODE_HEIGHT + GAP_Y) };
+        }
+    });
+    return {
+        positions,
+        width: columns.length * (NODE_WIDTH + LINK_GAP) - LINK_GAP,
+        height: rows * (NODE_HEIGHT + GAP_Y) - GAP_Y,
+    };
+}
+
+/** Linked groups first, then everything that stands alone in a grid underneath. */
+function autoLayout(ids: string[], links: Relation[], canvasWidth: number): Positions {
+    const groups = linkedGroups(ids, links);
+    const linked = new Set(groups.flat());
+    const alone = ids.filter((id) => !linked.has(id));
+    const fitting = Math.floor((canvasWidth / READABLE_ZOOM + GAP_X) / (NODE_WIDTH + GAP_X));
+    const columns = Math.max(1, Math.min(fitting, Math.ceil(Math.sqrt(alone.length * 1.6))));
+    const gridWidth = columns * (NODE_WIDTH + GAP_X) - GAP_X;
+    const arranged = groups.map((group) => arrangeGroup(group, links));
+    const shelfWidth = Math.max(gridWidth, ...arranged.map((group) => group.width));
+
+    const positions: Positions = {};
+    let [x, y, shelfHeight] = [0, 0, 0];
+    for (const group of arranged) {
+        if (x > 0 && x + group.width > shelfWidth) {
+            [x, y, shelfHeight] = [0, y + shelfHeight + GAP_Y, 0];
+        }
+        for (const [id, at] of Object.entries(group.positions)) positions[id] = { x: x + at.x, y: y + at.y };
+        x += group.width + GROUP_GAP_X;
+        shelfHeight = Math.max(shelfHeight, group.height);
+    }
+    const top = arranged.length > 0 ? y + shelfHeight + SECTION_GAP : 0;
+    alone.forEach((id, index) => {
+        positions[id] = {
+            x: (index % columns) * (NODE_WIDTH + GAP_X),
+            y: top + Math.floor(index / columns) * (NODE_HEIGHT + GAP_Y),
+        };
+    });
+    return positions;
+}
+
 /** Joins the facing sides of two cards, so an arrow stays short wherever they are dragged. */
 function DependencyEdge({ source, target, markerEnd, style }: EdgeProps) {
     const from = useInternalNode(source)?.internals.positionAbsolute;
@@ -200,9 +343,11 @@ function CanvasInner({
     const ref = useRef<HTMLDivElement>(null);
     const [size, setSize] = useState({ width: 0, height: 0 });
     const { fitView } = useReactFlow();
-    const positionsKey = `openoxide.canvas.project-${services[0]?.project_id}`;
+    // Versioned: positions saved over an earlier default layout would overlap this one.
+    const positionsKey = `openoxide.canvas.v2.project-${services[0]?.project_id}`;
     const [moved, setMoved] = useState(() => loadPositions(positionsKey));
     const [raised, setRaised] = useState<string>();
+    const [arrangement, setArrangement] = useState(0);
 
     const onNodesChange: OnNodesChange<ServiceNode> = (changes) => {
         const next = { ...moved };
@@ -226,19 +371,28 @@ function CanvasInner({
         return () => observer.disconnect();
     }, []);
 
-    // As many columns as fit, but never a single long strip on a wide screen.
-    const columns = Math.max(
-        1,
-        Math.min(Math.floor(size.width / (NODE_WIDTH + GAP)), Math.ceil(Math.sqrt(services.length * 1.6))),
+    const autoArrange = () => {
+        try {
+            localStorage.removeItem(positionsKey);
+        } catch {
+            // storage unavailable
+        }
+        setMoved({});
+        setRaised(undefined);
+        setArrangement((count) => count + 1);
+    };
+
+    const edges = useMemo(() => dependencyEdges(dependencies, services), [dependencies, services]);
+    const defaults = autoLayout(
+        services.map((service) => String(service.id)),
+        edges,
+        size.width,
     );
 
-    const nodes: ServiceNode[] = services.map((service, index) => ({
+    const nodes: ServiceNode[] = services.map((service) => ({
         id: String(service.id),
         type: 'service',
-        position: moved[service.id] ?? {
-            x: (index % columns) * (NODE_WIDTH + GAP),
-            y: Math.floor(index / columns) * (NODE_HEIGHT + GAP),
-        },
+        position: moved[service.id] ?? defaults[service.id],
         width: NODE_WIDTH,
         height: NODE_HEIGHT,
         zIndex: raised === String(service.id) ? 1 : 0,
@@ -252,14 +406,12 @@ function CanvasInner({
         },
     }));
 
-    const edges = useMemo(() => dependencyEdges(dependencies, services), [dependencies, services]);
-
     // Refit only when the arrangement changes, so live status updates keep the viewport the user chose.
-    const layoutKey = useMemo(() => `${columns}:${services.map((s) => s.id).join()}`, [columns, services]);
+    const layoutKey = JSON.stringify(defaults);
     useEffect(() => {
         const frame = requestAnimationFrame(() => void fitView(FIT));
         return () => cancelAnimationFrame(frame);
-    }, [layoutKey, size.width, size.height, fitView]);
+    }, [layoutKey, arrangement, size.width, size.height, fitView]);
 
     return (
         <div ref={ref} className="size-full">
@@ -280,7 +432,11 @@ function CanvasInner({
                 style={CANVAS_VARS}
             >
                 <Background variant={BackgroundVariant.Lines} gap={40} lineWidth={0.6} />
-                <Controls position="bottom-right" showInteractive={false} fitViewOptions={FIT} />
+                <Controls position="bottom-right" showInteractive={false} fitViewOptions={FIT}>
+                    <ControlButton onClick={autoArrange} aria-label="Auto-arrange layout" title="Auto-arrange layout">
+                        <LayoutGrid className="!fill-none" aria-hidden />
+                    </ControlButton>
+                </Controls>
             </ReactFlow>
         </div>
     );
@@ -288,7 +444,7 @@ function CanvasInner({
 
 export function ProjectCanvas(props: ProjectCanvasProps) {
     return (
-        <div className="h-[calc(100dvh_-_240px)] min-h-[420px] overflow-hidden rounded-[14px] border border-border bg-background">
+        <div className="relative h-[calc(100dvh_-_240px)] min-h-[420px] overflow-hidden rounded-[14px] border border-border bg-background">
             <ReactFlowProvider>
                 <CanvasInner {...props} />
             </ReactFlowProvider>

@@ -29,54 +29,34 @@ impl<'a> FirewallAllowBuilder<'a> {
     }
 
     pub async fn run(self) -> ExecResult<ExecOutput> {
+        self.executor.run("ufw", &self.args()).await
+    }
+
+    /// ufw takes `port/proto` alone, but `proto P ... port N` once a source is named.
+    fn args(&self) -> Vec<String> {
         let mut args = vec!["allow".to_string()];
-        if let Some(ref ip) = self.from_ip {
-            args.push("from".to_string());
-            args.push(ip.clone());
-            args.push("to".to_string());
-            args.push("any".to_string());
-            args.push("port".to_string());
-            let port_str = if let Some(ref p) = self.proto {
-                format!("{}/{}", self.port, p.as_str())
-            } else {
-                self.port.clone()
-            };
-            args.push(port_str);
-        } else {
-            let port_str = if let Some(ref p) = self.proto {
-                format!("{}/{}", self.port, p.as_str())
-            } else {
-                self.port.clone()
-            };
-            args.push(port_str);
+        match &self.from_ip {
+            Some(ip) => {
+                if let Some(protocol) = self.proto {
+                    args.extend(["proto".to_string(), protocol.as_str().to_string()]);
+                }
+                args.extend(["from".into(), ip.clone(), "to".into(), "any".into(), "port".into()]);
+                args.push(self.port.clone());
+            }
+            None => args.push(match self.proto {
+                Some(protocol) => format!("{}/{}", self.port, protocol.as_str()),
+                None => self.port.clone(),
+            }),
         }
-        self.executor.run("ufw", &args).await
+        args
     }
 }
 
 impl<'a> IntoCommand for FirewallAllowBuilder<'a> {
     fn build_str(&self) -> String {
-        let mut parts = vec!["ufw".to_string(), "allow".to_string()];
-        if let Some(ref ip) = self.from_ip {
-            parts.push("from".to_string());
-            parts.push(escape_arg(ip));
-            parts.push("to".to_string());
-            parts.push("any".to_string());
-            parts.push("port".to_string());
-            let port_str = if let Some(ref p) = self.proto {
-                format!("{}/{}", self.port, p.as_str())
-            } else {
-                self.port.clone()
-            };
-            parts.push(escape_arg(port_str));
-        } else {
-            let port_str = if let Some(ref p) = self.proto {
-                format!("{}/{}", self.port, p.as_str())
-            } else {
-                self.port.clone()
-            };
-            parts.push(escape_arg(port_str));
-        }
-        parts.join(" ")
+        std::iter::once("ufw".to_string())
+            .chain(self.args().iter().map(escape_arg))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }

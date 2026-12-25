@@ -64,14 +64,26 @@ impl DashboardInvalidated {
 }
 
 /// The workspace the user was working in is gone for them, so an open tab must leave its pages.
+/// A member someone else removed is `signed_out` too, and must leave the app altogether.
 #[derive(Event)]
 #[event(broadcast(name = "workspace.revoked", private = "user.{user_id}", immediately))]
 pub struct WorkspaceRevoked {
     user_id: u64,
+    pub signed_out: bool,
 }
 
 impl WorkspaceRevoked {
     pub fn new(user_id: u64) -> Self {
-        Self { user_id }
+        Self {
+            user_id,
+            signed_out: false,
+        }
+    }
+
+    pub fn signed_out(user_id: u64) -> Self {
+        Self {
+            user_id,
+            signed_out: true,
+        }
     }
 }

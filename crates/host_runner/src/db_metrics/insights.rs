@@ -26,6 +26,13 @@ const POSTGRES_TOP: &str = "SELECT queryid::text AS id, query, calls::int8 AS ca
     rows::int8 AS rows FROM pg_stat_statements \
     WHERE query NOT LIKE '%pg_stat%' AND query NOT LIKE '%pg_database_size%' \
     ORDER BY total_exec_time DESC LIMIT 50";
+/// Reads the catalogs only: asking a view that is not there puts an `ERROR:` in the server's log.
+const POSTGRES_TOP_READY: &str = "SELECT \
+    EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements') \
+        AND to_regclass('pg_stat_statements') IS NOT NULL AS installed, \
+    EXISTS (SELECT 1 FROM pg_settings WHERE name = 'pg_stat_statements.max') AS preloaded, \
+    EXISTS (SELECT 1 FROM pg_attribute \
+        WHERE attrelid = to_regclass('pg_stat_statements') AND attname = 'total_exec_time') AS timed";
 
 #[derive(Default)]
 struct Answer {
@@ -137,23 +144,51 @@ async fn postgres(target: &DbTarget, active: bool) -> Outcome {
             notice: String::new(),
         });
     }
-    match run(target, POSTGRES_TOP, true, LIMIT as u32).await {
-        Ok(found) => Ok(Answer {
-            entries: objects(found).map(|row| postgres_entry(&row)).collect(),
+    postgres_top(|query| run(target, query, true, LIMIT as u32))
+        .await
+        .map(|entries| Answer {
+            entries,
             notice: String::new(),
-        }),
-        Err(error) if error.message().contains("pg_stat_statements") => Err((
-            DbMetricsStatus::NotEnabled,
-            "Top queries need the pg_stat_statements extension: add it to shared_preload_libraries, \
-             restart the database and run CREATE EXTENSION pg_stat_statements."
-                .into(),
-        )),
-        Err(error) if error.message().contains("total_exec_time") => Err((
-            DbMetricsStatus::Unsupported,
-            "Top queries need PostgreSQL 13 or newer.".into(),
-        )),
-        Err(error) => Err(refused(target, &error)),
+        })
+        .map_err(|error| match error {
+            TopError::NotEnabled => (
+                DbMetricsStatus::NotEnabled,
+                "Top queries need the pg_stat_statements extension: add it to shared_preload_libraries, \
+                 restart the database and run CREATE EXTENSION pg_stat_statements."
+                    .into(),
+            ),
+            TopError::Outdated => (
+                DbMetricsStatus::Unsupported,
+                "Top queries need PostgreSQL 13 or newer.".into(),
+            ),
+            TopError::Failed(error) => refused(target, &error),
+        })
+}
+
+/// Why there are no top queries to show.
+#[derive(Debug)]
+pub enum TopError {
+    NotEnabled,
+    Outdated,
+    Failed(StudioError),
+}
+
+/// Asked on every look, so a newly created extension is seen at once.
+pub async fn postgres_top<F, Fut>(ask: F) -> Result<Vec<DbQueryEntry>, TopError>
+where
+    F: Fn(&'static str) -> Fut,
+    Fut: Future<Output = Result<StudioQueryResult, StudioError>>,
+{
+    let ready = first_row(ask(POSTGRES_TOP_READY).await.map_err(TopError::Failed)?);
+    let is = |column: &str| ready[column].as_bool() == Some(true);
+    if !is("installed") || !is("preloaded") {
+        return Err(TopError::NotEnabled);
     }
+    if !is("timed") {
+        return Err(TopError::Outdated);
+    }
+    let found = ask(POSTGRES_TOP).await.map_err(TopError::Failed)?;
+    Ok(objects(found).map(|row| postgres_entry(&row)).collect())
 }
 
 /// `SLOWLOG GET` replies `[id, unix time, microseconds, arguments, client, name]`.

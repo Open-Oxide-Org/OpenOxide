@@ -1,10 +1,20 @@
 //! Matches a domain's host against the workspace's DNS zones, and judges the records already there.
 
-use std::net::Ipv4Addr;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use laravel::cache;
+use laravel::prelude::*;
+use laravel::time::Timestamp;
 use serde::{Serialize, Serializer};
 
-use crate::models::{DnsProvider, DnsRecord, DnsZone, Project, User, can_use};
+use crate::jobs::SyncDnsInventory;
+use crate::models::{DnsProvider, DnsRecord, DnsZone, Project, Server, User, can_use};
+use crate::services::public_ip;
+
+/// How old a provider's cached zones or records may grow before the domain form refreshes them.
+const STALE_MINUTES: i64 = 5;
 
 /// What the zone already says about a host, which decides whether a record may be created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -197,4 +207,125 @@ pub async fn zones(providers: &[DnsProvider]) -> laravel::Result<Vec<ZoneOption>
             })
         })
         .collect())
+}
+
+/// An existing name in a cached zone, offered while the domain form's host is typed.
+#[derive(Debug, Serialize)]
+pub struct RecordSuggestion {
+    pub zone_id: u64,
+    pub name: String,
+    pub record_type: AddressType,
+    pub content: String,
+    pub points_to_server: bool,
+}
+
+/// The addresses that reach `server`; an IPv6 is only known when it was stored literally.
+pub fn server_addresses(server: &Server) -> Vec<IpAddr> {
+    let ipv6 = [server.public_ip.as_deref(), Some(server.host.as_str())]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.trim().parse::<Ipv6Addr>().ok())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .map(IpAddr::V6);
+    public_ip::server_public_ip(server)
+        .map(IpAddr::V4)
+        .into_iter()
+        .chain(ipv6)
+        .collect()
+}
+
+/// One suggestion per zone and name, wildcards and `_service` labels left out. Names reaching
+/// `addresses`, directly or through one CNAME, come first; then by name.
+pub fn suggest(zones: &[ZoneOption], records: &[DnsRecord], addresses: &[IpAddr]) -> Vec<RecordSuggestion> {
+    let here = |record: &DnsRecord| {
+        record
+            .content
+            .trim()
+            .parse()
+            .is_ok_and(|ip: IpAddr| addresses.contains(&ip))
+    };
+    let targets_here: HashSet<String> = records
+        .iter()
+        .filter(|record| here(record))
+        .map(|record| normalize(&record.name))
+        .collect();
+    let zone_names: HashMap<u64, String> = zones.iter().map(|zone| (zone.id, normalize(&zone.name))).collect();
+
+    let mut found: BTreeMap<(String, u64), RecordSuggestion> = BTreeMap::new();
+    for record in records {
+        let Some(record_type) = AddressType::parse(&record.record_type) else {
+            continue;
+        };
+        let name = normalize(&record.name);
+        let listed = zone_names
+            .get(&record.dns_zone_id)
+            .is_some_and(|zone| zone_covers(zone, &name));
+        if !listed || name.split('.').any(|label| label == "*" || label.starts_with('_')) {
+            continue;
+        }
+        let points_to_server = match record_type {
+            AddressType::Cname => targets_here.contains(&normalize(&record.content)),
+            AddressType::A | AddressType::Aaaa => here(record),
+        };
+        let suggestion = RecordSuggestion {
+            zone_id: record.dns_zone_id,
+            name: name.clone(),
+            record_type,
+            content: record.content.clone(),
+            points_to_server,
+        };
+        match found.entry((name, record.dns_zone_id)) {
+            Entry::Vacant(entry) => {
+                entry.insert(suggestion);
+            }
+            Entry::Occupied(mut entry) if points_to_server && !entry.get().points_to_server => {
+                entry.insert(suggestion);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    let mut suggestions: Vec<RecordSuggestion> = found.into_values().collect();
+    // Stable, so names stay alphabetical within each half.
+    suggestions.sort_by_key(|suggestion| !suggestion.points_to_server);
+    suggestions
+}
+
+/// The cached address records of those zones.
+pub async fn records(zones: &[ZoneOption]) -> laravel::Result<Vec<DnsRecord>> {
+    let ids: Vec<u64> = zones.iter().map(|zone| zone.id).collect();
+    Ok(DnsRecord::query()
+        .filter(
+            DnsRecord::dns_zone_id.is_in(&ids)
+                & DnsRecord::record_type.is_in(&["A".to_string(), "AAAA".to_string(), "CNAME".to_string()]),
+        )
+        .order_by(DnsRecord::id.asc())
+        .get()
+        .await?)
+}
+
+/// Queues a re-read of every stale provider, at most once per provider per `STALE_MINUTES`, so a
+/// failing provider is not retried on every opening. Returns whether anything is stale.
+pub async fn refresh_stale(providers: &[DnsProvider]) -> laravel::Result<bool> {
+    let cutoff: Timestamp = (laravel::now() - STALE_MINUTES.minutes()).into();
+    let old = |at: Option<Timestamp>| at.is_none_or(|at| at < cutoff);
+    let mut stale = false;
+    for provider in providers {
+        let zones = DnsZone::query()
+            .filter(DnsZone::dns_provider_id.eq(provider.id))
+            .get()
+            .await?;
+        if !old(provider.last_tested_at) && !zones.iter().any(|zone| old(zone.last_synced_at)) {
+            continue;
+        }
+        stale = true;
+        if cache::add(&format!("dns-inventory:{}", provider.id), true, STALE_MINUTES.minutes()).await? {
+            SyncDnsInventory {
+                dns_provider_id: provider.id,
+            }
+            .dispatch()
+            .await?;
+        }
+    }
+    Ok(stale)
 }

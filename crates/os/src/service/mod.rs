@@ -5,12 +5,14 @@ pub mod action;
 pub mod builder;
 pub mod list;
 pub mod logs;
+pub mod state;
 pub mod transient;
 
 pub use action::ServiceActionBuilder;
 pub use builder::ServiceBuilder;
 pub use list::ServiceCommandBuilder;
 pub use logs::ServiceLogsBuilder;
+pub use state::{RUN_STATE, ServiceShowBuilder, UnitProperty, UnitState, parse_unit_state};
 pub use transient::TransientUnitBuilder;
 
 pub struct ServiceCli<'a> {

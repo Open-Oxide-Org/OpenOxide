@@ -1,14 +1,24 @@
 //! Read-only looks at a server's host firewall, listening ports and pending package updates.
-//! They run typed `os` builders over SSH: the gRPC host only allows deployment programs.
+//! They run typed `os` builders as shell scripts, over the agent or SSH.
 
+use laravel::prelude::*;
 use os::OsCli;
 use os::exec::{CommandExecutor, ExecError};
-use os::firewall::FirewallBackend;
-use os::package::{PackageManager, detect_manager};
+use os::firewall::{FIREWALLD_NOT_RUNNING, FirewallBackend};
+use os::package::{PackageManager, detect_manager, is_security_suite, parse_security};
 use serde::{Deserialize, Serialize};
 
+use os::system::sshd;
+
 use crate::models::Server;
+use crate::services::firewall_model::{
+    Entry, FirewallModel, IncomingPolicy, Removal, RuleKind, Zone, parse_active_zones, parse_ufw_added,
+    parse_ufw_default, parse_zone,
+};
+use crate::services::package_control;
 use crate::services::server_executor::ServerExecutor;
+
+pub use crate::services::firewall_model::FirewallKind;
 
 /// What a panel page shows for one inspection: the report, or why the host cannot give it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -18,23 +28,26 @@ pub enum Inspected<T> {
     Unavailable { reason: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FirewallKind {
-    Ufw,
-    Firewalld,
-    Iptables,
-    None,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallRule {
     pub to: String,
     pub action: String,
     pub from: String,
+    /// Names the rule for deleting it; absent for rules the panel cannot write again.
+    pub fingerprint: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A deletable line of a firewalld zone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneRule {
+    pub zone: String,
+    pub kind: RuleKind,
+    /// As the zone listing writes it.
+    pub value: String,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum PortProtocol {
     Tcp,
@@ -56,7 +69,13 @@ pub struct FirewallReport {
     pub rules: Vec<FirewallRule>,
     /// The backend's own output, for backends without a rule table.
     pub lines: Vec<String>,
+    pub zone_rules: Vec<ZoneRule>,
     pub listening: Vec<ListeningPort>,
+    /// Why the panel only reads this firewall; absent when it can change it.
+    pub read_only_reason: Option<String>,
+    pub default_incoming: Option<IncomingPolicy>,
+    /// The ports `sshd` says it listens on; empty when it did not say.
+    pub ssh_ports: Vec<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +115,9 @@ pub struct PendingUpdate {
     pub name: String,
     pub current: Option<String>,
     pub available: String,
+    /// The suite (apt) or repository (dnf) offering the new version.
+    pub repo: Option<String>,
+    pub security: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +126,10 @@ pub struct UpdatesReport {
     /// Whether the panel can read this manager's output; `packages` is empty when it cannot.
     pub parsed: bool,
     pub packages: Vec<PendingUpdate>,
+    /// Why the panel only reads this host's packages; absent when it can change them.
+    pub read_only_reason: Option<String>,
+    /// Absent when the host could not say.
+    pub reboot_required: Option<bool>,
 }
 
 async fn executor(server: &Server) -> Result<CommandExecutor, String> {
@@ -115,8 +141,10 @@ pub async fn firewall(server: &Server) -> Inspected<FirewallReport> {
         Ok(executor) => executor,
         Err(reason) => return Inspected::Unavailable { reason },
     };
-    match inspect_firewall(&executor).await {
-        Ok(report) => Inspected::Ready { report },
+    match read_firewall(&executor).await {
+        Ok(snapshot) => Inspected::Ready {
+            report: snapshot.report(),
+        },
         Err(error) => Inspected::Unavailable {
             reason: failure(&error),
         },
@@ -136,55 +164,255 @@ pub async fn updates(server: &Server) -> Inspected<UpdatesReport> {
     }
 }
 
-fn failure(error: &ExecError) -> String {
+pub fn firewall_cache_key(server_id: u64) -> String {
+    format!("servers.{server_id}.firewall")
+}
+
+pub fn updates_cache_key(server_id: u64) -> String {
+    format!("servers.{server_id}.updates")
+}
+
+pub(crate) fn failure(error: &ExecError) -> String {
     match error {
         ExecError::CommandFailed { stderr, .. } if !stderr.trim().is_empty() => stderr.trim().to_string(),
         other => other.to_string(),
     }
 }
 
-async fn inspect_firewall(executor: &CommandExecutor) -> Result<FirewallReport, ExecError> {
+/// One look at a host's firewall: what the page shows and what a change is simulated against.
+pub struct Snapshot {
+    pub model: FirewallModel,
+    /// Where new firewalld rules go; empty for ufw.
+    pub default_zone: String,
+    pub sshd_ports: Vec<u16>,
+    rules: Vec<FirewallRule>,
+    lines: Vec<String>,
+    removable: Vec<(String, RuleKind, String, Removal)>,
+    listening: Vec<ListeningPort>,
+    both_active: bool,
+    default_incoming: Option<IncomingPolicy>,
+}
+
+impl Snapshot {
+    pub fn read_only_reason(&self) -> Option<String> {
+        match self.model.kind {
+            _ if self.both_active => {
+                Some("ufw and firewalld are both running. Turn one of them off on the host.".into())
+            }
+            FirewallKind::Iptables => Some("The panel does not edit raw iptables rules.".into()),
+            FirewallKind::None => Some("This server has no host firewall the panel can manage.".into()),
+            FirewallKind::Ufw | FirewallKind::Firewalld => None,
+        }
+    }
+
+    pub fn has_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    pub fn listening_tcp(&self) -> Vec<u16> {
+        self.listening
+            .iter()
+            .filter(|socket| socket.protocol == PortProtocol::Tcp)
+            .map(|socket| socket.port)
+            .collect()
+    }
+
+    pub fn removal(&self, fingerprint: &str) -> Option<Removal> {
+        self.removable
+            .iter()
+            .map(|(.., removal)| removal)
+            .find(|removal| removal.fingerprint() == fingerprint)
+            .cloned()
+    }
+
+    fn report(&self) -> FirewallReport {
+        let read_only_reason = self.read_only_reason();
+        let editable = read_only_reason.is_none();
+        FirewallReport {
+            kind: self.model.kind,
+            active: self.model.active,
+            rules: self
+                .rules
+                .iter()
+                .cloned()
+                .map(|mut rule| {
+                    rule.fingerprint = rule.fingerprint.filter(|_| editable);
+                    rule
+                })
+                .collect(),
+            lines: self.lines.clone(),
+            // A stopped firewalld can be started, but its rules are edited only while it runs.
+            zone_rules: self
+                .removable
+                .iter()
+                .filter(|_| editable && self.model.active && self.model.kind == FirewallKind::Firewalld)
+                .map(|(zone, kind, value, removal)| ZoneRule {
+                    zone: zone.clone(),
+                    kind: *kind,
+                    value: value.clone(),
+                    fingerprint: removal.fingerprint(),
+                })
+                .collect(),
+            listening: self.listening.clone(),
+            read_only_reason,
+            default_incoming: self.default_incoming,
+            ssh_ports: self.sshd_ports.clone(),
+        }
+    }
+}
+
+/// firewalld answers 252 while it is stopped, which is a state rather than a failure.
+async fn firewalld_running(cli: &OsCli<'_>) -> Result<bool, ExecError> {
+    match cli.firewall().firewalld().state().run().await {
+        Ok(_) => Ok(true),
+        Err(ExecError::CommandFailed {
+            code: Some(FIREWALLD_NOT_RUNNING),
+            ..
+        }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub async fn read_firewall(executor: &CommandExecutor) -> Result<Snapshot, ExecError> {
     let cli = OsCli::new(executor);
-    let kind = if cli.has_command("ufw").run().await.is_ok() {
-        FirewallKind::Ufw
-    } else if cli.has_command("firewall-cmd").run().await.is_ok() {
-        FirewallKind::Firewalld
-    } else if cli.has_command("iptables").run().await.is_ok() {
-        FirewallKind::Iptables
-    } else {
-        FirewallKind::None
+    let has_ufw = cli.has_command("ufw").run().await.is_ok();
+    let has_firewalld = cli.has_command("firewall-cmd").run().await.is_ok();
+    let ufw_status = match has_ufw {
+        true => Some(cli.firewall().inspect(FirewallBackend::Ufw).run().await?.stdout),
+        false => None,
+    };
+    let ufw_active = ufw_status
+        .as_deref()
+        .is_some_and(|status| status.contains("Status: active"));
+    let firewalld_active = has_firewalld && firewalld_running(&cli).await?;
+
+    let mut snapshot = Snapshot {
+        model: FirewallModel {
+            kind: FirewallKind::None,
+            active: false,
+            zones: Vec::new(),
+        },
+        default_zone: String::new(),
+        sshd_ports: Vec::new(),
+        rules: Vec::new(),
+        lines: Vec::new(),
+        removable: Vec::new(),
+        listening: Vec::new(),
+        both_active: ufw_active && firewalld_active,
+        default_incoming: None,
     };
 
-    let backend = match kind {
-        FirewallKind::Ufw => Some(FirewallBackend::Ufw),
-        FirewallKind::Firewalld => Some(FirewallBackend::Firewalld),
-        FirewallKind::Iptables => Some(FirewallBackend::Iptables),
-        FirewallKind::None => None,
-    };
-    let output = match backend {
-        Some(backend) => Some(cli.firewall().inspect(backend).run().await?.stdout),
-        None => None,
-    };
+    // The one that is running decides; with neither running, ufw is preferred.
+    if let Some(status) = ufw_status.filter(|_| ufw_active || !firewalld_active) {
+        read_ufw(&cli, &status, &mut snapshot).await?;
+    } else if has_firewalld {
+        read_firewalld(&cli, firewalld_active, &mut snapshot).await?;
+    } else if cli.has_command("iptables").run().await.is_ok() {
+        let output = cli.firewall().inspect(FirewallBackend::Iptables).run().await?;
+        snapshot.model.kind = FirewallKind::Iptables;
+        snapshot.model.active = true;
+        snapshot.lines = non_empty_lines(&output.stdout);
+    }
+
     // A host that cannot list sockets still has a firewall worth showing.
-    let listening = match cli.network().listen_ports_detailed().run().await {
+    snapshot.listening = match cli.network().listen_ports_detailed().run().await {
         Ok(output) => parse_listening(&output.stdout),
         Err(_) => Vec::new(),
     };
-
-    let text = output.unwrap_or_default();
-    let (active, rules, lines) = match kind {
-        FirewallKind::Ufw => (text.contains("Status: active"), parse_ufw(&text), Vec::new()),
-        FirewallKind::Firewalld | FirewallKind::Iptables => (true, Vec::new(), non_empty_lines(&text)),
-        FirewallKind::None => (false, Vec::new(), Vec::new()),
+    snapshot.sshd_ports = match cli.system().sshd_config().run().await {
+        Ok(output) => sshd::parse_ports(&output.stdout),
+        Err(_) => Vec::new(),
     };
 
-    Ok(FirewallReport {
-        kind,
-        active,
-        rules,
-        lines,
-        listening,
-    })
+    Ok(snapshot)
+}
+
+async fn read_ufw(cli: &OsCli<'_>, status: &str, snapshot: &mut Snapshot) -> Result<(), ExecError> {
+    let added = cli.firewall().ufw().show_added().run().await?.stdout;
+    let default = parse_ufw_default(status);
+    let mut entries = Vec::new();
+    for rule in parse_ufw_added(&added) {
+        let removal = rule.spec.map(Removal::Ufw);
+        let from = match &rule.comment {
+            Some(comment) => format!("{} # {comment}", rule.from),
+            None => rule.from,
+        };
+        snapshot.rules.push(FirewallRule {
+            to: rule.to,
+            action: rule.action.as_str().to_uppercase(),
+            from,
+            fingerprint: removal.as_ref().map(Removal::fingerprint),
+        });
+        if let Some(removal) = removal {
+            snapshot
+                .removable
+                .push((String::new(), RuleKind::Port, String::new(), removal));
+        }
+        entries.push(rule.entry);
+    }
+    snapshot.model = FirewallModel {
+        kind: FirewallKind::Ufw,
+        active: status.contains("Status: active"),
+        zones: vec![Zone {
+            name: String::new(),
+            // Unknown while inactive: assume the strictest.
+            default: default.unwrap_or(IncomingPolicy::Deny),
+            entries: entries.into_iter().collect::<Vec<Entry>>(),
+            source_only: false,
+        }],
+    };
+    snapshot.default_incoming = default;
+    Ok(())
+}
+
+async fn read_firewalld(cli: &OsCli<'_>, running: bool, snapshot: &mut Snapshot) -> Result<(), ExecError> {
+    let firewalld = cli.firewall().firewalld();
+    let default_zone = if running {
+        firewalld.default_zone().run().await?
+    } else {
+        firewalld.offline_default_zone().run().await?
+    }
+    .stdout
+    .trim()
+    .to_string();
+
+    let mut names = vec![default_zone.clone()];
+    if running {
+        let active = firewalld.active_zones().run().await?.stdout;
+        names.extend(
+            parse_active_zones(&active)
+                .into_iter()
+                .filter(|name| *name != default_zone),
+        );
+    }
+
+    let mut zones = Vec::new();
+    for name in names {
+        let listing = if running {
+            firewalld.list(&name).permanent(false).run().await?
+        } else {
+            firewalld.offline_list(&name).run().await?
+        }
+        .stdout;
+        let parsed = parse_zone(&name, &listing, name == default_zone);
+        snapshot.lines.extend(non_empty_lines(&listing));
+        snapshot.removable.extend(
+            parsed
+                .removable
+                .into_iter()
+                .map(|(kind, value, removal)| (name.clone(), kind, value, removal)),
+        );
+        zones.push(parsed.zone);
+    }
+
+    snapshot.default_incoming = zones.first().map(|zone: &Zone| zone.default);
+    snapshot.model = FirewallModel {
+        kind: FirewallKind::Firewalld,
+        active: running,
+        zones,
+    };
+    snapshot.default_zone = default_zone;
+    Ok(())
 }
 
 async fn inspect_updates(executor: &CommandExecutor) -> Result<UpdatesReport, ExecError> {
@@ -205,12 +433,29 @@ async fn inspect_updates(executor: &CommandExecutor) -> Result<UpdatesReport, Ex
         }
         Err(error) => return Err(error),
     };
-    let (parsed, packages) = parse_updates(manager.into(), &output);
+    let (parsed, mut packages) = parse_updates(manager.into(), &output);
+
+    let supported = package_control::support(executor).await;
+    let mut reboot_required = None;
+    if let Ok(manager) = supported {
+        let cli = OsCli::new(executor);
+        reboot_required = cli.system().reboot_required(manager).run().await.ok();
+        if manager == PackageManager::Dnf
+            && let Ok(output) = cli.package_api().list_security(manager).run().await
+        {
+            let security = parse_security(manager, &output.stdout);
+            for package in &mut packages {
+                package.security = security.contains(&package.name);
+            }
+        }
+    }
 
     Ok(UpdatesReport {
         manager: manager.into(),
         parsed,
         packages,
+        read_only_reason: supported.err(),
+        reboot_required,
     })
 }
 
@@ -219,29 +464,6 @@ fn non_empty_lines(text: &str) -> Vec<String> {
         .map(str::trim_end)
         .filter(|line| !line.trim().is_empty())
         .map(str::to_string)
-        .collect()
-}
-
-/// The rule table of `ufw status verbose`: the lines under the `--` ruler.
-pub fn parse_ufw(output: &str) -> Vec<FirewallRule> {
-    let mut lines = output.lines().skip_while(|line| !line.starts_with("--"));
-    lines.next();
-    lines
-        .filter_map(|line| {
-            let columns: Vec<&str> = line
-                .split("  ")
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .collect();
-            match columns.as_slice() {
-                [to, action, from] => Some(FirewallRule {
-                    to: (*to).into(),
-                    action: (*action).into(),
-                    from: (*from).into(),
-                }),
-                _ => None,
-            }
-        })
         .collect()
 }
 
@@ -297,13 +519,15 @@ fn parse_apt(line: &str) -> Option<PendingUpdate> {
         name: name.into(),
         current,
         available: available.into(),
+        security: is_security_suite(head.split_once('/').map_or("", |(_, suites)| suites)),
+        repo: head.split_once('/').map(|(_, suites)| suites.to_string()),
     })
 }
 
 /// `bash.x86_64    5.2.26-3.fc40    updates`
 fn parse_rpm(line: &str) -> Option<PendingUpdate> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    let [name, version, _repo] = fields.as_slice() else {
+    let [name, version, repo] = fields.as_slice() else {
         return None;
     };
     let name = name.rsplit_once('.').map_or(*name, |(name, _arch)| name);
@@ -312,6 +536,8 @@ fn parse_rpm(line: &str) -> Option<PendingUpdate> {
         name: name.into(),
         current: None,
         available: (*version).into(),
+        repo: Some((*repo).into()),
+        security: false,
     })
 }
 
@@ -325,18 +551,22 @@ fn parse_pacman(line: &str) -> Option<PendingUpdate> {
         name: (*name).into(),
         current: Some((*current).into()),
         available: (*available).into(),
+        repo: None,
+        security: false,
     })
 }
 
 /// `v | repo-update | kernel-default | 6.4.0-1 | 6.4.0-2 | x86_64`
 fn parse_zypper(line: &str) -> Option<PendingUpdate> {
     let fields: Vec<&str> = line.split('|').map(str::trim).collect();
-    let [status, _repo, name, current, available, _arch] = fields.as_slice() else {
+    let [status, repo, name, current, available, _arch] = fields.as_slice() else {
         return None;
     };
     (*status == "v").then(|| PendingUpdate {
         name: (*name).into(),
         current: Some((*current).into()),
         available: (*available).into(),
+        repo: Some((*repo).into()),
+        security: false,
     })
 }

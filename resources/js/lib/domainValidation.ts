@@ -13,8 +13,20 @@ export interface DnsZoneOption {
     provider_type: string;
 }
 
+export interface DnsRecordSuggestion {
+    zone_id: number;
+    name: string;
+    record_type: 'A' | 'AAAA' | 'CNAME';
+    content: string;
+    points_to_server: boolean;
+}
+
 export interface DomainZones {
     zones: DnsZoneOption[];
+    /** Existing names, those reaching this server first. Absent from other zone sources. */
+    records?: DnsRecordSuggestion[];
+    /** The cache is stale and is being re-read in the background. */
+    refreshing?: boolean;
     has_providers: boolean;
     errors: { provider_name: string; message: string }[];
 }

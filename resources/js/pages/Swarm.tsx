@@ -289,6 +289,17 @@ function SwarmPage({
         return servers.filter((item) => item.swarm_role && !inCluster.has(item.id) && !stuck.includes(item));
     }, [allServers, status, servers, nodes, selectedServerId, stuck]);
     const pagination = usePagination(filtered, 'swarm-nodes');
+    const [reloading, setReloading] = useState(false);
+    const refreshing = reloading || cluster.syncing;
+    // The page props are reloaded too: with no cluster there is nothing to sync, and servers may have changed.
+    const reload = () => {
+        refresh();
+        router.reload({
+            only: ['servers', 'clusters', 'initialSnapshots'],
+            onStart: () => setReloading(true),
+            onFinish: () => setReloading(false),
+        });
+    };
     const filtering = role !== 'all' || availability !== 'all' || search !== '';
 
     const managers: SwarmManagerServer[] = servers
@@ -428,8 +439,10 @@ function SwarmPage({
                                 <ToolbarButton
                                     icon={RefreshCw}
                                     label="Refresh"
-                                    onClick={refresh}
-                                    disabled={cluster.syncing}
+                                    onClick={reload}
+                                    disabled={refreshing}
+                                    aria-busy={refreshing}
+                                    className={refreshing ? '[&>svg]:animate-spin' : undefined}
                                 />
                                 <ViewToggle view={view} onChange={setView} architecture />
                             </>

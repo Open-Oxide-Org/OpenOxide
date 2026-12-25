@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{ServerMetric, Service, SshKey, User, can_use};
+use crate::models::{ServerMetric, Service, SshKey, User, Workspace, WorkspaceRole, can_use};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
@@ -228,6 +228,21 @@ impl ServerPolicy {
 
     pub fn update(user: &User, server: &Server) -> bool {
         can_use(user, server.user_id, server.workspace_id)
+    }
+
+    /// Controls that can cut a host off, such as its firewall: whoever manages the server's
+    /// workspace. A server outside any workspace answers to its owner.
+    pub async fn administer(user: &User, server: &Server) -> laravel::Result<bool> {
+        if !can_use(user, server.user_id, server.workspace_id) {
+            return Ok(false);
+        }
+        let Some(workspace_id) = server.workspace_id else {
+            return Ok(true);
+        };
+        let Some(workspace) = Workspace::find(workspace_id).await? else {
+            return Ok(false);
+        };
+        Ok(workspace.role_of(user.id).await?.is_some_and(WorkspaceRole::can_manage))
     }
 
     pub fn delete(user: &User, server: &Server) -> bool {

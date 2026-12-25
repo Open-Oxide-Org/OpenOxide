@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use app::http::handlers::projects::service_domain_validations::assess as assess_resolution;
+use app::jobs::SyncDnsInventory;
 use app::models::{
     AuditLog, DnsProvider, DnsRecord, DnsZone, Project, Server, Service, ServiceDomain, ServiceKind, User, Workspace,
 };
@@ -9,6 +10,7 @@ use app::services::dns::Dns;
 use app::services::domain_diagnostics::probe_address;
 use app::services::domain_dns::{DnsState, ZoneOption, assess, longest_zones, zone_covers};
 use laravel::model::create;
+use laravel::queue;
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -487,6 +489,140 @@ async fn a_teammates_proxied_record_is_read(app: Application) -> laravel::Result
     response.assert_ok();
     let found = response.json();
     assert_eq!(found["valid"], true, "{found}");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn suggestions_put_this_server_first(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let Fixture { user, service, zone } = fixture("suggest@example.com").await?;
+    let ip = IP.to_string();
+    cached("alpha.shop.example", "A", "203.0.113.9", None).await?;
+    cached("zulu.shop.example", "A", &ip, None).await?;
+    cached("www.shop.example", "CNAME", "zulu.shop.example.", None).await?;
+    cached("shop.example", "AAAA", "2001:db8::1", None).await?;
+    cached("shop.example", "A", &ip, None).await?;
+    cached("*.shop.example", "A", &ip, None).await?;
+    cached("_acme-challenge.shop.example", "CNAME", "acme.example", None).await?;
+    cached("mail.shop.example", "MX", "10 mx.example", None).await?;
+
+    let response = app
+        .get(format!("/services/{}/domain-zones", service.id))
+        .acting_as(&user)
+        .await;
+    response.assert_ok();
+    let records = response.json()["records"].clone();
+    let listed: Vec<(&str, bool)> = records
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|record| {
+            (
+                record["name"].as_str().unwrap_or_default(),
+                record["points_to_server"] == true,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("shop.example", true),
+            ("www.shop.example", true),
+            ("zulu.shop.example", true),
+            ("alpha.shop.example", false),
+        ]
+    );
+    assert_eq!(records[0]["zone_id"], zone.id);
+    assert_eq!(records[0]["record_type"], "A");
+    assert_eq!(records[0]["content"], ip);
+    assert!(!response.json().to_string().contains("secret-token"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn suggestions_stay_inside_their_workspace(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let Fixture {
+        user: owner, service, ..
+    } = fixture("records-tenant@example.com").await?;
+    let other = user("records-other@example.com").await?;
+    let foreign = provider(&owner, workspace_of(&other).await?, "foreign", "other-token").await?;
+    let foreign = zone(&foreign, "z9", "foreign.example").await?;
+    create!(DnsRecord {
+        dns_zone_id: foreign.id,
+        provider_record_id: "f",
+        name: "secret.foreign.example",
+        record_type: "A",
+        content: IP.to_string(),
+        ttl: 1,
+    })
+    .await?;
+
+    let response = app
+        .get(format!("/services/{}/domain-zones", service.id))
+        .acting_as(&owner)
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["records"], json!([]));
+    assert!(!response.json().to_string().contains("foreign.example"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn stale_records_are_refreshed_once_per_window(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let Fixture { user, service, zone } = fixture("stale@example.com").await?;
+    let at = format!("/services/{}/domain-zones", service.id);
+
+    for _ in 0..3 {
+        let response = app.get(&at).acting_as(&user).await;
+        response.assert_ok();
+        assert_eq!(response.json()["refreshing"], true);
+    }
+    queue.assert_pushed_times::<SyncDnsInventory>(1);
+
+    let mut provider = DnsProvider::find_or_fail(zone.dns_provider_id).await?;
+    laravel::model::update!(provider {
+        last_tested_at: Some(laravel::now())
+    })
+    .await?;
+    let mut zone = DnsZone::find_or_fail(zone.id).await?;
+    laravel::model::update!(zone {
+        last_synced_at: Some(laravel::now())
+    })
+    .await?;
+    let fresh = app.get(&at).acting_as(&user).await;
+    assert_eq!(fresh.json()["refreshing"], false);
+    queue.assert_pushed_times::<SyncDnsInventory>(1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_refresh_job_caches_the_providers_records(app: Application) -> laravel::Result<()> {
+    let server = cloudflare(&app, json!([a_record("api.shop.example", &IP.to_string())])).await;
+    respond(
+        &server,
+        "GET",
+        "/zones",
+        json!([{ "id": "z1", "name": "shop.example" }]),
+    )
+    .await;
+    let Fixture { zone, .. } = fixture("job@example.com").await?;
+
+    SyncDnsInventory {
+        dns_provider_id: zone.dns_provider_id,
+    }
+    .dispatch_sync()
+    .await?;
+
+    let records = DnsRecord::query().get().await?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].name, "api.shop.example");
+    assert!(writes(&server).await.is_empty());
 
     Ok(())
 }

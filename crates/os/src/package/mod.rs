@@ -1,27 +1,39 @@
 use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
 
+pub mod available;
 pub mod clean;
+pub mod command;
 pub mod install;
 pub mod installed;
 pub mod list;
+pub mod name;
 pub mod package_builder;
+pub mod preview;
+pub mod release;
 pub mod remove;
 pub mod search;
+pub mod security;
 pub mod update;
 pub mod upgradable;
 pub mod upgrade;
 
+pub use available::PackageAvailableBuilder;
 pub use clean::PackageCleanBuilder;
+pub use command::{AptEnv, AptOption, PackageCommand};
 pub use install::PackageInstallBuilder;
 pub use installed::PackageCheckInstalledBuilder;
-pub use list::PackageListInstalledBuilder;
+pub use list::{InstalledPackage, PackageListFieldsBuilder, PackageListInstalledBuilder, parse_installed};
+pub use name::PackageName;
 pub use package_builder::PackageBuilder;
+pub use preview::{PackagePreviewRemoveBuilder, RemovalPreview, parse_apt_removals};
+pub use release::{detect_manager_strict, manager_for_release};
 pub use remove::PackageRemoveBuilder;
 pub use search::PackageSearchBuilder;
-pub use update::PackageUpdateIndexBuilder;
+pub use security::{PackageListSecurityBuilder, is_security_suite, parse_security};
+pub use update::{PackageRefreshBuilder, PackageUpdateIndexBuilder};
 pub use upgradable::PackageListUpgradableBuilder;
-pub use upgrade::PackageUpgradeAllBuilder;
+pub use upgrade::{PackageUpgradeAllBuilder, PackageUpgradeBuilder, PackageUpgradeSecurityBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageManager {
@@ -84,6 +96,24 @@ impl<'a> PackageCli<'a> {
     pub fn upgrade_all(&self) -> PackageUpgradeAllBuilder<'a> {
         PackageUpgradeAllBuilder::new(self.executor)
     }
+    pub fn refresh_index(&self, manager: PackageManager) -> Option<PackageCommand> {
+        PackageRefreshBuilder::command(manager)
+    }
+    pub fn upgrade(&self, names: Vec<PackageName>) -> PackageUpgradeBuilder {
+        PackageUpgradeBuilder::new(names)
+    }
+    pub fn upgrade_security(&self, manager: PackageManager) -> Option<PackageCommand> {
+        PackageUpgradeSecurityBuilder::command(manager)
+    }
+    pub fn list_security(&self, manager: PackageManager) -> PackageListSecurityBuilder<'a> {
+        PackageListSecurityBuilder::new(self.executor, manager)
+    }
+    pub fn preview_remove(&self, manager: PackageManager, name: PackageName) -> PackagePreviewRemoveBuilder<'a> {
+        PackagePreviewRemoveBuilder::new(self.executor, manager, name)
+    }
+    pub fn available(&self, manager: PackageManager, name: PackageName) -> PackageAvailableBuilder<'a> {
+        PackageAvailableBuilder::new(self.executor, manager, name)
+    }
     pub fn clean(&self) -> PackageCleanBuilder<'a> {
         PackageCleanBuilder::new(self.executor)
     }
@@ -91,3 +121,7 @@ impl<'a> PackageCli<'a> {
         PackageBuilder::new(self.executor, name)
     }
 }
+
+#[cfg(test)]
+#[path = "mod_test.rs"]
+mod tests;

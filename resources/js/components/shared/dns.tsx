@@ -1,6 +1,8 @@
 import { Check, Copy } from 'lucide-react';
 import { useState } from 'react';
 import { copyText } from '../../lib/clipboard';
+import { cn } from '../../lib/utils';
+import { StatusDot } from './OptionIcons';
 import cloudflare from '../../assets/brands/dns-cloudflare.svg';
 import hostinger from '../../assets/brands/dns-hostinger.svg';
 import infomaniak from '../../assets/brands/dns-infomaniak.svg';
@@ -141,6 +143,32 @@ export const SETUP_GUIDES: Record<string, { text: string; url?: string; scopes?:
         url: 'https://www.spaceship.com/application/api-manager/',
     },
 };
+
+const DNS_TYPE_DOT: Record<string, string> = {
+    A: 'bg-metric-cpu',
+    AAAA: 'bg-metric-memory',
+    CNAME: 'bg-emerald-500',
+    TXT: 'bg-muted-foreground',
+    MX: 'bg-warning-solid',
+    NS: 'bg-metric-disk-alt',
+    SRV: 'bg-metric-network',
+    CAA: 'bg-destructive',
+    PTR: 'bg-foreground',
+};
+
+const dotClass = (type: string) => DNS_TYPE_DOT[type] ?? 'bg-muted-foreground/50';
+
+/** A record type as a coloured dot and its name. */
+export const DnsType = ({ type, className }: { type: string; className?: string }) => (
+    <span className={cn('font-mono whitespace-nowrap', className)}>
+        <span aria-hidden className={cn('mr-1.5 inline-block size-2 rounded-full align-[0.5px]', dotClass(type))} />
+        {type}
+    </span>
+);
+
+/** Record types as dropdown options, each led by its dot. */
+export const dnsTypeOptions = <T extends { value: string }>(options: T[]) =>
+    options.map((option) => ({ ...option, icon: <StatusDot dotClass={dotClass(option.value)} /> }));
 
 export function CopyValue({ value }: { value: string }) {
     const [copied, setCopied] = useState(false);

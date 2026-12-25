@@ -51,6 +51,8 @@ pub mod system_updates;
 pub mod tags;
 pub mod templates;
 pub mod vault_providers;
+pub mod vault_reference_providers;
+pub mod vault_secret_keys;
 pub mod webhooks;
 pub mod welcome;
 pub mod workflow_exports;

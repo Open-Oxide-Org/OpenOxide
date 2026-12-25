@@ -447,7 +447,8 @@ export function ViewToggle<T extends ArchitectureViewMode = ViewMode>({
 
 export function ListRegion({ children }: { children: ReactNode }) {
     return (
-        <div data-slot="list-region" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+        // The negative margin and padding keep card shadows and focus rings inside the scroll box.
+        <div data-slot="list-region" className="-m-1 flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-1">
             {children}
         </div>
     );
@@ -713,10 +714,19 @@ export function ConfirmDialog({
     tone?: 'destructive' | 'default';
 }) {
     const [typed, setTyped] = useState('');
+    // A ref, so a second click in the same tick is refused before React re-renders.
+    const confirmed = useRef(false);
     useEffect(() => {
         if (!open) setTyped('');
+        else confirmed.current = false;
     }, [open]);
     const blocked = typeToConfirm !== undefined && typed.trim().toLowerCase() !== typeToConfirm.trim().toLowerCase();
+    const confirm = () => {
+        if (confirmed.current) return;
+        confirmed.current = true;
+        onConfirm();
+        onClose();
+    };
 
     return (
         <DialogPrimitive.Root open={open} onOpenChange={(next) => !next && onClose()}>
@@ -741,7 +751,7 @@ export function ConfirmDialog({
                                 onKeyDown={(event) => {
                                     if (event.key === 'Enter' && !blocked) {
                                         event.preventDefault();
-                                        onConfirm();
+                                        confirm();
                                     }
                                 }}
                                 autoComplete="off"
@@ -758,7 +768,7 @@ export function ConfirmDialog({
                         <button
                             type="button"
                             disabled={blocked}
-                            onClick={onConfirm}
+                            onClick={confirm}
                             className={cn(
                                 'h-8 rounded-md px-3 text-xs font-medium transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50',
                                 tone === 'destructive'

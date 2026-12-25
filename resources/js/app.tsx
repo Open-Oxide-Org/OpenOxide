@@ -4,6 +4,7 @@ import { configureEcho, echo, echoIsConfigured } from '@laravel/echo-react';
 import { AppShell } from './components/AppShell';
 import { installTitleTooltips } from './components/ui/tooltip';
 import { RecoveringPusher } from './lib/echoRecovery';
+import { installDeleteGuard } from './lib/deleteGuard';
 import { errorMessage } from './lib/errorMessage';
 import { reverbKey } from './lib/reverb';
 import { toast } from './lib/toast';
@@ -44,6 +45,8 @@ void createInertiaApp({
         return AppShell;
     },
 });
+
+installDeleteGuard();
 
 // Prefetched pages embed shared props (active workspace, memberships), so any write may stale them all.
 const mutating = new Set<string>();

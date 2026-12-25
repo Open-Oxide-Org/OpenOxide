@@ -11,35 +11,55 @@ import {
     MessageSquare,
     Network,
     Plug,
+    Plus,
+    Power,
     RefreshCw,
     Shield,
     ShieldCheck,
     ShieldOff,
+    Trash2,
+    TriangleAlert,
     X,
 } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import { type ComponentProps, Fragment, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { cn } from '../../../lib/utils';
-import { FilterMenu, SlidingGroup, ToolbarButton, ToolbarSearch } from '../../ListKit';
+import { FilterMenu, ToolbarButton, ToolbarSearch } from '../../ListKit';
 import { allOption, dotOption } from '../../shared/OptionIcons';
 import { Button } from '../../ui/button';
-import { DataTable, TableEmpty, Td, Th, Tr } from '../../ui/table';
+import { DataTable, RowAction, TableEmpty, Td, Th, Tr } from '../../ui/table';
 import { useInspection } from '../ServerSections';
-import { FirewalldZones, IptablesRules, RawRules } from './FirewallRules';
+import { type FirewallChange, FirewallDialogs, Segments, useFirewallChanges } from './FirewallControls';
+import { FirewallRuleSheet } from './FirewallRuleSheet';
+import { FirewalldZones, IptablesRules, RawRules, type ZoneRule } from './FirewallRules';
 import { parseFirewalld, parseIptables } from './firewallText';
 
 interface FirewallReport {
     kind: 'ufw' | 'firewalld' | 'iptables' | 'none';
     active: boolean;
-    rules: { to: string; action: string; from: string }[];
+    rules: { to: string; action: string; from: string; fingerprint: string | null }[];
     lines: string[];
+    zone_rules: ZoneRule[];
     listening: { protocol: 'tcp' | 'udp'; address: string; port: number }[];
+    read_only_reason: string | null;
+    default_incoming: 'allow' | 'deny' | null;
+    ssh_ports: number[];
+}
+
+interface ServerFacts {
+    serverId: number;
+    serverName: string;
+    sshPort: number;
+    canAdminister: boolean;
+    /** Where the page header takes this section's primary action. */
+    headerSlot: HTMLElement | null;
 }
 
 const ACTIONS = {
-    allow: { icon: Check, className: 'text-emerald-600 dark:text-emerald-400' },
-    deny: { icon: Ban, className: 'text-rose-600 dark:text-rose-400' },
-    reject: { icon: Ban, className: 'text-rose-600 dark:text-rose-400' },
-    limit: { icon: Gauge, className: 'text-amber-600 dark:text-amber-400' },
+    allow: { icon: Check, className: 'text-success' },
+    deny: { icon: Ban, className: 'text-danger' },
+    reject: { icon: Ban, className: 'text-danger' },
+    limit: { icon: Gauge, className: 'text-warning' },
 } as const;
 
 type Action = keyof typeof ACTIONS;
@@ -74,29 +94,34 @@ function parseRule(rule: FirewallReport['rules'][number]) {
         action: rule.action,
         source: from.trim(),
         comment: comment.join('# ').trim(),
+        fingerprint: rule.fingerprint,
     };
 }
 
 const isLoopback = (address: string) => address.startsWith('127.') || address === '::1';
 
-function RefreshButton({ loading, onClick }: { loading: boolean; onClick: () => void }) {
+function IconButton({
+    label,
+    spinning = false,
+    className,
+    ...props
+}: Omit<ComponentProps<typeof ToolbarButton>, 'label'> & { label: string; spinning?: boolean }) {
     return (
-        <Button
-            type="button"
-            variant="outline"
-            size="icon-sm"
-            className="size-8"
-            aria-label="Refresh"
-            title="Refresh"
-            onClick={onClick}
-            disabled={loading}
-        >
-            <RefreshCw className={cn(loading && 'animate-spin')} />
-        </Button>
+        <ToolbarButton
+            aria-label={label}
+            title={label}
+            {...props}
+            className={cn(
+                'size-8 justify-center p-0 hover:[&>svg]:text-foreground disabled:pointer-events-none disabled:opacity-50',
+                spinning && '[&>svg]:animate-spin',
+                className,
+            )}
+        />
     );
 }
 
-export function FirewallSection({ serverId, active }: { serverId: number; active: boolean }) {
+export function FirewallSection({ active, ...server }: ServerFacts & { active: boolean }) {
+    const { serverId } = server;
     const { result, loading, reload } = useInspection<FirewallReport>(`/servers/${serverId}/firewall`, active);
 
     if (result === null) {
@@ -104,7 +129,7 @@ export function FirewallSection({ serverId, active }: { serverId: number; active
             <TableEmpty
                 icon={<Loader2 className="size-8 animate-spin" strokeWidth={1.5} />}
                 title="Asking the server…"
-                hint="This runs over SSH and can take a few seconds."
+                hint="This can take a few seconds."
             />
         );
     }
@@ -112,26 +137,33 @@ export function FirewallSection({ serverId, active }: { serverId: number; active
         return (
             <div className="flex flex-col gap-4">
                 <div className="flex items-center justify-between">
-                    <span className="flex shrink-0 items-center gap-2 text-[13px] font-medium whitespace-nowrap text-foreground">
-                        <span aria-hidden className="size-1.5 rounded-full bg-muted-foreground/40" />
-                        Firewall
-                        <span className="font-normal text-muted-foreground">unavailable</span>
-                    </span>
-                    <RefreshButton loading={loading} onClick={reload} />
+                    <p className="flex items-center gap-2 text-xs font-medium text-foreground">
+                        <StatusDot on={false} />
+                        Firewall unavailable
+                    </p>
+                    <IconButton
+                        icon={RefreshCw}
+                        label="Refresh"
+                        spinning={loading}
+                        disabled={loading}
+                        onClick={reload}
+                    />
                 </div>
                 <TableEmpty title="Firewall could not be read" hint={result.reason} />
             </div>
         );
     }
 
-    return <FirewallView report={result.report} loading={loading} onReload={reload} />;
+    return <FirewallView server={server} report={result.report} loading={loading} onReload={reload} />;
 }
 
 function FirewallView({
+    server,
     report,
     loading,
     onReload,
 }: {
+    server: ServerFacts;
     report: FirewallReport;
     loading: boolean;
     onReload: () => void;
@@ -141,6 +173,17 @@ function FirewallView({
     const [search, setSearch] = useState('');
     const [action, setAction] = useState<ActionFilter>('all');
     const [protocol, setProtocol] = useState<ProtocolFilter>('all');
+    const [adding, setAdding] = useState(false);
+    const [pending, setPending] = useState<FirewallChange | null>(null);
+    const changes = useFirewallChanges(server.serverId, onReload);
+
+    const managed = report.kind === 'ufw' || report.kind === 'firewalld' ? report.kind : null;
+    const controls = server.canAdminister && managed !== null && report.read_only_reason === null;
+    // ufw edits its rules while off; firewalld only while it runs.
+    const canAdd = controls && (managed === 'ufw' || report.active);
+    const onRemove = canAdd
+        ? (fingerprint: string, label: string) => setPending({ kind: 'remove', fingerprint, label })
+        : undefined;
 
     const query = search.trim().toLowerCase();
     const matches = (...values: (string | number)[]) => values.join(' ').toLowerCase().includes(query);
@@ -178,6 +221,8 @@ function FirewallView({
     return (
         // The negative margin leaves room for focus rings inside the scroll box.
         <div className="@container -m-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-1">
+            {managed && <StatusLine report={report} />}
+
             {/* One row when there is room; otherwise search and filters drop to a second line. */}
             <div className="flex shrink-0 flex-wrap items-center gap-2 @3xl:flex-nowrap">
                 <ViewSwitch
@@ -203,9 +248,6 @@ function FirewallView({
                         placeholder={view === 'rules' ? 'Search rules…' : 'Search ports…'}
                         hint={false}
                     />
-                    {filtered && (
-                        <ToolbarButton icon={X} aria-label="Clear filters" title="Clear filters" onClick={clear} />
-                    )}
                     {view === 'rules' && ufw && (
                         <FilterMenu title="Action" value={action} options={ACTION_OPTIONS} onChange={setAction} />
                     )}
@@ -217,25 +259,52 @@ function FirewallView({
                             onChange={setProtocol}
                         />
                     )}
+                    {filtered && <IconButton icon={X} label="Clear filters" onClick={clear} />}
                 </div>
                 <div className="ml-auto flex items-center gap-2">
                     {view === 'rules' && parsed && (
-                        <Button
-                            type="button"
-                            variant="outline"
-                            size="icon-sm"
-                            className={cn('size-8', showRaw && 'bg-muted dark:bg-muted')}
-                            aria-label="Raw output"
-                            aria-pressed={showRaw}
+                        <IconButton
+                            icon={CodeXml}
+                            label="Raw output"
                             title={showRaw ? 'Show structured rules' : 'Show raw output'}
+                            aria-pressed={showRaw}
+                            className={cn(showRaw && 'bg-muted hover:bg-muted [&>svg]:text-foreground')}
                             onClick={() => setShowRaw(!showRaw)}
-                        >
-                            <CodeXml />
-                        </Button>
+                        />
                     )}
-                    <RefreshButton loading={loading} onClick={onReload} />
+                    {controls && (
+                        <IconButton
+                            icon={changes.processing ? Loader2 : Power}
+                            label={report.active ? 'Disable firewall' : 'Enable firewall'}
+                            spinning={changes.processing}
+                            disabled={changes.processing}
+                            onClick={() => setPending({ kind: 'toggle', enabled: !report.active })}
+                        />
+                    )}
+                    <IconButton
+                        icon={RefreshCw}
+                        label="Refresh"
+                        spinning={loading}
+                        disabled={loading}
+                        onClick={onReload}
+                    />
                 </div>
             </div>
+
+            {canAdd &&
+                server.headerSlot &&
+                createPortal(
+                    <Button
+                        type="button"
+                        className="h-9 gap-1.5 px-3.5 text-xs font-semibold"
+                        disabled={changes.processing}
+                        onClick={() => setAdding(true)}
+                    >
+                        <Plus className="size-3.5" />
+                        New rule
+                    </Button>,
+                    server.headerSlot,
+                )}
 
             {view === 'listening' ? (
                 <ListeningTable
@@ -255,7 +324,13 @@ function FirewallView({
             ) : raw ? (
                 <RawRules lines={report.lines.filter((line) => matches(line))} unrecognized={!parsed} />
             ) : zones ? (
-                <FirewalldZones zones={zones} query={query} protocol={protocol} />
+                <FirewalldZones
+                    zones={zones}
+                    query={query}
+                    protocol={protocol}
+                    removable={report.zone_rules}
+                    onRemove={onRemove}
+                />
             ) : ruleset ? (
                 <IptablesRules ruleset={ruleset} query={query} protocol={protocol} />
             ) : (
@@ -268,7 +343,74 @@ function FirewallView({
                     )}
                     total={rules.length}
                     active={report.active}
+                    onRemove={onRemove}
                 />
+            )}
+            {managed && (
+                <>
+                    <FirewallRuleSheet
+                        open={adding}
+                        onClose={() => setAdding(false)}
+                        kind={managed}
+                        sshPort={report.ssh_ports[0] ?? server.sshPort}
+                        changes={changes}
+                    />
+                    <FirewallDialogs
+                        serverName={server.serverName}
+                        kind={managed}
+                        pending={pending}
+                        onClose={() => setPending(null)}
+                        changes={changes}
+                    />
+                </>
+            )}
+        </div>
+    );
+}
+
+function StatusDot({ on }: { on: boolean }) {
+    return (
+        <span
+            aria-hidden
+            className={cn('size-1.5 shrink-0 rounded-full', on ? 'bg-success-solid' : 'bg-muted-foreground/40')}
+        />
+    );
+}
+
+/** Whether the firewall is on, and what it does not cover. */
+function StatusLine({ report }: { report: FirewallReport }) {
+    const notes = [
+        report.active &&
+            report.default_incoming &&
+            `Unlisted connections are ${report.default_incoming === 'allow' ? 'allowed' : 'blocked'}`,
+        report.read_only_reason,
+    ].filter(Boolean);
+
+    return (
+        <div className="flex shrink-0 flex-col gap-1.5 text-xs/5 text-muted-foreground">
+            <p className="flex items-baseline gap-2">
+                <span className="flex h-3 items-center">
+                    <StatusDot on={report.active} />
+                </span>
+                <span className="min-w-0">
+                    <span className="font-medium text-foreground">
+                        {report.kind} {report.active ? 'active' : 'inactive'}
+                    </span>
+                    {notes.map((note) => (
+                        <Fragment key={String(note)}>
+                            <span aria-hidden className="mx-1.5 text-muted-foreground/60">
+                                ·
+                            </span>
+                            {note}
+                        </Fragment>
+                    ))}
+                </span>
+            </p>
+            {report.kind === 'ufw' && (
+                <p className="flex items-start gap-2">
+                    <TriangleAlert aria-hidden className="mt-1 -mr-0.5 -ml-[3px] size-3 shrink-0 text-warning" />
+                    Published Docker ports bypass ufw, so a deny rule does not close them.
+                </p>
             )}
         </div>
     );
@@ -287,48 +429,39 @@ function ViewSwitch({
     exposed: number;
     onChange: (value: View) => void;
 }) {
-    const options: { id: View; label: ReactNode; count?: number; title?: string }[] = [
-        { id: 'rules', label: 'Rules', count: ruleCount },
-        {
-            id: 'listening',
-            label: (
-                <>
-                    Listening<span className="max-sm:sr-only"> ports</span>
-                </>
-            ),
-            count: portCount,
-            title: `${exposed} of ${portCount} reachable from the network`,
-        },
-    ];
+    const count = (total?: number) =>
+        total !== undefined && <span className="font-normal text-muted-foreground tabular-nums">{total}</span>;
 
     return (
-        <SlidingGroup
-            role="group"
-            aria-label="View"
-            activeKey={value}
-            pillClassName="bg-muted"
-            className="flex h-8 shrink-0 items-center rounded-lg border border-border bg-card p-0.5"
-        >
-            {options.map(({ id, label, count, title }) => (
-                <button
-                    key={id}
-                    type="button"
-                    title={title}
-                    data-active={value === id}
-                    aria-pressed={value === id}
-                    onClick={() => onChange(id)}
-                    className={cn(
-                        'relative z-10 h-full cursor-pointer rounded-md px-2.5 text-xs font-medium whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-3',
-                        value === id ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
-                    )}
-                >
-                    {label}
-                    {count !== undefined && (
-                        <span className="ml-1.5 font-normal text-muted-foreground tabular-nums"> {count}</span>
-                    )}
-                </button>
-            ))}
-        </SlidingGroup>
+        <Segments
+            label="View"
+            value={value}
+            onChange={onChange}
+            className="h-8"
+            buttonClassName="px-2.5 sm:px-3"
+            options={[
+                {
+                    value: 'rules',
+                    label: (
+                        <>
+                            <span>Rules</span> {count(ruleCount)}
+                        </>
+                    ),
+                },
+                {
+                    value: 'listening',
+                    title: `${exposed} of ${portCount} reachable from the network`,
+                    label: (
+                        <>
+                            <span>
+                                Listening<span className="max-sm:sr-only"> ports</span>
+                            </span>{' '}
+                            {count(portCount)}
+                        </>
+                    ),
+                },
+            ]}
+        />
     );
 }
 
@@ -336,16 +469,18 @@ function RulesTable({
     rules,
     total,
     active,
+    onRemove,
 }: {
     rules: ReturnType<typeof parseRule>[];
     total: number;
     active: boolean;
+    onRemove?: (fingerprint: string, label: string) => void;
 }) {
     if (rules.length === 0) {
         return (
             <TableEmpty
                 icon={<ShieldCheck className="size-8" strokeWidth={1.5} />}
-                title={total > 0 ? 'No rules match' : active ? 'No allow rules' : 'UFW is installed but inactive'}
+                title={total > 0 ? 'No rules match' : active ? 'No rules' : 'UFW is installed but inactive'}
                 hint={
                     total > 0
                         ? 'Try a different search or filter.'
@@ -372,6 +507,7 @@ function RulesTable({
                     <Th width={150}>Action</Th>
                     <Th icon={<MapPin className="size-3.5" />}>Source</Th>
                     <Th icon={<MessageSquare className="size-3.5" />}>Comment</Th>
+                    {onRemove && <Th width={64}>Actions</Th>}
                 </>
             }
         >
@@ -399,6 +535,24 @@ function RulesTable({
                         <Td muted height={44}>
                             {rule.comment || '—'}
                         </Td>
+                        {onRemove && (
+                            <Td height={44}>
+                                {rule.fingerprint && (
+                                    <RowAction
+                                        danger
+                                        label={`Delete ${rule.action.toLowerCase()} ${rule.port}`}
+                                        onClick={() =>
+                                            onRemove(
+                                                rule.fingerprint!,
+                                                `${rule.action.toLowerCase()} ${rule.port} from ${rule.source}`,
+                                            )
+                                        }
+                                    >
+                                        <Trash2 className="size-3.5" />
+                                    </RowAction>
+                                )}
+                            </Td>
+                        )}
                     </Tr>
                 );
             })}
@@ -457,9 +611,12 @@ function ListeningTable({ sockets, total }: { sockets: FirewallReport['listening
                                 {socket.address}
                             </span>
                         </Td>
-                        <Td muted={local} height={44}>
-                            <ExposureIcon aria-hidden className="size-3.5 shrink-0" />
-                            <span className="truncate text-xs max-sm:sr-only">
+                        <Td muted height={44}>
+                            <ExposureIcon
+                                aria-hidden
+                                className={cn('size-3.5 shrink-0', !local && 'text-foreground')}
+                            />
+                            <span className={cn('truncate max-sm:sr-only', !local && 'text-foreground/90')}>
                                 {local ? 'This host only' : 'Network'}
                             </span>
                         </Td>

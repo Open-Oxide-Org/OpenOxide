@@ -12,6 +12,73 @@ pub struct PackageListInstalledBuilder<'a> {
     manager: Option<PackageManager>,
 }
 
+/// One line of [`PackageListInstalledBuilder::fields`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledPackage {
+    pub name: String,
+    pub version: String,
+    pub arch: String,
+}
+
+/// Reads `name<TAB>version<TAB>arch` lines; an apt line also leads with its state, and only
+/// installed ones count.
+pub fn parse_installed(manager: PackageManager, output: &str) -> Vec<InstalledPackage> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = match manager {
+                PackageManager::Apt => {
+                    let (state, rest) = line.split_once('\t')?;
+                    state.trim().ends_with('i').then_some(rest)?
+                }
+                _ => line,
+            };
+            let mut fields = line.split('\t');
+            Some(InstalledPackage {
+                name: fields.next().filter(|name| !name.is_empty())?.to_string(),
+                version: fields.next()?.to_string(),
+                arch: fields.next()?.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The machine-readable listing; only apt and dnf have one here.
+pub struct PackageListFieldsBuilder<'a> {
+    executor: &'a CommandExecutor,
+    manager: PackageManager,
+}
+
+impl PackageListFieldsBuilder<'_> {
+    pub fn command(&self) -> (&'static str, &'static [&'static str]) {
+        match self.manager {
+            PackageManager::Apt => (
+                "dpkg-query",
+                &[
+                    "-W",
+                    "-f=${db:Status-Abbrev}\\t${Package}\\t${Version}\\t${Architecture}\\n",
+                ],
+            ),
+            _ => ("rpm", &["-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\n"]),
+        }
+    }
+
+    pub async fn run(self) -> ExecResult<ExecOutput> {
+        let (program, args) = self.command();
+        self.executor.run(program, args).await
+    }
+}
+
+impl IntoCommand for PackageListFieldsBuilder<'_> {
+    fn build_str(&self) -> String {
+        let (program, args) = self.command();
+        std::iter::once(program.to_string())
+            .chain(args.iter().map(crate::escape_arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 impl<'a> PackageListInstalledBuilder<'a> {
     pub fn new(executor: &'a CommandExecutor) -> Self {
         Self {
@@ -22,6 +89,13 @@ impl<'a> PackageListInstalledBuilder<'a> {
     pub fn manager(mut self, mgr: PackageManager) -> Self {
         self.manager = Some(mgr);
         self
+    }
+    /// Tab-separated name, version and arch, read by [`parse_installed`].
+    pub fn fields(self) -> PackageListFieldsBuilder<'a> {
+        PackageListFieldsBuilder {
+            executor: self.executor,
+            manager: self.manager.unwrap_or(PackageManager::Apt),
+        }
     }
     pub async fn run(self) -> ExecResult<ExecOutput> {
         let mgr = match self.manager {

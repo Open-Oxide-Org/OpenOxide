@@ -1,4 +1,4 @@
-use super::{ServiceActionBuilder, ServiceLogsBuilder};
+use super::{ServiceActionBuilder, ServiceLogsBuilder, ServiceShowBuilder, UnitProperty};
 use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
 
@@ -46,6 +46,12 @@ impl<'a> ServiceBuilder<'a> {
     }
     pub fn unmask(self) -> ServiceActionBuilder<'a> {
         ServiceActionBuilder::new(self.executor, "unmask", self.name)
+    }
+    pub fn show(self, properties: impl AsRef<[UnitProperty]>) -> ServiceShowBuilder<'a> {
+        ServiceShowBuilder::show(self.executor, self.name, properties.as_ref())
+    }
+    pub fn reset_failed(self) -> ServiceShowBuilder<'a> {
+        ServiceShowBuilder::reset_failed(self.executor, self.name)
     }
     pub fn logs(self, limit: impl IntoCommand) -> ServiceLogsBuilder<'a> {
         ServiceLogsBuilder::new(self.executor, self.name, limit)

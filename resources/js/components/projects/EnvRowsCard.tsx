@@ -5,6 +5,7 @@ import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
 import { copyText } from '../../lib/clipboard';
 import { LOG_SURFACE } from '../services/LogViewer';
+import { VaultPicker } from './VaultPicker';
 
 export type EnvRow = { key: string; value: string };
 
@@ -69,7 +70,10 @@ export function EnvRowsCard({
     rows,
     onRowsChange,
     flush = false,
+    projectId,
 }: {
+    /** Whose variables these are, which decides the vault providers on offer. */
+    projectId: number;
     rows: EnvRow[];
     onRowsChange: (updater: (prev: EnvRow[]) => EnvRow[]) => void;
     fileName: string;
@@ -82,6 +86,8 @@ export function EnvRowsCard({
     const [query, setQuery] = useState('');
     const [editing, setEditing] = useState<number | null>(null);
     const [copied, setCopied] = useState(false);
+    // The row the Vault picker fills, `'new'` for a fresh one, or null while it is closed.
+    const [picking, setPicking] = useState<number | 'new' | null>(null);
     const searchRef = useRef<HTMLInputElement>(null);
     const focusLastKey = useRef(false);
 
@@ -116,6 +122,7 @@ export function EnvRowsCard({
     const removeAt = (i: number) => {
         onRowsChange((prev) => prev.filter((_, idx) => idx !== i));
         setEditing(null);
+        setPicking(null);
         // Reveal state is by position, so shift it or a neighbouring secret gets unmasked.
         setRevealed((prev) => new Set([...prev].filter((idx) => idx !== i).map((idx) => (idx > i ? idx - 1 : idx))));
     };
@@ -136,6 +143,16 @@ export function EnvRowsCard({
         setQuery('');
         focusLastKey.current = true;
         onRowsChange((prev) => [...prev, { key: '', value: '' }]);
+    };
+
+    const insertReference = (reference: string, keyName: string) => {
+        setQuery('');
+        onRowsChange((prev) =>
+            picking === 'new'
+                ? [...prev, { key: keyName, value: reference }]
+                : prev.map((r, idx) => (idx === picking ? { ...r, value: reference } : r)),
+        );
+        setPicking(null);
     };
 
     const applyPastedRows = (incoming: EnvRow[], targetIndex?: number) => {
@@ -250,6 +267,14 @@ export function EnvRowsCard({
                     className="flex shrink-0 items-center gap-1 text-muted-foreground"
                 >
                     <ToolButton
+                        label="Pick from Vault"
+                        onClick={() => setPicking((open) => (open === 'new' ? null : 'new'))}
+                        className={TOOLBAR_BUTTON}
+                        data-active={picking === 'new' || undefined}
+                    >
+                        <KeyRound className="size-3.5" />
+                    </ToolButton>
+                    <ToolButton
                         label={showValues ? 'Hide all values' : 'Reveal all values'}
                         onClick={toggleAll}
                         className={TOOLBAR_BUTTON}
@@ -267,6 +292,16 @@ export function EnvRowsCard({
                     </ToolButton>
                 </div>
             </div>
+
+            {picking !== null && (
+                <VaultPicker
+                    key={picking}
+                    projectId={projectId}
+                    target={picking === 'new' ? null : rows[picking]?.key || `row ${picking + 1}`}
+                    onInsert={insertReference}
+                    onClose={() => setPicking(null)}
+                />
+            )}
 
             <div className={cn('min-h-0 flex-1 overflow-y-auto', LOG_SURFACE)}>
                 {visibleRows.length > 0 && (
@@ -347,7 +382,7 @@ export function EnvRowsCard({
                                         FIELD,
                                         cellStart,
                                         'col-span-2 row-start-2 pr-2 @sm:col-span-1 @sm:col-start-2 @sm:row-start-1 @sm:border-l @sm:border-border @sm:pl-3',
-                                        '@sm:pr-20',
+                                        '@sm:pr-28',
                                     )}
                                 />
                                 <div
@@ -365,6 +400,13 @@ export function EnvRowsCard({
                                             Vault
                                         </span>
                                     )}
+                                    <ToolButton
+                                        label={`Pick from Vault for ${name}`}
+                                        onClick={() => setPicking(index)}
+                                        className="hover:text-foreground"
+                                    >
+                                        <KeyRound className="size-3.5" />
+                                    </ToolButton>
                                     {!vault && (
                                         <ToolButton
                                             label={`${visible ? 'Hide' : 'Show'} value of ${name}`}

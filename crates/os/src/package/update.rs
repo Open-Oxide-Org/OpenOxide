@@ -1,4 +1,5 @@
-use super::{PackageManager, detect_manager};
+use super::command::words;
+use super::{PackageCommand, PackageManager, detect_manager};
 use crate::exec::script::{IntoCommand, sh};
 use crate::exec::{CommandExecutor, ExecOutput, ExecResult};
 
@@ -87,6 +88,20 @@ impl<'a> IntoCommand for PackageUpdateIndexBuilder<'a> {
                 }
             );
             script.build_str()
+        }
+    }
+}
+
+/// Re-reads the package index. Unlike `dnf check-update`, a pending update is not a failure.
+pub struct PackageRefreshBuilder;
+
+impl PackageRefreshBuilder {
+    /// `None` for managers the panel does not change.
+    pub fn command(manager: PackageManager) -> Option<PackageCommand> {
+        match manager {
+            PackageManager::Apt => Some(PackageCommand::apt(words(["update"]))),
+            PackageManager::Dnf => Some(PackageCommand::dnf(words(["makecache", "--refresh"]))),
+            _ => None,
         }
     }
 }

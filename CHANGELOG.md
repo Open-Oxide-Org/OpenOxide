@@ -2,6 +2,22 @@
 
 Notable changes per release. Dates are tag dates (UTC). Release assets and notes are on the [Releases page](https://github.com/open-Oxide-Org/OpenOxide/releases). Entries are summarized from the tagged commit messages. Versions follow `v0.x.y` while the project is pre-1.0.
 
+## [v0.1.22] - 2026-12-25
+
+- feat: server firewall controls (firewalld and ufw, with guards against locking yourself out)
+- feat: server package updates, installs, removals and reboot, with run history
+- feat: DNS name type-ahead on domain fields, and colored record-type dots
+- feat: Vault `Test & list keys` and `Pick from Vault` with provider icons
+- feat: project canvas auto-layout
+- fix: vault provider `config_json` is no longer exposed
+- fix: `pg_stat_statements` database insights
+- fix: double-submitted deletes no longer 404; removed workspace members are signed out
+- fix: `/swarm` Refresh and `/projects` scrollbar; remove the sidebar `Help & support` link
+
+## [v0.1.21] - 2026-12-25
+
+- feat: outbound agent tunnel, MCP server, host_runner hardening and DX polish
+
 ## [v0.1.20] - 2026-12-19
 
 - feat: workspaces, swarm queue/realtime operations, snapshots cache, typed Traefik config

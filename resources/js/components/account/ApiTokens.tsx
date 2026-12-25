@@ -1,5 +1,5 @@
 import { Check, CheckCircle2, CircleDashed, Copy, Layers, Trash2, TriangleAlert } from 'lucide-react';
-import { type FormEvent, type ReactNode, useEffect, useId, useState } from 'react';
+import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { csrfToken } from '../../lib/csrfToken';
 import { formatWhen, fullDate } from '../../lib/deployment-format';
@@ -125,6 +125,7 @@ export function ApiTokens({
     const [error, setError] = useState('');
     const [pending, setPending] = useState(false);
     const [revoking, setRevoking] = useState<ApiToken | null>(null);
+    const revokingIds = useRef(new Set<number>());
     const [search, setSearch] = useState('');
     const [usage, setUsage] = useState<UsageFilter>('all');
     const nameId = useId();
@@ -185,6 +186,8 @@ export function ApiTokens({
 
     async function revoke(token: ApiToken) {
         setRevoking(null);
+        if (revokingIds.current.has(token.id)) return;
+        revokingIds.current.add(token.id);
         setError('');
         try {
             const response = await fetch(`${endpoint}/${token.id}`, { method: 'DELETE', headers: headers() });
@@ -192,6 +195,8 @@ export function ApiTokens({
         } catch {
             setError('Could not revoke the token.');
             return;
+        } finally {
+            revokingIds.current.delete(token.id);
         }
         setTokens((current) => current?.filter((item) => item.id !== token.id));
     }

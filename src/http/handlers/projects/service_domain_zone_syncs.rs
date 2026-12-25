@@ -35,5 +35,9 @@ pub async fn store(
         }
     }
 
-    Ok(Json(DomainZones::of(&providers, errors).await?))
+    let mut zones = DomainZones::of(&providers, &service, errors).await?;
+    // The zone list is fresh now; their records are read in the background.
+    zones.refreshing = domain_dns::refresh_stale(&providers).await?;
+
+    Ok(Json(zones))
 }

@@ -4,7 +4,8 @@
 use std::collections::HashSet;
 
 use crate::models::{
-    AgentCommand, Deployment, Schedule, ScheduleRunRecord, ServerSetup, ServiceBackup, ServiceBackupRun, WorkflowRun,
+    AgentCommand, Deployment, Schedule, ScheduleRunRecord, ServerPackageRun, ServerSetup, ServiceBackup,
+    ServiceBackupRun, WorkflowRun,
 };
 use crate::services::log_files::{self, LogKind};
 
@@ -76,6 +77,14 @@ pub async fn server(server_id: u64) -> laravel::Result<Vec<String>> {
             .into_iter()
             .filter_map(|row| row.log_path),
     );
+    paths.extend(
+        ServerPackageRun::query()
+            .filter(ServerPackageRun::server_id.eq(server_id))
+            .get()
+            .await?
+            .into_iter()
+            .filter_map(|row| row.log_path),
+    );
     let schedules = Schedule::query()
         .filter(Schedule::server_id.eq(Some(server_id)))
         .get()
@@ -94,6 +103,16 @@ pub async fn sweep_orphans() -> laravel::Result<()> {
     sweep(LogKind::Deployment, async |ids| {
         Ok(Deployment::query()
             .filter(Deployment::id.is_in(ids))
+            .get()
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect())
+    })
+    .await?;
+    sweep(LogKind::PackageRun, async |ids| {
+        Ok(ServerPackageRun::query()
+            .filter(ServerPackageRun::id.is_in(ids))
             .get()
             .await?
             .into_iter()

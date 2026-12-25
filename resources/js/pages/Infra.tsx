@@ -466,6 +466,7 @@ interface ConfirmRequest {
 
 function ConfirmDialog({ request, onClose }: { request: ConfirmRequest | null; onClose: () => void }) {
     const [shown, setShown] = useState(request);
+    const confirmed = useRef<ConfirmRequest | null>(null);
     useEffect(() => {
         if (request) setShown(request);
     }, [request]);
@@ -497,7 +498,9 @@ function ConfirmDialog({ request, onClose }: { request: ConfirmRequest | null; o
                             size="sm"
                             autoFocus
                             onClick={() => {
-                                shown?.onConfirm();
+                                if (!shown || confirmed.current === shown) return;
+                                confirmed.current = shown;
+                                shown.onConfirm();
                                 onClose();
                             }}
                             className="h-8 rounded-lg text-[13px] font-medium"
@@ -1087,6 +1090,7 @@ function InfraPage({
         content: '',
     });
     const deleteHttp = useHttp<Record<string, never>, { ok: boolean; path: string }>({});
+    const deletingFiles = useRef(new Set<string>());
     const createFolderHttp = useHttp<{ path: string }, { ok: boolean; path: string }>({ path: '' });
 
     const loadFileContent = (serverId: number, path: string) => {
@@ -1323,6 +1327,9 @@ function InfraPage({
             confirmLabel: 'Delete',
             destructive: true,
             onConfirm: () => {
+                const key = `${server.id}:${path}`;
+                if (deletingFiles.current.has(key)) return;
+                deletingFiles.current.add(key);
                 deleteHttp
                     .delete(`/infra/servers/${server.id}/files/content?path=${encodeURIComponent(path)}`, {
                         onSuccess: () => {
@@ -1333,7 +1340,8 @@ function InfraPage({
                         },
                         onError: (errors) => fail(firstError(errors, `Failed to delete ${path}.`)),
                     })
-                    .catch(() => fail(`Failed to delete ${path}.`));
+                    .catch(() => fail(`Failed to delete ${path}.`))
+                    .finally(() => deletingFiles.current.delete(key));
             },
         });
     };

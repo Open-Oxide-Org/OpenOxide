@@ -524,9 +524,11 @@ export function useSwarmCluster(
                         Object.fromEntries(Object.entries(current).filter(([id]) => waiting.has(Number(id)))),
                     );
                 },
-                onHttpException: () => setSyncing({}),
             })
-            .catch(() => setSyncing({}));
+            .catch(() => {
+                setSyncing({});
+                toast.error('Could not refresh the Swarm.');
+            });
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [idsKey]);
 
