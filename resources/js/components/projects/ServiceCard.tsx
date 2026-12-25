@@ -2,6 +2,8 @@ import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
 import { Link, router } from '@inertiajs/react';
 import {
     Box,
+    Check,
+    Copy,
     Eye,
     GitBranch,
     Loader2,
@@ -15,6 +17,8 @@ import {
     MoreVertical,
 } from 'lucide-react';
 import { type ComponentType, type FormEvent, type MouseEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { copyText } from '../../lib/clipboard';
 import { requestId } from '../../lib/requestId';
 import { cn } from '../../lib/utils';
 import { CARD_SURFACE, CardBody, CardFooter, CardHeader, ConfirmDialog } from '../ListKit';
@@ -294,8 +298,15 @@ export function DeleteServiceDialog({
     onConfirm: () => void;
 }) {
     const [confirmText, setConfirmText] = useState('');
+    const [copied, setCopied] = useState(false);
     const label = serviceType || 'service';
     const isMatch = confirmText.trim().toLowerCase() === serviceName.trim().toLowerCase();
+
+    const copyName = async () => {
+        if (!(await copyText(serviceName))) return;
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+    };
 
     const handleOpenChange = (open: boolean) => {
         if (open) return;
@@ -329,12 +340,31 @@ export function DeleteServiceDialog({
                                 </DialogPrimitive.Description>
                             </div>
                             <div className="space-y-1.5">
-                                <label htmlFor="delete-service-confirm" className="block text-xs text-muted-foreground">
-                                    Type <span className="font-mono font-medium text-foreground">{serviceName}</span> to
-                                    confirm
-                                </label>
+                                <div className="text-xs text-muted-foreground">
+                                    Type{' '}
+                                    <span className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/60 px-1.5 py-0.5 align-middle font-mono font-medium text-foreground">
+                                        <label htmlFor="delete-service-confirm" className="min-w-0 break-all">
+                                            {serviceName}
+                                        </label>
+                                        <button
+                                            type="button"
+                                            onClick={copyName}
+                                            aria-label="Copy service name"
+                                            title="Copy service name"
+                                            className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+                                        >
+                                            {copied ? (
+                                                <Check className="size-3 text-emerald-700 dark:text-emerald-400" />
+                                            ) : (
+                                                <Copy className="size-3" />
+                                            )}
+                                        </button>
+                                    </span>{' '}
+                                    to confirm
+                                </div>
                                 <input
                                     id="delete-service-confirm"
+                                    aria-label={`Type ${serviceName} to confirm`}
                                     value={confirmText}
                                     onChange={(e) => setConfirmText(e.target.value)}
                                     placeholder={serviceName}
@@ -377,28 +407,17 @@ export function DeleteServiceDialog({
 // Only one card action menu may be open at a time.
 let activeMenuClose: (() => void) | null = null;
 
-export function ServiceCard({
+/** A service's actions menu, with its trigger and the dialogs its actions open. */
+export function useServiceMenu({
     service,
-    servers,
-    stats,
-    containers,
     onOpenLogs,
     onOpenTerminal,
-    selected = false,
-    selecting = false,
-    onToggleSelect,
 }: {
     service: ServiceCardItem;
-    servers: ServiceCardServer[];
-    stats: ServiceStats | null;
-    containers: LiveContainer[] | null;
     onOpenLogs: (service: ServiceCardItem) => void;
     onOpenTerminal?: (service: ServiceCardData) => void;
-    selected?: boolean;
-    /** True while any card is selected, which keeps every checkbox visible. */
-    selecting?: boolean;
-    onToggleSelect?: (service: ServiceCardItem) => void;
 }) {
+    const flags = getStatusFlags(service.status);
     const [contextMenu, setContextMenu] = useState<{
         x: number;
         y: number;
@@ -435,35 +454,16 @@ export function ServiceCard({
         window.addEventListener('pointerdown', onPointerDown, true);
         window.addEventListener('keydown', onKeyDown);
         window.addEventListener('scroll', close, true);
+        // Zooming a canvas moves the trigger without scrolling anything.
+        window.addEventListener('wheel', close, true);
         return () => {
             if (activeMenuClose === close) activeMenuClose = null;
             window.removeEventListener('pointerdown', onPointerDown, true);
             window.removeEventListener('keydown', onKeyDown);
             window.removeEventListener('scroll', close, true);
+            window.removeEventListener('wheel', close, true);
         };
     }, [contextMenu]);
-
-    const declared = useMemo(
-        () => (service.kind === 'compose' ? parseComposeServiceNames(pastedCompose(service)) : []),
-        [service],
-    );
-    const stack = service.kind === 'compose' ? stackItems(declared, containers) : [];
-
-    const flags = getStatusFlags(service.status);
-    // Actions still follow the recorded status; only what the card claims changes.
-    const unknown = !isDeploying && isStatusUnknown(service.status, service.server_status, containers);
-    const statusKey = unknown ? 'unknown' : flags.statusKey || 'idle';
-    const dotColor = unknown ? 'bg-muted-foreground/40' : getStatusDotColor(flags);
-
-    const srvServer = servers.find((s) => s.id === service.server_id);
-    const isUnassigned = service.server_id === null;
-    const serverName = isUnassigned ? 'Pick a server' : srvServer?.name || `Server ${service.server_id}`;
-
-    const subtitle = {
-        app: 'Application',
-        compose: service.template_id && service.template_id !== service.name ? service.template_id : 'Compose stack',
-        database: service.db_kind || 'Database',
-    }[service.kind];
 
     const closeMenu = (e: MouseEvent) => {
         e.preventDefault();
@@ -471,7 +471,7 @@ export function ServiceCard({
         setContextMenu(null);
     };
 
-    const openContextMenu = (e: MouseEvent) => {
+    const openAtPointer = (e: MouseEvent) => {
         e.preventDefault();
         e.stopPropagation();
         setContextMenu({ x: e.clientX, y: e.clientY });
@@ -546,16 +546,153 @@ export function ServiceCard({
                 setContextMenu(null);
                 onOpenTerminal?.(service as ServiceCardData);
             },
-            disabled: !onOpenTerminal || flags.isStopped || flags.isStopping || isUnassigned,
+            disabled: !onOpenTerminal || flags.isStopped || flags.isStopping || service.server_id === null,
         },
     ];
 
     const serviceTypeLabel =
         service.kind === 'database' ? service.db_kind || 'Database' : service.kind === 'compose' ? 'Compose' : 'App';
 
+    const trigger = (
+        <button
+            type="button"
+            ref={triggerRef}
+            onClick={contextMenu ? closeMenu : openMenuFromButton}
+            aria-label={`${service.name} actions`}
+            className="nodrag pointer-events-auto -mr-1 flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+        >
+            <MoreVertical className="size-4" />
+        </button>
+    );
+
+    const overlays = (
+        <>
+            {shownMenu &&
+                createPortal(
+                    <div
+                        ref={menuRef}
+                        data-closed={contextMenu ? undefined : ''}
+                        style={{ top: `${shownMenu.y}px`, left: `${shownMenu.x}px` }}
+                        className="popup-pop fixed z-50 w-44 rounded-lg bg-popover/95 p-1 text-foreground shadow-md backdrop-blur-md"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        {actions.map(({ id, label, Icon, onClick, disabled }) => (
+                            <button
+                                key={id}
+                                type="button"
+                                disabled={disabled}
+                                aria-busy={id === 'deploy' && isDeploying}
+                                onClick={onClick}
+                                className={cn(
+                                    'flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-muted',
+                                    disabled && 'cursor-not-allowed opacity-40 hover:bg-transparent',
+                                )}
+                            >
+                                <Icon
+                                    className={cn(
+                                        'size-3.5 text-foreground',
+                                        id === 'deploy' && isDeploying && 'animate-spin',
+                                    )}
+                                />
+                                {label}
+                            </button>
+                        ))}
+                        <div className="my-1 h-px bg-border/60" />
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setContextMenu(null);
+                                setIsDeleteDialogOpen(true);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-destructive transition-colors hover:bg-destructive/10"
+                        >
+                            <Trash2 className="size-3.5 text-destructive" />
+                            Delete
+                        </button>
+                    </div>,
+                    document.body,
+                )}
+
+            <DeleteServiceDialog
+                isOpen={isDeleteDialogOpen}
+                onClose={() => setIsDeleteDialogOpen(false)}
+                serviceName={service.name}
+                serviceType={serviceTypeLabel}
+                onConfirm={() => router.delete(`/services/${service.id}`, { preserveScroll: true })}
+            />
+            <ConfirmDialog
+                open={isDeployDialogOpen}
+                onClose={() => setIsDeployDialogOpen(false)}
+                onConfirm={() => {
+                    setIsDeployDialogOpen(false);
+                    setDeployRequestPending(true);
+                    router.post(
+                        `/services/${service.id}/deploy`,
+                        { request_id: requestId() },
+                        {
+                            preserveScroll: true,
+                            onFinish: () => setDeployRequestPending(false),
+                        },
+                    );
+                }}
+                title={`Deploy ${service.name}?`}
+                description="Starts a new deployment and may restart the running containers."
+                confirmLabel="Deploy"
+            />
+        </>
+    );
+
+    return { trigger, overlays, openAtPointer, isDeploying };
+}
+
+export function ServiceCard({
+    service,
+    servers,
+    stats,
+    containers,
+    onOpenLogs,
+    onOpenTerminal,
+    selected = false,
+    selecting = false,
+    onToggleSelect,
+}: {
+    service: ServiceCardItem;
+    servers: ServiceCardServer[];
+    stats: ServiceStats | null;
+    containers: LiveContainer[] | null;
+    onOpenLogs: (service: ServiceCardItem) => void;
+    onOpenTerminal?: (service: ServiceCardData) => void;
+    selected?: boolean;
+    /** True while any card is selected, which keeps every checkbox visible. */
+    selecting?: boolean;
+    onToggleSelect?: (service: ServiceCardItem) => void;
+}) {
+    const declared = useMemo(
+        () => (service.kind === 'compose' ? parseComposeServiceNames(pastedCompose(service)) : []),
+        [service],
+    );
+    const stack = service.kind === 'compose' ? stackItems(declared, containers) : [];
+
+    const menu = useServiceMenu({ service, onOpenLogs, onOpenTerminal });
+    const flags = getStatusFlags(service.status);
+    // Actions still follow the recorded status; only what the card claims changes.
+    const unknown = !menu.isDeploying && isStatusUnknown(service.status, service.server_status, containers);
+    const statusKey = unknown ? 'unknown' : flags.statusKey || 'idle';
+    const dotColor = unknown ? 'bg-muted-foreground/40' : getStatusDotColor(flags);
+
+    const srvServer = servers.find((s) => s.id === service.server_id);
+    const isUnassigned = service.server_id === null;
+    const serverName = isUnassigned ? 'Pick a server' : srvServer?.name || `Server ${service.server_id}`;
+
+    const subtitle = {
+        app: 'Application',
+        compose: service.template_id && service.template_id !== service.name ? service.template_id : 'Compose stack',
+        database: service.db_kind || 'Database',
+    }[service.kind];
+
     return (
         <>
-            <div onContextMenu={openContextMenu} className={cn(CARD_SURFACE, 'cursor-pointer')}>
+            <div onContextMenu={menu.openAtPointer} className={cn(CARD_SURFACE, 'cursor-pointer')}>
                 <Link
                     href={`/services/${service.id}`}
                     className="absolute inset-0 z-0 rounded-xl"
@@ -590,17 +727,7 @@ export function ServiceCard({
                         subtitle={subtitle}
                         className={onToggleSelect ? 'pt-5 pl-5' : undefined}
                     >
-                        <div className="flex shrink-0 items-center self-start">
-                            <button
-                                type="button"
-                                ref={triggerRef}
-                                onClick={contextMenu ? closeMenu : openMenuFromButton}
-                                aria-label={`${service.name} actions`}
-                                className="pointer-events-auto -mr-1 flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
-                            >
-                                <MoreVertical className="size-4" />
-                            </button>
-                        </div>
+                        <div className="flex shrink-0 items-center self-start">{menu.trigger}</div>
                     </CardHeader>
 
                     <CardBody className="flex items-center justify-between gap-3 overflow-visible">
@@ -644,76 +771,7 @@ export function ServiceCard({
                 </div>
             </div>
 
-            {shownMenu && (
-                <div
-                    ref={menuRef}
-                    data-closed={contextMenu ? undefined : ''}
-                    style={{ top: `${shownMenu.y}px`, left: `${shownMenu.x}px` }}
-                    className="popup-pop fixed z-50 w-44 rounded-lg bg-popover/95 p-1 text-foreground shadow-md backdrop-blur-md"
-                    onClick={(e) => e.stopPropagation()}
-                >
-                    {actions.map(({ id, label, Icon, onClick, disabled }) => (
-                        <button
-                            key={id}
-                            type="button"
-                            disabled={disabled}
-                            aria-busy={id === 'deploy' && isDeploying}
-                            onClick={onClick}
-                            className={cn(
-                                'flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-muted',
-                                disabled && 'cursor-not-allowed opacity-40 hover:bg-transparent',
-                            )}
-                        >
-                            <Icon
-                                className={cn(
-                                    'size-3.5 text-foreground',
-                                    id === 'deploy' && isDeploying && 'animate-spin',
-                                )}
-                            />
-                            {label}
-                        </button>
-                    ))}
-                    <div className="my-1 h-px bg-border/60" />
-                    <button
-                        type="button"
-                        onClick={() => {
-                            setContextMenu(null);
-                            setIsDeleteDialogOpen(true);
-                        }}
-                        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-destructive transition-colors hover:bg-destructive/10"
-                    >
-                        <Trash2 className="size-3.5 text-destructive" />
-                        Delete
-                    </button>
-                </div>
-            )}
-
-            <DeleteServiceDialog
-                isOpen={isDeleteDialogOpen}
-                onClose={() => setIsDeleteDialogOpen(false)}
-                serviceName={service.name}
-                serviceType={serviceTypeLabel}
-                onConfirm={() => router.delete(`/services/${service.id}`, { preserveScroll: true })}
-            />
-            <ConfirmDialog
-                open={isDeployDialogOpen}
-                onClose={() => setIsDeployDialogOpen(false)}
-                onConfirm={() => {
-                    setIsDeployDialogOpen(false);
-                    setDeployRequestPending(true);
-                    router.post(
-                        `/services/${service.id}/deploy`,
-                        { request_id: requestId() },
-                        {
-                            preserveScroll: true,
-                            onFinish: () => setDeployRequestPending(false),
-                        },
-                    );
-                }}
-                title={`Deploy ${service.name}?`}
-                description="Starts a new deployment and may restart the running containers."
-                confirmLabel="Deploy"
-            />
+            {menu.overlays}
         </>
     );
 }

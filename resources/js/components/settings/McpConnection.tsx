@@ -1,66 +1,117 @@
-import { Check, Copy } from 'lucide-react';
-import { type ReactNode, useEffect, useState } from 'react';
+import { Bot, Braces, Check, Copy } from 'lucide-react';
+import { Fragment, useEffect, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { cn } from '../../lib/utils';
+import { HighlightedTokens, JSON_DOCUMENT, type Kind, scan, type Token } from '../services/queryHighlight';
+import { type Brand, BrandIcon } from '../shared/BrandIcon';
 import { Button } from '../ui/button';
-import { TabBar } from '../ui/tab-bar';
+import { SearchSelect } from '../ui/search-select';
 
-type Client = 'claude' | 'json';
+type Format = 'command' | 'json' | 'toml';
 
-const CLIENTS: { id: Client; label: string }[] = [
-    { id: 'claude', label: 'Claude Code' },
-    { id: 'json', label: 'JSON' },
-];
+interface Client {
+    id: string;
+    label: string;
+    brand: Brand;
+    format: Format;
+    /** The config file the snippet goes in; commands write their own. */
+    file?: string;
+    snippet: (url: string, token: string) => string;
+}
 
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
-type Part = { text: string; tone?: 'muted' | 'placeholder' };
-
-/** One displayed line; `indent` is in characters, so wrapped text hangs under its own line. */
-type Line = { indent: number; parts: Part[] };
-
 const PLACEHOLDER = 'YOUR_TOKEN';
 
-function claudeCommand(url: string, token: string) {
-    return `claude mcp add --transport http openoxide ${url} --header "Authorization: Bearer ${token}"`;
-}
+const json = (value: unknown) => JSON.stringify(value, null, 2);
+const headers = (token: string) => ({ Authorization: `Bearer ${token}` });
 
-function jsonConfig(url: string, token: string) {
-    const server = { type: 'http', url, headers: { Authorization: `Bearer ${token}` } };
-    return JSON.stringify({ mcpServers: { openoxide: server } }, null, 2);
-}
+const CLIENTS: Client[] = [
+    {
+        id: 'claude',
+        label: 'Claude Code',
+        brand: { slug: 'claude-code', fallback: Bot },
+        format: 'command',
+        snippet: (url, token) =>
+            `claude mcp add --transport http openoxide ${url} --header "Authorization: Bearer ${token}"`,
+    },
+    {
+        id: 'codex',
+        label: 'Codex',
+        brand: { slug: 'openai', dark: true, fallback: Bot },
+        format: 'toml',
+        // `codex mcp add` can only read a token from an environment variable.
+        file: '~/.codex/config.toml',
+        snippet: (url, token) =>
+            `[mcp_servers.openoxide]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${token}" }`,
+    },
+    {
+        id: 'antigravity',
+        label: 'Antigravity',
+        brand: { slug: 'google-antigravity', fallback: Bot },
+        format: 'command',
+        // Its flags have to come before the server name.
+        snippet: (url, token) => `agy mcp add --header "Authorization: Bearer ${token}" openoxide ${url}`,
+    },
+    {
+        id: 'cursor',
+        label: 'Cursor',
+        // The default Cursor mark is near-white, so it would vanish on light surfaces.
+        brand: { src: 'https://thesvg.org/icons/cursor/light.svg', mono: true, fallback: Bot },
+        format: 'json',
+        file: '.cursor/mcp.json',
+        snippet: (url, token) => json({ mcpServers: { openoxide: { url, headers: headers(token) } } }),
+    },
+    {
+        id: 'vscode',
+        label: 'VS Code',
+        brand: { slug: 'visual-studio-code', fallback: Bot },
+        format: 'json',
+        file: '.vscode/mcp.json',
+        snippet: (url, token) => json({ servers: { openoxide: { type: 'http', url, headers: headers(token) } } }),
+    },
+    {
+        id: 'json',
+        label: 'JSON',
+        brand: { fallback: Braces },
+        format: 'json',
+        snippet: (url, token) => json({ mcpServers: { openoxide: { type: 'http', url, headers: headers(token) } } }),
+    },
+];
 
-const muted = (text: string): Part => ({ text, tone: 'muted' });
+const COPY_LABELS: Record<Format, string> = { command: 'Copy command', json: 'Copy JSON', toml: 'Copy TOML' };
 
-function withPlaceholder(text: string): Part[] {
-    return text
+const GRAMMARS: Record<Format, { pattern: RegExp; kinds: Kind[] }> = {
+    // The program, its subcommands, flags, then quoted arguments and URLs.
+    command: {
+        pattern: /(^\S+)|((?<=^\S+ )mcp add)|((?<=\s)--[\w-]+)|("[^"]*"|https?:\/\/\S+)/g,
+        kinds: ['keyword', 'type', 'key', 'string'],
+    },
+    json: JSON_DOCUMENT,
+    // Table names, keys, strings, then punctuation.
+    toml: {
+        pattern: /((?<=^\[)[^\]]+)|([\w-]+(?=\s*=))|("[^"]*")|([[\]{}=,])/gm,
+        kinds: ['type', 'key', 'string', 'punctuation'],
+    },
+};
+
+/** The pieces a narrow snippet may break between, so a flag stays with its value. */
+const UNITS: Record<Format, RegExp> = {
+    command: /^\S+ mcp add|--header "\S+ Bearer|--\S+ \S+|\S+/g,
+    json: /\S+/g,
+    toml: /\S+/g,
+};
+
+/** Marks the part of a string the reader has to replace. */
+function markPlaceholder(token: Token): Token[] {
+    if (token.kind !== 'string') return [token];
+    return token.text
         .split(new RegExp(`(${PLACEHOLDER})`))
         .filter(Boolean)
-        .map((part) => (part === PLACEHOLDER ? { text: part, tone: 'placeholder' } : { text: part }));
+        .map((text) => ({ text, kind: text === PLACEHOLDER ? 'fillIn' : 'string' }));
 }
 
-/** Broken at arguments with a trailing backslash, so selecting the text by hand still gives a command that runs. */
-function claudeLines(url: string, token: string): Line[] {
-    return [
-        {
-            indent: 0,
-            parts: [{ text: 'claude mcp add ' }, muted('--transport '), { text: 'http ' }, muted('\\')],
-        },
-        { indent: 2, parts: [{ text: `openoxide ${url} ` }, muted('\\')] },
-        { indent: 2, parts: [muted('--header '), ...withPlaceholder(`"Authorization: Bearer ${token}"`)] },
-    ];
-}
-
-function jsonLines(json: string): Line[] {
-    return json.split('\n').map((line) => {
-        const text = line.trimStart();
-        const [, key = '', value, end] = /^("[^"]*": )?(.*?)(,?)$/.exec(text) ?? [];
-        const parts = value.startsWith('"') ? withPlaceholder(value) : [muted(value)];
-        return { indent: line.length - text.length, parts: [muted(key), ...parts, muted(end)] };
-    });
-}
-
-function CopyButton({ text, label }: { text: string; label: string }) {
+function useCopy(text: string) {
     const [copied, setCopied] = useState(false);
 
     useEffect(() => setCopied(false), [text]);
@@ -71,15 +122,31 @@ function CopyButton({ text, label }: { text: string; label: string }) {
         return () => clearTimeout(timer);
     }, [copied]);
 
+    return { copied, copy: async () => setCopied(await copyText(text)) };
+}
+
+function CopyButton({
+    text,
+    label,
+    variant = 'ghost',
+    className,
+}: {
+    text: string;
+    label: string;
+    variant?: 'ghost' | 'outline';
+    className?: string;
+}) {
+    const { copied, copy } = useCopy(text);
+
     return (
         <Button
             type="button"
-            variant="ghost"
+            variant={variant}
             size="icon"
-            className="ml-auto size-8 shrink-0 text-muted-foreground"
+            className={cn('ml-auto size-8 shrink-0 text-muted-foreground', className)}
             aria-label={copied ? 'Copied' : label}
             title={copied ? 'Copied' : label}
-            onClick={async () => setCopied(await copyText(text))}
+            onClick={copy}
         >
             {copied ? <Check className="text-success" /> : <Copy />}
         </Button>
@@ -98,92 +165,215 @@ function useEndpoint() {
     return endpoint;
 }
 
-function Panel({ children }: { children: ReactNode }) {
+function useSnippet(url: string, token: string) {
+    const [id, setId] = useState(CLIENTS[0].id);
+    const client = CLIENTS.find((option) => option.id === id) ?? CLIENTS[0];
+    const text = client.snippet(url, token);
+
+    return {
+        client,
+        setId,
+        text,
+        tokens: scan(text, GRAMMARS[client.format]).flatMap(markPlaceholder),
+        copyLabel: COPY_LABELS[client.format],
+    };
+}
+
+function TargetFile({ file, className }: { file: string; className?: string }) {
     return (
-        <div className="w-full min-w-0 shrink-0 overflow-hidden rounded-xl border border-border/70 bg-card/40">
-            {children}
-        </div>
+        <p data-testid="mcp-file" className={cn('text-xs leading-5 text-muted-foreground', className)}>
+            Add to <code className="font-mono">{file}</code>
+        </p>
     );
 }
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
-    return (
-        <div className="flex min-h-12 min-w-0 items-center py-1.5 pr-3 pl-5">
-            <span className="w-20 shrink-0 text-xs text-muted-foreground">{label}</span>
-            {children}
-        </div>
-    );
+function sliceTokens(tokens: Token[], from: number, to: number): Token[] {
+    let end = 0;
+    return tokens.flatMap((token) => {
+        const start = end;
+        end += token.text.length;
+        const text = token.text.slice(Math.max(0, from - start), Math.max(0, to - start));
+        return text ? [{ ...token, text }] : [];
+    });
 }
 
-function Snippet({ url, token }: { url: string; token: string }) {
-    const [client, setClient] = useState<Client>('claude');
-    const text = client === 'claude' ? claudeCommand(url, token) : jsonConfig(url, token);
-    const lines = client === 'claude' ? claudeLines(url, token) : jsonLines(text);
+/** Wraps between units with a hanging indent. The breaks are visual only, so selected text stays on one line. */
+function WrappedCode({ text, tokens, units }: { text: string; tokens: Token[]; units: RegExp }) {
+    let offset = 0;
 
-    return (
-        <>
-            <Row label="Client">
-                <TabBar tabs={CLIENTS} current={client} onSelect={setClient} />
-                <CopyButton text={text} label={client === 'claude' ? 'Copy command' : 'Copy JSON'} />
-            </Row>
-            <pre
-                data-testid="mcp-snippet"
-                className="border-t border-border/70 bg-muted/40 px-5 py-3.5 font-mono text-xs leading-5 [overflow-wrap:anywhere] whitespace-pre-wrap text-foreground"
-            >
-                {lines.map(({ indent, parts }, i) => (
-                    <code
-                        key={i}
-                        className="block"
-                        style={{ paddingLeft: `${indent + 2}ch`, textIndent: `-${indent + 2}ch` }}
-                    >
-                        {' '.repeat(indent)}
-                        {parts.map((part, j) => (
-                            <span
-                                key={j}
-                                className={cn(
-                                    part.tone === 'muted' && 'text-muted-foreground',
-                                    part.tone === 'placeholder' && 'rounded-sm bg-accent ring-2 ring-accent',
-                                )}
-                            >
-                                {part.text}
+    return text.split('\n').map((line, index) => {
+        const start = offset;
+        offset += line.length + 1;
+        const indent = line.length - line.trimStart().length + 2;
+        let last = 0;
+
+        return (
+            <code key={index} className="block" style={{ paddingLeft: `${indent}ch`, textIndent: `-${indent}ch` }}>
+                {[...line.matchAll(units)].map((unit) => {
+                    const gap = line.slice(last, unit.index);
+                    last = unit.index + unit[0].length;
+                    return (
+                        <Fragment key={unit.index}>
+                            {gap}
+                            <span className="inline-block max-w-full indent-0 [overflow-wrap:anywhere]">
+                                <HighlightedTokens tokens={sliceTokens(tokens, start + unit.index, start + last)} />
                             </span>
-                        ))}
-                    </code>
-                ))}
-            </pre>
-        </>
+                        </Fragment>
+                    );
+                })}
+            </code>
+        );
+    });
+}
+
+/** The URL is its own copy target; on narrow screens, where it is hidden, the word "Endpoint" is. */
+function EndpointCopy({ url }: { url: string }) {
+    const { copied, copy } = useCopy(url);
+
+    return (
+        <button
+            type="button"
+            aria-label={copied ? 'Endpoint URL copied' : 'Copy endpoint URL'}
+            title="Click to copy endpoint URL"
+            onClick={copy}
+            className="group/endpoint flex min-w-0 cursor-pointer items-center gap-2 rounded-sm text-xs text-muted-foreground decoration-muted-foreground/60 underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+        >
+            <span
+                className={cn(
+                    'shrink-0',
+                    copied
+                        ? 'text-success'
+                        : 'max-xl:underline max-xl:decoration-dotted max-xl:group-hover/endpoint:text-foreground',
+                )}
+            >
+                {copied ? 'Copied' : 'Endpoint'}
+            </span>
+            <code className="hidden min-w-0 truncate font-mono transition-colors duration-150 group-hover/endpoint:text-foreground group-hover/endpoint:underline xl:block">
+                {url}
+            </code>
+        </button>
     );
 }
+
+/** Shares the token table's header tint and hairlines, so the two read as one set. */
+const STRIP = 'border-b border-border/70 bg-[color-mix(in_srgb,var(--foreground)_3%,var(--background))]';
 
 export function McpConnection() {
     const { url, insecure } = useEndpoint();
+    const { client, setId, text, tokens, copyLabel } = useSnippet(url, PLACEHOLDER);
 
     return (
-        <Panel>
-            <div className="border-b border-border/70">
-                <Row label="Endpoint">
-                    <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground" title={url}>
-                        {url}
-                    </code>
-                    <CopyButton text={url} label="Copy endpoint URL" />
-                </Row>
-                {insecure && (
-                    <p role="alert" className="-mt-1.5 pr-5 pb-3 pl-25 text-xs text-warning">
-                        Tokens are sent unencrypted over HTTP. Use HTTPS.
-                    </p>
-                )}
+        <div className="w-full min-w-0 shrink-0 overflow-hidden rounded-xl border border-border/70 bg-card/40">
+            <div className="flex h-10 min-w-0">
+                <div
+                    role="tablist"
+                    aria-label="Client"
+                    className="flex min-w-0 overflow-x-auto overflow-y-hidden [scrollbar-width:none]! xl:shrink-0"
+                >
+                    {CLIENTS.map(({ id, label, brand }) => (
+                        <button
+                            key={id}
+                            type="button"
+                            role="tab"
+                            aria-selected={client.id === id}
+                            onClick={(event) => {
+                                setId(id);
+                                event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                            }}
+                            className={cn(
+                                'group/tab flex shrink-0 cursor-pointer items-center gap-2 border-r border-border/70 px-4 text-xs font-medium transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:ring-inset sm:px-5',
+                                client.id === id
+                                    ? 'text-foreground'
+                                    : cn(STRIP, 'text-muted-foreground hover:text-foreground'),
+                            )}
+                        >
+                            <BrandIcon
+                                brand={brand}
+                                className={cn(
+                                    'size-3.5 transition-opacity duration-150',
+                                    client.id !== id && 'opacity-60 group-hover/tab:opacity-100',
+                                )}
+                            />
+                            {label}
+                        </button>
+                    ))}
+                </div>
+                <div
+                    className={cn(
+                        STRIP,
+                        'flex flex-1 items-center justify-end pr-4 pl-3 max-xl:shrink-0 sm:pr-6.5 xl:min-w-0',
+                    )}
+                >
+                    <EndpointCopy url={url} />
+                </div>
             </div>
-            <Snippet url={url} token={PLACEHOLDER} />
-        </Panel>
+            <div className="flex min-w-0 items-start gap-2 pr-2 sm:pr-4.5">
+                <div className="min-w-0 flex-1 py-3">
+                    {client.file && <TargetFile file={client.file} className="pb-2 pl-4 sm:pl-5" />}
+                    <pre
+                        key={client.id}
+                        data-testid="mcp-snippet"
+                        className="overflow-x-auto pl-4 font-mono text-xs leading-5 whitespace-pre text-foreground sm:pl-5"
+                    >
+                        <code>
+                            <HighlightedTokens tokens={tokens} />
+                        </code>
+                    </pre>
+                </div>
+                <CopyButton text={text} label={copyLabel} className="mt-1.5" />
+            </div>
+            {insecure && (
+                <p role="alert" className="border-t border-border/70 px-4 py-2 text-xs text-warning sm:px-5">
+                    Tokens are sent unencrypted over HTTP. Use HTTPS.
+                </p>
+            )}
+        </div>
     );
 }
 
-export function McpSnippets({ token }: { token: string }) {
+/** Shown once, straight after a token is created: the setup snippets with the real token filled in. */
+export function McpIssuedToken({ token }: { token: string }) {
     const { url } = useEndpoint();
+    const { client, setId, text, tokens, copyLabel } = useSnippet(url, token);
 
     return (
-        <Panel>
-            <Snippet url={url} token={token} />
-        </Panel>
+        <div className="flex flex-col gap-4">
+            <p role="status" className="text-xs leading-5 text-muted-foreground">
+                <span className="font-medium text-foreground">Copy this to connect.</span> The token is shown only once.
+            </p>
+            <div className="flex items-center gap-2">
+                <SearchSelect
+                    className="min-w-0 flex-1"
+                    aria-label="Client"
+                    value={client.id}
+                    options={CLIENTS.map(({ id, label, brand }) => ({
+                        value: id,
+                        label,
+                        icon: <BrandIcon brand={brand} />,
+                    }))}
+                    onValueChange={setId}
+                />
+                <CopyButton text={text} label={copyLabel} variant="outline" className="size-9" />
+            </div>
+            <div className="rounded-lg bg-muted/60 px-2.5 py-3.5 sm:px-3">
+                {client.file && <TargetFile file={client.file} className="pb-2" />}
+                <pre
+                    data-testid="mcp-snippet"
+                    className="font-mono text-[11px] leading-5 whitespace-pre-wrap text-foreground sm:text-xs sm:leading-6"
+                >
+                    <WrappedCode text={text} tokens={tokens} units={UNITS[client.format]} />
+                </pre>
+            </div>
+            <div className="flex min-w-0 items-center gap-3 pl-2.5 sm:pl-3">
+                <span className="shrink-0 text-xs text-muted-foreground">Token</span>
+                <code
+                    data-testid="issued-token"
+                    className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
+                >
+                    {token}
+                </code>
+                <CopyButton text={token} label="Copy token" />
+            </div>
+        </div>
     );
 }

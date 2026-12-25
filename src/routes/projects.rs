@@ -3,7 +3,7 @@ use laravel::prelude::*;
 use laravel::routing::resource;
 
 use crate::http::handlers::{deployment_rollbacks, deployments, overview, projects, templates};
-use crate::routes::{analytics_sync_limit, backup_limit, backup_listing_limit, deploy_limit};
+use crate::routes::{analytics_sync_limit, backup_limit, backup_listing_limit, connection_test_limit, deploy_limit};
 
 pub fn routes(route: &mut Router) {
     route.get("/overview", overview::show);
@@ -86,6 +86,16 @@ pub fn routes(route: &mut Router) {
         "/services/{service}/domains/validate",
         projects::service_domain_validations::store,
     );
+    route.get(
+        "/services/{service}/domain-zones",
+        projects::service_domain_zones::index,
+    );
+    route
+        .post(
+            "/services/{service}/domain-zones/sync",
+            projects::service_domain_zone_syncs::store,
+        )
+        .middleware(connection_test_limit());
     route.patch(
         "/service-domains/{service_domain}",
         projects::service_resources::update_domain,

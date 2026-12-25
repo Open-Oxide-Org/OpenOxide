@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::ChangeMemberRole;
-use crate::http::handlers::overview;
+use crate::http::handlers::{overview, workspaces};
 use crate::models::{AuditChange, User, Workspace, WorkspaceMember, WorkspaceRole};
 
 pub async fn update(
@@ -63,10 +63,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
 
     let removed = member.user_id;
     member.delete().await?;
-    update!(User::query().filter(User::id.eq(removed) & User::active_workspace_id.eq(active.id())) {
-        active_workspace_id: None::<u64>,
-    })
-    .await?;
+    workspaces::revoke(&active.workspace, removed).await?;
 
     AuditRecorded::emit(
         &user,

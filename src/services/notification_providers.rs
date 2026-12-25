@@ -357,6 +357,12 @@ fn in_range(
     }
 }
 
+/// All an email channel needs of its own when a mail provider sends for it.
+pub fn validate_recipients(cfg: &NotificationChannelConfig) -> Result<(), (String, String)> {
+    require(&cfg.to_addresses, "To addresses", "to_addresses")?;
+    emails(&cfg.to_addresses, "To addresses", "to_addresses")
+}
+
 /// Checks `cfg` for `kind`, returning the offending field and message. Secrets must already be merged in.
 pub fn validate(kind: &str, cfg: &NotificationChannelConfig) -> Result<(), (String, String)> {
     match kind {

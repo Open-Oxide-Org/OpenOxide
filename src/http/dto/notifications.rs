@@ -2,7 +2,27 @@ use serde::Serialize;
 
 use crate::services::notifications::NotificationChannelConfig;
 
-use crate::models::NotificationChannel;
+use crate::models::{MailProvider, NotificationChannel};
+
+/// What the channel form shows of a mail provider; never its credentials.
+#[derive(Serialize)]
+pub struct MailProviderChoice {
+    pub id: u64,
+    pub name: String,
+    pub kind: &'static str,
+    pub from_address: String,
+}
+
+impl From<&MailProvider> for MailProviderChoice {
+    fn from(provider: &MailProvider) -> Self {
+        Self {
+            id: provider.id,
+            name: provider.name.clone(),
+            kind: provider.transport().as_str(),
+            from_address: provider.from_address.clone(),
+        }
+    }
+}
 
 /// A channel with the settings its edit form shows. Secrets stay on the server.
 #[derive(Serialize)]
@@ -14,8 +34,17 @@ pub struct NotificationChannelView {
     pub secrets_set: Vec<&'static str>,
 }
 
-impl From<NotificationChannel> for NotificationChannelView {
-    fn from(channel: NotificationChannel) -> Self {
+impl NotificationChannelView {
+    /// A linked channel reads its type and summary from the provider, so edits there show here.
+    pub fn new(mut channel: NotificationChannel, providers: &[MailProvider]) -> Self {
+        let linked = providers
+            .iter()
+            .find(|provider| Some(provider.id) == channel.mail_provider_id);
+        if let Some(provider) = linked {
+            channel.kind = provider.transport().as_str().to_string();
+            let to = channel.config_encrypted.to_addresses.as_deref().unwrap_or_default();
+            channel.summary = format!("{} · {to}", provider.name);
+        }
         let config = channel.config_encrypted.redacted();
         let secrets_set = channel.config_encrypted.secrets_set();
         Self {
@@ -35,6 +64,7 @@ pub struct StoreNotificationChannel {
     #[serde(default)]
     pub is_default: bool,
     pub config: NotificationChannelConfig,
+    pub mail_provider_id: Option<u64>,
 }
 
 #[laravel::input]
@@ -46,6 +76,7 @@ pub struct UpdateNotificationChannel {
     #[serde(default)]
     pub is_default: bool,
     pub config: NotificationChannelConfig,
+    pub mail_provider_id: Option<u64>,
 }
 
 #[laravel::input]
@@ -56,6 +87,7 @@ pub struct TestNotificationChannelInput {
     /// A saved channel whose secrets fill the ones left blank.
     pub channel_id: Option<u64>,
     pub config: NotificationChannelConfig,
+    pub mail_provider_id: Option<u64>,
 }
 
 unique_name_per_user!(

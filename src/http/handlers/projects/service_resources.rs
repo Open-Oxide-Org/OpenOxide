@@ -20,6 +20,8 @@ use crate::models::{
     ServiceSecurity, User,
 };
 use crate::services::deploy::{is_file_name, is_volume_name};
+use crate::services::dns::Dns;
+use crate::services::public_ip;
 use crate::services::routing::{valid_path, valid_reference};
 
 /// Applies a domain change to the proxy without waiting for the next deployment.
@@ -39,6 +41,27 @@ async fn load_service_for_update(user: &User, service_id: u64) -> laravel::Resul
     let service = Service::query().with(Service::project).find_or_fail(service_id).await?;
     user.authorize(ServicePolicy::update, &service).await?;
     Ok(service)
+}
+
+/// Creates the host's DNS record before the domain is saved, so a failure leaves nothing half done.
+async fn point_dns(
+    user: &User,
+    service: &Service,
+    form: &SaveServiceDomain,
+    gateway: &Dns,
+) -> laravel::Result<Option<String>> {
+    let Some(zone_id) = form.dns_zone_id else {
+        return Ok(None);
+    };
+    let Some(project) = service.project.try_loaded() else {
+        return Err(laravel::abort(404));
+    };
+    let server = match service.server_id {
+        Some(id) => Server::find(id).await?,
+        None => None,
+    };
+    let ip = server.as_ref().and_then(public_ip::server_public_ip);
+    actions::dns::point_host(user, project, gateway, zone_id, &form.host, ip).await
 }
 
 fn ensure_belongs_to(schedule: &Schedule, service: &Service) -> laravel::Result<()> {
@@ -142,12 +165,15 @@ fn domain_routing(form: &SaveServiceDomain) -> laravel::Result<DomainRouting> {
 pub async fn store_domain(
     Authenticated(user): Authenticated<User>,
     service: Service,
+    gateway: Inject<Dns>,
     Valid(form): Valid<SaveServiceDomain>,
 ) -> laravel::Result<Redirect> {
     let service = load_service_for_update(&user, service.id).await?;
     let host = form.host.as_str();
     let routing = domain_routing(&form)?;
     ensure_route_free(&service, host, &routing.path, None).await?;
+    // Boxed so its state is not held in the handler future, which tests poll on a small stack.
+    let dns_note = Box::pin(point_dns(&user, &service, &form, &gateway)).await?;
 
     create!(ServiceDomain {
         service_id: service.id,
@@ -186,6 +212,10 @@ pub async fn store_domain(
         }
         _ => "Domain added.",
     };
+    let status = match dns_note {
+        Some(note) => format!("{status} {note}"),
+        None => status.to_string(),
+    };
 
     Ok(redirect!(service_handlers::show, &service).with("status", status))
 }
@@ -193,6 +223,7 @@ pub async fn store_domain(
 pub async fn update_domain(
     Authenticated(user): Authenticated<User>,
     domain: ServiceDomain,
+    gateway: Inject<Dns>,
     Valid(form): Valid<SaveServiceDomain>,
 ) -> laravel::Result<Redirect> {
     let mut domain = ServiceDomain::find_or_fail(domain.id).await?;
@@ -201,6 +232,8 @@ pub async fn update_domain(
     let host = form.host.clone();
     let routing = domain_routing(&form)?;
     ensure_route_free(&service, &host, &routing.path, Some(domain.id)).await?;
+    // Boxed so its state is not held in the handler future, which tests poll on a small stack.
+    let dns_note = Box::pin(point_dns(&user, &service, &form, &gateway)).await?;
 
     let before = domain.clone();
     update!(domain {
@@ -230,7 +263,12 @@ pub async fn update_domain(
     )
     .await;
 
-    Ok(redirect!(service_handlers::show, service_id).with("status", "Domain updated."))
+    let status = match dns_note {
+        Some(note) => format!("Domain updated. {note}"),
+        None => "Domain updated.".to_string(),
+    };
+
+    Ok(redirect!(service_handlers::show, service_id).with("status", status))
 }
 
 pub async fn destroy_domain(

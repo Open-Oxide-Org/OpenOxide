@@ -6,6 +6,7 @@ use laravel::inertia::{self, Page, props};
 use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::url;
+use laravel::validation::invalid;
 use serde::Serialize;
 
 use crate::events::AuditRecorded;
@@ -78,6 +79,22 @@ pub(crate) fn to_view(p: GitProvider) -> GitProviderView {
     }
 }
 
+/// The providers to offer in the UI; a disabled kind stays stored but unlisted.
+pub(crate) fn to_views(providers: Vec<GitProvider>) -> Vec<GitProviderView> {
+    providers
+        .into_iter()
+        .filter(|provider| !git::is_disabled(&provider.provider_type))
+        .map(to_view)
+        .collect()
+}
+
+pub(crate) fn ensure_enabled(kind: &str) -> laravel::Result<()> {
+    if git::is_disabled(kind) {
+        invalid!(provider_type => git::BITBUCKET_DISABLED);
+    }
+    Ok(())
+}
+
 fn github_install_url(url: Option<&str>, slug: &str) -> Option<String> {
     let base = git::base_url("github", url)?;
     Some(format!("{base}/apps/{}/installations/new", urlencoding::encode(slug)))
@@ -105,8 +122,6 @@ pub async fn index(Authenticated(user): Authenticated<User>, session: Session) -
         .get()
         .await?;
 
-    let views: Vec<GitProviderView> = providers.into_iter().map(to_view).collect();
-
     let ssh_keys: Vec<SshKeyOption> = SshKey::query()
         .filter(crate::in_workspace!(SshKey, scope) & SshKey::is_local.is_null())
         .order_by(SshKey::name.asc())
@@ -124,7 +139,7 @@ pub async fn index(Authenticated(user): Authenticated<User>, session: Session) -
     Ok(inertia::render(
         "GitProviders",
         props! {
-            providers => views,
+            providers => to_views(providers),
             sshKeys => ssh_keys,
             manifestState => state,
             oauthRedirectUri => url::to(git_provider_oauth::CALLBACK_PATH),
@@ -139,6 +154,7 @@ pub async fn store(
 ) -> laravel::Result<Redirect> {
     let workspace = Workspace::active(&user).await?;
     let provider_type = form.provider_type.as_deref().unwrap_or("github").to_ascii_lowercase();
+    ensure_enabled(&provider_type)?;
     let mut name = match form.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => name.to_string(),
         None => default_name(user.id, &provider_type).await?,
@@ -194,6 +210,8 @@ pub async fn update(
         .as_deref()
         .unwrap_or(&git_provider.provider_type)
         .to_ascii_lowercase();
+    ensure_enabled(&git_provider.provider_type)?;
+    ensure_enabled(&provider_type)?;
 
     let mut existing = (*git_provider.config_json).clone();
     let incoming = parse_config_map(form.config_json.as_deref().unwrap_or("{}"));
@@ -423,6 +441,7 @@ pub async fn test_raw(
     Valid(form): Valid<TestGitProviderInput>,
 ) -> laravel::Result<Json<ConnectionTest>> {
     let provider_type = form.provider_type.as_deref().unwrap_or("github").to_ascii_lowercase();
+    ensure_enabled(&provider_type)?;
     let cfg = parse_config_map(form.config_json.as_deref().unwrap_or("{}"));
 
     let outcome = git::probe_provider(&provider_type, form.url.as_deref(), &cfg).await;
@@ -435,6 +454,7 @@ pub async fn test_saved(
     mut git_provider: GitProvider,
 ) -> laravel::Result<Json<ConnectionTest>> {
     user.authorize(GitProviderPolicy::update, &git_provider).await?;
+    ensure_enabled(&git_provider.provider_type)?;
 
     let outcome = match git_oauth::ensure_fresh(&mut git_provider).await {
         Ok(()) => {
@@ -498,6 +518,7 @@ pub async fn repos(
     mut git_provider: GitProvider,
 ) -> laravel::Result<Json<Listing<Repository>>> {
     user.authorize(GitProviderPolicy::view, &git_provider).await?;
+    ensure_enabled(&git_provider.provider_type)?;
 
     let result = match git_oauth::ensure_fresh(&mut git_provider).await {
         Ok(()) => git_listing::repositories(&git_provider).await,
@@ -513,6 +534,7 @@ pub async fn branches(
     Query(query): Query<BranchesQuery>,
 ) -> laravel::Result<Json<Listing<String>>> {
     user.authorize(GitProviderPolicy::view, &git_provider).await?;
+    ensure_enabled(&git_provider.provider_type)?;
 
     let repo = query
         .repo

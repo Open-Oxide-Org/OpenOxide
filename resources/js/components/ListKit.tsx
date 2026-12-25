@@ -13,7 +13,17 @@ import {
     X,
     type LucideIcon,
 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import {
+    Children,
+    isValidElement,
+    useCallback,
+    useEffect,
+    useLayoutEffect,
+    useRef,
+    useState,
+    type ComponentProps,
+    type ReactNode,
+} from 'react';
 import { statusDotClass, testStatusLabel } from '../lib/connectionTest';
 import { formatWhen, fullDate } from '../lib/deployment-format';
 import { cn } from '../lib/utils';
@@ -26,6 +36,7 @@ import {
     DropdownMenuTrigger,
 } from './ui/dropdown';
 import { allOption, dotOption } from './shared/OptionIcons';
+import { VirtualCardGrid } from './shared/VirtualCardGrid';
 import { SearchSelect, type SearchSelectOption } from './ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from './ui/sheet';
 
@@ -392,15 +403,17 @@ export function ViewToggle<T extends ArchitectureViewMode = ViewMode>({
     view,
     onChange,
     architecture = false,
+    architectureLabel = 'Architecture view',
 }: {
     view: T;
     onChange: (view: T) => void;
     architecture?: boolean;
+    architectureLabel?: string;
 }) {
     const options = [
         { value: 'grid', label: 'Grid view', icon: LayoutGrid },
         { value: 'list', label: 'List view', icon: List },
-        ...(architecture ? [{ value: 'architecture', label: 'Architecture view', icon: Network }] : []),
+        ...(architecture ? [{ value: 'architecture', label: architectureLabel, icon: Network }] : []),
     ] as { value: ArchitectureViewMode; label: string; icon: typeof List }[];
     return (
         <SlidingGroup
@@ -635,9 +648,19 @@ export function TestStatusLabel({ status }: { status: Parameters<typeof statusDo
     );
 }
 
+/** The resource card grid: scrolls inside the height left by the header and toolbar. */
 export function ViewGrid({ children }: { children: ReactNode }) {
+    // `toArray` drops empty children and keys the rest, which the virtual rows are built from.
+    const items = Children.toArray(children)
+        .filter(isValidElement)
+        .map((node) => ({ id: node.key!, node }));
+
     return (
-        <div className="grid w-full grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))] gap-4">{children}</div>
+        <VirtualCardGrid
+            items={items}
+            renderItem={(item) => item.node}
+            gridClassName="grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))] gap-4"
+        />
     );
 }
 

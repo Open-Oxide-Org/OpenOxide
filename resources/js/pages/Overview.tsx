@@ -1,5 +1,5 @@
 import { Head, Link, router, usePage, usePoll } from '@inertiajs/react';
-import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { formatRate, type MetricSample, percentOf } from '../components/servers/ServerMonitoring';
 import { layoutTimeline, slotMeans } from '../components/servers/show/chartGeometry';
 import {
@@ -23,6 +23,7 @@ import { SearchSelect } from '../components/ui/search-select';
 import { DataTable, Td, Th, Tr } from '../components/ui/table';
 import type { WorkspaceSharedProps } from '../components/workspace/settings-shared';
 import { deploymentTone, formatDuration, formatWhen, fullDate, TONE_STYLE } from '../lib/deployment-format';
+import { revealScrollbar } from '../lib/revealScrollbar';
 import { cn } from '../lib/utils';
 
 interface OverviewServer {
@@ -91,15 +92,7 @@ const DAY_MS = 86_400_000;
 const ROW_PX = 52;
 /** Timeline rows the rail shows at least; a taller window fits more. */
 const LISTED_ROWS = 3;
-/** Service rows the table keeps before the page scrolls instead. */
-const SHORTEST_ROWS = 2;
-/** Heights of the services table: the section heading with its gap, the column head, a row's cell and its border. */
-const SECTION_HEAD_PX = 40;
-const HEAD_PX = 36;
 const SERVICE_CELL_PX = 36;
-const SERVICE_ROW_PX = SERVICE_CELL_PX + 1;
-/** The card's own top and bottom edge. */
-const BORDER_PX = 2;
 const WARN_PERCENT = 75;
 const CRITICAL_PERCENT = 90;
 
@@ -397,33 +390,28 @@ function ServiceRow({ service, project }: { service: OverviewService; project?: 
 /** One row per service, so any count reads the same; a long list scrolls inside the card. */
 function ServiceTable({ services, names }: { services: OverviewService[]; names: Map<number, string> }) {
     return (
-        <div
-            className="relative flex-1"
-            style={{ minHeight: HEAD_PX + Math.min(services.length, SHORTEST_ROWS) * SERVICE_ROW_PX + BORDER_PX }}
-        >
-            <div className="flex max-h-96 flex-col lg:absolute lg:inset-0 lg:max-h-none">
-                <DataTable
-                    storageKey="overview-service-list"
-                    minWidth={0}
-                    head={
-                        <>
-                            <Th first>Service</Th>
-                            <Th width={104}>Status</Th>
-                            <Th className="w-[32%] max-sm:hidden">Domain</Th>
-                            <Th width={80} align="right" className="max-sm:hidden">
-                                CPU
-                            </Th>
-                            <Th width={112} align="right">
-                                Memory
-                            </Th>
-                        </>
-                    }
-                >
-                    {services.map((service) => (
-                        <ServiceRow key={service.id} service={service} project={names.get(service.project_id)} />
-                    ))}
-                </DataTable>
-            </div>
+        <div className="scrollbar-while-scrolling flex h-full flex-col" onScrollCapture={revealScrollbar}>
+            <DataTable
+                storageKey="overview-service-list"
+                minWidth={0}
+                head={
+                    <>
+                        <Th first>Service</Th>
+                        <Th width={104}>Status</Th>
+                        <Th className="w-[32%] max-sm:hidden">Domain</Th>
+                        <Th width={80} align="right" className="max-sm:hidden">
+                            CPU
+                        </Th>
+                        <Th width={112} align="right">
+                            Memory
+                        </Th>
+                    </>
+                }
+            >
+                {services.map((service) => (
+                    <ServiceRow key={service.id} service={service} project={names.get(service.project_id)} />
+                ))}
+            </DataTable>
         </div>
     );
 }
@@ -701,7 +689,7 @@ export default function Overview({
 
                 <div className="grid shrink-0 gap-4 lg:max-h-[54rem] lg:grow lg:grid-cols-[minmax(0,1fr)_17rem] 2xl:grid-cols-[minmax(0,1fr)_21rem]">
                     <div className="flex min-w-0 flex-col gap-4">
-                        <section aria-label="Infrastructure" className="flex flex-col gap-2 lg:flex-1">
+                        <section aria-label="Infrastructure" className="flex flex-col gap-2 lg:h-80 lg:shrink-0">
                             <Heading
                                 title="Infrastructure"
                                 control={selected && <ServerSwitcher servers={servers} selected={selected} />}
@@ -743,18 +731,7 @@ export default function Overview({
                             )}
                         </section>
 
-                        <section
-                            aria-label="Services"
-                            className={cn(
-                                'flex shrink-0 flex-col gap-2',
-                                ranked.length > 0 && 'lg:max-h-(--services-max) lg:grow-999',
-                            )}
-                            style={
-                                {
-                                    '--services-max': `${SECTION_HEAD_PX + HEAD_PX + ranked.length * SERVICE_ROW_PX + BORDER_PX}px`,
-                                } as CSSProperties
-                            }
-                        >
+                        <section aria-label="Services" className="flex shrink-0 flex-col gap-2 lg:min-h-50 lg:flex-1">
                             <Heading title="Services" note={services.length || undefined}>
                                 <span className="flex min-w-0 items-center gap-3">
                                     {projects.slice(0, LISTED_PROJECTS).map((project) => (
@@ -771,16 +748,21 @@ export default function Overview({
                                     </Link>
                                 </span>
                             </Heading>
-                            {ranked.length === 0 ? (
-                                <Empty
-                                    href="/projects"
-                                    action={projects.length > 0 ? 'Open projects' : 'Create project'}
-                                >
-                                    No services in this workspace yet
-                                </Empty>
-                            ) : (
-                                <ServiceTable services={ranked} names={names} />
-                            )}
+                            {/* On desktop the rows are taken out of flow, so their count never sizes the column. */}
+                            <div className="relative h-96 lg:h-auto lg:flex-1">
+                                <div className="flex h-full flex-col lg:absolute lg:inset-0 lg:h-auto">
+                                    {ranked.length === 0 ? (
+                                        <Empty
+                                            href="/projects"
+                                            action={projects.length > 0 ? 'Open projects' : 'Create project'}
+                                        >
+                                            No services in this workspace yet
+                                        </Empty>
+                                    ) : (
+                                        <ServiceTable services={ranked} names={names} />
+                                    )}
+                                </div>
+                            </div>
                         </section>
                     </div>
 

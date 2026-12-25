@@ -1,5 +1,6 @@
 import { Link } from '@inertiajs/react';
 import { ArrowRight } from 'lucide-react';
+import { revealScrollbar } from '../../../lib/revealScrollbar';
 import { cn } from '../../../lib/utils';
 import type { LiveContainer } from '../../shared/liveContainers';
 import { ServiceIcon } from '../../shared/ServiceIcon';
@@ -17,11 +18,6 @@ export type OverviewContainersCardProps = Pick<
 const SWARM_TASK = /\.(\d+|[a-z0-9]{25})\.[a-z0-9]{25}$/;
 /** `project-service-1` */
 const COMPOSE_REPLICA = /^(.+)-(\d+)$/;
-
-/** Rows kept visible before the list scrolls; a taller window shows more. */
-const LISTED = 6;
-/** Height of one row (`h-10`) and its divider. */
-const ROW_PX = 41;
 
 const FOCUS = 'outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset';
 const GRID = 'flex w-full min-w-0 items-center gap-3 px-4 @max-[22rem]:gap-2';
@@ -168,7 +164,7 @@ export function OverviewContainersCard({
           `${runningContainers ?? 0} of ${containers.length} running${unhealthy > 0 ? ` · ${unhealthy} unhealthy` : ''}`;
 
     return (
-        <section aria-label="Containers" className="flex min-w-0 flex-col gap-2">
+        <section aria-label="Containers" className="flex min-w-0 flex-col gap-2 xl:min-h-0">
             <h2 className="flex h-6 shrink-0 items-baseline gap-2 text-[13px] font-medium text-foreground">
                 Containers
                 {note && (
@@ -198,9 +194,12 @@ export function OverviewContainersCard({
                             <span className={MEMORY_COLUMN}>Memory</span>
                             <span className={CPU_COLUMN}>CPU</span>
                         </div>
-                        {/* Out of flow, so a long list never makes the page taller than the minimum does. */}
-                        <div className="relative flex-1" style={{ minHeight: Math.min(rows.length, LISTED) * ROW_PX }}>
-                            <ul className="absolute inset-0 divide-y divide-border/70 overflow-y-auto">
+                        {/* Out of flow, so the row count never sizes the page. */}
+                        <div className="relative min-h-64 flex-1 xl:min-h-0">
+                            <ul
+                                className="scrollbar-while-scrolling absolute inset-0 divide-y divide-border/70 overflow-y-auto overscroll-contain"
+                                onScroll={revealScrollbar}
+                            >
                                 {rows.map((row) => (
                                     <ContainerRow
                                         key={row.container.name}

@@ -11,6 +11,8 @@ pub struct NotificationChannel {
     pub id: u64,
     pub user_id: u64,
     pub workspace_id: Option<u64>,
+    /// Set when an email channel sends through a saved mail provider.
+    pub mail_provider_id: Option<u64>,
     pub name: String,
     pub kind: String,
     pub summary: String,

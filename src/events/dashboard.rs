@@ -62,3 +62,16 @@ impl DashboardInvalidated {
         .await;
     }
 }
+
+/// The workspace the user was working in is gone for them, so an open tab must leave its pages.
+#[derive(Event)]
+#[event(broadcast(name = "workspace.revoked", private = "user.{user_id}", immediately))]
+pub struct WorkspaceRevoked {
+    user_id: u64,
+}
+
+impl WorkspaceRevoked {
+    pub fn new(user_id: u64) -> Self {
+        Self { user_id }
+    }
+}

@@ -31,8 +31,8 @@ import {
     ViewToggle,
     useViewMode,
 } from '../ListKit';
-import { deleteDomain, type DomainValidation, DomainSheet, failedCheck } from './DomainSheet';
-import { csrfToken } from '../../lib/csrfToken';
+import { deleteDomain, DomainSheet } from './DomainSheet';
+import { type DomainValidation, failedCheck, validateDomain as requestValidation } from '../../lib/domainValidation';
 import { cn } from '../../lib/utils';
 import { ListEmpty } from './SettingsSheet';
 import { Button } from '../ui/button';
@@ -267,40 +267,20 @@ export function DomainsTab({
     const validateDomain = async (d: ServiceDomainItem) => {
         setValidating((m) => ({ ...m, [d.id]: true }));
         try {
-            const response = await fetch(`/services/${service.id}/domains/validate`, {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Accept: 'application/json',
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'X-XSRF-TOKEN': csrfToken(),
-                },
-                body: JSON.stringify({
-                    host: d.host,
-                    server_id: service.server_id,
-                    https: d.https,
-                    certificate_type: d.certificate_type || 'letsencrypt',
-                    custom_entrypoint: d.custom_entrypoint,
-                }),
+            const result = await requestValidation(service.id, {
+                host: d.host,
+                server_id: service.server_id,
+                https: d.https,
+                certificate_type: d.certificate_type || 'letsencrypt',
+                custom_entrypoint: d.custom_entrypoint,
             });
-            const result: DomainValidation = response.ok
-                ? ((await response.json()) as DomainValidation)
-                : {
-                      valid: false,
-                      resolved_ips: [],
-                      expected_ip: null,
-                      message: String(
-                          (await response.json().catch(() => null))?.errors?.host?.[0] ??
-                              'Could not validate the domain.',
-                      ),
-                  };
             setValidations((m) => ({ ...m, [d.id]: result }));
             const detail = result.resolved_ips.length
                 ? ` Resolved: ${result.resolved_ips.join(', ')}${result.expected_ip ? ` · Expected: ${result.expected_ip}` : ''}`
                 : '';
             const failed = failedCheck(result);
             if (failed) toast.error(`${d.host}: ${failed.message}`);
+            else if (result.warning) toast.error(`${d.host}: ${result.warning}`);
             else if (result.valid) toast.success(`${d.host}: DNS is valid.${detail}`);
             else toast.error(`${result.message}${detail}`);
         } catch {

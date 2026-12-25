@@ -1,8 +1,19 @@
 import type { DatabaseEngine } from './types';
 
-type Kind = 'keyword' | 'function' | 'string' | 'number' | 'placeholder' | 'key' | 'punctuation' | 'comment' | 'plain';
+export type Kind =
+    | 'keyword'
+    | 'function'
+    | 'type'
+    | 'string'
+    | 'number'
+    | 'placeholder'
+    | 'fillIn'
+    | 'key'
+    | 'punctuation'
+    | 'comment'
+    | 'plain';
 
-interface Token {
+export interface Token {
     text: string;
     kind: Kind;
 }
@@ -13,7 +24,9 @@ const COLORS: Record<Kind, string> = {
     key: 'text-(--syntax-key)',
     string: 'text-(--syntax-string)',
     number: 'text-(--syntax-number)',
+    type: 'text-(--syntax-type)',
     placeholder: 'text-(--syntax-type)',
+    fillIn: 'rounded-sm bg-accent text-(--syntax-number) ring-2 ring-accent',
     punctuation: 'text-muted-foreground',
     comment: 'text-muted-foreground italic',
     plain: '',
@@ -39,8 +52,8 @@ const SQL = {
     kinds: ['comment', 'string', 'plain', 'placeholder', 'number', 'plain', 'punctuation'] as Kind[],
 };
 
-/** A MongoDB command document: keys, then strings, literals, numbers and punctuation. */
-const JSON_DOCUMENT = {
+/** A JSON document or MongoDB command: keys, then strings, literals, numbers and punctuation. */
+export const JSON_DOCUMENT = {
     pattern:
         /("(?:\\.|[^"\\])*"(?=\s*:))|("(?:\\.|[^"\\])*"?)|\b(true|false|null)\b|(-?\b\d+(?:\.\d+)?\b)|([{}[\]:,])/g,
     kinds: ['key', 'string', 'keyword', 'number', 'punctuation'] as Kind[],
@@ -52,7 +65,7 @@ const REDIS_ARGUMENTS = {
     kinds: ['placeholder', 'number'] as Kind[],
 };
 
-function scan(text: string, grammar: { pattern: RegExp; kinds: Kind[] }): Token[] {
+export function scan(text: string, grammar: { pattern: RegExp; kinds: Kind[] }): Token[] {
     const tokens: Token[] = [];
     let last = 0;
     for (const match of text.matchAll(grammar.pattern)) {
@@ -87,8 +100,8 @@ function tokenize(text: string, engine: DatabaseEngine): Token[] {
     return sql(text);
 }
 
-export function HighlightedQuery({ text, engine }: { text: string; engine: DatabaseEngine }) {
-    return tokenize(text, engine).map((token, index) =>
+export function HighlightedTokens({ tokens }: { tokens: Token[] }) {
+    return tokens.map((token, index) =>
         token.kind === 'plain' ? (
             token.text
         ) : (
@@ -97,4 +110,8 @@ export function HighlightedQuery({ text, engine }: { text: string; engine: Datab
             </span>
         ),
     );
+}
+
+export function HighlightedQuery({ text, engine }: { text: string; engine: DatabaseEngine }) {
+    return <HighlightedTokens tokens={tokenize(text, engine)} />;
 }

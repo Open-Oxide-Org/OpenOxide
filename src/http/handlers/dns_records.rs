@@ -18,26 +18,9 @@ pub async fn store(
     let (provider, client) = client(&user, &dns_zone, &gateway).await?;
     let record = input(&provider, &dns_zone, &form)?;
 
-    if let Err(error) = client.create_record(&dns_zone.zone_id, &record).await {
-        invalid!(content => error.to_string());
+    if let Err(error) = actions::dns::create_record(&user, &dns_zone, client.as_ref(), &record).await {
+        invalid!(content => error);
     }
-
-    let details = json!({
-        "zone": dns_zone.name,
-        "type": record.record_type,
-        "content": record.content,
-        "ttl": record.ttl,
-        "proxied": record.proxied,
-    });
-    AuditRecorded::emit(
-        &user,
-        "dns.record_created",
-        "infrastructure",
-        "dns_record",
-        Some(&record.name),
-        Some(&details.to_string()),
-    )
-    .await;
 
     refreshed(&mut dns_zone, client.as_ref(), "DNS record created.").await
 }

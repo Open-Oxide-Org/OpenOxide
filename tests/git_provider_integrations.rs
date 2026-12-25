@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use app::jobs::DeployService;
 use app::models::{Deployment, GitProvider, Project, Server, Service, ServiceKind, User};
 use app::services::deploy::{RepositoryAuth, repository_auth};
-use app::services::git::probe_provider;
+use app::services::git::{is_disabled, probe_provider};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
@@ -16,6 +16,10 @@ use laravel::testing::prelude::*;
 use sha2::Sha256;
 
 const KINDS: [&str; 4] = ["github", "gitlab", "gitea", "bitbucket"];
+
+fn kinds() -> impl Iterator<Item = &'static str> {
+    KINDS.into_iter().filter(|kind| !is_disabled(kind))
+}
 
 fn config(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -65,7 +69,7 @@ async fn every_provider_can_be_saved_edited_and_deleted_without_leaking_secrets(
         "ssh_private_key",
     ];
 
-    for kind in KINDS {
+    for kind in kinds() {
         let mut sent: BTreeMap<String, String> = secrets
             .iter()
             .map(|key| (key.to_string(), format!("hidden-{kind}-{key}")))
@@ -244,7 +248,7 @@ fn fake_listings() -> client::HttpFake {
 async fn private_repositories_and_branches_are_listed_only_with_a_valid_token(app: Application) -> laravel::Result<()> {
     let _http = fake_listings();
 
-    for kind in KINDS {
+    for kind in kinds() {
         for (token, valid) in [("good", true), ("bad", false)] {
             let user = User::factory().create().await?;
             let mut pairs = credentials(kind, token);
@@ -594,13 +598,16 @@ async fn each_providers_signed_push_deploys_once_and_forgeries_are_refused(app: 
         ("gitea", "x-gitea-signature"),
         ("gitea", "x-hub-signature-256"),
         ("bitbucket", "x-hub-signature"),
-    ];
+    ]
+    .into_iter()
+    .filter(|(kind, _)| !is_disabled(kind))
+    .collect::<Vec<_>>();
 
-    for kind in KINDS {
+    for kind in kinds() {
         provider(&user, kind, None, &[("secret", SECRET)]).await?;
     }
 
-    for (index, (kind, header)) in cases.into_iter().enumerate() {
+    for (index, (kind, header)) in cases.iter().copied().enumerate() {
         let repo = format!("https://git.example.com/acme/app{index}");
         let mut service = create!(Service {
             project_id: project.id,

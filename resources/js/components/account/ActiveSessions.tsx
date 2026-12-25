@@ -14,7 +14,7 @@ import {
 import { useEffect, useState, type ReactNode } from 'react';
 import { csrfToken } from '../../lib/csrfToken';
 import { formatWhen, fullDate } from '../../lib/deployment-format';
-import { ConfirmDialog, ListRegion, SearchInput, Toolbar, ToolbarButton } from '../ListKit';
+import { ConfirmDialog, ListRegion, SearchInput, SectionHeader, Toolbar, ToolbarButton } from '../ListKit';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
 import { Checkbox } from '../ui/checkbox';
@@ -264,10 +264,29 @@ export function ActiveSessions() {
 
     return (
         <>
+            <SectionHeader
+                title="Sessions"
+                description="Devices currently signed in to your account."
+                action={
+                    selected.length === 0 &&
+                    sessions?.some((session) => !session.is_current) && (
+                        <Button
+                            type="button"
+                            variant="destructive"
+                            className="h-9 gap-1.5"
+                            disabled={pending}
+                            onClick={() => setConfirming('others')}
+                        >
+                            <LogOut className="size-3.5" />
+                            Sign out others
+                        </Button>
+                    )
+                }
+            />
             {sessions !== null && (
                 <Toolbar
                     action={
-                        selected.length > 0 ? (
+                        selected.length > 0 && (
                             <div className="flex shrink-0 items-center gap-1">
                                 <Button
                                     type="button"
@@ -294,19 +313,6 @@ export function ActiveSessions() {
                                     <X className="size-3.5" />
                                 </Button>
                             </div>
-                        ) : (
-                            sessions?.some((session) => !session.is_current) && (
-                                <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    className="text-muted-foreground"
-                                    disabled={pending}
-                                    onClick={() => setConfirming('others')}
-                                >
-                                    Sign out others
-                                </Button>
-                            )
                         )
                     }
                 >

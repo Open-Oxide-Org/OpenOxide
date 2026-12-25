@@ -1,6 +1,6 @@
 import '../css/app.css';
 import { createInertiaApp, router } from '@inertiajs/react';
-import { configureEcho } from '@laravel/echo-react';
+import { configureEcho, echo, echoIsConfigured } from '@laravel/echo-react';
 import { AppShell } from './components/AppShell';
 import { installTitleTooltips } from './components/ui/tooltip';
 import { RecoveringPusher } from './lib/echoRecovery';
@@ -48,8 +48,11 @@ void createInertiaApp({
 // Prefetched pages embed shared props (active workspace, memberships), so any write may stale them all.
 const mutating = new Set<string>();
 router.on('before', (event) => {
-    const { id, method } = event.detail.visit as { id?: string; method: string };
+    const { id, method, headers } = event.detail.visit;
     if (method !== 'get') {
+        // Lets the server leave this tab out of broadcasts about its own write.
+        const socket = echoIsConfigured() ? echo().socketId() : undefined;
+        if (socket) headers['X-Socket-ID'] = socket;
         mutating.add(String(id));
         router.flushAll();
     }

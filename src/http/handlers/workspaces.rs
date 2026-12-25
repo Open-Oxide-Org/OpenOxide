@@ -1,9 +1,10 @@
+use laravel::broadcast;
 use laravel::model::update;
 use laravel::prelude::*;
 use laravel::validation::invalid;
 use serde::Serialize;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope, WorkspaceRevoked};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::SaveWorkspace;
 use crate::http::handlers::overview;
@@ -180,10 +181,13 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
     }
 
     let name = workspace.name.clone();
-    update!(User::query().filter(User::active_workspace_id.eq(workspace.id)) {
-        active_workspace_id: None::<u64>,
-    })
-    .await?;
+    let members = WorkspaceMember::query()
+        .filter(WorkspaceMember::workspace_id.eq(workspace.id))
+        .get()
+        .await?;
+    for member in members {
+        revoke(&workspace, member.user_id).await?;
+    }
     // Without their workspace these tokens would fall back to another one of the user's.
     ApiToken::query()
         .filter(ApiToken::workspace_id.eq(workspace.id))
@@ -194,6 +198,21 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
     AuditRecorded::emit(&user, "workspace.deleted", "access", "workspace", Some(&name), None).await;
 
     Ok(redirect!(overview::show).with("status", "Workspace deleted."))
+}
+
+/// Takes a workspace away from someone who has lost it, and tells their other open tabs.
+pub(super) async fn revoke(workspace: &Workspace, user_id: u64) -> laravel::Result<()> {
+    if !workspace.release(user_id).await? {
+        DashboardInvalidated::new(user_id, DashboardScope::Settings, None)
+            .after_commit()
+            .await;
+        return Ok(());
+    }
+    if let Err(error) = broadcast::event(WorkspaceRevoked::new(user_id)).to_others().await {
+        tracing::warn!(%error, "Could not broadcast the revoked workspace");
+    }
+
+    Ok(())
 }
 
 pub(super) async fn managed(user: &User, id: u64) -> laravel::Result<(Workspace, WorkspaceRole)> {

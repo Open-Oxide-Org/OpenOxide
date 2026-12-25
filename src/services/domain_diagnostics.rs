@@ -1,7 +1,7 @@
 //! Explains why a browser would call an HTTPS domain "Not Secure": the settings, the proxy and the
 //! certificate actually being served.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,6 +88,8 @@ pub struct Target<'a> {
     /// A custom entrypoint listens on a port only the Traefik config knows, so nothing is probed.
     pub custom_entrypoint: bool,
     pub server: Option<&'a Server>,
+    /// The server's public address, where its own certificate and ports are checked.
+    pub origin: Option<Ipv4Addr>,
     pub resolved: &'a [IpAddr],
     pub dns_valid: bool,
     pub cloudflare: bool,
@@ -112,19 +114,13 @@ pub async fn diagnose(target: Target<'_>) -> Vec<DomainCheck> {
         if lets_encrypt {
             checks.push(acme_email_check(server.proxy_acme_email.as_deref()));
         }
-        let state = match tokio::time::timeout(PROXY_TIMEOUT, proxy::status(server)).await {
-            Ok(Ok(report)) => Ok(report.status),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err("the server did not answer in time".to_string()),
-        };
-        checks.push(proxy_check(state.as_deref().map_err(String::as_str)));
+        checks.push(server_proxy_check(server).await);
     }
     if target.cloudflare {
         checks.push(cloudflare_check(lets_encrypt));
     }
 
-    // Only public addresses are dialled, so the panel cannot be used to inspect its private network.
-    let address = target.resolved.iter().copied().find(|ip| routable(*ip));
+    let address = probe_address(target.server.is_some(), target.origin, target.resolved);
     match address {
         _ if target.custom_entrypoint => {}
         Some(ip) if !local => {
@@ -136,7 +132,15 @@ pub async fn diagnose(target: Target<'_>) -> Vec<DomainCheck> {
             match certificate {
                 Ok(certificate) => {
                     let hint = likely_cause(&target, &checks);
-                    checks.push(certificate_check(&certificate, target.host, &hint));
+                    let mut check = certificate_check(&certificate, target.host, &hint);
+                    // Cloudflare accepts its own origin certificates, which no browser trusts.
+                    if target.cloudflare && matches!(certificate, Certificate::Untrusted { .. }) {
+                        check.status = CheckStatus::Warning;
+                        check
+                            .message
+                            .push_str(" Behind Cloudflare this is fine for an Origin CA certificate.");
+                    }
+                    checks.push(check);
                 }
                 Err(error) => checks.push(DomainCheck::new(CheckKind::Certificate, CheckStatus::Failed, error)),
             }
@@ -144,10 +148,30 @@ pub async fn diagnose(target: Target<'_>) -> Vec<DomainCheck> {
         _ => checks.push(DomainCheck::new(
             CheckKind::Certificate,
             CheckStatus::Warning,
-            "Certificate not probed: the host has no public address.",
+            "Certificate not probed: there is no public address to check.",
         )),
     }
     checks
+}
+
+/// The server's own address, so a CDN in front of the host cannot answer for it. Only public
+/// addresses are dialled, so the panel cannot be used to inspect its private network.
+pub fn probe_address(has_server: bool, origin: Option<Ipv4Addr>, resolved: &[IpAddr]) -> Option<IpAddr> {
+    let candidates: Vec<IpAddr> = if has_server {
+        origin.map(IpAddr::V4).into_iter().collect()
+    } else {
+        resolved.to_vec()
+    };
+    candidates.into_iter().find(|ip| routable(*ip))
+}
+
+pub async fn server_proxy_check(server: &Server) -> DomainCheck {
+    let state = match tokio::time::timeout(PROXY_TIMEOUT, proxy::status(server)).await {
+        Ok(Ok(report)) => Ok(report.status),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("the server did not answer in time".to_string()),
+    };
+    proxy_check(state.as_deref().map_err(String::as_str))
 }
 
 /// Names and addresses no public certificate authority will issue for.

@@ -279,6 +279,8 @@ pub struct ValidateServiceDomain {
     #[serde(default = "default_cert_type")]
     pub certificate_type: CertificateType,
     pub custom_entrypoint: Option<String>,
+    /// The zone picked in the form, needed when two providers hold the same name.
+    pub dns_zone_id: Option<u64>,
 }
 
 #[laravel::input]
@@ -302,6 +304,8 @@ pub struct SaveServiceDomain {
     #[serde(default)]
     pub middlewares: Vec<String>,
     pub service_name: Option<String>,
+    /// Set to have a missing A record for the host created in this zone.
+    pub dns_zone_id: Option<u64>,
 }
 
 #[laravel::input]

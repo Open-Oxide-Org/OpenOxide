@@ -11,6 +11,22 @@ pub enum MailProviderKind {
     Resend,
 }
 
+impl MailProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smtp => "smtp",
+            Self::Resend => "resend",
+        }
+    }
+
+    /// The transport a notification channel kind names, if it is an email one.
+    pub fn of_channel(kind: &str) -> Option<Self> {
+        [Self::Smtp, Self::Resend]
+            .into_iter()
+            .find(|transport| transport.as_str() == kind)
+    }
+}
+
 #[model]
 pub struct MailProvider {
     pub id: u64,

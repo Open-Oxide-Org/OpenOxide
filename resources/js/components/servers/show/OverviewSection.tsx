@@ -1,6 +1,7 @@
 import { Link, router } from '@inertiajs/react';
 import { ArrowRight, TriangleAlert } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { revealScrollbar } from '../../../lib/revealScrollbar';
 import { cn } from '../../../lib/utils';
 import type { AgentStatus } from '../../../types/agent';
 import type { LiveContainer } from '../../shared/liveContainers';
@@ -61,13 +62,7 @@ const APP_STATUS: Record<ServerApplication['status'], { order: number; tone: Dot
     idle: { order: 4, tone: 'muted', label: 'Idle' },
 };
 
-/** Service rows the card keeps visible; a taller window fits more. */
-const LISTED = 6;
-/** Heights of the services table: the column head, a row's cell, the pinned footer and the card's edges. */
-const HEAD_PX = 36;
 const SERVICE_CELL_PX = 40;
-const FOOTER_PX = 40;
-const BORDER_PX = 2;
 
 const FOCUS = 'outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset';
 const SURFACE = 'flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border/70 bg-card';
@@ -250,11 +245,11 @@ export function OverviewSection({
                 onOpen={() => onSelectSection('monitoring')}
             />
 
-            <div className="grid shrink-0 gap-4 lg:grid-cols-2 xl:grow xl:grid-cols-[minmax(0,1.45fr)_minmax(0,1.1fr)_minmax(0,15.5rem)] 2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,19rem)]">
+            <div className="grid shrink-0 gap-4 lg:grid-cols-2 xl:min-h-72 xl:shrink xl:grow xl:basis-105 xl:grid-rows-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1.45fr)_minmax(0,1.1fr)_minmax(0,15.5rem)] 2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,19rem)]">
                 <Column
                     title="Services"
                     note={applications.length > 0 ? appNote : undefined}
-                    className="lg:col-span-2 xl:col-span-1"
+                    className="lg:col-span-2 xl:col-span-1 xl:min-h-0"
                 >
                     {listed.length === 0 ? (
                         <div className={SURFACE}>
@@ -262,17 +257,12 @@ export function OverviewSection({
                             <ViewAll count={0} onClick={() => onSelectSection('services')} />
                         </div>
                     ) : (
-                        <div
-                            className="@container relative flex-1"
-                            style={{
-                                minHeight:
-                                    HEAD_PX +
-                                    Math.min(listed.length, LISTED) * (SERVICE_CELL_PX + 1) +
-                                    FOOTER_PX +
-                                    BORDER_PX,
-                            }}
-                        >
-                            <div className="absolute inset-0 flex flex-col">
+                        /* Rows sit out of flow, so their count never sizes the page. */
+                        <div className="@container relative min-h-96 flex-1 xl:min-h-0">
+                            <div
+                                className="scrollbar-while-scrolling absolute inset-0 flex flex-col"
+                                onScrollCapture={revealScrollbar}
+                            >
                                 <DataTable
                                     storageKey="server-overview-services"
                                     minWidth={0}

@@ -27,6 +27,14 @@ pub fn setting<'a>(config: &'a BTreeMap<String, String>, key: &str) -> Option<&'
         .filter(|value| !value.is_empty())
 }
 
+/// Flip to `true` to offer Bitbucket again. Its stored rows and integration code stay in place.
+pub const BITBUCKET_ENABLED: bool = false;
+pub const BITBUCKET_DISABLED: &str = "Bitbucket support is currently disabled.";
+
+pub fn is_disabled(kind: &str) -> bool {
+    !BITBUCKET_ENABLED && kind.eq_ignore_ascii_case("bitbucket")
+}
+
 /// The provider's web address, defaulting to its public host and to `https://`.
 pub fn base_url(kind: &str, url: Option<&str>) -> Option<String> {
     let default = match kind {

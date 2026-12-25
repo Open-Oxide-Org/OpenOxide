@@ -10,6 +10,7 @@ use crate::events::GitPushed;
 use crate::http::dto::errors::ApiError;
 use crate::models::{GitProvider, Project, Service, ServiceKind, User};
 use crate::services::deploy::repository_aliases;
+use crate::services::git;
 
 /// A delivery, reduced to what deciding on a deployment needs.
 struct Delivery {
@@ -394,6 +395,13 @@ pub async fn gitea(request: Request) -> laravel::Result<(StatusCode, Json<Value>
 }
 
 pub async fn bitbucket(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    if !git::BITBUCKET_ENABLED {
+        return Err(ApiError::response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "bitbucket_disabled",
+            git::BITBUCKET_DISABLED,
+        ));
+    }
     let proof = prefixed_signature(&request, "x-hub-signature").ok_or_else(unauthorized)?;
     let body = request.content().ok_or_else(unauthorized)?.to_vec();
     let pushes = match request.header("x-event-key") {

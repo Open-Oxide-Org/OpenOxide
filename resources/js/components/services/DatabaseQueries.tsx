@@ -1,5 +1,5 @@
 import { ArrowDownWideNarrow, Copy, Database, Search, ShieldAlert } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
@@ -9,8 +9,6 @@ import { DatabaseTabLayout, useDatabaseSource } from './databaseSource';
 import type { StudioTargetState } from './DatabaseStudioTab';
 import { type Choices, filterQueries, NO_CHOICES } from './queryFilters';
 import { HighlightedQuery } from './queryHighlight';
-import { sampleQueries } from './queriesSampleData';
-import { SampleDataToggle } from './SampleDataToggle';
 import { EmptyState } from './ServiceMonitoringTab';
 import type { DatabaseEngine, ServiceDetail } from './types';
 
@@ -247,8 +245,6 @@ function ContainerQueries({
     const [search, setSearch] = useState('');
     const [choices, setChoices] = useState<Choices>(NO_CHOICES);
     const [sort, setSort] = useState<Sort>(null);
-    const [sampling, setSampling] = useState(false);
-    const sample = useMemo(() => (sampling ? sampleQueries(engine, view) : null), [sampling, engine, view]);
 
     const load = useCallback(
         async (signal: AbortSignal) => {
@@ -301,7 +297,7 @@ function ContainerQueries({
     }
     const current = answer?.view === view ? answer : null;
     const answered = current?.supported && current.available && current.status === 'ok';
-    const shown = sample ?? (answered ? current : null);
+    const shown = answered ? current : null;
     const entries = shown?.entries ?? [];
     const { rows, menus } = filterQueries(entries, { view, engine, search, choices });
     // With no rows to say which figures the engine reports, every one a slow query can carry is offered.
@@ -420,13 +416,12 @@ function ContainerQueries({
                 )}
                 {filtered && <ClearFilters onClick={clearFilters} />}
             </Toolbar>
-            {failed && current && !sample && (
+            {failed && current && (
                 <p role="alert" className="text-xs text-destructive">
                     Queries could not be refreshed.
                 </p>
             )}
             {body()}
-            <SampleDataToggle checked={sampling} onChange={setSampling} />
         </section>
     );
 }

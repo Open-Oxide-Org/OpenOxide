@@ -795,7 +795,7 @@ impl Executor {
         let Some(channel) = channel else {
             return StepResult::failed("The notification channel was not found in this workspace.");
         };
-        match notifications::send_alert(&channel.kind, &channel.config_encrypted, title, message).await {
+        match notifications::send_to_channel(&channel, title, message).await {
             Ok(()) => StepResult::succeeded(format!("Sent to {}.", channel.name)),
             Err(error) => StepResult::failed(format!("Could not notify {}: {error}", channel.name)),
         }

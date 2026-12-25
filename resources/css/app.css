@@ -80,6 +80,17 @@ main [data-slot='page-inset'] {
     background-color: color-mix(in oklch, var(--foreground) 30%, transparent);
 }
 
+/* The thumb shows only while the element carries `data-scrolling`; the gutter stays, so nothing shifts. */
+.scrollbar-while-scrolling:not([data-scrolling]),
+.scrollbar-while-scrolling:not([data-scrolling]) * {
+    scrollbar-color: transparent transparent;
+}
+
+.scrollbar-while-scrolling:not([data-scrolling])::-webkit-scrollbar-thumb,
+.scrollbar-while-scrolling:not([data-scrolling]) *::-webkit-scrollbar-thumb {
+    background-color: transparent;
+}
+
 .no-scrollbar {
     scrollbar-width: none;
     -ms-overflow-style: none;

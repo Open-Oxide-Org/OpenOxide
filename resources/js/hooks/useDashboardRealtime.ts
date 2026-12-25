@@ -97,6 +97,7 @@ interface DashboardProps {
 
 const DEBOUNCE_MS = 150;
 const EVENT = '.dashboard.invalidated';
+const REVOKED = '.workspace.revoked';
 
 export const DashboardRealtimeConnected = createContext(false);
 
@@ -180,7 +181,14 @@ export function useDashboardRealtime(userId: number | undefined) {
         const unsubscribe = client.connector.onConnectionChange((status) => {
             if (status !== 'connected') setSubscribedUser(undefined);
         });
+        // The page on screen belongs to a workspace this user can no longer see.
+        function leaveWorkspace() {
+            pending = undefined;
+            router.flushAll();
+            router.visit('/overview', { replace: true });
+        }
         channel.listen(EVENT, invalidate);
+        channel.listen(REVOKED, leaveWorkspace);
         // Subscription confirmation also fires after reconnect, once missed events can be recovered.
         function onSubscribed() {
             setSubscribedUser(userId);
@@ -199,6 +207,7 @@ export function useDashboardRealtime(userId: number | undefined) {
             clearTimeout(timer);
             unsubscribe();
             channel.stopListening(EVENT, invalidate);
+            channel.stopListening(REVOKED, leaveWorkspace);
             channel.subscription.unbind('pusher:subscription_succeeded', onSubscribed);
             channel.subscription.unbind('pusher:subscription_error', onError);
             setSubscribedUser(undefined);

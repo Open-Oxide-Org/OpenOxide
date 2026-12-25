@@ -19,6 +19,8 @@ pub mod service_bulk_actions;
 pub mod service_database_metrics;
 pub mod service_database_queries;
 pub mod service_domain_validations;
+pub mod service_domain_zone_syncs;
+pub mod service_domain_zones;
 pub mod service_drops;
 pub mod service_resources;
 pub mod service_scalings;
@@ -36,6 +38,7 @@ use crate::models::{
     AuditChange, Deployment, DeploymentStatus, Environment, GitProvider, Project, ProjectPolicy, Registry, Server,
     ServerStatus, Service, Tag, User, VaultProvider, Workspace,
 };
+use crate::services::topology;
 
 fn slugify(input: &str) -> String {
     let slug = input.slug();
@@ -136,6 +139,15 @@ pub async fn show(Authenticated(user): Authenticated<User>, project: Project) ->
             .get(),
     )?;
 
+    let dependencies: Vec<_> = topology::project_edges(&services, &servers, &environments)
+        .await?
+        .into_iter()
+        .map(|edge| ProjectDependency {
+            source_service_id: edge.source_service_id,
+            target_service_id: edge.target_service_id,
+            env_key: edge.env_key,
+        })
+        .collect();
     let environment_views: Vec<EnvironmentView> = environments.into_iter().map(EnvironmentView::from).collect();
     let service_ids: Vec<_> = services.iter().map(|service| service.id).collect();
     let active_service_ids: HashSet<_> = Deployment::query()
@@ -157,9 +169,10 @@ pub async fn show(Authenticated(user): Authenticated<User>, project: Project) ->
         props! {
             project => project,
             services => service_views,
+            dependencies => dependencies,
             servers => servers,
             environments => environment_views,
-            gitProviders => git_providers.into_iter().map(crate::http::handlers::git_providers::to_view).collect::<Vec<_>>(),
+            gitProviders => crate::http::handlers::git_providers::to_views(git_providers),
             registries => registries,
             vaultProviders => vault_providers,
         },
@@ -171,6 +184,14 @@ struct ProjectServiceView {
     #[serde(flatten)]
     service: ServiceView,
     has_active_deployment: bool,
+}
+
+/// One service calling another, with the name (never the value) of the variable that links them.
+#[derive(Serialize)]
+struct ProjectDependency {
+    source_service_id: u64,
+    target_service_id: u64,
+    env_key: String,
 }
 
 async fn resolve_tag_ids(user_id: u64, tag_ids: &[u64], tag_names: &[String]) -> laravel::Result<Vec<u64>> {

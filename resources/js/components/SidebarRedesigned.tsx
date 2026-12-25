@@ -3,11 +3,13 @@ import {
     Activity,
     Bell,
     Bot,
+    Cable,
     ChevronRight,
     ChevronLeft,
     CircleHelp,
     ClipboardList,
     Clock,
+    Code,
     Database,
     DatabaseBackup,
     FileKey,
@@ -20,6 +22,7 @@ import {
     LayoutDashboard,
     Lock,
     MonitorSmartphone,
+    Network,
     PanelLeft,
     PanelLeftOpen,
     Package,
@@ -27,6 +30,8 @@ import {
     Rocket,
     Search,
     Server,
+    Settings,
+    SlidersHorizontal,
     Tags,
     Users,
     Workflow,
@@ -52,13 +57,15 @@ interface Item {
     requires?: 'panelAdmin';
 }
 
-interface Group {
+interface GroupBase {
     id: string;
     label: string;
     items: Item[];
     defaultOpen: boolean;
-    pinned?: boolean;
 }
+
+/** A pinned group shows its items without a header, so only collapsible ones carry an icon. */
+type Group = GroupBase & ({ pinned: true } | { pinned?: false; icon: Icon });
 
 const GROUPS: Group[] = [
     {
@@ -77,6 +84,7 @@ const GROUPS: Group[] = [
     {
         id: 'infrastructure',
         label: 'Infrastructure',
+        icon: Network,
         defaultOpen: true,
         items: [
             { label: 'Servers', href: '/servers', icon: Server },
@@ -88,6 +96,7 @@ const GROUPS: Group[] = [
     {
         id: 'connections',
         label: 'Connections',
+        icon: Cable,
         defaultOpen: false,
         items: [
             { label: 'SSH keys', href: '/ssh-keys', icon: KeyRound },
@@ -103,6 +112,7 @@ const GROUPS: Group[] = [
     {
         id: 'manage',
         label: 'Manage',
+        icon: SlidersHorizontal,
         defaultOpen: true,
         items: [
             { label: 'Tags', href: '/tags', icon: Tags },
@@ -113,6 +123,7 @@ const GROUPS: Group[] = [
     {
         id: 'settings',
         label: 'Settings',
+        icon: Settings,
         defaultOpen: false,
         items: [
             { label: 'Sessions', href: '/settings/sessions', icon: MonitorSmartphone },
@@ -126,6 +137,7 @@ const GROUPS: Group[] = [
               {
                   id: 'developer',
                   label: 'Developer',
+                  icon: Code,
                   defaultOpen: true,
                   items: [{ label: 'SQLite Studio', href: '/dev/db', icon: Database }],
               },
@@ -168,6 +180,9 @@ function RowIcon({ icon: Icon, active }: { icon: Icon; active: boolean }) {
         />
     );
 }
+
+const SEARCH_SHORTCUT =
+    typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K';
 
 function withTip(collapsed: boolean, label: string, node: ReactElement, key?: string) {
     return (
@@ -331,7 +346,6 @@ function GroupSection({
     currentPath: string;
     onNavigate?: () => void;
 }) {
-    if (group.pinned) open = true;
     const hasActive = group.items.some((i) => !i.disabled && isActive(currentPath, i.href));
     if (group.items.length === 1) {
         return <Row item={group.items[0]} active={hasActive} collapsed={false} onNavigate={onNavigate} />;
@@ -352,7 +366,14 @@ function GroupSection({
         );
     }
     return (
-        <CollapsibleSection id={group.id} label={group.label} hasActive={hasActive} open={open} onToggle={onToggle}>
+        <CollapsibleSection
+            id={group.id}
+            label={group.label}
+            icon={group.icon}
+            hasActive={hasActive}
+            open={open}
+            onToggle={onToggle}
+        >
             {group.items.map((item) => (
                 <Row
                     key={item.href}
@@ -369,6 +390,7 @@ function GroupSection({
 function CollapsibleSection({
     id,
     label,
+    icon,
     hasActive,
     open,
     onToggle,
@@ -376,6 +398,7 @@ function CollapsibleSection({
 }: {
     id: string;
     label: string;
+    icon: Icon;
     hasActive: boolean;
     open: boolean;
     onToggle: () => void;
@@ -391,16 +414,16 @@ function CollapsibleSection({
                 onClick={onToggle}
                 className={`${ROW} cursor-pointer text-left font-medium ${hasActive ? 'text-foreground' : QUIET}`}
             >
-                <span className="flex size-4 shrink-0 items-center justify-center">
-                    <ChevronRight
-                        className={`size-3.5 text-muted-foreground/80 transition-[color,rotate] duration-200 ease-out group-hover/item:text-foreground motion-reduce:transition-none ${open ? 'rotate-90' : ''}`}
-                        strokeWidth={2}
-                    />
-                </span>
+                <RowIcon icon={icon} active={hasActive} />
                 <span className="min-w-0 flex-1 truncate">{label}</span>
                 {hasActive && !open && (
-                    <span aria-hidden="true" className="mr-1 size-1.5 shrink-0 rounded-full bg-foreground/60" />
+                    <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-foreground/60" />
                 )}
+                <ChevronRight
+                    aria-hidden="true"
+                    className={`size-3.5 shrink-0 text-muted-foreground/80 transition-[color,rotate] duration-200 ease-out group-hover/item:text-foreground motion-reduce:transition-none ${open ? 'rotate-90' : ''}`}
+                    strokeWidth={2}
+                />
             </button>
             <div
                 id={bodyId}
@@ -463,6 +486,7 @@ function ContextItems({
                 key={group.id}
                 id={group.id}
                 label={group.label}
+                icon={group.icon}
                 hasActive={members.some((i) => i.id === context.active)}
                 open={open[group.id] ?? group.defaultOpen}
                 onToggle={() => onToggle(group.id)}
@@ -532,7 +556,6 @@ export function RedesignedSidebarPanel({
     });
 
     const inputRef = useRef<HTMLInputElement>(null);
-    const [searchOpen, setSearchOpen] = useState(false);
     const matches = needle
         ? groups
               .map((g) => ({
@@ -544,19 +567,13 @@ export function RedesignedSidebarPanel({
     const firstMatch = matches.flatMap((g) => g.items).find((i) => !i.disabled);
 
     const hasSearch = !sidebarContext;
-    const showSearch = hasSearch && !collapsed && (searchOpen || query !== '');
-    const revealSearch = () => {
-        setSearchOpen(true);
+    const focusSearch = () => {
         if (collapsed) onToggleCollapsed?.();
         // Next frame: the input has mounted, and the shell's page-search shortcut has already run.
         requestAnimationFrame(() => {
             inputRef.current?.focus();
             inputRef.current?.select();
         });
-    };
-    const closeSearch = () => {
-        setQuery('');
-        setSearchOpen(false);
     };
 
     useEffect(() => {
@@ -565,7 +582,7 @@ export function RedesignedSidebarPanel({
             if (event.key.toLowerCase() !== 'k' || !(event.ctrlKey || event.metaKey)) return;
             if (collapsed && !onToggleCollapsed) return;
             event.preventDefault();
-            revealSearch();
+            focusSearch();
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
@@ -577,39 +594,24 @@ export function RedesignedSidebarPanel({
 
     return (
         <TooltipProvider delay={0} closeDelay={0}>
+            {/* The 9px offset is the page panel's margin and border, which puts this row on the top bar's centre line. */}
             <div
-                className={`flex shrink-0 items-center ${collapsed ? 'flex-col gap-0.5 pt-3 pb-1' : 'mt-2 h-12 gap-0.5'} ${pad}`}
+                className={`mt-[9px] flex h-12 shrink-0 items-center gap-2 ${collapsed ? 'justify-center' : 'justify-between'} ${pad}`}
             >
-                <div className={collapsed ? 'w-full' : 'min-w-0 flex-1'}>
-                    <WorkspaceSwitcher compact collapsed={collapsed} onNavigate={onNavigate} />
+                <div className={collapsed ? '' : 'min-w-0 flex-1'}>
+                    <WorkspaceSwitcher collapsed={collapsed} onNavigate={onNavigate} />
                 </div>
-                {hasSearch &&
-                    (collapsed ? (
-                        onToggleCollapsed &&
-                        withTip(
-                            true,
-                            'Search (Ctrl+K)',
-                            <button
-                                type="button"
-                                onClick={revealSearch}
-                                aria-label="Search pages"
-                                className={`${ROW} ${RAIL} ${QUIET} cursor-pointer`}
-                            >
-                                <Search className="size-4 shrink-0" strokeWidth={1.7} />
-                            </button>,
-                        )
-                    ) : (
-                        <button
-                            type="button"
-                            onClick={revealSearch}
-                            aria-label="Search pages"
-                            aria-expanded={showSearch}
-                            title="Search (Ctrl+K)"
-                            className={HEADER_BUTTON}
-                        >
-                            <Search className="size-4" strokeWidth={1.7} />
-                        </button>
-                    ))}
+                {!collapsed && onToggleCollapsed && (
+                    <button
+                        type="button"
+                        onClick={onToggleCollapsed}
+                        aria-label="Collapse sidebar"
+                        title="Collapse sidebar"
+                        className={HEADER_BUTTON}
+                    >
+                        <PanelLeft className="size-4" strokeWidth={1.7} />
+                    </button>
+                )}
                 {!onToggleCollapsed && onNavigate && (
                     <button
                         type="button"
@@ -618,44 +620,44 @@ export function RedesignedSidebarPanel({
                         title="Close navigation"
                         className={HEADER_BUTTON}
                     >
-                        <PanelLeft className="size-4" strokeWidth={1.7} />
+                        <X className="size-4" strokeWidth={1.7} />
                     </button>
                 )}
-                {onToggleCollapsed &&
-                    (collapsed ? (
-                        withTip(
-                            true,
-                            'Expand sidebar',
-                            <button
-                                type="button"
-                                onClick={onToggleCollapsed}
-                                aria-label="Expand sidebar"
-                                className={`${ROW} ${RAIL} ${QUIET} cursor-pointer`}
-                            >
-                                <PanelLeftOpen className="size-4" strokeWidth={1.7} />
-                            </button>,
-                        )
-                    ) : (
+            </div>
+
+            {collapsed && onToggleCollapsed && (
+                <div className={`flex shrink-0 flex-col items-center gap-0.5 pb-1 ${pad}`}>
+                    {withTip(
+                        true,
+                        'Expand sidebar',
                         <button
                             type="button"
                             onClick={onToggleCollapsed}
-                            aria-label="Collapse sidebar"
-                            title="Collapse sidebar"
-                            className={HEADER_BUTTON}
+                            aria-label="Expand sidebar"
+                            className={`${ROW} ${RAIL} ${QUIET} cursor-pointer`}
                         >
-                            <PanelLeft className="size-4" strokeWidth={1.7} />
-                        </button>
-                    ))}
-                {collapsed && <div aria-hidden="true" className="mt-1 h-px w-5 bg-sidebar-border" />}
-            </div>
+                            <PanelLeftOpen className="size-4" strokeWidth={1.7} />
+                        </button>,
+                    )}
+                    {hasSearch &&
+                        withTip(
+                            true,
+                            `Search pages (${SEARCH_SHORTCUT})`,
+                            <button
+                                type="button"
+                                onClick={focusSearch}
+                                aria-label="Search pages"
+                                className={`${ROW} ${RAIL} ${QUIET} cursor-pointer`}
+                            >
+                                <Search className="size-4" strokeWidth={1.7} />
+                            </button>,
+                        )}
+                    <div aria-hidden="true" className="mt-1 h-px w-5 bg-sidebar-border" />
+                </div>
+            )}
 
-            {showSearch && (
-                <div className="relative mx-3 shrink-0 pb-1">
-                    <Search
-                        aria-hidden="true"
-                        className="pointer-events-none absolute top-4 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground/70"
-                        strokeWidth={1.8}
-                    />
+            {hasSearch && !collapsed && (
+                <div className={`group/search relative shrink-0 pt-1 pb-1.5 ${pad}`}>
                     <input
                         ref={inputRef}
                         type="text"
@@ -666,28 +668,51 @@ export function RedesignedSidebarPanel({
                             if (e.key === 'Escape') {
                                 e.preventDefault();
                                 e.stopPropagation();
-                                closeSearch();
+                                setQuery('');
+                                e.currentTarget.blur();
                             } else if (e.key === 'Enter' && firstMatch) {
                                 e.preventDefault();
                                 router.visit(firstMatch.href);
-                                closeSearch();
+                                setQuery('');
+                                e.currentTarget.blur();
                                 onNavigate?.();
                             }
                         }}
-                        placeholder="Search pages"
+                        placeholder="Search"
                         aria-label="Search pages"
+                        aria-keyshortcuts="Control+K Meta+K"
                         autoComplete="off"
                         spellCheck={false}
-                        className="h-8 w-full rounded-lg border border-sidebar-border bg-background/40 pr-8 pl-8 text-[13px] text-foreground transition-colors outline-none placeholder:text-muted-foreground/60 hover:border-border focus:border-ring/60 focus:ring-2 focus:ring-ring/25"
+                        className="block h-9 w-full rounded-lg border border-sidebar-border bg-transparent pr-14 pl-[33px] text-[13px] text-foreground transition-colors outline-none placeholder:text-muted-foreground hover:border-input focus:border-ring/60 focus:ring-2 focus:ring-ring/25 md:h-8"
                     />
-                    <button
-                        type="button"
-                        aria-label="Close search"
-                        onClick={closeSearch}
-                        className="absolute top-4 right-1.5 flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:text-foreground"
-                    >
-                        <X className="size-3" strokeWidth={2} />
-                    </button>
+                    <div className="pointer-events-none absolute inset-x-3 top-1 flex h-9 items-center justify-between pr-2.5 pl-2 md:h-8">
+                        <Search
+                            aria-hidden="true"
+                            className="size-4 text-muted-foreground/80 transition-colors group-hover/search:text-foreground"
+                            strokeWidth={1.7}
+                        />
+                        {query ? (
+                            <button
+                                type="button"
+                                aria-label="Clear search"
+                                title="Clear search"
+                                onClick={() => {
+                                    setQuery('');
+                                    inputRef.current?.focus();
+                                }}
+                                className="pointer-events-auto flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+                            >
+                                <X className="size-3.5" strokeWidth={1.7} />
+                            </button>
+                        ) : (
+                            <kbd
+                                aria-hidden="true"
+                                className="hidden font-sans text-[11px] text-muted-foreground/80 group-focus-within/search:hidden md:block"
+                            >
+                                {SEARCH_SHORTCUT}
+                            </kbd>
+                        )}
+                    </div>
                 </div>
             )}
 

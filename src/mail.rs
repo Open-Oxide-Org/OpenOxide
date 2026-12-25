@@ -27,3 +27,20 @@ impl WorkspaceInvited {
         }
     }
 }
+
+/// An alert sent to an email notification channel through its mail provider.
+#[derive(Mailable)]
+#[mail(subject = "{title}")]
+pub struct ChannelAlert {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+impl ChannelAlert {
+    pub fn new(title: &str, body: &str) -> Self {
+        Self {
+            title: title.to_string(),
+            lines: body.lines().map(str::to_string).collect(),
+        }
+    }
+}

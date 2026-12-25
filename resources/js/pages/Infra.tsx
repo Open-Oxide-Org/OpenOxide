@@ -511,19 +511,32 @@ function ConfirmDialog({ request, onClose }: { request: ConfirmRequest | null; o
     );
 }
 
-function ProxySettingsSheet({
-    server,
-    applying,
-    unsavedNote,
-    onApply,
-    onClose,
-}: {
+type ProxySettingsProps = {
     server: ServerItem;
     applying: boolean;
     unsavedNote: string;
     onApply: (settings: ProxySettings, onError: (message: string) => void) => void;
+};
+
+function ProxySettingsSheet({
+    open,
+    onClose,
+    ...props
+}: ProxySettingsProps & {
+    open: boolean;
     onClose: () => void;
 }) {
+    return (
+        <Sheet open={open} onOpenChange={(next) => !next && onClose()}>
+            <SheetContent className="p-0 data-[side=right]:w-[calc(100%-1.5rem)] sm:data-[side=right]:w-[430px]">
+                <ProxySettingsForm {...props} />
+            </SheetContent>
+        </Sheet>
+    );
+}
+
+// Mounted inside SheetContent, so its state resets once the close transition has finished.
+function ProxySettingsForm({ server, applying, unsavedNote, onApply }: ProxySettingsProps) {
     const [email, setEmail] = useState(server.proxy_acme_email ?? '');
     const [https, setHttps] = useState(server.proxy_https_enabled);
     const [redirect, setRedirect] = useState(server.proxy_http_redirect);
@@ -562,83 +575,81 @@ function ProxySettingsSheet({
     };
 
     return (
-        <Sheet open onOpenChange={(open) => !open && onClose()}>
-            <SheetContent className="p-0 data-[side=right]:w-[calc(100%-1.5rem)] sm:data-[side=right]:w-[430px]">
-                <SheetHeader>
-                    <SheetTitle>Proxy / TLS Settings</SheetTitle>
-                    <SheetDescription className="break-words">Traefik on {server.name}</SheetDescription>
-                </SheetHeader>
-                <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
-                    <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-5">
-                        <div className="flex flex-col gap-1.5">
-                            <label htmlFor={emailId} className="text-[13px] font-medium">
-                                Let&apos;s Encrypt Email
-                            </label>
-                            <Input
-                                id={emailId}
-                                type="email"
-                                maxLength={254}
-                                autoComplete="email"
-                                placeholder="you@example.com"
-                                value={email}
-                                onChange={(event) => setEmail(event.target.value)}
-                                aria-describedby={hintId}
-                                aria-invalid={error !== null}
-                            />
-                            <p id={hintId} className="text-xs text-muted-foreground">
-                                {email.trim()
-                                    ? 'Used for certificate expiry and account notices.'
-                                    : "Required to issue Let's Encrypt certificates. Left empty, the server owner's login email is used."}
+        <>
+            <SheetHeader>
+                <SheetTitle>Proxy / TLS Settings</SheetTitle>
+                <SheetDescription className="break-words">Traefik on {server.name}</SheetDescription>
+            </SheetHeader>
+            <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+                <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-5">
+                    <div className="flex flex-col gap-1.5">
+                        <label htmlFor={emailId} className="text-[13px] font-medium">
+                            Let&apos;s Encrypt Email
+                        </label>
+                        <Input
+                            id={emailId}
+                            type="email"
+                            maxLength={254}
+                            autoComplete="email"
+                            placeholder="you@example.com"
+                            value={email}
+                            onChange={(event) => setEmail(event.target.value)}
+                            aria-describedby={hintId}
+                            aria-invalid={error !== null}
+                        />
+                        <p id={hintId} className="text-xs text-muted-foreground">
+                            {email.trim()
+                                ? 'Used for certificate expiry and account notices.'
+                                : "Required to issue Let's Encrypt certificates. Left empty, the server owner's login email is used."}
+                        </p>
+                        {error && (
+                            <p role="alert" className="text-xs text-rose-700 dark:text-rose-400">
+                                {error}
                             </p>
-                            {error && (
-                                <p role="alert" className="text-xs text-rose-700 dark:text-rose-400">
-                                    {error}
-                                </p>
-                            )}
-                        </div>
-                        <div className="flex items-center justify-between gap-3 text-[13px] font-medium">
-                            HTTPS Enabled
-                            <Switch checked={https} onCheckedChange={setHttps} aria-label="HTTPS Enabled" />
-                        </div>
-                        <div className="flex items-center justify-between gap-3 text-[13px] font-medium">
-                            Redirect HTTP to HTTPS
-                            <Switch
-                                checked={https && redirect}
-                                onCheckedChange={setRedirect}
-                                disabled={!https}
-                                aria-label="Redirect HTTP to HTTPS"
-                            />
-                        </div>
-                        {saved !== '' && (
-                            <div className="rounded-lg border border-border bg-muted/30 p-3">
-                                <label className="flex cursor-pointer items-start gap-2.5 text-[13px] font-medium">
-                                    <Checkbox
-                                        checked={replace}
-                                        onCheckedChange={(checked) => setReplaceChoice(checked === true)}
-                                        className="mt-0.5"
-                                    />
-                                    Replace the saved traefik.yml
-                                </label>
-                                <p className="mt-1.5 text-xs text-muted-foreground">
-                                    {replace
-                                        ? 'Your edits are replaced by the generated file. A copy is kept as traefik.yml.bak.'
-                                        : lacksResolver
-                                          ? "The saved file is applied as is. It has no certificate resolver, so Let's Encrypt will not work."
-                                          : 'The saved file is applied as is, so the settings above do not change it.'}
-                                </p>
-                            </div>
                         )}
                     </div>
-                    <SheetFooter>
-                        <Button type="submit" size="sm" disabled={applying}>
-                            {applying && <RefreshCw className="size-3.5 animate-spin" />}
-                            Save &amp; Apply
-                        </Button>
-                    </SheetFooter>
-                </form>
-                <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />
-            </SheetContent>
-        </Sheet>
+                    <div className="flex items-center justify-between gap-3 text-[13px] font-medium">
+                        HTTPS Enabled
+                        <Switch checked={https} onCheckedChange={setHttps} aria-label="HTTPS Enabled" />
+                    </div>
+                    <div className="flex items-center justify-between gap-3 text-[13px] font-medium">
+                        Redirect HTTP to HTTPS
+                        <Switch
+                            checked={https && redirect}
+                            onCheckedChange={setRedirect}
+                            disabled={!https}
+                            aria-label="Redirect HTTP to HTTPS"
+                        />
+                    </div>
+                    {saved !== '' && (
+                        <div className="rounded-lg border border-border bg-muted/30 p-3">
+                            <label className="flex cursor-pointer items-start gap-2.5 text-[13px] font-medium">
+                                <Checkbox
+                                    checked={replace}
+                                    onCheckedChange={(checked) => setReplaceChoice(checked === true)}
+                                    className="mt-0.5"
+                                />
+                                Replace the saved traefik.yml
+                            </label>
+                            <p className="mt-1.5 text-xs text-muted-foreground">
+                                {replace
+                                    ? 'Your edits are replaced by the generated file. A copy is kept as traefik.yml.bak.'
+                                    : lacksResolver
+                                      ? "The saved file is applied as is. It has no certificate resolver, so Let's Encrypt will not work."
+                                      : 'The saved file is applied as is, so the settings above do not change it.'}
+                            </p>
+                        </div>
+                    )}
+                </div>
+                <SheetFooter>
+                    <Button type="submit" size="sm" disabled={applying}>
+                        {applying && <RefreshCw className="size-3.5 animate-spin" />}
+                        Save &amp; Apply
+                    </Button>
+                </SheetFooter>
+            </form>
+            <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />
+        </>
     );
 }
 
@@ -1835,17 +1846,14 @@ function InfraPage({
 
                     <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />
 
-                    {isSettingsOpen && (
-                        <ProxySettingsSheet
-                            server={selectedServer}
-                            applying={pendingAction !== null}
-                            unsavedNote={hasUnsaved ? ' Unsaved editor changes are not included.' : ''}
-                            onApply={(settings, onError) =>
-                                submitProxyAction('apply', selectedServer, settings, onError)
-                            }
-                            onClose={() => setIsSettingsOpen(false)}
-                        />
-                    )}
+                    <ProxySettingsSheet
+                        open={isSettingsOpen}
+                        server={selectedServer}
+                        applying={pendingAction !== null}
+                        unsavedNote={hasUnsaved ? ' Unsaved editor changes are not included.' : ''}
+                        onApply={(settings, onError) => submitProxyAction('apply', selectedServer, settings, onError)}
+                        onClose={() => setIsSettingsOpen(false)}
+                    />
 
                     {isDiffOpen && file?.state === 'ready' && (
                         <TraefikDiffModal

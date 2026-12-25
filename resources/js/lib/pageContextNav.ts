@@ -1,7 +1,10 @@
+import { Gauge } from 'lucide-react';
 import { type ComponentType, type ReactNode, useSyncExternalStore } from 'react';
 
 /** Sidebar groups a page can file its items under. */
-export const CONTEXT_GROUPS = [{ id: 'observability', label: 'Observability', defaultOpen: false }] as const;
+export const CONTEXT_GROUPS = [
+    { id: 'observability', label: 'Observability', icon: Gauge, defaultOpen: false },
+] as const;
 
 export type ContextGroupId = (typeof CONTEXT_GROUPS)[number]['id'];
 

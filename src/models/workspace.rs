@@ -257,6 +257,28 @@ impl Workspace {
         Ok(())
     }
 
+    /// Moves `user` off this workspace, to another they belong to or to none. Says whether they
+    /// were working in it.
+    pub async fn release(&self, user_id: u64) -> laravel::Result<bool> {
+        let Some(mut user) = User::find(user_id).await? else {
+            return Ok(false);
+        };
+        if user.active_workspace_id != Some(self.id) {
+            return Ok(false);
+        }
+        let next = Self::for_user(user_id)
+            .await?
+            .into_iter()
+            .map(|(workspace, ..)| workspace.id)
+            .find(|id| *id != self.id);
+        update!(user {
+            active_workspace_id: next,
+        })
+        .await?;
+
+        Ok(true)
+    }
+
     /// The workspace the user is working in: the one they last switched to while still a member,
     /// else the first they belong to. A user with none (an account that predates workspaces, or one
     /// made outside registration) gets a personal one holding what they already own.

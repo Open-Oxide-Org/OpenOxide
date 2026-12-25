@@ -5,6 +5,7 @@ import { cn } from '../lib/utils';
 const Terminal = lazy(() => import('./ServerTerminalModal').then((m) => ({ default: m.ServerTerminalModal })));
 const Editor = lazy(() => import('./YamlCodeEditor').then((m) => ({ default: m.YamlCodeEditor })));
 const Canvas = lazy(() => import('./services/ArchitectureCanvas').then((m) => ({ default: m.ArchitectureCanvas })));
+const ServicesCanvas = lazy(() => import('./projects/ProjectCanvas').then((m) => ({ default: m.ProjectCanvas })));
 const Diagram = lazy(() =>
     import('./services/studio/StudioDiagramPanel').then((m) => ({ default: m.StudioDiagramPanel })),
 );
@@ -39,6 +40,14 @@ export function ArchitectureCanvas(props: ComponentProps<typeof Canvas>) {
     return (
         <Deferred fallback={<div className={props.wrapperClassName ?? 'h-[calc(100dvh_-_240px)] min-h-[420px]'} />}>
             <Canvas {...props} />
+        </Deferred>
+    );
+}
+
+export function ProjectCanvas(props: ComponentProps<typeof ServicesCanvas>) {
+    return (
+        <Deferred fallback={<div className="h-[calc(100dvh_-_240px)] min-h-[420px]" />}>
+            <ServicesCanvas {...props} />
         </Deferred>
     );
 }

@@ -4,7 +4,6 @@ import {
     Check,
     Copy,
     Download,
-    FlaskConical,
     History,
     Pause,
     Play,
@@ -15,7 +14,6 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmDialog, SectionHeader } from '../components/ListKit';
 import { Button } from '../components/ui/button';
-import { SAMPLE_GRAPH } from '../components/workflows/sample';
 import { WorkflowEditor } from '../components/workflows/WorkflowEditor';
 import { cancelRun, WorkflowRuns } from '../components/workflows/WorkflowRuns';
 import {
@@ -101,8 +99,6 @@ export default function WorkflowShow({
     const { runs, realtime } = useWorkflowRuns(workflow.id, workflow.user_id, initialRuns);
     const [graph, setGraph] = useState<WorkflowGraph>(workflow.graph);
     const [trigger, setTrigger] = useState<WorkflowTrigger>(workflow.trigger);
-    const [sample, setSample] = useState(false);
-    const beforeSample = useRef<WorkflowGraph>(workflow.graph);
     const [saving, setSaving] = useState(false);
     const [copied, setCopied] = useState(false);
     const [rotating, setRotating] = useState(false);
@@ -144,13 +140,6 @@ export default function WorkflowShow({
         });
         return () => setPageContext(null);
     }, [tab]);
-
-    const toggleSample = (on: boolean) => {
-        if (on) beforeSample.current = graph;
-        const next = on ? SAMPLE_GRAPH : beforeSample.current;
-        setSample(on);
-        setGraph(next);
-    };
 
     const exportJson = async () => {
         const response = await fetch(`/workflows/${workflow.id}/export`, {
@@ -207,13 +196,6 @@ export default function WorkflowShow({
                     <>
                         {tab === 'editor' && (
                             <>
-                                <IconAction
-                                    label={sample ? 'Hide sample workflow' : 'Show sample workflow'}
-                                    active={sample}
-                                    onClick={() => toggleSample(!sample)}
-                                >
-                                    <FlaskConical />
-                                </IconAction>
                                 {url && (
                                     <>
                                         <IconAction
@@ -254,14 +236,8 @@ export default function WorkflowShow({
                             </IconAction>
                         ) : (
                             <IconAction
-                                label={
-                                    sample
-                                        ? 'Hide the sample to run'
-                                        : dirty
-                                          ? 'Save your changes before running'
-                                          : 'Run now'
-                                }
-                                disabled={dirty || sample}
+                                label={dirty ? 'Save your changes before running' : 'Run now'}
+                                disabled={dirty}
                                 onClick={() =>
                                     router.post(`/workflows/${workflow.id}/run`, {}, { preserveScroll: true })
                                 }
@@ -271,16 +247,10 @@ export default function WorkflowShow({
                         )}
                         {tab === 'editor' && (
                             <IconAction
-                                label={
-                                    sample
-                                        ? 'The sample cannot be saved over this workflow'
-                                        : saving
-                                          ? 'Saving…'
-                                          : 'Save changes'
-                                }
-                                className={dirty && !sample ? 'text-primary hover:text-primary' : ''}
+                                label={saving ? 'Saving…' : 'Save changes'}
+                                className={dirty ? 'text-primary hover:text-primary' : ''}
                                 onClick={save}
-                                disabled={!dirty || saving || sample}
+                                disabled={!dirty || saving}
                             >
                                 <Check />
                             </IconAction>
@@ -292,7 +262,7 @@ export default function WorkflowShow({
                 {tab === 'editor' ? (
                     <div className="h-[640px] overflow-hidden rounded-xl border border-border">
                         <WorkflowEditor
-                            key={`${workflow.id}-${sample}`}
+                            key={workflow.id}
                             graph={graph}
                             servers={servers}
                             services={services}

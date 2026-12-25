@@ -407,7 +407,7 @@ export default function Certificates({
     };
 
     return (
-        <div data-slot="page-inset" className="mx-auto flex h-full w-full max-w-[1920px] flex-col gap-5">
+        <div data-slot="page-inset" className="mx-auto flex min-h-0 w-full max-w-[1920px] flex-1 flex-col gap-5">
             <Head title="Certificates" />
 
             <SectionHeader

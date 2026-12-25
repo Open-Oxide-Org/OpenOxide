@@ -44,6 +44,7 @@ import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, us
 import { createPortal } from 'react-dom';
 import { describeCron } from '../../lib/cron';
 import { swarmBadge } from './swarm/types';
+import { CANVAS_CLS, CANVAS_VARS, NODE_SHADOW } from '../shared/canvasTheme';
 import { cn } from '../../lib/utils';
 import { ServiceIcon, type ServiceIconSource } from '../shared/ServiceIcon';
 import {
@@ -61,9 +62,6 @@ import { composeVolumes, type ParsedComposeNode, parseComposeServiceNames, paste
 /* ── Compose parsing ──────────────────────────────────────────────── */
 
 /* ── Nodes ────────────────────────────────────────────────────────── */
-
-const NODE_SHADOW =
-    'shadow-[0_1px_2px_rgb(0_0_0/0.05),0_4px_12px_rgb(0_0_0/0.08)] dark:shadow-[0_2px_12px_rgb(0_0_0/0.4)]';
 
 interface ServiceNodeData extends Record<string, unknown> {
     name: string;
@@ -1034,20 +1032,8 @@ function CanvasInner({
                 minZoom={readOnly ? 0.05 : 0.2}
                 maxZoom={2}
                 proOptions={{ hideAttribution: true }}
-                className={cn(
-                    'bg-[color-mix(in_srgb,var(--foreground)_3.5%,var(--background))] [&_.react-flow__controls]:overflow-hidden [&_.react-flow__controls]:rounded-lg',
-                    readOnly ? 'bg-transparent' : '[&_.react-flow__node]:cursor-pointer',
-                )}
-                style={
-                    {
-                        '--xy-controls-button-background-color': 'var(--card)',
-                        '--xy-controls-button-background-color-hover': 'var(--accent)',
-                        '--xy-controls-button-color': 'var(--muted-foreground)',
-                        '--xy-controls-button-color-hover': 'var(--foreground)',
-                        '--xy-controls-button-border-color': 'var(--border)',
-                        '--xy-background-pattern-color': 'color-mix(in srgb, var(--foreground) 18%, transparent)',
-                    } as CSSProperties
-                }
+                className={cn(CANVAS_CLS, readOnly ? 'bg-transparent' : '[&_.react-flow__node]:cursor-pointer')}
+                style={CANVAS_VARS}
             >
                 {!readOnly && showGrid && <Background variant={BackgroundVariant.Lines} gap={40} lineWidth={0.6} />}
                 {!readOnly && (

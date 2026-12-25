@@ -13,6 +13,7 @@ import {
     Search,
 } from 'lucide-react';
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { useBitbucketEnabled } from '../lib/gitProviders';
 import { connectionTestFeedback } from '../lib/connectionTest';
 import { copyText } from '../lib/clipboard';
 import {
@@ -227,6 +228,9 @@ export default function GitProviders({
     oauthRedirectUri: string;
     webhookBaseUrl: string;
 }) {
+    const bitbucketEnabled = useBitbucketEnabled();
+    const offered = (k: GitProviderKind) => bitbucketEnabled || k !== 'bitbucket';
+    const supported = bitbucketEnabled ? 'GitHub, GitLab, Bitbucket or Gitea' : 'GitHub, GitLab or Gitea';
     const [search, setSearch] = useState('');
     const [typeFilter, setTypeFilter] = useState('All');
     const [testFilter, setTestFilter] = useState('all');
@@ -598,7 +602,7 @@ export default function GitProviders({
             <Head title="Git Providers" />
             <SectionHeader
                 title="Git Providers"
-                description="Connect GitHub, GitLab, Bitbucket or Gitea once and every project reuses the authorization for repository deployments and webhooks."
+                description={`Connect ${supported} once and every project reuses the authorization for repository deployments and webhooks.`}
                 action={
                     <DropdownMenu>
                         <DropdownMenuTrigger
@@ -612,7 +616,7 @@ export default function GitProviders({
                         />
                         <DropdownMenuContent align="end" className="min-w-[300px] p-1.5">
                             <div className="grid grid-cols-1 gap-1">
-                                {CREATE_MENU_ITEMS.map((item) => (
+                                {CREATE_MENU_ITEMS.filter((item) => offered(item.kind)).map((item) => (
                                     <DropdownMenuItem
                                         key={item.kind}
                                         onClick={() => openCreate(item.kind)}
@@ -643,7 +647,7 @@ export default function GitProviders({
                             onChange={setTypeFilter}
                             options={[
                                 allOption('All', 'All Providers', Filter),
-                                ...KINDS.map((k) => ({
+                                ...KINDS.filter(offered).map((k) => ({
                                     value: k as string,
                                     label: GIT_PROVIDER_LABELS[k],
                                     icon: <GitProviderIcon kind={k} className="size-4" />,
@@ -680,8 +684,8 @@ export default function GitProviders({
                             No Git providers yet
                         </h3>
                         <p className="mx-auto max-w-md text-sm leading-relaxed text-muted-foreground">
-                            Connect GitHub, GitLab, Bitbucket or Gitea once and every project reuses the authorization
-                            for repository deployments and webhooks.
+                            Connect {supported} once and every project reuses the authorization for repository
+                            deployments and webhooks.
                         </p>
                     </div>
                 ) : filtered.length === 0 ? (

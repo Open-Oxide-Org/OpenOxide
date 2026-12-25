@@ -11,11 +11,17 @@ import {
     Plug,
     Plus,
     ShieldCheck,
-    TriangleAlert,
     X,
 } from 'lucide-react';
-import { type ReactNode, useMemo, useState } from 'react';
-import { csrfToken } from '../../lib/csrfToken';
+import { type ReactNode, useMemo, useRef, useState } from 'react';
+import { cleanHost, isLocalOrPreviewHost, zoneFor } from '../../lib/domainHost';
+import {
+    type DomainCheck,
+    type DomainValidation,
+    type DomainValidationRequest,
+    failedCheck,
+    validateDomain,
+} from '../../lib/domainValidation';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import { parseComposeServiceNames, pastedCompose } from '../shared/compose';
@@ -24,7 +30,7 @@ import { DotLabel, type DotTone } from '../servers/swarmShared';
 import { Button } from '../ui/button';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
-import { Switch } from '../ui/switch';
+import { DomainHostField, IconButton, ToggleRow, useDomainZones } from './DomainHostField';
 import { INPUT_CLS, type ServerItem, type ServiceDetail, type ServiceDomainItem } from './types';
 
 const CUSTOM = '__custom__';
@@ -55,25 +61,15 @@ function serverPublicIp(server: ServerItem | undefined): string | null {
     );
 }
 
-export interface DomainCheck {
-    kind: 'public_host' | 'https_entrypoint' | 'acme_email' | 'proxy' | 'cloudflare' | 'ports' | 'certificate';
-    status: 'ok' | 'warning' | 'failed';
-    message: string;
-}
-
 const CHECK_TONE: Record<DomainCheck['status'], DotTone> = {
     ok: 'success',
     warning: 'warning',
     failed: 'danger',
 };
 
-export function failedCheck(validation: DomainValidation): DomainCheck | undefined {
-    return validation.checks?.find((check) => check.status === 'failed');
-}
-
 function TlsChecks({ checks }: { checks: DomainCheck[] }) {
     return (
-        <ul aria-label="TLS diagnostics" className="flex flex-col gap-1.5">
+        <ul aria-label="Domain diagnostics" className="flex flex-col gap-1.5">
             {checks.map((check) => (
                 <li key={check.kind} className="text-[11px] leading-snug text-muted-foreground">
                     <DotLabel
@@ -89,46 +85,11 @@ function TlsChecks({ checks }: { checks: DomainCheck[] }) {
     );
 }
 
-export interface DomainValidation {
-    valid: boolean;
-    resolved_ips: string[];
-    expected_ip: string | null;
-    message: string;
-    checks?: DomainCheck[];
-}
-
 export function deleteDomain(id: number, onSuccess?: () => void) {
     router.delete(`/service-domains/${id}`, {
         preserveScroll: true,
         onSuccess,
     });
-}
-
-function IconButton({
-    label,
-    onClick,
-    disabled,
-    children,
-}: {
-    label: string;
-    onClick: () => void;
-    disabled?: boolean;
-    children: ReactNode;
-}) {
-    return (
-        <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label={label}
-            title={label}
-            onClick={onClick}
-            disabled={disabled}
-            className="size-7 shrink-0 rounded-[5px] text-muted-foreground hover:text-foreground"
-        >
-            {children}
-        </Button>
-    );
 }
 
 function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
@@ -155,30 +116,6 @@ function Disclosure({ title, defaultOpen, children }: { title: string; defaultOp
                 {title}
             </button>
             {open && children}
-        </div>
-    );
-}
-
-function ToggleRow({
-    label,
-    hint,
-    checked,
-    onCheckedChange,
-    disabled,
-}: {
-    label: string;
-    hint: string;
-    checked: boolean;
-    onCheckedChange: (checked: boolean) => void;
-    disabled?: boolean;
-}) {
-    return (
-        <div className="flex items-center justify-between gap-3">
-            <div className="flex flex-col gap-0.5">
-                <span className="text-xs font-medium text-foreground">{label}</span>
-                <span className="text-[11px] leading-snug text-muted-foreground">{hint}</span>
-            </div>
-            <Switch aria-label={label} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
         </div>
     );
 }
@@ -225,7 +162,7 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
     const [host, setHost] = useState(domain?.host ?? '');
     const [path, setPath] = useState(domain?.path || '/');
     const [port, setPort] = useState(() => String(domain?.port || preset?.containerPorts[0] || service.port || 3000));
-    const [https, setHttps] = useState(domain?.https ?? false);
+    const [httpsChoice, setHttpsChoice] = useState<boolean | null>(domain?.https ?? null);
     const [certType, setCertType] = useState(domain?.certificate_type || 'letsencrypt');
     const [stripPath, setStripPath] = useState(domain?.strip_path ?? false);
     const [internalPath, setInternalPath] = useState(domain?.internal_path ?? '');
@@ -238,10 +175,28 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
     const [saving, setSaving] = useState(false);
     const [validating, setValidating] = useState(false);
     const [validation, setValidation] = useState<DomainValidation | null>(null);
+    const [pickedZone, setPickedZone] = useState<number | null>(null);
+    const [manual, setManual] = useState(false);
+    /** The zone the user ticked "Create DNS record" for; nothing is written to DNS without it. */
+    const [createIn, setCreateIn] = useState<number | null>(null);
+    const [saveError, setSaveError] = useState<string | null>(null);
+    const zones = useDomainZones({ serviceId: service.id });
+    /** The request behind `validation`, so a blur does not ask the same thing twice. */
+    const asked = useRef<{ key: string; answer: Promise<DomainValidation | null> } | null>(null);
     const [customService, setCustomService] = useState(
         () => !!domain?.service_name && !composeServices.some((s) => s.name === domain.service_name),
     );
     const [customPort, setCustomPort] = useState(false);
+
+    // New domains start secure wherever a certificate can be had.
+    const https = httpsChoice ?? !isLocalOrPreviewHost(host);
+    const managed = !isLocalOrPreviewHost(host);
+    const zoneList = zones.data?.zones ?? [];
+    // With a single zone there is nothing to choose, so it starts selected.
+    if (!domain && !host && pickedZone === null && zoneList.length === 1 && !manual) {
+        setPickedZone(zoneList[0].id);
+        setHost(zoneList[0].name);
+    }
 
     const composeService = composeServices.find((s) => s.name === serviceName);
     const ports = composeService?.containerPorts ?? [];
@@ -270,54 +225,63 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
         if (first) setPort(String(first));
     };
 
-    const generateHost = () => {
-        const prefix = Math.random().toString(16).slice(2, 8);
-        setHost(`${prefix}-${serverIp!.replaceAll('.', '-')}.sslip.io`);
+    const clearValidation = () => {
+        asked.current = null;
+        setValidating(false);
         setValidation(null);
+        setSaveError(null);
     };
 
-    const validateHost = async () => {
+    const changeHost = (next: string) => {
+        if (next === host) return;
+        setHost(next);
+        setCreateIn(null);
+        clearValidation();
+    };
+
+    const generateHost = () => {
+        const prefix = Math.random().toString(16).slice(2, 8);
+        setManual(true);
+        changeHost(`${prefix}-${serverIp!.replaceAll('.', '-')}.sslip.io`);
+    };
+
+    /** Asks once per distinct form state; `changes` are values React has not applied yet. */
+    const runValidation = (changes: Partial<DomainValidationRequest> = {}, force = false) => {
+        const name = changes.host ?? cleanHost(host);
+        const request: DomainValidationRequest = {
+            server_id: service.server_id,
+            https: httpsChoice ?? !isLocalOrPreviewHost(name),
+            certificate_type: certType,
+            custom_entrypoint: useEntrypoint ? entrypoint.trim() : null,
+            dns_zone_id: zoneFor(zoneList, name, pickedZone)?.id ?? null,
+            ...changes,
+            host: name,
+        };
+        const key = JSON.stringify(request);
+        if (!force && asked.current?.key === key) return asked.current.answer;
+
         setValidating(true);
         setValidation(null);
-        try {
-            const response = await fetch(`/services/${service.id}/domains/validate`, {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Accept: 'application/json',
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'X-XSRF-TOKEN': csrfToken(),
-                },
-                body: JSON.stringify({
-                    host: host.trim(),
-                    server_id: service.server_id,
-                    https,
-                    certificate_type: certType,
-                    custom_entrypoint: useEntrypoint ? entrypoint.trim() : null,
-                }),
+        const answer = validateDomain(service.id, request)
+            .catch(() => {
+                toast.error('Could not validate the domain');
+                return null;
+            })
+            .then((result) => {
+                // A newer request has taken over.
+                if (asked.current?.key !== key) return result;
+                setValidation(result);
+                setValidating(false);
+                if (!result) asked.current = null;
+                return result;
             });
-            if (!response.ok) {
-                const body = await response.json().catch(() => null);
-                const error = body?.errors?.host?.[0] ?? body?.message ?? 'Could not validate the domain.';
-                setValidation({
-                    valid: false,
-                    resolved_ips: [],
-                    expected_ip: null,
-                    message: String(error),
-                });
-                return;
-            }
-            setValidation((await response.json()) as DomainValidation);
-        } catch {
-            toast.error('Could not validate the domain');
-        } finally {
-            setValidating(false);
-        }
+        asked.current = { key, answer };
+        return answer;
     };
 
     const saveDomain = () => {
-        if (!host.trim()) {
+        const name = cleanHost(host);
+        if (!name) {
             toast.error('Host is required');
             return;
         }
@@ -330,8 +294,12 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
             return;
         }
         setSaving(true);
+        setSaveError(null);
+        const zone = zoneFor(zoneList, name, pickedZone);
+        const zoneId = zone && zone.id === createIn && !isLocalOrPreviewHost(name) ? zone.id : null;
         const payload = {
-            host: host.trim(),
+            dns_zone_id: zoneId,
+            host: name,
             path: path.trim() || '/',
             port: Number(port) || 3000,
             https,
@@ -348,7 +316,16 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
         router[method](url, payload, {
             preserveScroll: true,
             onSuccess: () => onClose(),
-            onError: (errors) => toast.error(Object.values(errors)[0] ?? 'Failed to save domain'),
+            onError: (errors) => {
+                const message = Object.values(errors)[0] ?? 'Failed to save domain';
+                toast.error(message);
+                if (errors.dns_zone_id) {
+                    // Saving again keeps DNS as it is, unless the box is ticked anew.
+                    setCreateIn(null);
+                    void runValidation({ host: name }, true);
+                    setSaveError(errors.dns_zone_id);
+                }
+            },
             onFinish: () => setSaving(false),
         });
     };
@@ -412,67 +389,46 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                         )}
                     </Field>
                 )}
-                <Field
-                    label="Host"
-                    hint={
-                        !serverIp &&
-                        'Generating needs a server with a public IPv4 address (set OPENOXIDE_PUBLIC_IP for the local host).'
+                <DomainHostField
+                    zones={zones}
+                    host={host}
+                    onHostChange={changeHost}
+                    pickedZone={pickedZone}
+                    onPickZone={setPickedZone}
+                    manual={manual}
+                    onManualChange={setManual}
+                    onSettle={(next, zone) => void runValidation({ host: next, dns_zone_id: zone })}
+                    validation={validation}
+                    createRecord={createIn !== null && createIn === validation?.dns?.zone.id}
+                    onCreateRecordChange={(create) => setCreateIn(create ? (validation?.dns?.zone.id ?? null) : null)}
+                    managed={managed}
+                    saveError={saveError}
+                    generateHint={
+                        serverIp
+                            ? null
+                            : 'Generating needs a server with a public IPv4 address (set OPENOXIDE_PUBLIC_IP for the local host).'
                     }
-                >
-                    <div className="flex h-9 items-center gap-0.5 rounded-md border border-input bg-card pr-1 transition-colors focus-within:border-foreground/40 focus-within:ring-2 focus-within:ring-ring/30">
-                        <input
-                            aria-label="Host"
-                            value={host}
-                            onChange={(e) => {
-                                setHost(e.target.value);
-                                setValidation(null);
-                            }}
-                            placeholder="app.example.com"
-                            className="h-full min-w-0 flex-1 bg-transparent px-3 font-mono text-sm text-foreground outline-none placeholder:text-muted-foreground"
-                        />
-                        <IconButton label="Generate sslip.io domain" onClick={generateHost} disabled={!serverIp}>
-                            <Dices className="size-4" />
-                        </IconButton>
-                        <IconButton
-                            label={https ? 'Validate DNS and TLS' : 'Validate DNS'}
-                            onClick={validateHost}
-                            disabled={!host.trim() || validating}
-                        >
-                            {validating ? (
-                                <Loader2 className="size-4 animate-spin" />
-                            ) : validation?.valid && !failedCheck(validation) ? (
-                                <CheckCircle2 className="size-4 text-emerald-600" />
-                            ) : (
-                                <ShieldCheck className={cn('size-4', validation && 'text-amber-600')} />
-                            )}
-                        </IconButton>
-                    </div>
-                    {validation && (
-                        <div
-                            role="status"
-                            className={cn(
-                                'flex items-start gap-2 text-[11px] leading-snug',
-                                validation.valid
-                                    ? 'text-emerald-700 dark:text-emerald-400'
-                                    : 'text-amber-700 dark:text-amber-400',
-                            )}
-                        >
-                            {validation.valid ? (
-                                <CheckCircle2 className="mt-px size-3.5 shrink-0" />
-                            ) : (
-                                <TriangleAlert className="mt-px size-3.5 shrink-0" />
-                            )}
-                            <span className="min-w-0 break-words">
-                                {validation.message}
-                                {!validation.valid && validation.expected_ip && (
-                                    <span className="block font-mono">
-                                        DNS A record: {host.trim()} → {validation.expected_ip}
-                                    </span>
+                    actions={
+                        <>
+                            <IconButton label="Generate sslip.io domain" onClick={generateHost} disabled={!serverIp}>
+                                <Dices className="size-4" />
+                            </IconButton>
+                            <IconButton
+                                label={https ? 'Validate DNS and TLS' : 'Validate DNS'}
+                                onClick={() => void runValidation({}, true)}
+                                disabled={!host.trim() || validating}
+                            >
+                                {validating ? (
+                                    <Loader2 className="size-4 animate-spin" />
+                                ) : validation?.valid && !failedCheck(validation) ? (
+                                    <CheckCircle2 className="size-4 text-emerald-600" />
+                                ) : (
+                                    <ShieldCheck className={cn('size-4', validation && 'text-amber-600')} />
                                 )}
-                            </span>
-                        </div>
-                    )}
-                </Field>
+                            </IconButton>
+                        </>
+                    }
+                />
                 <div className="grid grid-cols-2 gap-3">
                     <Field label="Container Port">
                         {pickPort ? (
@@ -525,11 +481,11 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                     hint="Serve over TLS and redirect HTTP to HTTPS."
                     checked={https}
                     onCheckedChange={(checked) => {
-                        setHttps(checked);
-                        setValidation(null);
+                        setHttpsChoice(checked);
+                        if (validation) void runValidation({ https: checked });
                     }}
                 />
-                {https && !!validation?.checks?.length && <TlsChecks checks={validation.checks} />}
+                {!!validation?.checks?.length && <TlsChecks checks={validation.checks} />}
                 {https && (
                     <Field
                         label="Certificate Type"
@@ -546,7 +502,7 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                             value={certType}
                             onValueChange={(value) => {
                                 setCertType(value);
-                                setValidation(null);
+                                if (validation) void runValidation({ certificate_type: value });
                             }}
                             options={[
                                 {

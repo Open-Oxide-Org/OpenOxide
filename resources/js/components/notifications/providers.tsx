@@ -56,7 +56,15 @@ export interface ChannelConfig {
     events?: NotificationEvents | null;
 }
 
+export interface MailProviderChoice {
+    id: number;
+    name: string;
+    kind: 'smtp' | 'resend';
+    from_address: string;
+}
+
 export interface NotificationChannelItem {
+    mail_provider_id?: number | null;
     config: ChannelConfig;
     secrets_set: string[];
     id: number;
@@ -114,13 +122,13 @@ export const PROVIDERS: {
     {
         id: 'smtp',
         label: 'Email (SMTP)',
-        description: 'Send email alerts over your own SMTP server.',
+        description: 'Email alerts through one of your Mail / SMTP providers.',
         icon: Mail,
     },
     {
         id: 'resend',
         label: 'Resend',
-        description: 'Email alerts through the Resend API.',
+        description: 'Email alerts through one of your Mail / SMTP providers.',
         icon: Mails,
         slug: 'resend',
         dark: true,

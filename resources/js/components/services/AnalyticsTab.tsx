@@ -1,6 +1,6 @@
 import { router } from '@inertiajs/react';
 import { ChartColumn, Loader2, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { csrfToken } from '../../lib/csrfToken';
 import { cn } from '../../lib/utils';
 import { SectionHeader, SlidingGroup, ToolbarButton } from '../ListKit';
@@ -10,10 +10,27 @@ import { AnalyticsRanking } from './AnalyticsRanking';
 import { AnalyticsStatusCodes } from './AnalyticsStatusCodes';
 import { AnalyticsTraffic } from './AnalyticsTraffic';
 import { CHART_RANGES, RANGES, type Range, type Ranked, type Report } from './analyticsFormat';
-import { sampleReport } from './analyticsSampleData';
-import { SampleDataToggle, Switch } from './SampleDataToggle';
 import { EmptyState, LoadingSkeleton } from './ServiceMonitoringTab';
 import type { ServiceDetail } from './types';
+
+/** The look of a switch, for a button that already carries the role. */
+function Switch({ checked }: { checked: boolean }) {
+    return (
+        <span
+            className={cn(
+                'flex h-4 w-7 shrink-0 rounded-full p-0.5 transition-colors',
+                checked ? 'bg-primary' : 'bg-muted-foreground/40',
+            )}
+        >
+            <span
+                className={cn(
+                    'size-3 rounded-full transition-transform',
+                    checked ? 'translate-x-3 bg-primary-foreground' : 'bg-background',
+                )}
+            />
+        </span>
+    );
+}
 
 function TopPaths({ paths, total }: { paths: Ranked[]; total: number }) {
     const rows = paths.map((row) => ({
@@ -168,13 +185,10 @@ function AnalyticsDashboard({
         setSyncing(false);
     };
 
-    const [sampling, setSampling] = useState(false);
-    const sample = useMemo(() => (sampling ? sampleReport(range) : null), [sampling, range]);
-
-    const current = sample ?? (report?.range === range ? report : null);
+    const current = report?.range === range ? report : null;
     const summary = current?.summary;
     // The live count does not depend on the range, so it stays up while a new range loads.
-    const live = (sample ?? report)?.live_visitors;
+    const live = report?.live_visitors;
 
     return (
         <div className="flex w-full min-w-0 flex-col gap-5">
@@ -228,7 +242,7 @@ function AnalyticsDashboard({
                 </div>
             </div>
 
-            {error && !sampling && (
+            {error && (
                 <p role="alert" className="text-xs text-destructive">
                     {error}
                 </p>
@@ -255,8 +269,6 @@ function AnalyticsDashboard({
                     />
                 </div>
             )}
-
-            <SampleDataToggle checked={sampling} onChange={setSampling} />
         </div>
     );
 }

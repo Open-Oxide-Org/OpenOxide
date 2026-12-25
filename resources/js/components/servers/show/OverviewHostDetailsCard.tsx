@@ -2,6 +2,7 @@ import { Check, ChevronRight, Copy, Download, ShieldCheck } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { copyText } from '../../../lib/clipboard';
 import { formatWhen, fullDate } from '../../../lib/deployment-format';
+import { revealScrollbar } from '../../../lib/revealScrollbar';
 import { cn } from '../../../lib/utils';
 import { ServerOptionIcon } from '../../OsLogo';
 import { dockerLabel } from '../ServerCard';
@@ -40,7 +41,7 @@ const FOCUS = 'outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focu
 
 function Group({ title, children }: { title: string; children: ReactNode }) {
     return (
-        <div className="py-2">
+        <div className="py-2 [@media(max-height:850px)]:py-1">
             <h3 className="flex h-6 items-center px-4 text-[11px] font-medium text-muted-foreground/70">{title}</h3>
             <dl>{children}</dl>
         </div>
@@ -98,10 +99,13 @@ export function OverviewHostDetailsCard({ server, onSelectSection }: OverviewHos
     const connected = server.agent_status === 'connected';
 
     return (
-        <section aria-label="Host details" className="flex min-w-0 flex-col gap-2">
+        <section aria-label="Host details" className="flex min-w-0 flex-col gap-2 xl:min-h-0">
             <h2 className="flex h-6 shrink-0 items-baseline text-[13px] font-medium text-foreground">Host details</h2>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border/70 bg-card">
-                <div className="divide-y divide-border/50">
+                <div
+                    className="scrollbar-while-scrolling min-h-0 flex-1 divide-y divide-border/50 overflow-y-auto"
+                    onScroll={revealScrollbar}
+                >
                     <Group title="Runtime & access">
                         <Row label="System">
                             {os ? (
@@ -189,7 +193,7 @@ export function OverviewHostDetailsCard({ server, onSelectSection }: OverviewHos
                     </Group>
                 </div>
 
-                <div className="mt-auto shrink-0 divide-y divide-border/70 border-t border-border/70">
+                <div className="shrink-0 divide-y divide-border/70 border-t border-border/70">
                     {LINKS.map(({ id, label, hint, Icon }) => (
                         <button
                             key={id}

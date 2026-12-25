@@ -6,6 +6,7 @@ pub mod containers;
 pub mod deploy;
 pub mod dns;
 pub mod domain_diagnostics;
+pub mod domain_dns;
 pub mod git;
 pub mod git_listing;
 pub mod git_oauth;

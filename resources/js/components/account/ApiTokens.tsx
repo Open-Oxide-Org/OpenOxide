@@ -1,10 +1,11 @@
-import { Check, CheckCircle2, CircleDashed, Copy, Layers, Trash2 } from 'lucide-react';
+import { Check, CheckCircle2, CircleDashed, Copy, Layers, Trash2, TriangleAlert } from 'lucide-react';
 import { type FormEvent, type ReactNode, useEffect, useId, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { csrfToken } from '../../lib/csrfToken';
 import { formatWhen, fullDate } from '../../lib/deployment-format';
+import { cn } from '../../lib/utils';
 import { ConfirmDialog, FilterMenu, ListRegion, Toolbar, ToolbarSearch } from '../ListKit';
-import { McpSnippets } from '../settings/McpConnection';
+import { McpIssuedToken } from '../settings/McpConnection';
 import { Button } from '../ui/button';
 import { Checkbox } from '../ui/checkbox';
 import { Input } from '../ui/input';
@@ -45,6 +46,63 @@ const endpoint = '/settings/api-tokens';
 
 function headers() {
     return { Accept: 'application/json', 'Content-Type': 'application/json', 'X-XSRF-TOKEN': csrfToken() };
+}
+
+function ScopeList({
+    selected,
+    onToggle,
+}: {
+    selected: McpScope[];
+    onToggle: (scope: McpScope, checked: boolean) => void;
+}) {
+    const id = useId();
+
+    return (
+        <fieldset className="mt-6">
+            <legend className="pb-0.5 text-[13px] leading-5 font-medium text-foreground">Scopes</legend>
+            <div className="flex flex-col">
+                {SCOPES.map(({ value, hint, warning }) => {
+                    const required = value === 'read';
+                    return (
+                        <label
+                            key={value}
+                            data-testid="scope-row"
+                            htmlFor={`${id}-${value}`}
+                            className={cn(
+                                'flex items-start gap-3 py-2 text-xs leading-5',
+                                required ? 'cursor-default' : 'cursor-pointer',
+                            )}
+                        >
+                            <Checkbox
+                                id={`${id}-${value}`}
+                                className="mt-0.5"
+                                disabled={required}
+                                checked={selected.includes(value)}
+                                onCheckedChange={(checked) => onToggle(value, checked)}
+                            />
+                            <span className="min-w-0 flex-1">
+                                <span className="block font-mono font-medium text-foreground">{value}</span>
+                                <span className="block text-muted-foreground">{hint}</span>
+                                {warning && (
+                                    <span className="flex items-start gap-1.5 text-muted-foreground">
+                                        <TriangleAlert
+                                            aria-hidden
+                                            className={cn(
+                                                'mt-1 size-3 shrink-0',
+                                                value === 'dangerous' ? 'text-destructive' : 'text-warning',
+                                            )}
+                                        />
+                                        {warning}
+                                    </span>
+                                )}
+                            </span>
+                            {required && <span className="shrink-0 text-muted-foreground">Required</span>}
+                        </label>
+                    );
+                })}
+            </div>
+        </fieldset>
+    );
 }
 
 export function ApiTokens({
@@ -244,42 +302,46 @@ export function ApiTokens({
                     </SheetHeader>
                     {issued ? (
                         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
-                            <div className="rounded-lg border border-warning-border bg-warning-bg p-3">
-                                <div className="flex items-center justify-between gap-2">
-                                    <p role="status" className="text-xs font-medium text-warning">
-                                        Copy this token now. You won’t see it again.
-                                    </p>
-                                </div>
-                                <div className="mt-2 flex items-center gap-1 rounded-md border bg-card py-1 pr-1 pl-3">
-                                    <code
-                                        data-testid="issued-token"
-                                        className="min-w-0 flex-1 py-1 font-mono text-xs leading-5 break-all text-foreground"
-                                    >
-                                        {issued}
-                                    </code>
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon"
-                                        className="size-8"
-                                        aria-label={copied ? 'Token copied' : 'Copy token'}
-                                        title={copied ? 'Copied' : 'Copy token'}
-                                        onClick={async () => setCopied(await copyText(issued))}
-                                    >
-                                        {copied ? <Check className="text-success" /> : <Copy />}
-                                    </Button>
-                                </div>
-                            </div>
-                            {mcp && (
-                                <div className="pt-4">
-                                    <McpSnippets token={issued} />
+                            {mcp ? (
+                                <McpIssuedToken token={issued} />
+                            ) : (
+                                <div className="rounded-lg border border-warning-border bg-warning-bg p-3">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <p role="status" className="text-xs font-medium text-warning">
+                                            Copy this token now. You won’t see it again.
+                                        </p>
+                                    </div>
+                                    <div className="mt-2 flex items-center gap-1 rounded-md border bg-card py-1 pr-1 pl-3">
+                                        <code
+                                            data-testid="issued-token"
+                                            className="min-w-0 flex-1 py-1 font-mono text-xs leading-5 break-all text-foreground"
+                                        >
+                                            {issued}
+                                        </code>
+                                        <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon"
+                                            className="size-8"
+                                            aria-label={copied ? 'Token copied' : 'Copy token'}
+                                            title={copied ? 'Copied' : 'Copy token'}
+                                            onClick={async () => setCopied(await copyText(issued))}
+                                        >
+                                            {copied ? <Check className="text-success" /> : <Copy />}
+                                        </Button>
+                                    </div>
                                 </div>
                             )}
                         </div>
                     ) : (
                         <form onSubmit={create} className="flex min-h-0 flex-1 flex-col">
                             <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
-                                <Field label="Name" htmlFor={nameId} error={error}>
+                                <Field
+                                    label="Name"
+                                    htmlFor={nameId}
+                                    hint={mcp ? 'Name it after the tool that will use it.' : undefined}
+                                    error={error}
+                                >
                                     <Input
                                         id={nameId}
                                         placeholder={mcp ? 'e.g. Claude Code' : 'e.g. CI'}
@@ -291,43 +353,16 @@ export function ApiTokens({
                                     />
                                 </Field>
                                 {mcp && (
-                                    <fieldset className="mt-5 flex flex-col gap-3">
-                                        <legend className="pb-3 text-xs font-medium text-foreground">Scopes</legend>
-                                        {SCOPES.map((scope) => (
-                                            <div key={scope.value} className="flex items-start gap-2.5">
-                                                <Checkbox
-                                                    id={`${nameId}-${scope.value}`}
-                                                    className="mt-0.5"
-                                                    aria-label={scope.value}
-                                                    disabled={scope.value === 'read'}
-                                                    checked={scopes.includes(scope.value)}
-                                                    onCheckedChange={(checked) =>
-                                                        setScopes((current) =>
-                                                            checked
-                                                                ? [...current, scope.value]
-                                                                : current.filter((value) => value !== scope.value),
-                                                        )
-                                                    }
-                                                />
-                                                <label
-                                                    htmlFor={`${nameId}-${scope.value}`}
-                                                    className="text-xs leading-5"
-                                                >
-                                                    <span className="font-mono font-medium text-foreground">
-                                                        {scope.value}
-                                                    </span>
-                                                    <span className="text-muted-foreground"> — {scope.hint}</span>
-                                                    {scope.warning && (
-                                                        <span
-                                                            className={`block ${scope.value === 'dangerous' ? 'text-destructive' : 'text-warning'}`}
-                                                        >
-                                                            {scope.warning}
-                                                        </span>
-                                                    )}
-                                                </label>
-                                            </div>
-                                        ))}
-                                    </fieldset>
+                                    <ScopeList
+                                        selected={scopes}
+                                        onToggle={(scope, checked) =>
+                                            setScopes((current) =>
+                                                checked
+                                                    ? [...current, scope]
+                                                    : current.filter((value) => value !== scope),
+                                            )
+                                        }
+                                    />
                                 )}
                             </div>
                             <SheetFooter className="px-4 py-3 sm:px-6">

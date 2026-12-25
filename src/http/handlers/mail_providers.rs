@@ -3,11 +3,12 @@ use laravel::http::Json;
 use laravel::inertia::{self, Page, props};
 use laravel::model::{create, update};
 use laravel::prelude::*;
+use laravel::validation::invalid;
 
 use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::mail_providers::{StoreMailProvider, TestMailProviderInput, UpdateMailProvider};
-use crate::models::{AuditChange, MailProvider, MailProviderPolicy, User, Workspace};
+use crate::models::{AuditChange, MailProvider, MailProviderPolicy, NotificationChannel, User, Workspace};
 use crate::services::mail::{self, MailProbe};
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
@@ -169,6 +170,17 @@ pub async fn test_saved(
 
 pub async fn destroy(Authenticated(user): Authenticated<User>, provider: MailProvider) -> laravel::Result<Redirect> {
     user.authorize(MailProviderPolicy::delete, &provider).await?;
+    let channels = NotificationChannel::query()
+        .filter(NotificationChannel::mail_provider_id.eq(provider.id))
+        .get()
+        .await?;
+    if !channels.is_empty() {
+        let names: Vec<&str> = channels.iter().map(|channel| channel.name.as_str()).collect();
+        invalid!(mail_provider => format!(
+            "Notification channels still send through this provider: {}. Switch or delete them first.",
+            names.join(", ")
+        ));
+    }
     let name = provider.name.clone();
     provider.delete().await?;
 

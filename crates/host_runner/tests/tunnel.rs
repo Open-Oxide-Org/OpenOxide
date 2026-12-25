@@ -127,7 +127,8 @@ fn backoff_advances_on_a_virtual_clock_and_resets() {
                 assert!((0.75 * f64::from(base)..=1.25 * f64::from(base)).contains(&delay.as_secs_f64()));
                 let start = tokio::time::Instant::now();
                 tokio::time::sleep(delay).await;
-                assert!((delay..=delay + Duration::from_millis(1)).contains(&start.elapsed()));
+                // The paused timer moves in whole-millisecond ticks and can round up twice.
+                assert!((delay..=delay + Duration::from_millis(2)).contains(&start.elapsed()));
             }
             backoff.reset();
             assert!((0.75..=1.25).contains(&backoff.next_delay().as_secs_f64()));

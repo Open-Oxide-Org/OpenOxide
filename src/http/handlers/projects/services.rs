@@ -35,6 +35,7 @@ use crate::services::deploy::{
     LOG_DRIVERS, RESTART_POLICIES, compose_error, compose_includes, memory_limit, parse_labels, parse_networks,
     replica_lines, restart_stack, service_logs, sqld_error, stack_containers, stack_logs, stack_services,
 };
+use crate::services::git;
 use crate::services::log_files;
 use crate::services::public_ip;
 use crate::services::server_executor::ServerExecutor;
@@ -296,6 +297,20 @@ async fn ensure_references_owned(
     Ok(())
 }
 
+/// Applies to a newly chosen source only, so a service saved earlier can still be edited.
+async fn ensure_source_enabled(git_provider_id: Option<u64>, source_type: Option<&str>) -> laravel::Result<()> {
+    if source_type.is_some_and(git::is_disabled) {
+        invalid!(source_type => git::BITBUCKET_DISABLED);
+    }
+    if let Some(id) = git_provider_id
+        && let Some(provider) = GitProvider::find(id).await?
+        && git::is_disabled(&provider.provider_type)
+    {
+        invalid!(git_provider_id => git::BITBUCKET_DISABLED);
+    }
+    Ok(())
+}
+
 pub async fn show(Authenticated(user): Authenticated<User>, service: Service) -> laravel::Result<Page> {
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
@@ -422,7 +437,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
             service => service_view,
             environments => environments,
             servers => servers,
-            gitProviders => git_providers.into_iter().map(crate::http::handlers::git_providers::to_view).collect::<Vec<_>>(),
+            gitProviders => crate::http::handlers::git_providers::to_views(git_providers),
             sshKeys => ssh_keys.into_iter().map(|key| SshKeyOption {
                 key_type: key.public_key.split_whitespace().next().map(str::to_string),
                 id: key.id,
@@ -533,6 +548,7 @@ pub async fn store(
         form.registry_id,
     )
     .await?;
+    ensure_source_enabled(form.git_provider_id, None).await?;
 
     if let Err(error) = memory_limit(form.memory_limit.as_deref()) {
         invalid!(memory_limit => error);
@@ -781,6 +797,18 @@ pub async fn update(
         form.git_provider_id.present().copied().flatten(),
         form.ssh_key_id.present().copied().flatten(),
         form.registry_id.present().copied().flatten(),
+    )
+    .await?;
+    ensure_source_enabled(
+        form.git_provider_id
+            .present()
+            .copied()
+            .flatten()
+            .filter(|id| Some(*id) != service.git_provider_id),
+        form.source_type
+            .present()
+            .and_then(Option::as_deref)
+            .filter(|source| Some(*source) != service.source_type.as_deref()),
     )
     .await?;
 
