@@ -80,7 +80,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
-getrandom = "0.3"
+getrandom = "0.4"
 futures-util = "0.3"
 tracing = "0.1"
 maxminddb = "0.33"
