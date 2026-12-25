@@ -46,6 +46,8 @@ Key variables verified from `.env.example`, `compose.yml`, `src/config/agent.rs`
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `OPENOXIDE_METRICS_RETENTION_DAYS` | `7` | Metric retention period |
+| `OPENOXIDE_GEOIP_DOWNLOAD` | `true` | Download DB-IP's free country database for analytics |
+| `OPENOXIDE_GEOIP_DB` | unset | Your own `.mmdb`, used instead of the download |
 | `OPENOXIDE_AUDIT_LOG_RETENTION_DAYS` | `90` | Audit log retention (`0` keeps all) |
 | `OPENOXIDE_DEPLOYMENT_RETENTION_DAYS` | `90` | Deployment history retention (`0` keeps all) |
 | `DEPLOY_JOB_TIMEOUT_SECS` | `1800` | Max duration for a deploy job |

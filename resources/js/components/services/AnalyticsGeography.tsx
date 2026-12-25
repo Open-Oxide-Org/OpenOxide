@@ -1,7 +1,17 @@
 import { lazy, Suspense, useState } from 'react';
 import { cn } from '../../lib/utils';
 import { SlidingGroup } from '../ListKit';
-import { countryName, flag, isCountryCode, share, TRAFFIC_LEVELS, trafficLevel, type Ranked } from './analyticsFormat';
+import {
+    countryName,
+    flag,
+    isCountryCode,
+    share,
+    TRAFFIC_LEVELS,
+    trafficLevel,
+    unplacedReason,
+    type Ranked,
+    type Report,
+} from './analyticsFormat';
 import { AnalyticsRanking } from './AnalyticsRanking';
 
 // The outlines are ~130 kB, so only this panel pays for them.
@@ -11,10 +21,12 @@ export function AnalyticsGeography({
     countries,
     regions,
     total,
+    geoip,
 }: {
     countries: Ranked[];
     regions: Ranked[];
     total: number;
+    geoip: Report['geoip'];
 }) {
     const [view, setView] = useState<'countries' | 'regions'>('countries');
     const [active, setActive] = useState<string | null>(null);
@@ -24,7 +36,8 @@ export function AnalyticsGeography({
     const requestsOf = new Map(located.map((row) => [row.value, row.requests]));
     const peak = Math.max(...requestsOf.values());
     const showRegions = view === 'regions' && regions.length > 0;
-    const rows = (showRegions ? regions : located).map((row) => {
+    // The map colors every country; the list stays as short as the other rankings.
+    const rows = (showRegions ? regions : located.slice(0, 10)).map((row) => {
         const code = row.value.split('-')[0];
         const name = showRegions ? `${row.value} · ${countryName(code)}` : countryName(code);
         return {
@@ -94,9 +107,19 @@ export function AnalyticsGeography({
                         </div>
                     )}
                     {located.length === 0 && (
-                        <p className="absolute inset-x-0 bottom-3 text-center text-xs text-muted-foreground">
-                            No request in this range could be placed on the map.
+                        <p className="mt-3 text-center text-xs text-balance text-muted-foreground">
+                            {unplacedReason(unlocated, geoip)}
                         </p>
+                    )}
+                    {geoip === 'db_ip' && (
+                        <a
+                            href="https://db-ip.com"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="mt-2 block text-[11px] text-muted-foreground hover:text-foreground"
+                        >
+                            IP geolocation by DB-IP
+                        </a>
                     )}
                 </div>
                 <div className="@container flex min-w-0 flex-col gap-3 self-start">

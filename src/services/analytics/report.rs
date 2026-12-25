@@ -3,8 +3,11 @@ use serde::Serialize;
 
 use crate::models::ServiceTrafficBucket;
 use crate::services::analytics::collector;
+use crate::services::analytics::geoip_database::{self, GeoipSource};
 
 const TOP: u64 = 10;
+/// Above the number of country codes: the map colors every country, not only the busiest.
+const EVERY_COUNTRY: u64 = 300;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize, laravel::prelude::Enum)]
 pub enum Range {
@@ -76,9 +79,11 @@ pub struct Report {
     pub countries: Vec<Ranked>,
     pub regions: Vec<Ranked>,
     pub paths: Vec<Ranked>,
+    /// `None` while there is no database to place addresses with.
+    pub geoip: Option<GeoipSource>,
 }
 
-async fn top(service_id: u64, dimension: &str, since: i64) -> laravel::Result<Vec<Ranked>> {
+async fn top(service_id: u64, dimension: &str, since: i64, limit: u64) -> laravel::Result<Vec<Ranked>> {
     db::table("service_traffic_breakdowns")
         .select((
             "value",
@@ -89,7 +94,7 @@ async fn top(service_id: u64, dimension: &str, since: i64) -> laravel::Result<Ve
         .group_by(["value"])
         .order_by(col("requests").sum().desc())
         .order_by("value")
-        .limit(TOP)
+        .limit(limit)
         .get::<Ranked>()
         .await
 }
@@ -160,8 +165,9 @@ pub async fn build(service_id: u64, range: Range) -> laravel::Result<Report> {
         live_visitors: live_visitors(service_id).await?,
         summary,
         series,
-        countries: top(service_id, "country", since).await?,
-        regions: top(service_id, "region", since).await?,
-        paths: top(service_id, "path", since).await?,
+        countries: top(service_id, "country", since, EVERY_COUNTRY).await?,
+        regions: top(service_id, "region", since, TOP).await?,
+        paths: top(service_id, "path", since, TOP).await?,
+        geoip: geoip_database::source(),
     })
 }

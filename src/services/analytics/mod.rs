@@ -3,4 +3,5 @@
 pub mod access_log;
 pub mod collector;
 pub mod geo;
+pub mod geoip_database;
 pub mod report;
