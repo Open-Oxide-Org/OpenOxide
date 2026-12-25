@@ -46,7 +46,7 @@ pub async fn update(
     Ok(Redirect::back().with("status", "Role updated."))
 }
 
-/// Removes a member, or lets any member but the owner leave.
+/// Removes a member, signing them out, or lets any member but the owner leave.
 pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
     let active = Workspace::active(&user).await?;
     let member = find(active.id(), id).await?;
@@ -63,7 +63,11 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
 
     let removed = member.user_id;
     member.delete().await?;
-    workspaces::revoke(&active.workspace, removed).await?;
+    if leaving {
+        workspaces::revoke(&active.workspace, removed).await?;
+    } else {
+        workspaces::expel(&active.workspace, removed).await?;
+    }
 
     AuditRecorded::emit(
         &user,

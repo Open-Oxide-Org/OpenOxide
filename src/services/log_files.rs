@@ -18,6 +18,7 @@ pub enum LogKind {
     ScheduleRun,
     BackupRun,
     WorkflowRun,
+    PackageRun,
 }
 
 impl LogKind {
@@ -29,6 +30,7 @@ impl LogKind {
             Self::ScheduleRun => "schedule-runs",
             Self::BackupRun => "backup-runs",
             Self::WorkflowRun => "workflow-runs",
+            Self::PackageRun => "package-runs",
         }
     }
 

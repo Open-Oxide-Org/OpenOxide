@@ -3,14 +3,23 @@ use crate::exec::script::IntoCommand;
 
 pub mod admin;
 pub mod allow;
+mod command;
+mod firewalld;
 mod inspect;
 pub mod rules;
+mod spec;
+mod ufw;
 
 use admin::FirewallAdminAction;
 pub use admin::FirewallAdminBuilder;
 pub use allow::FirewallAllowBuilder;
+pub use command::FirewallCommandBuilder;
+pub use firewalld::{FIREWALLD_NOT_RUNNING, FirewalldChange, FirewalldCli, RichRule};
 pub use inspect::{FirewallBackend, FirewallInspectBuilder};
+pub use ipnet::IpNet;
 pub use rules::FirewallRulesBuilder;
+pub use spec::{FirewallRuleSpec, PortSpec, RuleAction, RuleSource};
+pub use ufw::{UfwAddBuilder, UfwCli};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkProtocol {
@@ -19,7 +28,7 @@ pub enum NetworkProtocol {
 }
 
 impl NetworkProtocol {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tcp => "tcp",
             Self::Udp => "udp",
@@ -32,6 +41,16 @@ pub struct FirewallCli<'a> {
 }
 
 impl<'a> FirewallCli<'a> {
+    pub fn ufw(&self) -> UfwCli<'a> {
+        UfwCli {
+            executor: self.executor,
+        }
+    }
+    pub fn firewalld(&self) -> FirewalldCli<'a> {
+        FirewalldCli {
+            executor: self.executor,
+        }
+    }
     pub fn allow_port(&self, port: impl IntoCommand) -> FirewallAllowBuilder<'a> {
         FirewallAllowBuilder::new(self.executor, port)
     }

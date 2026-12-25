@@ -301,6 +301,10 @@ export function DeleteServiceDialog({
     const [copied, setCopied] = useState(false);
     const label = serviceType || 'service';
     const isMatch = confirmText.trim().toLowerCase() === serviceName.trim().toLowerCase();
+    const submitted = useRef(false);
+    useEffect(() => {
+        if (isOpen) submitted.current = false;
+    }, [isOpen]);
 
     const copyName = async () => {
         if (!(await copyText(serviceName))) return;
@@ -316,7 +320,8 @@ export function DeleteServiceDialog({
 
     const handleSubmit = (e: FormEvent) => {
         e.preventDefault();
-        if (!isMatch) return;
+        if (!isMatch || submitted.current) return;
+        submitted.current = true;
         onConfirm();
         setConfirmText('');
         onClose();

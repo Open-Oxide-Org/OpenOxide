@@ -1128,13 +1128,16 @@ function EditServiceForm({
                 <WizardField
                     label="Environment Variables"
                     hint={
-                        vaultProviders.length > 0
-                            ? 'Vault secrets syntax supported: KEY=vault://secret/path'
-                            : undefined
+                        vaultProviders.length > 0 ? 'Vault references: KEY=${{vault.<provider>.<secret>}}' : undefined
                     }
                 >
                     {secrets ? (
-                        <EnvRowsCard rows={envRows} onRowsChange={updateEnvRows} fileName={`${service.name}.env`} />
+                        <EnvRowsCard
+                            projectId={service.project_id}
+                            rows={envRows}
+                            onRowsChange={updateEnvRows}
+                            fileName={`${service.name}.env`}
+                        />
                     ) : (
                         <p className="text-xs text-muted-foreground">
                             {secretsFailed ? 'Could not load the environment variables.' : 'Loading…'}
@@ -1302,7 +1305,13 @@ function EnvVariablesSheet({
                             {loadFailed ? 'Could not load the environment variables.' : 'Loading…'}
                         </p>
                     ) : (
-                        <EnvRowsCard rows={rows} onRowsChange={setRows} fileName={fileName} flush />
+                        <EnvRowsCard
+                            projectId={activeEnv.project_id}
+                            rows={rows}
+                            onRowsChange={setRows}
+                            fileName={fileName}
+                            flush
+                        />
                     )}
 
                     {vaultProviders.length > 0 && (

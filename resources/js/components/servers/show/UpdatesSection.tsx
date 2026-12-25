@@ -1,134 +1,70 @@
 import {
     ArrowRight,
+    ArrowUpCircle,
     CheckCircle2,
-    Code,
-    Container,
-    Cpu,
-    Database,
-    Globe,
+    ChevronDown,
     Layers,
     Loader2,
-    type LucideIcon,
+    MoreVertical,
     Package,
     PackageOpen,
+    Plus,
+    Power,
     RefreshCw,
+    ScrollText,
     ServerOff,
-    Settings2,
-    ShieldCheck,
-    Wrench,
+    ShieldAlert,
+    TriangleAlert,
     X,
 } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import { type ComponentProps, Fragment, type ReactNode, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { formatWhen, fullDate } from '../../../lib/deployment-format';
 import { cn } from '../../../lib/utils';
-import { FilterMenu, Toolbar, ToolbarSearch } from '../../ListKit';
-import { type Brand, BrandIcon } from '../../shared/BrandIcon';
+import { ConfirmDialog, FilterMenu, ToolbarButton, ToolbarSearch } from '../../ListKit';
 import { allOption, iconOption } from '../../shared/OptionIcons';
 import { Button } from '../../ui/button';
+import { Checkbox } from '../../ui/checkbox';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuSeparator,
+    DropdownMenuTrigger,
+} from '../../ui/dropdown';
 import { DataTable, TableEmpty, Td, Th, Tr } from '../../ui/table';
 import { useInspection } from '../ServerSections';
+import { DotLabel } from '../swarmShared';
+import { Segments } from './FirewallControls';
+import { InstalledPackages, useInstalledPackages } from './InstalledPackages';
+import { InstallPackageSheet } from './InstallPackageSheet';
+import { type Category, CATEGORY_ICON, CATEGORY_LABEL, type Family, familyOf, PackageIcon } from './packageFamily';
+import { isActive, OPERATION_LABEL, type PackageOperation, PackageRunSheet, usePackageRuns } from './PackageRunSheet';
+import { RebootDialog, RebootNotice, type RebootTarget, useReboot } from './RebootControl';
 
 interface PendingUpdate {
     name: string;
     current: string | null;
     available: string;
-    repo?: string | null;
+    repo: string | null;
+    security: boolean;
 }
 
 interface UpdatesReport {
     manager: string;
     parsed: boolean;
     packages: PendingUpdate[];
+    read_only_reason: string | null;
+    reboot_required: boolean | null;
 }
 
-const CATEGORY_LABEL = {
-    kernel: 'Kernel',
-    system: 'System',
-    security: 'Security',
-    containers: 'Containers',
-    web: 'Web servers',
-    database: 'Databases',
-    language: 'Languages',
-    tools: 'Tools',
-    other: 'Other',
-} as const;
+type View = 'updates' | 'installed';
+/** `advisory` is what the distribution flags as a security fix; the rest group packages by what they are. */
+type TypeFilter = 'all' | 'advisory' | Category;
 
-type Category = keyof typeof CATEGORY_LABEL;
-const CATEGORY_ICON: Record<Category, LucideIcon> = {
-    kernel: Cpu,
-    system: Settings2,
-    security: ShieldCheck,
-    containers: Container,
-    web: Globe,
-    database: Database,
-    language: Code,
-    tools: Wrench,
-    other: Package,
-};
-
-type CategoryFilter = 'all' | Category;
 const ALL_SOURCES: string = 'all';
-
-interface Family {
-    /** Package name prefixes, matched with or without a leading `lib`. */
-    prefixes: string;
-    category: Category;
-    icon?: Omit<Brand, 'fallback'>;
-}
-
-// First match wins.
-const FAMILIES: Family[] = [
-    { prefixes: 'docker|containerd|runc', category: 'containers', icon: { slug: 'docker', dark: true } },
-    { prefixes: 'linux|kernel', category: 'kernel', icon: { slug: 'linux' } },
-    { prefixes: 'openssl|ssl', category: 'security', icon: { slug: 'openssl' } },
-    { prefixes: 'openssh|ssh', category: 'security', icon: { slug: 'openbsd' } },
-    { prefixes: 'nginx', category: 'web', icon: { slug: 'nginx' } },
-    { prefixes: 'caddy', category: 'web', icon: { slug: 'caddy' } },
-    { prefixes: 'traefik', category: 'web', icon: { slug: 'traefik' } },
-    { prefixes: 'apache|httpd', category: 'web', icon: { slug: 'apache' } },
-    { prefixes: 'postgresql|postgres|pq', category: 'database', icon: { slug: 'postgresql' } },
-    { prefixes: 'mysql', category: 'database', icon: { slug: 'mysql', dark: true } },
-    { prefixes: 'mariadb', category: 'database', icon: { slug: 'mariadb' } },
-    { prefixes: 'redis', category: 'database', icon: { slug: 'redis' } },
-    { prefixes: 'mongodb|mongo', category: 'database', icon: { slug: 'mongodb', dark: true } },
-    { prefixes: 'sqlite', category: 'database', icon: { slug: 'sqlite' } },
-    { prefixes: 'python', category: 'language', icon: { slug: 'python' } },
-    { prefixes: 'nodejs|node|npm', category: 'language', icon: { slug: 'nodejs' } },
-    { prefixes: 'golang|go', category: 'language', icon: { slug: 'go', dark: true } },
-    { prefixes: 'rustc|rust|cargo', category: 'language', icon: { slug: 'rust', dark: true } },
-    { prefixes: 'php', category: 'language', icon: { slug: 'php', dark: true } },
-    { prefixes: 'rubygems|ruby', category: 'language', icon: { slug: 'ruby' } },
-    { prefixes: 'openjdk|java', category: 'language', icon: { slug: 'openjdk', mono: true } },
-    { prefixes: 'git', category: 'tools', icon: { slug: 'git' } },
-    { prefixes: 'curl', category: 'tools', icon: { slug: 'curl' } },
-    { prefixes: 'vim', category: 'tools', icon: { slug: 'vim' } },
-    { prefixes: 'bash', category: 'system', icon: { slug: 'bash', dark: true } },
-    { prefixes: 'glibc|gnutls|gcc|coreutils', category: 'system', icon: { slug: 'gnu' } },
-    { prefixes: 'ubuntu', category: 'system', icon: { slug: 'ubuntu' } },
-    { prefixes: 'debian', category: 'system', icon: { slug: 'debian' } },
-    { prefixes: 'fedora', category: 'system', icon: { slug: 'fedora' } },
-    { prefixes: 'systemd|udev|dbus|apt|dpkg|dnf|rpm', category: 'system' },
-];
-
-const MATCHERS = FAMILIES.map((family) => ({
-    ...family,
-    pattern: new RegExp(`^(?:lib)?(?:${family.prefixes})(?![a-z])`),
-}));
-
-const familyOf = (name: string) => MATCHERS.find((family) => family.pattern.test(name.toLowerCase()));
-
-// Marks drawn in a dark ink that would sink into a dark surface.
-const DARK_INK = new Set(['openssl', 'curl', 'mariadb']);
-
-function PackageIcon({ family }: { family?: Family }) {
-    return (
-        <span className="flex size-4 shrink-0 items-center justify-center">
-            <BrandIcon
-                brand={{ ...family?.icon, fallback: Package }}
-                className={DARK_INK.has(family?.icon?.slug ?? '') ? 'dark:brightness-200' : undefined}
-            />
-        </span>
-    );
-}
+/** The most packages one run may name. */
+const MAX_SELECTED = 100;
 
 /** The panel's report carries no repository name, so fall back to what the version string says. */
 function sourceOf(pkg: PendingUpdate) {
@@ -143,174 +79,259 @@ function sourceOf(pkg: PendingUpdate) {
     return null;
 }
 
-export function UpdatesSection({ serverId, active }: { serverId: number; active: boolean }) {
-    const { result, loading, reload } = useInspection<UpdatesReport>(`/servers/${serverId}/updates`, active);
+/** What an upgrade is likely to disturb. */
+function upgradeWarnings(names: string[]) {
+    const has = (pattern: RegExp) => names.some((name) => pattern.test(name));
+    return [
+        has(/^(docker|containerd|moby)/) ? 'Containers may restart.' : null,
+        has(/^(linux-image|kernel|systemd|libc6|glibc)/) ? 'A reboot is recommended afterwards.' : null,
+    ].filter(Boolean);
+}
+
+function IconButton({
+    label,
+    spinning = false,
+    ...props
+}: Omit<ComponentProps<typeof ToolbarButton>, 'label'> & { label: string; spinning?: boolean }) {
+    return (
+        <ToolbarButton
+            aria-label={label}
+            title={label}
+            {...props}
+            className={cn(
+                'size-8 justify-center p-0 hover:[&>svg]:text-foreground disabled:pointer-events-none disabled:opacity-50',
+                spinning && '[&>svg]:animate-spin',
+            )}
+        />
+    );
+}
+
+interface SectionProps {
+    server: RebootTarget;
+    canAdminister: boolean;
+    /** Where the page header takes this section's actions. */
+    headerSlot: HTMLElement | null;
+}
+
+export function UpdatesSection({ active, ...props }: SectionProps & { active: boolean }) {
+    const { result, loading, reload } = useInspection<UpdatesReport>(`/servers/${props.server.id}/updates`, active);
 
     if (result === null) {
         return (
             <TableEmpty
                 icon={<Loader2 className="size-8 animate-spin" strokeWidth={1.5} />}
                 title="Checking for updates…"
-                hint="This runs over SSH and can take a few seconds."
+                hint="This can take a few seconds."
             />
         );
     }
-    if (result.state === 'unavailable') {
-        return (
-            <div className="flex flex-col gap-3">
-                <UpdatesBar tone="idle" status="Updates unavailable" loading={loading} onReload={reload} />
-                <TableEmpty
-                    icon={<ServerOff className="size-8" strokeWidth={1.5} />}
-                    title="Updates could not be checked"
-                    hint={result.reason}
-                />
-            </div>
-        );
-    }
 
-    return <UpdatesView report={result.report} loading={loading} onReload={reload} />;
-}
-
-const TONE_DOT = {
-    ok: 'bg-emerald-500',
-    attention: 'bg-amber-500',
-    idle: 'bg-muted-foreground/40',
-} as const;
-
-/** One frameless line on wide screens; the filters drop below the status when there is no room. */
-function UpdatesBar({
-    tone,
-    status,
-    manager,
-    loading,
-    onReload,
-    children,
-}: {
-    tone: keyof typeof TONE_DOT;
-    status: ReactNode;
-    manager?: string;
-    loading: boolean;
-    onReload: () => void;
-    children?: ReactNode;
-}) {
     return (
-        <div className="flex shrink-0 flex-wrap items-center gap-x-6 gap-y-3 xl:flex-nowrap">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5 text-sm">
-                <span aria-hidden className={cn('size-1.5 shrink-0 rounded-full', TONE_DOT[tone])} />
-                <h3 aria-live="polite" className="truncate font-medium text-foreground tabular-nums">
-                    {status}
-                </h3>
-                {manager && (
-                    <span className="shrink-0 font-mono text-xs text-muted-foreground" title="Package manager">
-                        {manager}
-                    </span>
-                )}
-            </div>
-            {children && (
-                <div className="order-last w-full min-w-0 xl:order-none xl:w-auto xl:flex-[0_1_44rem]">{children}</div>
-            )}
-            <Button
-                type="button"
-                variant="outline"
-                size="icon-sm"
-                className={cn('size-8', children && 'xl:-ml-4')}
-                aria-label="Refresh updates"
-                title="Refresh"
-                aria-busy={loading}
-                onClick={onReload}
-                disabled={loading}
-            >
-                <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
-            </Button>
-        </div>
+        <UpdatesView
+            {...props}
+            report={result.state === 'ready' ? result.report : null}
+            problem={result.state === 'unavailable' ? result.reason : null}
+            loading={loading}
+            onReload={reload}
+        />
     );
 }
 
-function UpdatesView({ report, loading, onReload }: { report: UpdatesReport; loading: boolean; onReload: () => void }) {
-    const [search, setSearch] = useState('');
-    const [category, setCategory] = useState<CategoryFilter>('all');
-    const [source, setSource] = useState(ALL_SOURCES);
+interface Upgrade {
+    operation: PackageOperation;
+    packages: string[];
+    title: string;
+}
 
-    const packages = report.packages.map((pkg) => {
+function UpdatesView({
+    server,
+    canAdminister,
+    headerSlot,
+    report,
+    problem,
+    loading,
+    onReload,
+}: SectionProps & {
+    /** Null when the host could not be asked; `problem` then says why. */
+    report: UpdatesReport | null;
+    problem: string | null;
+    loading: boolean;
+    onReload: () => void;
+}) {
+    const [view, setView] = useState<View>('updates');
+    const [search, setSearch] = useState('');
+    const [type, setType] = useState<TypeFilter>('all');
+    const [source, setSource] = useState(ALL_SOURCES);
+    const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+    const [upgrade, setUpgrade] = useState<Upgrade | null>(null);
+    const [installing, setInstalling] = useState(false);
+    const [rebooting, setRebooting] = useState(false);
+
+    const installed = useInstalledPackages(server.id, view === 'installed' ? search : '');
+    const refresh = () => {
+        onReload();
+        installed.reload();
+    };
+    const runs = usePackageRuns(server.id, refresh);
+    const reboot = useReboot(server, refresh);
+
+    const packages = (report?.packages ?? []).map((pkg) => {
         const family = familyOf(pkg.name);
         return { ...pkg, family, category: family?.category ?? 'other', source: sourceOf(pkg) };
     });
     const query = search.trim().toLowerCase();
     const rows = packages.filter(
         (pkg) =>
-            (category === 'all' || pkg.category === category) &&
+            (type === 'all' || (type === 'advisory' ? pkg.security : pkg.category === type)) &&
             (source === ALL_SOURCES || pkg.source === source) &&
             `${pkg.name} ${pkg.source ?? ''}`.toLowerCase().includes(query),
     );
-    const present = (Object.keys(CATEGORY_LABEL) as Category[]).filter((id) =>
-        packages.some((pkg) => pkg.category === id),
-    );
-    const categoryOptions = [
-        allOption<CategoryFilter>('all', 'All categories', Layers),
-        ...present.map((id) => iconOption<CategoryFilter>(id, CATEGORY_LABEL[id], CATEGORY_ICON[id])),
+    const pending = packages.length;
+    const securityCount = packages.filter((pkg) => pkg.security).length;
+    const filtered = search !== '' || (view === 'updates' && (type !== 'all' || source !== ALL_SOURCES));
+
+    const canChange = canAdminister && report !== null && report.read_only_reason === null;
+    const busy = runs.starting || isActive(runs.run);
+    const picked = [...new Set(packages.filter((pkg) => selected.has(pkg.name)).map((pkg) => pkg.name))];
+    const pick = (names: string[], on: boolean) =>
+        setSelected((current) => {
+            const next = new Set(current);
+            names.forEach((name) => (on ? next.add(name) : next.delete(name)));
+            return next;
+        });
+
+    const typeOptions = [
+        allOption<TypeFilter>('all', 'All updates', Layers),
+        { ...iconOption<TypeFilter>('advisory', 'Security', ShieldAlert, String(securityCount)), inlineDetail: true },
+        ...(Object.keys(CATEGORY_LABEL) as Category[]).flatMap((id) => {
+            const count = packages.filter((pkg) => pkg.category === id).length;
+            return count > 0
+                ? [
+                      {
+                          ...iconOption<TypeFilter>(id, CATEGORY_LABEL[id], CATEGORY_ICON[id], String(count)),
+                          inlineDetail: true,
+                      },
+                  ]
+                : [];
+        }),
     ];
-    const sources = [...new Set(packages.flatMap((pkg) => pkg.source ?? []))].sort();
     const sourceOptions = [
         allOption(ALL_SOURCES, 'All sources', PackageOpen),
-        ...sources.map((name) => iconOption(name, name, Package)),
+        ...[...new Set(packages.flatMap((pkg) => pkg.source ?? []))]
+            .sort()
+            .map((name) => iconOption(name, name, Package)),
     ];
-    const pending = packages.length;
-    // dnf, yum and zypper list only the candidate, so the installed column would be all dashes.
-    const installed = packages.some((pkg) => pkg.current);
-    const filtered = search !== '' || category !== 'all' || source !== ALL_SOURCES;
-
-    const total = `${pending} pending ${pending === 1 ? 'update' : 'updates'}`;
-    const status = !report.parsed
-        ? 'Updates unknown'
-        : pending === 0
-          ? 'Up to date'
-          : filtered
-            ? `${rows.length} of ${total}`
-            : total;
 
     return (
-        <div className="flex min-h-0 flex-1 flex-col gap-3">
-            <UpdatesBar
-                tone={!report.parsed ? 'idle' : pending === 0 ? 'ok' : 'attention'}
-                status={status}
-                manager={report.manager}
+        // The negative margin leaves room for focus rings inside the scroll box.
+        <div className="@container -m-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-1">
+            <RebootNotice control={reboot} />
+            <StatusLine
+                report={report}
                 loading={loading}
-                onReload={onReload}
-            >
-                {report.parsed && pending > 0 && (
-                    <Toolbar>
-                        <ToolbarSearch value={search} onChange={setSearch} placeholder="Search packages…" />
-                        <FilterMenu
-                            title="Category"
-                            value={category}
-                            options={categoryOptions}
-                            onChange={setCategory}
-                        />
-                        {sources.length > 1 && (
-                            <FilterMenu title="Source" value={source} options={sourceOptions} onChange={setSource} />
-                        )}
-                        {filtered && (
-                            <Button
-                                type="button"
-                                variant="outline"
-                                size="icon-sm"
-                                className="size-8"
-                                aria-label="Clear filters"
-                                title="Clear filters"
-                                onClick={() => {
-                                    setSearch('');
-                                    setCategory('all');
-                                    setSource(ALL_SOURCES);
-                                }}
-                            >
-                                <X className="size-3.5" />
-                            </Button>
-                        )}
-                    </Toolbar>
-                )}
-            </UpdatesBar>
+                pending={pending}
+                shown={view === 'updates' && filtered ? rows.length : null}
+                securityCount={securityCount}
+                runs={runs}
+                onReboot={canAdminister && !reboot.pending ? () => setRebooting(true) : undefined}
+            />
 
-            {!report.parsed ? (
+            {/* One row when there is room; otherwise search and filters drop to a second line. */}
+            <div className="flex shrink-0 flex-wrap items-center gap-2 @3xl:flex-nowrap">
+                <Segments<View>
+                    label="View"
+                    value={view}
+                    onChange={setView}
+                    className="h-8"
+                    buttonClassName="px-2.5 sm:px-3"
+                    options={[
+                        {
+                            value: 'updates',
+                            label: <Counted label="Updates" count={report?.parsed ? pending : undefined} />,
+                        },
+                        { value: 'installed', label: <Counted label="Installed" count={installed.count} /> },
+                    ]}
+                />
+                <div
+                    className={cn(
+                        'order-last flex min-w-0 basis-full flex-wrap items-center gap-2 @3xl:order-none @3xl:flex-1 @3xl:basis-0 [&>label]:min-w-32 @3xl:[&>label]:basis-32',
+                        // The two filters fill a narrow line on their own.
+                        view === 'updates' ? '[&>label]:basis-full' : '[&>label]:basis-32',
+                    )}
+                >
+                    <ToolbarSearch
+                        value={search}
+                        onChange={setSearch}
+                        placeholder={view === 'updates' ? 'Search updates…' : 'Search installed packages…'}
+                        hint={false}
+                    />
+                    {view === 'updates' && (
+                        <>
+                            <FilterMenu title="Type" value={type} options={typeOptions} onChange={setType} searchable />
+                            <FilterMenu
+                                title="Source"
+                                value={source}
+                                options={sourceOptions}
+                                onChange={setSource}
+                                searchable
+                            />
+                        </>
+                    )}
+                    {filtered && (
+                        <IconButton
+                            icon={X}
+                            label="Clear filters"
+                            onClick={() => {
+                                setSearch('');
+                                setType('all');
+                                setSource(ALL_SOURCES);
+                            }}
+                        />
+                    )}
+                </div>
+                <div className="ml-auto flex items-center">
+                    <IconButton
+                        icon={RefreshCw}
+                        label="Refresh"
+                        spinning={loading || installed.loading}
+                        disabled={loading || installed.loading}
+                        onClick={refresh}
+                    />
+                </div>
+            </div>
+
+            {headerSlot &&
+                createPortal(
+                    <HeaderActions
+                        canChange={canChange}
+                        busy={busy}
+                        pending={pending}
+                        securityCount={securityCount}
+                        selecting={view === 'updates' && picked.length > 0}
+                        runs={runs}
+                        onInstall={() => setInstalling(true)}
+                        onUpgrade={setUpgrade}
+                        onReboot={canAdminister ? () => setRebooting(true) : undefined}
+                        rebootPending={reboot.pending}
+                    />,
+                    headerSlot,
+                )}
+
+            {view === 'installed' ? (
+                <InstalledPackages
+                    serverId={server.id}
+                    result={installed.result}
+                    canChange={canChange}
+                    busy={busy}
+                    onRemove={(name) => runs.start('remove', [name])}
+                />
+            ) : report === null ? (
+                <TableEmpty
+                    icon={<ServerOff className="size-8" strokeWidth={1.5} />}
+                    title="Updates could not be checked"
+                    hint={problem ?? undefined}
+                />
+            ) : !report.parsed ? (
                 <TableEmpty
                     icon={<PackageOpen className="size-8" strokeWidth={1.5} />}
                     title={`Updates cannot be listed for ${report.manager}`}
@@ -318,78 +339,478 @@ function UpdatesView({ report, loading, onReload }: { report: UpdatesReport; loa
                 />
             ) : pending === 0 ? (
                 <TableEmpty
-                    icon={<CheckCircle2 className="size-8 text-emerald-500" strokeWidth={1.5} />}
+                    icon={<CheckCircle2 className="size-8" strokeWidth={1.5} />}
                     title="Everything is up to date"
                     hint={`${report.manager} has no pending package updates.`}
                 />
             ) : rows.length === 0 ? (
-                <TableEmpty title="No packages match" hint="Try a different search or filter." />
+                <TableEmpty title="No updates match" hint="Try a different search or filter." />
             ) : (
-                <DataTable
-                    storageKey={installed ? 'server-show-updates' : 'server-show-updates-candidate'}
-                    className="min-h-64"
-                    minWidth={0}
-                    head={
-                        <>
-                            <Th first icon={<Package className="size-3.5" />}>
-                                Package
-                            </Th>
-                            {installed && (
-                                <Th width={200} className="max-md:hidden">
-                                    Current
-                                </Th>
-                            )}
-                            <Th width={240} className="max-sm:hidden">
-                                Available
-                            </Th>
-                            <Th width={170} icon={<PackageOpen className="size-3.5" />} className="max-lg:hidden">
-                                Source
-                            </Th>
-                        </>
-                    }
-                >
-                    {rows.map((pkg, index) => (
-                        <Tr key={`${pkg.name}-${index}`}>
-                            <Td first height={44}>
-                                <PackageIcon family={pkg.family} />
-                                <span className="min-w-0">
-                                    <span className="block truncate font-mono text-xs" title={pkg.name}>
-                                        {pkg.name}
-                                    </span>
-                                    {/* Narrow screens have no room for a version column. */}
-                                    <span className="flex gap-1 font-mono text-[11px] text-muted-foreground sm:hidden">
-                                        {pkg.current && (
-                                            <>
-                                                <span className="truncate">{pkg.current}</span>
-                                                <span aria-hidden>→</span>
-                                            </>
-                                        )}
-                                        <span className="truncate text-foreground">{pkg.available}</span>
-                                    </span>
-                                </span>
-                            </Td>
-                            {installed && (
-                                <Td mono muted height={44} className="max-md:hidden">
-                                    <span className="truncate" title={pkg.current ?? undefined}>
-                                        {pkg.current ?? '—'}
-                                    </span>
-                                </Td>
-                            )}
-                            <Td mono height={44} className="max-sm:hidden">
-                                {installed && (
-                                    <ArrowRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-                                )}
-                                <span className="truncate" title={pkg.available}>
-                                    {pkg.available}
-                                </span>
-                            </Td>
-                            <Td muted height={44} className="max-lg:hidden">
-                                {pkg.source ?? '—'}
-                            </Td>
-                        </Tr>
+                <PendingTable
+                    rows={rows}
+                    // dnf, yum and zypper list only the candidate, so this column would be all dashes.
+                    showCurrent={packages.some((pkg) => pkg.current)}
+                    selection={canChange ? { selected, picked, pick, clear: () => setSelected(new Set()) } : null}
+                    busy={busy}
+                    onUpgrade={setUpgrade}
+                />
+            )}
+
+            <ConfirmDialog
+                open={upgrade !== null}
+                onClose={() => setUpgrade(null)}
+                onConfirm={() => {
+                    if (upgrade) runs.start(upgrade.operation, upgrade.packages);
+                    setUpgrade(null);
+                    setSelected(new Set());
+                }}
+                title={upgrade?.title ?? ''}
+                description="The upgrade runs on the server and cannot be cancelled once it starts."
+                confirmLabel="Upgrade"
+                tone="default"
+            >
+                {upgrade &&
+                    upgradeWarnings(
+                        upgrade.operation === 'upgrade_selected'
+                            ? upgrade.packages
+                            : packages
+                                  .filter((pkg) => upgrade.operation === 'upgrade_all' || pkg.security)
+                                  .map((pkg) => pkg.name),
+                    ).map((warning) => (
+                        <p key={warning} className="mt-3 flex items-center gap-2 text-xs text-foreground">
+                            <TriangleAlert aria-hidden className="size-3.5 shrink-0 text-warning" />
+                            {warning}
+                        </p>
                     ))}
-                </DataTable>
+            </ConfirmDialog>
+            <InstallPackageSheet
+                open={installing}
+                onClose={() => setInstalling(false)}
+                serverName={server.name}
+                manager={report?.manager ?? ''}
+                runs={runs}
+            />
+            <RebootDialog server={server} control={reboot} open={rebooting} onClose={() => setRebooting(false)} />
+            <PackageRunSheet runs={runs} />
+        </div>
+    );
+}
+
+function Counted({ label, count }: { label: string; count?: number }) {
+    return (
+        <>
+            <span>{label}</span>{' '}
+            {count !== undefined && (
+                <span className="font-normal text-muted-foreground tabular-nums">{count.toLocaleString()}</span>
+            )}
+        </>
+    );
+}
+
+/** What is pending, how fresh that is, and what is running or waiting for a reboot. */
+function StatusLine({
+    report,
+    loading,
+    pending,
+    shown,
+    securityCount,
+    runs,
+    onReboot,
+}: {
+    report: UpdatesReport | null;
+    loading: boolean;
+    pending: number;
+    /** Rows left by the filters; null when nothing is filtered. */
+    shown: number | null;
+    securityCount: number;
+    runs: ReturnType<typeof usePackageRuns>;
+    onReboot?: () => void;
+}) {
+    const [checkedAt, setCheckedAt] = useState(() => new Date().toISOString());
+    const [, tick] = useState(0);
+    useEffect(() => setCheckedAt(new Date().toISOString()), [report]);
+    useEffect(() => {
+        const timer = window.setInterval(() => tick((count) => count + 1), 60_000);
+        return () => window.clearInterval(timer);
+    }, []);
+
+    const total = `${pending} pending ${pending === 1 ? 'update' : 'updates'}`;
+    const status = !report
+        ? 'Updates unavailable'
+        : !report.parsed
+          ? 'Updates unknown'
+          : pending === 0
+            ? 'Up to date'
+            : shown !== null
+              ? `${shown} of ${total}`
+              : total;
+    const notes: ReactNode[] = [
+        report && (
+            <span className="font-mono" title="Package manager">
+                {report.manager}
+            </span>
+        ),
+        securityCount > 0 && `${securityCount} security`,
+        <span title={fullDate(checkedAt)}>
+            {loading ? (
+                'Checking…'
+            ) : (
+                <>
+                    <span className="max-sm:sr-only">Checked </span>
+                    {formatWhen(checkedAt).replace('Just', 'just')}
+                </>
+            )}
+        </span>,
+        report?.read_only_reason,
+    ].filter(Boolean);
+
+    return (
+        <div className="flex min-h-6 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 text-xs/5 text-muted-foreground tabular-nums">
+            <p className="flex min-w-0 items-baseline gap-2">
+                <span className="flex h-3 items-center">
+                    <span
+                        aria-hidden
+                        className={cn(
+                            'size-1.5 shrink-0 rounded-full',
+                            !report?.parsed
+                                ? 'bg-muted-foreground/40'
+                                : pending === 0
+                                  ? 'bg-success-solid'
+                                  : 'bg-warning-solid',
+                        )}
+                    />
+                </span>
+                <span className="min-w-0">
+                    <span aria-live="polite" className="font-medium text-foreground">
+                        {status}
+                    </span>
+                    {notes.map((note, index) => (
+                        <Fragment key={index}>
+                            <span aria-hidden className="mx-1.5 text-muted-foreground/60">
+                                ·
+                            </span>
+                            {note}
+                        </Fragment>
+                    ))}
+                </span>
+            </p>
+            {runs.run && isActive(runs.run) && (
+                <span className="flex items-center gap-2">
+                    <Loader2 aria-hidden className="size-3 animate-spin" />
+                    <span className="text-foreground">{OPERATION_LABEL[runs.run.operation]}</span>
+                    <Button type="button" variant="outline" size="xs" onClick={() => runs.setOpen(true)}>
+                        View log
+                    </Button>
+                </span>
+            )}
+            {report?.reboot_required && (
+                <span className="flex items-center gap-2">
+                    <TriangleAlert aria-hidden className="size-3 shrink-0 text-warning" />
+                    <span className="text-foreground">Reboot required</span>
+                    {onReboot && (
+                        <Button type="button" variant="outline" size="xs" onClick={onReboot}>
+                            Reboot
+                        </Button>
+                    )}
+                </span>
             )}
         </div>
+    );
+}
+
+function HeaderActions({
+    canChange,
+    busy,
+    pending,
+    securityCount,
+    selecting,
+    runs,
+    onInstall,
+    onUpgrade,
+    onReboot,
+    rebootPending,
+}: {
+    canChange: boolean;
+    busy: boolean;
+    pending: number;
+    securityCount: number;
+    /** Rows are ticked, so the table's own button is the main action. */
+    selecting: boolean;
+    runs: ReturnType<typeof usePackageRuns>;
+    onInstall: () => void;
+    onUpgrade: (upgrade: Upgrade) => void;
+    onReboot?: () => void;
+    rebootPending: boolean;
+}) {
+    const upgradable = canChange && pending > 0;
+
+    return (
+        <>
+            {(canChange || onReboot || runs.run) && (
+                <DropdownMenu>
+                    <DropdownMenuTrigger
+                        render={
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                aria-label="More actions"
+                                title="More actions"
+                            >
+                                <MoreVertical className="size-4" />
+                            </Button>
+                        }
+                    />
+                    <DropdownMenuContent align="end" className="w-52">
+                        {canChange && (
+                            <DropdownMenuItem
+                                className="gap-2 text-xs"
+                                disabled={busy}
+                                onClick={() => runs.start('refresh')}
+                            >
+                                <RefreshCw className="size-3.5" /> Refresh package index
+                            </DropdownMenuItem>
+                        )}
+                        {runs.run && (
+                            <DropdownMenuItem className="gap-2 text-xs" onClick={() => runs.setOpen(true)}>
+                                <ScrollText className="size-3.5" /> Last run log
+                            </DropdownMenuItem>
+                        )}
+                        {onReboot && (
+                            <>
+                                {(canChange || runs.run) && <DropdownMenuSeparator />}
+                                <DropdownMenuItem
+                                    variant="destructive"
+                                    className="gap-2 text-xs"
+                                    disabled={rebootPending}
+                                    onClick={onReboot}
+                                >
+                                    <Power className="size-3.5" /> Reboot server
+                                </DropdownMenuItem>
+                            </>
+                        )}
+                    </DropdownMenuContent>
+                </DropdownMenu>
+            )}
+            {canChange && (
+                <Button
+                    type="button"
+                    variant={upgradable ? 'outline' : 'default'}
+                    className={cn('h-9 gap-1.5 px-3.5 text-xs font-semibold', upgradable && 'max-sm:w-9 max-sm:px-0')}
+                    aria-label="Install package"
+                    title={upgradable ? 'Install package' : undefined}
+                    disabled={busy}
+                    onClick={onInstall}
+                >
+                    <Plus className="size-3.5" />
+                    <span className={cn(upgradable && 'max-sm:hidden')}>Install package</span>
+                </Button>
+            )}
+            {upgradable && (
+                <DropdownMenu>
+                    <DropdownMenuTrigger
+                        render={
+                            <Button
+                                type="button"
+                                variant={selecting ? 'outline' : 'default'}
+                                className="h-9 gap-1.5 px-3.5 text-xs font-semibold"
+                                disabled={busy}
+                            >
+                                <ArrowUpCircle className="size-3.5" />
+                                Upgrade
+                                <ChevronDown className="size-3.5" />
+                            </Button>
+                        }
+                    />
+                    <DropdownMenuContent align="end" className="w-52">
+                        <DropdownMenuItem
+                            className="justify-between text-xs"
+                            onClick={() =>
+                                onUpgrade({ operation: 'upgrade_all', packages: [], title: 'Upgrade all packages?' })
+                            }
+                        >
+                            All updates
+                            <span className="text-muted-foreground tabular-nums">{pending}</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                            className="justify-between text-xs"
+                            disabled={securityCount === 0}
+                            onClick={() =>
+                                onUpgrade({
+                                    operation: 'upgrade_security',
+                                    packages: [],
+                                    title: 'Upgrade security updates?',
+                                })
+                            }
+                        >
+                            Security only
+                            <span className="text-muted-foreground tabular-nums">{securityCount}</span>
+                        </DropdownMenuItem>
+                    </DropdownMenuContent>
+                </DropdownMenu>
+            )}
+        </>
+    );
+}
+
+interface Selection {
+    selected: ReadonlySet<string>;
+    /** The selected packages that are still pending, including any the filters hide. */
+    picked: string[];
+    pick: (names: string[], on: boolean) => void;
+    clear: () => void;
+}
+
+function PendingTable({
+    rows,
+    showCurrent,
+    selection,
+    busy,
+    onUpgrade,
+}: {
+    rows: (PendingUpdate & { family?: Family; source: string | null })[];
+    showCurrent: boolean;
+    selection: Selection | null;
+    busy: boolean;
+    onUpgrade: (upgrade: Upgrade) => void;
+}) {
+    const picked = selection?.picked ?? [];
+    const allPicked = rows.every((pkg) => selection?.selected.has(pkg.name));
+
+    return (
+        <DataTable
+            // Widths are stored by column position, so each set of columns keeps its own.
+            storageKey={`server-show-pending${selection ? '-select' : ''}${showCurrent ? '-current' : ''}`}
+            className="min-h-64"
+            minWidth={0}
+            footer={
+                selection &&
+                picked.length > 0 && (
+                    <div
+                        role="group"
+                        aria-label="Selected updates"
+                        className="flex shrink-0 items-center gap-3 border-t border-border/70 px-4 py-2 text-xs"
+                    >
+                        <p aria-live="polite" className="min-w-0 flex-1 text-muted-foreground tabular-nums">
+                            <span className="font-medium text-foreground">{picked.length} selected</span>
+                            {picked.length > MAX_SELECTED && ` · ${MAX_SELECTED} at most`}
+                        </p>
+                        <Button type="button" variant="ghost" size="sm" onClick={selection.clear}>
+                            Clear
+                        </Button>
+                        <Button
+                            type="button"
+                            size="sm"
+                            disabled={busy || picked.length > MAX_SELECTED}
+                            onClick={() =>
+                                onUpgrade({
+                                    operation: 'upgrade_selected',
+                                    packages: picked,
+                                    title: `Upgrade ${picked.length} selected?`,
+                                })
+                            }
+                        >
+                            Upgrade selected
+                        </Button>
+                    </div>
+                )
+            }
+            head={
+                <>
+                    {selection && (
+                        <Th
+                            width={48}
+                            className="px-0! [&>[role=separator]]:hidden [&>span]:justify-center [&>span]:overflow-visible"
+                        >
+                            <Checkbox
+                                aria-label="Select all packages"
+                                checked={allPicked}
+                                indeterminate={!allPicked && picked.length > 0}
+                                onCheckedChange={(on) =>
+                                    selection.pick(
+                                        rows.map((pkg) => pkg.name),
+                                        on,
+                                    )
+                                }
+                            />
+                        </Th>
+                    )}
+                    <Th first={!selection} icon={<Package className="size-3.5" />}>
+                        Package
+                    </Th>
+                    <Th width={130} className="max-sm:w-24!">
+                        Type
+                    </Th>
+                    {showCurrent && (
+                        <Th width={200} className="max-lg:hidden">
+                            Current
+                        </Th>
+                    )}
+                    <Th width={240} className="max-sm:hidden">
+                        Available
+                    </Th>
+                    <Th width={170} icon={<PackageOpen className="size-3.5" />} className="max-lg:hidden">
+                        Source
+                    </Th>
+                </>
+            }
+        >
+            {rows.map((pkg, index) => (
+                <Tr key={`${pkg.name}-${index}`} selected={selection?.selected.has(pkg.name)}>
+                    {selection && (
+                        <Td height={44} className="justify-center px-0!">
+                            <Checkbox
+                                aria-label={`Select ${pkg.name}`}
+                                checked={selection.selected.has(pkg.name)}
+                                onCheckedChange={(on) => selection.pick([pkg.name], on)}
+                            />
+                        </Td>
+                    )}
+                    <Td first={!selection} height={44}>
+                        <PackageIcon family={pkg.family} />
+                        <span className="min-w-0">
+                            <span className="block truncate font-mono text-xs" title={pkg.name}>
+                                {pkg.name}
+                            </span>
+                            {/* Narrow screens have no room for the version columns. */}
+                            <span className="flex gap-1 font-mono text-[11px] text-muted-foreground lg:hidden">
+                                {pkg.current && (
+                                    <>
+                                        <span className="truncate">{pkg.current}</span>
+                                        <span aria-hidden className="sm:hidden">
+                                            →
+                                        </span>
+                                    </>
+                                )}
+                                <span className="truncate sm:hidden">{pkg.available}</span>
+                            </span>
+                        </span>
+                    </Td>
+                    <Td height={44} muted={!pkg.security}>
+                        <DotLabel tone={pkg.security ? 'danger' : 'muted'} className="text-xs">
+                            {pkg.security ? 'Security' : 'Regular'}
+                        </DotLabel>
+                    </Td>
+                    {showCurrent && (
+                        <Td mono muted height={44} className="max-lg:hidden">
+                            <span className="truncate" title={pkg.current ?? undefined}>
+                                {pkg.current ?? '—'}
+                            </span>
+                        </Td>
+                    )}
+                    <Td mono height={44} className="max-sm:hidden">
+                        {showCurrent && (
+                            <ArrowRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground max-lg:hidden" />
+                        )}
+                        <span className="truncate" title={pkg.available}>
+                            {pkg.available}
+                        </span>
+                    </Td>
+                    <Td muted height={44} className="max-lg:hidden">
+                        {pkg.source ?? '—'}
+                    </Td>
+                </Tr>
+            ))}
+        </DataTable>
     );
 }

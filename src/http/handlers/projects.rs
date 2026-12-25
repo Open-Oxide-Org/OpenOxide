@@ -174,7 +174,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, project: Project) ->
             environments => environment_views,
             gitProviders => crate::http::handlers::git_providers::to_views(git_providers),
             registries => registries,
-            vaultProviders => vault_providers,
+            vaultProviders => crate::http::handlers::vault_providers::without_secrets(vault_providers),
         },
     ))
 }

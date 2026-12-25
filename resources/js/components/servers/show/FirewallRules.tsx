@@ -15,16 +15,27 @@ import {
     Shield,
     ShieldCheck,
     Terminal,
+    Trash2,
     TriangleAlert,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { copyText } from '../../../lib/clipboard';
 import { cn } from '../../../lib/utils';
 import { Button } from '../../ui/button';
-import { DataTable, TableEmpty, Td, Th, Tr } from '../../ui/table';
+import { Chip, DataTable, RowAction, TableEmpty, Td, Th, Tr } from '../../ui/table';
 import type { FirewalldPort, FirewalldZone, IptablesRuleset } from './firewallText';
 
 type ProtocolFilter = 'all' | 'tcp' | 'udp';
+
+/** A line of a zone the panel can delete. */
+export interface ZoneRule {
+    zone: string;
+    kind: 'port' | 'service' | 'rich';
+    value: string;
+    fingerprint: string;
+}
+
+type Remove = (fingerprint: string, label: string) => void;
 
 interface ServiceHint {
     ports: string;
@@ -68,34 +79,44 @@ const knownPort = ({ port, protocol }: FirewalldPort) =>
 
 const CARD = 'rounded-xl border border-border/70 bg-card/40';
 
+const factLabel = (key: string) => key.replaceAll('-', ' ').replace('icmp', 'ICMP');
+
 function Facts({ facts, className }: { facts: { key: string; value: string }[]; className?: string }) {
     return (
-        <dl className={cn('flex flex-wrap gap-x-6 gap-y-1.5 text-xs', className)}>
+        <dl
+            className={cn(
+                'grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs text-muted-foreground sm:flex sm:flex-wrap sm:gap-x-6',
+                className,
+            )}
+        >
             {facts.map((fact) => (
-                <div key={fact.key} className="flex min-w-0 items-baseline gap-2">
-                    <dt className="shrink-0 text-muted-foreground first-letter:uppercase">
-                        {fact.key.replaceAll('-', ' ').replace('icmp', 'ICMP')}
-                    </dt>
-                    <dd className="min-w-0 font-mono break-all text-foreground/80 tabular-nums">{fact.value}</dd>
+                <div key={fact.key} className="flex min-w-0 items-baseline justify-between gap-1.5 sm:justify-start">
+                    <dt className="min-w-0 first-letter:uppercase">{factLabel(fact.key)}</dt>
+                    <dd className="font-mono text-[11.5px] break-words text-foreground/80 tabular-nums">
+                        {fact.value}
+                    </dd>
                 </div>
             ))}
         </dl>
     );
 }
 
+/** What a zone applies to. */
 function Attached({ icon: Icon, label, values }: { icon: LucideIcon; label: string; values: string[] }) {
     if (values.length === 0) return null;
 
     return (
-        <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-            <Icon aria-hidden className="size-3.5 shrink-0" />
+        <p title={label} className="flex min-w-0 items-start gap-1.5 text-xs/5 text-muted-foreground">
+            <Icon aria-hidden className="mt-[3px] size-3.5 shrink-0" />
             <span className="sr-only">{label}</span>
-            {values.map((value) => (
-                <span key={value} title={label} className="font-mono break-all text-foreground">
-                    {value}
-                </span>
-            ))}
-        </span>
+            <span className="flex min-w-0 flex-wrap gap-x-2.5 font-mono text-[11.5px]/5">
+                {values.map((value) => (
+                    <span key={value} className="break-all">
+                        {value}
+                    </span>
+                ))}
+            </span>
+        </p>
     );
 }
 
@@ -103,15 +124,26 @@ export function FirewalldZones({
     zones,
     query,
     protocol,
+    removable,
+    onRemove,
 }: {
     zones: FirewalldZone[];
     query: string;
     protocol: ProtocolFilter;
+    removable: ZoneRule[];
+    onRemove?: Remove;
 }) {
     return (
-        <div className="flex shrink-0 flex-col gap-8">
+        <div className="flex shrink-0 flex-col gap-8 pt-2">
             {zones.map((zone) => (
-                <Zone key={zone.name} zone={zone} query={query} protocol={protocol} />
+                <Zone
+                    key={zone.name}
+                    zone={zone}
+                    query={query}
+                    protocol={protocol}
+                    removable={removable.filter((rule) => rule.zone === zone.name)}
+                    onRemove={onRemove}
+                />
             ))}
         </div>
     );
@@ -127,6 +159,8 @@ interface ZoneRow {
     /** Absent when `value` is a whole rule that needs the full width. */
     details?: string;
     wide?: boolean;
+    /** Set for the entries a delete can name. */
+    kind?: ZoneRule['kind'];
 }
 
 function portRow(kind: string, entry: FirewalldPort): ZoneRow {
@@ -134,6 +168,7 @@ function portRow(kind: string, entry: FirewalldPort): ZoneRow {
 
     return {
         icon: Plug,
+        kind: kind === 'Port' ? 'port' : undefined,
         name: size > 1 ? `${kind} range` : kind,
         value: `${entry.port}/${entry.protocol}`,
         details: size > 1 ? `${size.toLocaleString('en-US')} ports` : (knownPort(entry) ?? 'Single port'),
@@ -144,7 +179,7 @@ function portRow(kind: string, entry: FirewalldPort): ZoneRow {
 function zoneRows(zone: FirewalldZone, query: string, protocol: ProtocolFilter): ZoneRow[] {
     const speaks = (ports: string) => protocol === 'all' || ports.includes(`/${protocol}`);
     const lines = (name: string, icon: LucideIcon, values: string[]) =>
-        values.map((value): ZoneRow => ({ icon, name, value }));
+        values.map((value): ZoneRow => ({ icon, name, value, kind: name === 'Rich rule' ? 'rich' : undefined }));
 
     const services = zone.services.map((name): ZoneRow => {
         const hint = SERVICES[name];
@@ -152,6 +187,7 @@ function zoneRows(zone: FirewalldZone, query: string, protocol: ProtocolFilter):
             icon: hint?.icon ?? Shield,
             name,
             service: true,
+            kind: 'service',
             value: hint?.ports ?? '—',
             details: hint?.about ?? 'Defined by firewalld',
         };
@@ -171,17 +207,32 @@ function zoneRows(zone: FirewalldZone, query: string, protocol: ProtocolFilter):
     ].filter((row) => [row.name, row.value, row.details].join(' ').toLowerCase().includes(query));
 }
 
-function Zone({ zone, query, protocol }: { zone: FirewalldZone; query: string; protocol: ProtocolFilter }) {
+function Zone({
+    zone,
+    query,
+    protocol,
+    removable,
+    onRemove,
+}: {
+    zone: FirewalldZone;
+    query: string;
+    protocol: ProtocolFilter;
+    removable: ZoneRule[];
+    onRemove?: Remove;
+}) {
     const rows = zoneRows(zone, query, protocol);
     const filtered = query !== '' || protocol !== 'all';
+    const acceptsRest = zone.options.some(({ key, value }) => key === 'target' && value === 'ACCEPT');
 
     return (
-        <article className="flex shrink-0 flex-col gap-2.5" data-zone={zone.name}>
-            <header className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-                <h4 className="min-w-0 truncate text-[13px] font-medium text-foreground">{zone.name}</h4>
-                {zone.flags.length > 0 && (
-                    <span className="text-xs text-muted-foreground">{zone.flags.join(' · ')}</span>
-                )}
+        <article className="flex shrink-0 flex-col gap-3" data-zone={zone.name}>
+            <header className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <div className="flex min-w-0 items-center gap-2">
+                    <h3 className="min-w-0 truncate text-sm font-medium text-foreground">{zone.name}</h3>
+                    {zone.flags.map((flag) => (
+                        <Chip key={flag}>{flag}</Chip>
+                    ))}
+                </div>
                 <Attached icon={Network} label="Interfaces" values={zone.interfaces} />
                 <Attached icon={MapPin} label="Sources" values={zone.sources} />
             </header>
@@ -193,29 +244,64 @@ function Zone({ zone, query, protocol }: { zone: FirewalldZone; query: string; p
                     storageKey="server-show-firewalld"
                     minWidth={0}
                     head={
-                        <>
-                            <Th first width={260} className="max-sm:w-1/2!" icon={<Shield className="size-3.5" />}>
-                                Rule
-                            </Th>
-                            <Th width={280} className="max-sm:w-1/2!" icon={<Plug className="size-3.5" />}>
-                                Port
-                            </Th>
-                            <Th className="max-sm:hidden" icon={<MessageSquare className="size-3.5" />}>
-                                Details
-                            </Th>
-                        </>
+                        rows.length > 0 && (
+                            <>
+                                <Th first width={260} className="max-sm:w-auto!" icon={<Shield className="size-3.5" />}>
+                                    Rule
+                                </Th>
+                                <Th
+                                    width={280}
+                                    className="max-sm:w-34! max-sm:min-w-0!"
+                                    icon={<Plug className="size-3.5" />}
+                                >
+                                    Port
+                                </Th>
+                                <Th className="max-sm:hidden" icon={<MessageSquare className="size-3.5" />}>
+                                    Details
+                                </Th>
+                                {onRemove && (
+                                    <Th width={64} className="max-sm:w-13! max-sm:min-w-0!">
+                                        Actions
+                                    </Th>
+                                )}
+                            </>
+                        )
                     }
-                    footer={zone.options.length > 0 && <Facts facts={zone.options} className="px-5 py-2.5" />}
+                    footer={
+                        zone.options.length > 0 && (
+                            <Facts
+                                facts={zone.options}
+                                className={cn(
+                                    'bg-foreground/[0.015] px-5 py-3',
+                                    rows.length === 0 && 'border-t-[0.5px] border-(--table-edge)',
+                                )}
+                            />
+                        )
+                    }
                 >
                     {rows.map((row, index) => (
-                        <ZoneTableRow key={index} row={row} />
+                        <ZoneTableRow
+                            key={index}
+                            row={row}
+                            rule={removable.find(
+                                (rule) =>
+                                    rule.kind === row.kind &&
+                                    rule.value === (row.kind === 'service' ? row.name : row.value),
+                            )}
+                            onRemove={onRemove}
+                        />
                     ))}
                     {rows.length === 0 && (
                         <tr>
-                            <td colSpan={3} className="px-5 py-8 text-center text-xs text-muted-foreground">
-                                {filtered
-                                    ? 'Nothing in this zone matches.'
-                                    : 'Nothing is explicitly allowed in this zone.'}
+                            <td className="px-5 py-4 text-[13px]/5 text-muted-foreground">
+                                {filtered ? (
+                                    'Nothing in this zone matches.'
+                                ) : (
+                                    <>
+                                        Nothing is explicitly allowed in this zone.
+                                        {acceptsRest && ' Its ACCEPT target lets every connection in.'}
+                                    </>
+                                )}
                             </td>
                         </tr>
                     )}
@@ -225,17 +311,21 @@ function Zone({ zone, query, protocol }: { zone: FirewalldZone; query: string; p
     );
 }
 
-function ZoneTableRow({ row }: { row: ZoneRow }) {
-    const warning = row.wide && (
-        <TriangleAlert aria-label="Wide range" className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-    );
+function ZoneTableRow({ row, rule, onRemove }: { row: ZoneRow; rule?: ZoneRule; onRemove?: Remove }) {
+    const warning = row.wide && <TriangleAlert aria-label="Wide range" className="size-3.5 shrink-0 text-warning" />;
 
     return (
         <Tr>
             <Td first height={44}>
-                <row.icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                <row.icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground max-sm:hidden" />
                 <div className="min-w-0">
-                    <p className={cn('truncate', row.service && 'font-mono text-xs')} title={row.name}>
+                    <p
+                        className={cn(
+                            'truncate max-sm:whitespace-normal max-sm:[overflow-wrap:anywhere]',
+                            row.service && 'font-mono text-xs',
+                        )}
+                        title={row.name}
+                    >
                         {row.name}
                     </p>
                     {row.details && (
@@ -264,14 +354,27 @@ function ZoneTableRow({ row }: { row: ZoneRow }) {
                     </Td>
                 </>
             )}
+            {onRemove && (
+                <Td height={44}>
+                    {rule && (
+                        <RowAction
+                            danger
+                            label={`Delete ${rule.value}`}
+                            onClick={() => onRemove(rule.fingerprint, `${rule.value} in zone ${rule.zone}`)}
+                        >
+                            <Trash2 className="size-3.5" />
+                        </RowAction>
+                    )}
+                </Td>
+            )}
         </Tr>
     );
 }
 
 const VERDICTS: Record<string, { icon: LucideIcon; className: string }> = {
-    ACCEPT: { icon: Check, className: 'text-emerald-600 dark:text-emerald-400' },
-    DROP: { icon: Ban, className: 'text-rose-600 dark:text-rose-400' },
-    REJECT: { icon: Ban, className: 'text-rose-600 dark:text-rose-400' },
+    ACCEPT: { icon: Check, className: 'text-success' },
+    DROP: { icon: Ban, className: 'text-danger' },
+    REJECT: { icon: Ban, className: 'text-danger' },
 };
 
 export function IptablesRules({
@@ -389,7 +492,7 @@ export function RawRules({ lines, unrecognized }: { lines: string[]; unrecognize
                 aria-label={copied ? 'Copied' : 'Copy'}
                 title={copied ? 'Copied' : 'Copy'}
                 onClick={() => void copyText(lines.join('\n')).then(setCopied)}
-                className="absolute top-2 right-2 z-10"
+                className="absolute top-2.5 right-2.5 z-10 text-muted-foreground"
             >
                 {copied ? <Check /> : <Copy />}
             </Button>

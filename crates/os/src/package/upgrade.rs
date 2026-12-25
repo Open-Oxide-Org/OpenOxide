@@ -1,4 +1,5 @@
-use super::{PackageManager, detect_manager};
+use super::command::words;
+use super::{PackageCommand, PackageManager, PackageName, detect_manager};
 use crate::exec::script::{IntoCommand, sh};
 use crate::exec::{CommandExecutor, ExecOutput, ExecResult};
 
@@ -22,6 +23,14 @@ impl<'a> PackageUpgradeAllBuilder<'a> {
     pub fn manager(mut self, mgr: PackageManager) -> Self {
         self.manager = Some(mgr);
         self
+    }
+    /// The unattended upgrade of everything; `None` for managers the panel does not change.
+    pub fn command(&self) -> Option<PackageCommand> {
+        match self.manager? {
+            PackageManager::Apt => Some(PackageCommand::apt(words(["upgrade", "-y"]))),
+            PackageManager::Dnf => Some(PackageCommand::dnf(words(["upgrade", "-y"]))),
+            _ => None,
+        }
     }
     pub async fn run(self) -> ExecResult<ExecOutput> {
         let mgr = match self.manager {
@@ -91,6 +100,45 @@ impl<'a> IntoCommand for PackageUpgradeAllBuilder<'a> {
                 }
             );
             script.build_str()
+        }
+    }
+}
+
+/// Upgrades only the named packages, and never removes one to do it.
+pub struct PackageUpgradeBuilder {
+    names: Vec<PackageName>,
+}
+
+impl PackageUpgradeBuilder {
+    pub fn new(names: Vec<PackageName>) -> Self {
+        Self { names }
+    }
+
+    /// `None` without names, or for managers the panel does not change.
+    pub fn command(&self, manager: PackageManager) -> Option<PackageCommand> {
+        if self.names.is_empty() {
+            return None;
+        }
+        let names = self.names.iter().map(|name| name.as_str().to_string());
+        match manager {
+            PackageManager::Apt => Some(PackageCommand::apt(
+                words(["install", "--only-upgrade", "--no-remove", "-y"]).chain(names),
+            )),
+            PackageManager::Dnf => Some(PackageCommand::dnf(words(["upgrade", "-y"]).chain(names))),
+            _ => None,
+        }
+    }
+}
+
+/// apt has no security-only switch: its security upgrade is [`PackageUpgradeBuilder`] over the
+/// packages a `-security` suite offers.
+pub struct PackageUpgradeSecurityBuilder;
+
+impl PackageUpgradeSecurityBuilder {
+    pub fn command(manager: PackageManager) -> Option<PackageCommand> {
+        match manager {
+            PackageManager::Dnf => Some(PackageCommand::dnf(words(["upgrade", "--security", "-y"]))),
+            _ => None,
         }
     }
 }

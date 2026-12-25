@@ -4,6 +4,7 @@ use laravel::routing::resource;
 use crate::http::handlers::{
     destinations, dns_providers, dns_record_batches, dns_record_syncs, dns_records, dns_zone_syncs, dns_zones,
     git_provider_oauth, git_providers, mail_providers, notification_channels, registries, vault_providers,
+    vault_reference_providers, vault_secret_keys,
 };
 use crate::routes::{connection_test_limit, git_listing_limit};
 
@@ -23,6 +24,13 @@ pub fn routes(route: &mut Router) {
     route
         .post("/vault-providers/{vault_provider}/test", vault_providers::test_saved)
         .middleware(connection_test_limit());
+    route
+        .get(
+            "/vault-providers/{vault_provider}/secret-keys",
+            vault_secret_keys::index,
+        )
+        .middleware(connection_test_limit());
+    route.get("/vault-reference-providers", vault_reference_providers::index);
 
     resource!(dns_providers);
     route

@@ -18,6 +18,14 @@ fn setup_limit() -> Throttle {
     Throttle::per_minute(10).bucket("server-setup")
 }
 
+fn server_control_limit() -> Throttle {
+    Throttle::per_minute(20).bucket("server-control")
+}
+
+fn reboot_limit() -> Throttle {
+    Throttle::per_minute(3).bucket("server-reboot")
+}
+
 fn connection_test_limit() -> Throttle {
     Throttle::per_minute(30).bucket("connection-test")
 }

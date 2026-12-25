@@ -15,6 +15,9 @@ pub struct Servers {
     /// The panel's public IPv4, used for `sslip.io` domains and DNS checks on the local host.
     #[env("OPENOXIDE_PUBLIC_IP")]
     pub public_ip: Option<String>,
+    /// The panel's own web port, which its host firewall must keep open.
+    #[env("SERVER_PORT", default = 8000)]
+    pub panel_port: u16,
 }
 
 impl Servers {

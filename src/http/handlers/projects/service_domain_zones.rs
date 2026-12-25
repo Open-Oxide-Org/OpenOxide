@@ -3,12 +3,16 @@ use laravel::http::Json;
 use laravel::prelude::*;
 use serde::Serialize;
 
-use crate::models::{DnsProvider, Service, ServicePolicy, User};
-use crate::services::domain_dns::{self, ZoneOption};
+use crate::models::{DnsProvider, Server, Service, ServicePolicy, User};
+use crate::services::domain_dns::{self, RecordSuggestion, ZoneOption};
 
 #[derive(Serialize)]
 pub struct DomainZones {
     pub zones: Vec<ZoneOption>,
+    /// Existing names, those reaching this service's server first.
+    pub records: Vec<RecordSuggestion>,
+    /// The cache is stale and is being re-read in the background.
+    pub refreshing: bool,
     pub has_providers: bool,
     /// Providers that could not be read; the others' zones are still listed.
     pub errors: Vec<ProviderError>,
@@ -21,9 +25,23 @@ pub struct ProviderError {
 }
 
 impl DomainZones {
-    pub(crate) async fn of(providers: &[DnsProvider], errors: Vec<ProviderError>) -> laravel::Result<Self> {
+    pub(crate) async fn of(
+        providers: &[DnsProvider],
+        service: &Service,
+        errors: Vec<ProviderError>,
+    ) -> laravel::Result<Self> {
+        let zones = domain_dns::zones(providers).await?;
+        let server = match service.server_id {
+            Some(id) => Server::find(id).await?,
+            None => None,
+        };
+        let addresses = server.as_ref().map(domain_dns::server_addresses).unwrap_or_default();
+        let records = domain_dns::records(&zones).await?;
+
         Ok(Self {
-            zones: domain_dns::zones(providers).await?,
+            records: domain_dns::suggest(&zones, &records, &addresses),
+            refreshing: false,
+            zones,
             has_providers: !providers.is_empty(),
             errors,
         })
@@ -39,5 +57,11 @@ pub async fn index(Authenticated(user): Authenticated<User>, service: Service) -
     };
     let providers = domain_dns::providers(&user, project).await?;
 
-    Ok(Json(DomainZones::of(&providers, Vec::new()).await?))
+    let mut zones = DomainZones::of(&providers, &service, Vec::new()).await?;
+    // With nothing cached the form reads the zone list itself; a second reader would race it.
+    if !zones.zones.is_empty() {
+        zones.refreshing = domain_dns::refresh_stale(&providers).await?;
+    }
+
+    Ok(Json(zones))
 }

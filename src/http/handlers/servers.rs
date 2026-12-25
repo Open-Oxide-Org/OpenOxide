@@ -5,7 +5,12 @@ pub mod agent_upgrades;
 pub mod cleanups;
 pub mod container_metrics;
 pub mod containers;
+pub mod firewall_rules;
 pub mod firewalls;
+pub mod package_removals;
+pub mod package_runs;
+pub mod packages;
+pub mod reboots;
 pub mod schedules;
 pub mod setup;
 pub mod swarm;
@@ -105,6 +110,7 @@ pub async fn show(
             ServerApplication::new(service, project)
         })
         .collect();
+    let can_administer = user.can(ServerPolicy::administer, &server).await?;
     let server = with_latest_metrics(&registry, [server]).await?.remove(0);
 
     Ok(inertia::render(
@@ -115,6 +121,7 @@ pub async fn show(
             history => history.samples,
             historyAvailable => history.available,
             range => query.range,
+            canAdminister => can_administer,
         },
     ))
 }

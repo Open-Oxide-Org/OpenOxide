@@ -6,7 +6,6 @@ import {
     Cable,
     ChevronRight,
     ChevronLeft,
-    CircleHelp,
     ClipboardList,
     Clock,
     Code,
@@ -38,10 +37,8 @@ import {
     X,
 } from 'lucide-react';
 import { type ComponentType, Fragment, type ReactElement, type ReactNode, useEffect, useRef, useState } from 'react';
-import { HELP_LINKS } from '../lib/helpLinks';
 import { useActivePill } from '../lib/useActivePill';
 import { CONTEXT_GROUPS, type SidebarContext } from '../lib/pageContextNav';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown';
 import { Tooltip, TooltipProvider } from './ui/tooltip';
 import { type AppVersion, SidebarVersion } from './update/SidebarVersion';
 import type { WorkspaceSharedProps } from './workspace/settings-shared';
@@ -497,29 +494,6 @@ function ContextItems({
     });
 }
 
-function HelpMenu({ collapsed }: { collapsed: boolean }) {
-    return (
-        <DropdownMenu>
-            <DropdownMenuTrigger
-                aria-label={collapsed ? 'Help and support' : undefined}
-                title={collapsed ? 'Help and support' : undefined}
-                className={`${ROW} ${QUIET} cursor-pointer data-popup-open:text-foreground ${collapsed ? RAIL : ''}`}
-            >
-                <RowIcon icon={CircleHelp} active={false} />
-                {!collapsed && <span className="min-w-0 flex-1 truncate text-left">Help and support</span>}
-            </DropdownMenuTrigger>
-            <DropdownMenuContent side={collapsed ? 'right' : 'top'} align={collapsed ? 'end' : 'start'}>
-                {HELP_LINKS.map(({ label, href, icon: Icon }) => (
-                    <DropdownMenuItem key={label} render={<a href={href} target="_blank" rel="noopener noreferrer" />}>
-                        <Icon />
-                        {label}
-                    </DropdownMenuItem>
-                ))}
-            </DropdownMenuContent>
-        </DropdownMenu>
-    );
-}
-
 export function RedesignedSidebarPanel({
     currentPath,
     sidebarContext,
@@ -803,10 +777,6 @@ export function RedesignedSidebarPanel({
                     </div>
                 </nav>
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-sidebar to-transparent" />
-            </div>
-
-            <div className={`shrink-0 pt-1 ${pad} ${showVersion ? 'pb-1' : 'pb-3'}`}>
-                <HelpMenu collapsed={collapsed} />
             </div>
 
             {showVersion && (

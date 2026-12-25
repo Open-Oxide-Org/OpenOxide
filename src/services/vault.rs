@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 
 use crate::models::{Environment, Project, Service, VaultProvider};
 
+pub mod listing;
+
 const PREFIX: &str = "${{vault.";
 
 pub const PROVIDER_TYPES: [&str; 8] = [

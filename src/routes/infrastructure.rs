@@ -3,8 +3,8 @@ use laravel::prelude::*;
 use laravel::routing::resource;
 
 use crate::http::handlers::servers::{
-    agent, agent_commands, agent_upgrades, cleanups, container_metrics, firewalls, setup, swarm, swarm_join_tokens,
-    swarm_joins, swarm_nodes, updates,
+    agent, agent_commands, agent_upgrades, cleanups, container_metrics, firewall_rules, firewalls, package_removals,
+    package_runs, packages, reboots, setup, swarm, swarm_join_tokens, swarm_joins, swarm_nodes, updates,
 };
 use crate::http::handlers::{
     certificate_installations, certificate_regenerations, certificates, infra, proxy_modes, schedule_cancellations,
@@ -12,7 +12,7 @@ use crate::http::handlers::{
     workflow_runs, workflow_templates, workflow_webhook_rotations, workflows,
 };
 use crate::http::middleware::terminal_proxy;
-use crate::routes::{connection_test_limit, setup_limit};
+use crate::routes::{connection_test_limit, reboot_limit, server_control_limit, setup_limit};
 
 pub fn routes(route: &mut Router) {
     resource!(tags);
@@ -61,7 +61,40 @@ pub fn routes(route: &mut Router) {
     route.get("/servers/{server}/containers", servers::containers::index);
     route.get("/servers/{server}/container-metrics", container_metrics::index);
     route.get("/servers/{server}/firewall", firewalls::show);
-    route.get("/servers/{server}/updates", updates::show);
+    // Enabling waits for the host to take a new connection, which can pass the default timeout.
+    route
+        .put("/servers/{server}/firewall", firewalls::update)
+        .middleware(server_control_limit())
+        .middleware(Timeout::after(2.minutes()));
+    route
+        .post("/servers/{server}/firewall/rules", firewall_rules::store)
+        .middleware(server_control_limit())
+        .middleware(Timeout::after(2.minutes()));
+    route
+        .delete(
+            "/servers/{server}/firewall/rules/{fingerprint}",
+            firewall_rules::destroy,
+        )
+        .middleware(server_control_limit())
+        .middleware(Timeout::after(2.minutes()));
+    // A cold dnf metadata cache makes the security query slower than the default timeout.
+    route
+        .get("/servers/{server}/updates", updates::show)
+        .middleware(Timeout::after(2.minutes()));
+    route.get("/servers/{server}/packages", packages::index);
+    route.get("/servers/{server}/packages/{name}/removal", package_removals::show);
+    route.get("/servers/{server}/package-runs", package_runs::index);
+    route
+        .post("/servers/{server}/package-runs", package_runs::store)
+        .middleware(server_control_limit());
+    route.get("/servers/{server}/package-runs/{run}/stream", package_runs::show);
+    route.get("/servers/{server}/reboot", reboots::show);
+    route
+        .post("/servers/{server}/reboot", reboots::store)
+        .middleware(reboot_limit());
+    route
+        .delete("/servers/{server}/reboot", reboots::destroy)
+        .middleware(reboot_limit());
     // `docker system df` alone can pass the default 30 seconds on a full host, and pruning runs longer.
     route
         .get("/servers/{server}/cleanup", cleanups::show)

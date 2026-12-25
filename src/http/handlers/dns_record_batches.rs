@@ -1,6 +1,7 @@
 use laravel::auth::Authenticated;
 use laravel::prelude::*;
 
+use crate::actions;
 use crate::http::dto::dns::DeleteDnsRecords;
 use crate::http::handlers::dns_records::{audit_deleted, client, refreshed};
 use crate::models::{DnsRecord, DnsZone, User};
@@ -23,16 +24,13 @@ pub async fn destroy(
     let mut deleted = 0;
     let mut failure = None;
     for record in records {
-        match client
-            .delete_record(&dns_zone.zone_id, &record.provider_record_id)
-            .await
-        {
+        match actions::dns::delete_record(&dns_zone, client.as_ref(), &record).await {
             Ok(()) => {
                 audit_deleted(&user, &dns_zone, &record).await;
                 record.delete().await?;
                 deleted += 1;
             }
-            Err(error) => failure = Some(error.to_string()),
+            Err(error) => failure = Some(error),
         }
     }
 

@@ -44,6 +44,20 @@ pub async fn create_record(
     Ok(())
 }
 
+/// A record the provider no longer lists counts as deleted, whatever the delete call answered.
+pub async fn delete_record(zone: &DnsZone, client: &dyn dns::Provider, record: &DnsRecord) -> Result<(), String> {
+    let Err(error) = client.delete_record(&zone.zone_id, &record.provider_record_id).await else {
+        return Ok(());
+    };
+    match client.list_records(&zone.zone_id).await {
+        Ok(listed) if !listed.iter().any(|other| other.id == record.provider_record_id) => {
+            tracing::warn!(%error, zone = zone.id, "the DNS record was already gone at the provider");
+            Ok(())
+        }
+        _ => Err(error.to_string()),
+    }
+}
+
 /// Makes `host` reach `ip` through the chosen zone. A record is only ever added where the name has
 /// none, so anything already there is left alone or refused. Returns a note when one was created.
 pub async fn point_host(

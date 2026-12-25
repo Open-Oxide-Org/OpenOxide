@@ -1,9 +1,21 @@
 import { RowMenu } from '../components/ListKit';
 import { Head, router, useForm, useHttp } from '@inertiajs/react';
-import { Check, Copy, KeyRound, Loader2, MoreVertical, Pencil, Plus, Search, Filter, Trash2 } from 'lucide-react';
+import {
+    Check,
+    Copy,
+    KeyRound,
+    Loader2,
+    ListTree,
+    MoreVertical,
+    Pencil,
+    Plus,
+    Search,
+    Filter,
+    Trash2,
+} from 'lucide-react';
 import { type FormEvent, useMemo, useState } from 'react';
-import phaseLogo from '../assets/brands/phase.svg';
 import { toast } from '../lib/toast';
+import { VAULT_BRANDS } from '../lib/vaultBrands';
 import {
     ConfirmDialog,
     ListRegion,
@@ -58,6 +70,7 @@ import {
 } from '../components/shared/TestConnectionButton';
 import { SearchSelect } from '../components/ui/search-select';
 import { allOption } from '../components/shared/OptionIcons';
+import { VaultKeyList } from '../components/shared/VaultKeyList';
 
 interface VaultProvider {
     id: number;
@@ -79,11 +92,7 @@ const VAULT_PROVIDERS = [
         chip: 'HashiCorp Vault',
         token: 'Vault Token',
         reference: '<path>:<field>',
-        brand: {
-            src: 'https://thesvg.org/icons/vault/mono.svg',
-            mono: true,
-            fallback: KeyRound,
-        },
+        brand: VAULT_BRANDS.HASHICORP,
     },
     {
         id: 'DOPPLER',
@@ -91,7 +100,7 @@ const VAULT_PROVIDERS = [
         chip: 'Doppler',
         token: 'Service Token',
         reference: '<KEY>',
-        brand: { slug: 'doppler', fallback: KeyRound },
+        brand: VAULT_BRANDS.DOPPLER,
     },
     {
         id: 'INFISICAL',
@@ -99,7 +108,7 @@ const VAULT_PROVIDERS = [
         chip: 'Infisical',
         token: 'Client Secret',
         reference: '<KEY>',
-        brand: { slug: 'infisical', dark: true, fallback: KeyRound },
+        brand: VAULT_BRANDS.INFISICAL,
     },
     {
         id: 'AWS',
@@ -107,7 +116,7 @@ const VAULT_PROVIDERS = [
         chip: 'AWS Secrets Manager',
         token: 'Secret Access Key',
         reference: '<secret>:<field>',
-        brand: { slug: 'aws-aws-secrets-manager', fallback: KeyRound },
+        brand: VAULT_BRANDS.AWS,
     },
     {
         id: 'AWS_PARAMETER_STORE',
@@ -115,10 +124,7 @@ const VAULT_PROVIDERS = [
         chip: 'AWS Parameter Store',
         token: 'Secret Access Key',
         reference: '</path/name>',
-        brand: {
-            slug: 'aws-res-aws-systems-manager-parameter-store',
-            fallback: KeyRound,
-        },
+        brand: VAULT_BRANDS.AWS_PARAMETER_STORE,
     },
     {
         id: 'AZURE',
@@ -126,7 +132,7 @@ const VAULT_PROVIDERS = [
         chip: 'Azure Key Vault',
         token: 'Client Secret',
         reference: '<secret-name>',
-        brand: { slug: 'azure-key-vaults', fallback: KeyRound },
+        brand: VAULT_BRANDS.AZURE,
     },
     {
         id: 'SCALEWAY',
@@ -134,7 +140,7 @@ const VAULT_PROVIDERS = [
         chip: 'Scaleway Secret Manager',
         token: 'Secret Key',
         reference: '<folder>/<name>:<field>',
-        brand: { slug: 'scaleway', mono: true, fallback: KeyRound },
+        brand: VAULT_BRANDS.SCALEWAY,
     },
     {
         id: 'PHASE',
@@ -142,7 +148,7 @@ const VAULT_PROVIDERS = [
         chip: 'Phase',
         token: 'Service Token',
         reference: '<KEY>',
-        brand: { src: phaseLogo, mono: true, fallback: KeyRound },
+        brand: VAULT_BRANDS.PHASE,
     },
 ] satisfies {
     id: string;
@@ -236,6 +242,8 @@ export default function Vault({
     const [sheetOpen, setSheetOpen] = useState(false);
     const [editing, setEditing] = useState<VaultProvider | null>(null);
     const [deleteTarget, setDeleteTarget] = useState<VaultProvider | null>(null);
+    const [keysTarget, setKeysTarget] = useState<VaultProvider | null>(null);
+    const [keysOpen, setKeysOpen] = useState(false);
     const [copiedId, setCopiedId] = useState<number | null>(null);
     const [cardTestStatus, setCardTestStatus] = useState<Record<number, TestStatus>>({});
     const [formTestStatus, setFormTestStatus] = useState<TestStatus>(undefined);
@@ -393,6 +401,12 @@ export default function Vault({
                     })),
             }),
         );
+    };
+
+    const testAndListKeys = (p: VaultProvider) => {
+        testSavedProvider(p);
+        setKeysTarget(p);
+        setKeysOpen(true);
     };
 
     const confirmDelete = () => {
@@ -561,6 +575,9 @@ export default function Vault({
                                                     <TestConnectionIcon testing={isTesting} />
                                                     {testConnectionLabel(isTesting)}
                                                 </DropdownMenuItem>
+                                                <DropdownMenuItem onClick={() => testAndListKeys(p)}>
+                                                    <ListTree className="size-3.5" /> Test & list keys
+                                                </DropdownMenuItem>
                                                 <DropdownMenuItem onClick={() => handleCopySyntax(p)}>
                                                     {copied ? (
                                                         <Check className="size-3.5 text-emerald-700 dark:text-emerald-400" />
@@ -647,6 +664,12 @@ export default function Vault({
                                             >
                                                 <TestConnectionIcon testing={status === 'testing'} />{' '}
                                                 {testConnectionLabel(status === 'testing')}
+                                            </DropdownMenuItem>
+                                            <DropdownMenuItem
+                                                onClick={() => testAndListKeys(p)}
+                                                className="gap-2 text-xs"
+                                            >
+                                                <ListTree className="size-3.5" /> Test & list keys
                                             </DropdownMenuItem>
                                             <DropdownMenuItem
                                                 onClick={() => handleCopySyntax(p)}
@@ -840,6 +863,18 @@ export default function Vault({
                             </Button>
                         </SheetFooter>
                     </form>
+                </SheetContent>
+            </Sheet>
+
+            <Sheet open={keysOpen} onOpenChange={setKeysOpen}>
+                <SheetContent side="right" className="data-[side=right]:w-[calc(100%-1.5rem)]">
+                    <SheetHeader className="pr-14">
+                        <SheetTitle className="break-all">Keys in {keysTarget?.name}</SheetTitle>
+                        <SheetDescription>Names only. Secret values are never shown.</SheetDescription>
+                    </SheetHeader>
+                    <div className="flex min-h-0 flex-1 flex-col px-6 py-4">
+                        {keysTarget && <VaultKeyList key={keysTarget.id} provider={keysTarget} />}
+                    </div>
                 </SheetContent>
             </Sheet>
 

@@ -94,7 +94,13 @@ function EnvironmentSheetBody({ service, open }: { service: ServiceDetail; open:
 
             <div className={VARIABLES_BODY_CLS}>
                 {loaded ? (
-                    <EnvRowsCard rows={rows} onRowsChange={setRows} fileName={fileName} flush />
+                    <EnvRowsCard
+                        projectId={service.project_id}
+                        rows={rows}
+                        onRowsChange={setRows}
+                        fileName={fileName}
+                        flush
+                    />
                 ) : (
                     <p className="p-4 text-xs text-muted-foreground">
                         {failed ? 'Could not load the environment variables.' : 'Loading…'}

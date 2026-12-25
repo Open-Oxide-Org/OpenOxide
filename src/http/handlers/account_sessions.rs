@@ -110,13 +110,31 @@ fn owned_sessions(user_id: u64) -> laravel::Result<Builder> {
     Ok(sessions.filter(col("user_id").eq(user_id)))
 }
 
+/// Signs a user out everywhere. Only database sessions can be found by user; with another
+/// driver this only stops remember-me cookies from starting new ones.
+pub(super) async fn sign_out(user_id: u64) -> laravel::Result<()> {
+    if laravel::config().session.driver != Driver::Database {
+        tracing::warn!(
+            user_id,
+            "Sessions cannot be revoked without the database session driver"
+        );
+        return forget_remember_token(user_id).await;
+    }
+    revoke(user_id, owned_sessions(user_id)?).await
+}
+
+async fn forget_remember_token(user_id: u64) -> laravel::Result<()> {
+    db::table("users")
+        .filter(col("id").eq(user_id))
+        .update(values! { remember_token: None::<String> })
+        .await?;
+    Ok(())
+}
+
 async fn revoke(user_id: u64, sessions: Builder) -> laravel::Result<()> {
     let removed = db::transaction(async |_| {
         // Remember-me cookies share one token and could otherwise restore a revoked session.
-        db::table("users")
-            .filter(col("id").eq(user_id))
-            .update(values! { remember_token: None::<String> })
-            .await?;
+        forget_remember_token(user_id).await?;
         sessions.delete().await
     })
     .await?;

@@ -13,7 +13,7 @@ import {
     ToolbarButton,
 } from '../components/ListKit';
 import { INPUT_CLS, TEXTAREA_CLS } from '../components/services/types';
-import { CopyValue, type DnsProvider, type DnsZone } from '../components/shared/dns';
+import { CopyValue, type DnsProvider, DnsType, dnsTypeOptions, type DnsZone } from '../components/shared/dns';
 import {
     CONTENT_HINTS,
     formatTtl,
@@ -95,6 +95,7 @@ export default function DnsRecords({
     const [editing, setEditing] = useState<DnsRecord | null>(null);
     const [deleteTarget, setDeleteTarget] = useState<DnsRecord | null>(null);
     const [syncing, setSyncing] = useState(false);
+    const [deleting, setDeleting] = useState<number[]>([]);
     const form = useForm({
         record_type: 'A',
         name: '',
@@ -145,7 +146,7 @@ export default function DnsRecords({
     const selectable = pagination.paged.filter(isEditable).map((r) => r.id);
     const allSelected = selectable.length > 0 && selectable.every((id) => selected.includes(id));
     // Ids that a sync removed are not counted.
-    const chosen = records.filter((r) => selected.includes(r.id)).map((r) => r.id);
+    const chosen = records.filter((r) => selected.includes(r.id) && !deleting.includes(r.id)).map((r) => r.id);
     const proxiedCount = records.filter((r) => r.proxied).length;
 
     const toggleProxy = (record: DnsRecord) =>
@@ -166,15 +167,34 @@ export default function DnsRecords({
             },
         );
 
-    const deleteChosen = () =>
+    // Rows stay marked until their request ends, so none is deleted twice.
+    const settled = (ids: number[]) => () => setDeleting((pending) => pending.filter((id) => !ids.includes(id)));
+
+    const deleteOne = (id: number) => {
+        setDeleteTarget(null);
+        setDeleting((pending) => [...pending, id]);
+        router.delete(`/dns-records/${id}`, {
+            preserveScroll: true,
+            preserveState: true,
+            onSuccess: () => setActionErrors({}),
+            onError: setActionErrors,
+            onFinish: settled([id]),
+        });
+    };
+
+    const deleteChosen = () => {
+        setBulkDelete(false);
+        if (chosen.length === 0) return;
+        setDeleting((pending) => [...pending, ...chosen]);
         router.delete(`/dns-zones/${zone.id}/records`, {
             data: { ids: chosen },
             preserveScroll: true,
             preserveState: true,
             onSuccess: () => setSelected([]),
             onError: setActionErrors,
-            onFinish: () => setBulkDelete(false),
+            onFinish: settled(chosen),
         });
+    };
 
     useEffect(() => {
         setPageContext({
@@ -267,7 +287,7 @@ export default function DnsRecords({
                     title="Record type"
                     value={typeFilter}
                     onChange={setTypeFilter}
-                    options={[{ value: 'all', label: 'All types' }, ...RECORD_TYPES]}
+                    options={[allOption('all', 'All types', Layers), ...dnsTypeOptions(RECORD_TYPES)]}
                 />
                 {cloudflare && (
                     <FilterMenu
@@ -360,7 +380,7 @@ export default function DnsRecords({
                                         />
                                     </Td>
                                     <Td>
-                                        <Chip>{record.record_type}</Chip>
+                                        <DnsType type={record.record_type} />
                                     </Td>
                                     <Td mono>{record.name}</Td>
                                     <Td mono muted>
@@ -400,7 +420,9 @@ export default function DnsRecords({
                                         </Td>
                                     )}
                                     <Td align="right">
-                                        {editable ? (
+                                        {deleting.includes(record.id) ? (
+                                            <Loader2 className="ml-auto size-4 animate-spin" aria-label="Deleting" />
+                                        ) : editable ? (
                                             <RowMenu
                                                 label="Record"
                                                 onEdit={() => open(record)}
@@ -420,7 +442,15 @@ export default function DnsRecords({
             <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
                 <SheetContent side="right">
                     <SheetHeader>
-                        <SheetTitle>{editing ? `Edit ${type} Record` : 'New Record'}</SheetTitle>
+                        <SheetTitle>
+                            {editing ? (
+                                <>
+                                    Edit <DnsType type={type} className="ml-0.5" /> Record
+                                </>
+                            ) : (
+                                'New Record'
+                            )}
+                        </SheetTitle>
                         <SheetDescription>
                             {editing && typeDetail ? `${typeDetail} · ${zone.name}` : zone.name}
                         </SheetDescription>
@@ -433,7 +463,7 @@ export default function DnsRecords({
                                     <Field label="Type" hint={typeDetail}>
                                         <SearchSelect
                                             aria-label="Record type"
-                                            options={recordTypesFor(provider.provider_type)}
+                                            options={dnsTypeOptions(recordTypesFor(provider.provider_type))}
                                             value={type}
                                             onValueChange={(value) =>
                                                 form.setData({
@@ -625,15 +655,7 @@ export default function DnsRecords({
                 title="Delete Record"
                 description={`Delete the ${deleteTarget?.record_type ?? ''} record "${deleteTarget?.name ?? ''}" at the provider? This cannot be undone.`}
                 confirmLabel="Delete"
-                onConfirm={() =>
-                    deleteTarget &&
-                    router.delete(`/dns-records/${deleteTarget.id}`, {
-                        preserveScroll: true,
-                        onSuccess: () => setActionErrors({}),
-                        onError: setActionErrors,
-                        onFinish: () => setDeleteTarget(null),
-                    })
-                }
+                onConfirm={() => deleteTarget && deleteOne(deleteTarget.id)}
             />
 
             <ConfirmDialog

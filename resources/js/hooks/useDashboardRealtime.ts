@@ -182,9 +182,17 @@ export function useDashboardRealtime(userId: number | undefined) {
             if (status !== 'connected') setSubscribedUser(undefined);
         });
         // The page on screen belongs to a workspace this user can no longer see.
-        function leaveWorkspace() {
+        function leaveWorkspace({ signed_out }: { signed_out: boolean }) {
             pending = undefined;
             router.flushAll();
+            if (signed_out) {
+                // A full load drops every prop and socket the signed-out tab still holds.
+                active = false;
+                clearTimeout(timer);
+                router.clearHistory();
+                window.location.replace('/login');
+                return;
+            }
             router.visit('/overview', { replace: true });
         }
         channel.listen(EVENT, invalidate);

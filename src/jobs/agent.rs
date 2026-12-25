@@ -7,6 +7,7 @@ use crate::actions::server_leases;
 use crate::config::agent::Agent;
 use crate::events::{AgentStale, AgentStatusChanged};
 use crate::jobs::ProbeServerHealth;
+use crate::jobs::run_package_operation::resume_package_runs;
 use crate::jobs::setup_server::expire_stale_setups;
 use crate::models::{AgentCommand, AgentCommandStatus, AgentRelease, AgentStatus, Server, ServerStatus, SshKey};
 use crate::services::agent::{history, releases};
@@ -123,6 +124,7 @@ impl CheckAgentHeartbeat {
     async fn handle(self) -> laravel::Result<()> {
         expire_commands().await?;
         expire_stale_setups().await?;
+        resume_package_runs().await?;
 
         if agent::panel_is_booting().await {
             return Ok(());

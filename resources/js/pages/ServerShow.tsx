@@ -76,7 +76,7 @@ const SECTIONS = [
     { id: 'containers', label: 'Containers', icon: Boxes, description: 'Docker containers running on this server.' },
     { id: 'monitoring', label: 'Monitoring', icon: Activity, description: 'Resource usage and host metrics.' },
     { id: 'firewall', label: 'Firewall', icon: ShieldCheck, description: 'Firewall rules and listening ports.' },
-    { id: 'updates', label: 'Updates', icon: Download, description: 'Pending system package updates.' },
+    { id: 'updates', label: 'Updates', icon: Download, description: 'System packages.' },
 ] as const;
 
 type SectionId = (typeof SECTIONS)[number]['id'];
@@ -105,12 +105,14 @@ function ServerShowPage({
     history,
     historyAvailable,
     range,
+    canAdminister,
 }: {
     server: ServerRecord;
     applications: ServerApplication[];
     history: MetricSample[];
     historyAvailable: boolean;
     range: MonitoringRange | null;
+    canAdminister: boolean;
 }) {
     const [section, setSection] = useState<SectionId>(() => {
         const hash = window.location.hash.slice(1);
@@ -121,6 +123,8 @@ function ServerShowPage({
     const [confirmDelete, setConfirmDelete] = useState(false);
     const [confirmForce, setConfirmForce] = useState(false);
     const [testing, setTesting] = useState(false);
+    // A section that owns its page action renders it into the header.
+    const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null);
 
     const { metricsFor, feeds: metricFeeds } = useLiveServerMetrics([server.id]);
     const { serverContainers, feeds: containerFeeds } = useLiveContainers([server.id]);
@@ -288,6 +292,9 @@ function ServerShowPage({
                             )}
                         </div>
                     </div>
+                    {(section === 'firewall' || section === 'updates') && (
+                        <div ref={setHeaderSlot} className="flex shrink-0 items-center gap-2" />
+                    )}
                     {section === 'monitoring' && (
                         <div className="flex shrink-0 items-center gap-2">
                             <RangeSwitcher
@@ -419,10 +426,22 @@ function ServerShowPage({
                 )}
                 {/* Mounted once opened so the SSH lookups run only when someone asks for them. */}
                 <Lazy active={section === 'firewall'}>
-                    <FirewallSection serverId={server.id} active={section === 'firewall'} />
+                    <FirewallSection
+                        serverId={server.id}
+                        serverName={server.name}
+                        sshPort={server.port}
+                        canAdminister={canAdminister}
+                        headerSlot={section === 'firewall' ? headerSlot : null}
+                        active={section === 'firewall'}
+                    />
                 </Lazy>
                 <Lazy active={section === 'updates'}>
-                    <UpdatesSection serverId={server.id} active={section === 'updates'} />
+                    <UpdatesSection
+                        server={server}
+                        canAdminister={canAdminister}
+                        headerSlot={section === 'updates' ? headerSlot : null}
+                        active={section === 'updates'}
+                    />
                 </Lazy>
             </div>
 

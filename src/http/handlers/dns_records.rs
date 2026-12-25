@@ -1,3 +1,4 @@
+use axum::extract::Path;
 use laravel::auth::Authenticated;
 use laravel::prelude::*;
 use laravel::validation::invalid;
@@ -50,17 +51,18 @@ pub async fn update(
 
 pub async fn destroy(
     Authenticated(user): Authenticated<User>,
-    dns_record: DnsRecord,
+    Path(id): Path<u64>,
     gateway: Inject<Dns>,
 ) -> laravel::Result<Redirect> {
+    // Not route-bound: a repeated request, another tab or a sync may have removed the row already.
+    let Some(dns_record) = DnsRecord::find(id).await? else {
+        return Ok(Redirect::back().with("status", "DNS record was already deleted."));
+    };
     let mut zone = DnsZone::find_or_fail(dns_record.dns_zone_id).await?;
     let (_, client) = client(&user, &zone, &gateway).await?;
     ensure_editable(&dns_record)?;
 
-    if let Err(error) = client
-        .delete_record(&zone.zone_id, &dns_record.provider_record_id)
-        .await
-    {
+    if let Err(error) = actions::dns::delete_record(&zone, client.as_ref(), &dns_record).await {
         return Ok(Redirect::back().with("status", format!("Delete failed. {error}")));
     }
     audit_deleted(&user, &zone, &dns_record).await;

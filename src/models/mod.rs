@@ -22,6 +22,7 @@ mod schedule_run;
 mod server;
 pub mod server_cleanup;
 mod server_metric;
+mod server_package_run;
 mod server_setup;
 mod service;
 mod service_analytics;
@@ -57,6 +58,7 @@ pub use schedule::{Schedule, SchedulePolicy, ScheduleScope, ScheduleShell, Sched
 pub use schedule_run::ScheduleRunRecord;
 pub use server::{AgentStatus, ProxyMode, ProxyStatus, Server, ServerPolicy, ServerStatus, ServerTransport};
 pub use server_metric::{ContainerMetric, MetricRange, Resolution, ServerMetric};
+pub use server_package_run::{PackageOperation, PackageRunStatus, ServerPackageRun};
 pub use server_setup::{ServerSetup, ServerSetupStatus};
 pub use service::{DeployMode, Service, ServiceKind, ServicePolicy, ServiceStatus};
 pub use service_analytics::{AccessLogCursor, ServiceTrafficBreakdown, ServiceTrafficBucket};

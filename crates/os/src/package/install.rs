@@ -1,4 +1,5 @@
-use super::{PackageManager, detect_manager};
+use super::command::words;
+use super::{PackageCommand, PackageManager, detect_manager};
 use crate::exec::script::dsl::{ArgToken, Command, ShellIR};
 use crate::exec::script::{IntoCommand, sh};
 use crate::exec::{CommandExecutor, ExecOutput, ExecResult};
@@ -15,6 +16,7 @@ pub struct PackageInstallBuilder<'a> {
     yes: bool,
     update: bool,
     no_cache: bool,
+    no_remove: bool,
 }
 
 impl<'a> PackageInstallBuilder<'a> {
@@ -26,6 +28,7 @@ impl<'a> PackageInstallBuilder<'a> {
             yes: true,
             update: false,
             no_cache: false,
+            no_remove: false,
         }
     }
     pub fn manager(mut self, mgr: PackageManager) -> Self {
@@ -43,6 +46,26 @@ impl<'a> PackageInstallBuilder<'a> {
     pub fn no_cache(mut self, val: bool) -> Self {
         self.no_cache = val;
         self
+    }
+
+    /// Fails instead of removing a package to make room. dnf never does without `--allowerasing`.
+    pub fn no_remove(mut self) -> Self {
+        self.no_remove = true;
+        self
+    }
+
+    /// The unattended install; `None` for managers the panel does not change.
+    pub fn command(&self) -> Option<PackageCommand> {
+        match self.manager? {
+            PackageManager::Apt => {
+                let guard = self.no_remove.then_some("--no-remove");
+                Some(PackageCommand::apt(words(
+                    ["install", "-y"].into_iter().chain(guard).chain([self.name.as_str()]),
+                )))
+            }
+            PackageManager::Dnf => Some(PackageCommand::dnf(words(["install", "-y", &self.name]))),
+            _ => None,
+        }
     }
 
     pub async fn run(self) -> ExecResult<ExecOutput> {

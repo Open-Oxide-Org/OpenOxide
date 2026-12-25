@@ -1,16 +1,19 @@
 import { CheckCircle2, Info, List, Loader2, Pencil, RefreshCw, TriangleAlert } from 'lucide-react';
-import { type ClipboardEvent, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { type ClipboardEvent, Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { csrfToken } from '../../lib/csrfToken';
 import { cleanHost, joinHost, longestZones, subdomainOf, zoneCovers, zoneFor } from '../../lib/domainHost';
-import type { DnsZoneOption, DomainValidation, DomainZones } from '../../lib/domainValidation';
+import type { DnsRecordSuggestion, DnsZoneOption, DomainValidation, DomainZones } from '../../lib/domainValidation';
 import { cn } from '../../lib/utils';
-import { ProviderLogo, providerLabel } from '../shared/dns';
+import { DnsType, ProviderLogo, providerLabel } from '../shared/dns';
 import { Button } from '../ui/button';
 import { Checkbox } from '../ui/checkbox';
 import { SearchSelect } from '../ui/search-select';
 import { Switch } from '../ui/switch';
+import { HostSuggestInput } from './HostSuggestInput';
 
 const MANUAL = '__manual__';
+
+const POLL_DELAYS = [2000, 5000, 10000];
 
 export function IconButton({
     label,
@@ -109,6 +112,17 @@ export function useDomainZones({
         [zonesUrl, syncUrl],
     );
 
+    // A few looks for what the background sync brings in; a failing provider is then left alone.
+    const polls = useRef(0);
+    useEffect(() => {
+        if (!data?.refreshing || data.errors.length > 0 || polls.current >= POLL_DELAYS.length) return;
+        const timer = setTimeout(() => {
+            polls.current += 1;
+            void load(false);
+        }, POLL_DELAYS[polls.current]);
+        return () => clearTimeout(timer);
+    }, [data, load]);
+
     const sync = useCallback(async () => {
         setSyncing(true);
         await load(true);
@@ -148,7 +162,12 @@ function Line({ tone, children }: { tone: Tone; children: ReactNode }) {
 
 function DnsLine({ validation, host }: { validation: DomainValidation; host: string }) {
     const dns = validation.dns!;
-    const current = dns.records.map((record) => `${record.record_type} → ${record.content}`).join(', ');
+    const current = dns.records.map((record, index) => (
+        <Fragment key={index}>
+            {index > 0 && ', '}
+            <DnsType type={record.record_type} /> → {record.content}
+        </Fragment>
+    ));
     const zoneLink = (
         <a
             href={`/dns-zones/${dns.zone.id}`}
@@ -224,6 +243,7 @@ export function DomainHostField({
     generateHint,
 }: DomainHostFieldProps) {
     const list = zones.data?.zones ?? [];
+    const records = zones.data?.records ?? [];
     const picker = !manual && list.length > 0;
     // The picked zone stays while it still holds the host, so typing "dev" under example.com does not
     // jump to a dev.example.com zone; losing focus settles on the longest one.
@@ -247,6 +267,14 @@ export function DomainHostField({
         if (zone && next.endsWith(`.${zone.name}.${zone.name}`)) next = next.slice(0, -(zone.name.length + 1));
         const found = adopt(next);
         if (next.includes('.')) onSettle(next, found?.id ?? null);
+    };
+
+    /** A picked name fills its zone and label together, so nothing is left to type. */
+    const pickRecord = (record: DnsRecordSuggestion) => {
+        if (manual) onManualChange(false);
+        onPickZone(record.zone_id);
+        onHostChange(record.name);
+        onSettle(record.name, record.zone_id);
     };
 
     const paste = (event: ClipboardEvent<HTMLInputElement>) => {
@@ -286,15 +314,17 @@ export function DomainHostField({
             {picker ? (
                 <>
                     <div className={boxClass}>
-                        <input
+                        <HostSuggestInput
                             aria-label="Subdomain"
                             value={zone ? subdomainOf(host, zone) : host}
-                            onChange={(e) => onHostChange(zone ? joinHost(e.target.value, zone) : e.target.value)}
+                            onValueChange={(value) => onHostChange(zone ? joinHost(value, zone) : value)}
+                            zone={zone}
+                            zones={list}
+                            records={records}
+                            onPick={pickRecord}
                             onBlur={settle}
                             onPaste={paste}
                             placeholder="subdomain (empty for root)"
-                            autoCapitalize="none"
-                            spellCheck={false}
                             className={inputClass}
                         />
                         {actions}
@@ -333,15 +363,17 @@ export function DomainHostField({
                 </>
             ) : (
                 <div className={boxClass}>
-                    <input
+                    <HostSuggestInput
                         aria-label="Host"
                         value={host}
-                        onChange={(e) => onHostChange(e.target.value)}
+                        onValueChange={onHostChange}
+                        zone={null}
+                        zones={list}
+                        records={records}
+                        onPick={pickRecord}
                         onBlur={settle}
                         onPaste={paste}
                         placeholder="app.example.com"
-                        autoCapitalize="none"
-                        spellCheck={false}
                         className={inputClass}
                     />
                     {list.length > 0 && (
@@ -384,7 +416,7 @@ export function DomainHostField({
                     {validation.message}
                     {failed && validation.expected_ip && !dns && (
                         <span className="block font-mono">
-                            DNS A record: {host} → {validation.expected_ip}
+                            DNS <DnsType type="A" /> record: {host} → {validation.expected_ip}
                         </span>
                     )}
                 </Line>
@@ -409,9 +441,14 @@ export function DomainHostField({
                             Create DNS record if it doesn&apos;t exist
                         </span>
                         <span className="text-[11px] leading-snug break-words text-muted-foreground">
-                            {validation!.expected_ip
-                                ? `A · ${host} → ${validation!.expected_ip} · ${providerLabel(dns.zone.provider_type)} · DNS only`
-                                : 'This server has no public IPv4.'}
+                            {validation!.expected_ip ? (
+                                <>
+                                    <DnsType type="A" /> · {host} → {validation!.expected_ip} ·{' '}
+                                    {providerLabel(dns.zone.provider_type)} · DNS only
+                                </>
+                            ) : (
+                                'This server has no public IPv4.'
+                            )}
                         </span>
                     </label>
                 </div>

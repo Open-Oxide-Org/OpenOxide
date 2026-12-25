@@ -16,6 +16,17 @@ async fn used_by(user: &User, provider: &VaultProvider) -> laravel::Result<Optio
     Ok(usage.get(&provider.id).map(|labels| labels.join(", ")))
 }
 
+/// Rows saved before the credential left `config_json` must not send it to the browser.
+pub(crate) fn without_secrets(providers: Vec<VaultProvider>) -> Vec<VaultProvider> {
+    providers
+        .into_iter()
+        .map(|mut provider| {
+            provider.config_json = vault::take_secret(&provider.provider_type, provider.config_json.as_deref()).0;
+            provider
+        })
+        .collect()
+}
+
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
@@ -25,13 +36,7 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
         .get()
         .await?;
     let usage = vault::provider_usage(user.id).await?;
-    let providers: Vec<VaultProvider> = providers
-        .into_iter()
-        .map(|mut provider| {
-            provider.config_json = vault::take_secret(&provider.provider_type, provider.config_json.as_deref()).0;
-            provider
-        })
-        .collect();
+    let providers = without_secrets(providers);
 
     Ok(inertia::render(
         "Vault",

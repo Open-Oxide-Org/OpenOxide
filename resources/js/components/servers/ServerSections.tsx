@@ -35,7 +35,7 @@ export function StateDot({ state, label }: { state: string; label?: string }) {
     );
 }
 
-type Inspected<T> = { state: 'ready'; report: T } | { state: 'unavailable'; reason: string };
+export type Inspected<T> = { state: 'ready'; report: T } | { state: 'unavailable'; reason: string };
 
 /** Loads an inspection once it is first shown; `reload` asks the host again. */
 export function useInspection<T>(url: string, active: boolean) {
