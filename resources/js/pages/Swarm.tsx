@@ -45,6 +45,7 @@ import {
     NodeMenu,
     NodeRole,
     NodeStatus,
+    PANEL_HOST_LOCK,
     PENDING_COPY,
     nodeHealth,
     nodeTitle,
@@ -79,6 +80,7 @@ interface ServerItem {
     swarm_node_id?: string | null;
     swarm_cluster_id?: string | null;
     status?: 'pending' | 'online' | 'offline' | null;
+    is_local?: boolean | null;
 }
 
 const ACTION =
@@ -277,6 +279,15 @@ function SwarmPage({
         return item && (() => askSelfLeave(item));
     };
     const serverStuck = stuck.find((item) => item.id === server?.id);
+    // Mirrors the backend: a `down` entry that only matches by address is a leftover and can be removed.
+    const panelHost = useCallback(
+        (node: SwarmNode) => {
+            const match = findNodeServer(servers, node, selectedServerId);
+            return Boolean(match?.is_local) && (match?.swarm_node_id === node.id || node.status !== 'down');
+        },
+        [servers, selectedServerId],
+    );
+    const leaveLocked = Boolean(server?.is_local && (status?.active || serverStuck));
     // A server can sit in a cluster this workspace cannot see (it is a worker of another workspace's Swarm).
     // Say so instead of hiding it, without listing anything about that cluster.
     const elsewhere = useMemo(() => {
@@ -363,7 +374,8 @@ function SwarmPage({
             ? (status?.nodes ?? 0) <= 1
             : nodes.filter((node) => node.server_id === item.id).length === 1;
     const addable: SwarmManagerServer[] = servers
-        .filter((item) => !item.swarm_role || (item.swarm_role === 'manager' && aloneInCluster(item)))
+        // Adding the panel's machine from its own cluster would make it leave that Swarm.
+        .filter((item) => !item.swarm_role || (!item.is_local && item.swarm_role === 'manager' && aloneInCluster(item)))
         .sort((a, b) => Number(a.id !== server?.id) - Number(b.id !== server?.id))
         .map(({ id, name, host, os_info }) => ({ id, name, host, os_info }));
     const actions = (
@@ -392,7 +404,14 @@ function SwarmPage({
                     Init Swarm
                 </button>
             )}
-            {serverStuck ? (
+            {leaveLocked ? (
+                <span title={PANEL_HOST_LOCK}>
+                    <button type="button" className={OUTLINE_ACTION} disabled aria-describedby="panel-host-lock">
+                        <LogOut className="size-3.5" />
+                        Leave Swarm
+                    </button>
+                </span>
+            ) : serverStuck ? (
                 <button
                     type="button"
                     className={`${OUTLINE_ACTION} text-destructive`}
@@ -493,6 +512,16 @@ function SwarmPage({
                             </p>
                         </div>
                     )}
+                    {leaveLocked && (
+                        <p
+                            id="panel-host-lock"
+                            role="note"
+                            className="mb-3 flex items-start gap-2.5 rounded-md border border-border bg-card px-3 py-2.5 text-xs text-muted-foreground"
+                        >
+                            <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
+                            {PANEL_HOST_LOCK}
+                        </p>
+                    )}
                     <ClusterProblems problems={cluster.problems} servers={servers} />
                     {stuck
                         .filter((item) => allServers || item.id === server?.id)
@@ -504,7 +533,8 @@ function SwarmPage({
                             >
                                 <p className="min-w-0">
                                     <span className="font-medium text-foreground">{item.name}</span> is online but has
-                                    no reachable Swarm manager. It can still leave the cluster on its own.
+                                    no reachable Swarm manager.{' '}
+                                    {item.is_local ? PANEL_HOST_LOCK : 'It can still leave the cluster on its own.'}
                                     {inOtherWorkspace(item) && ' Its cluster belongs to another workspace.'}
                                 </p>
                                 <Button
@@ -512,7 +542,8 @@ function SwarmPage({
                                     variant="outline"
                                     size="sm"
                                     className="text-destructive hover:text-destructive"
-                                    disabled={working}
+                                    disabled={working || Boolean(item.is_local)}
+                                    title={item.is_local ? PANEL_HOST_LOCK : undefined}
                                     onClick={() => askSelfLeave(item)}
                                 >
                                     <LogOut className="size-3.5" />
@@ -562,6 +593,7 @@ function SwarmPage({
                                 activity={activity}
                                 lastManager={lastManager}
                                 selfLeaveFor={selfLeaveFor}
+                                panelHost={panelHost}
                                 onSelectNode={setManaging}
                                 onUpdate={updateNode}
                                 onAsk={(kind, node) => setPending({ kind, node })}
@@ -600,6 +632,7 @@ function SwarmPage({
                                                     onAsk={setPending}
                                                     onManage={setManaging}
                                                     onSelfLeave={selfLeaveFor(node)}
+                                                    panelHost={panelHost(node)}
                                                 />
                                             )}
                                         </CardHeader>
@@ -701,6 +734,7 @@ function SwarmPage({
                                                     onAsk={setPending}
                                                     onManage={setManaging}
                                                     onSelfLeave={selfLeaveFor(node)}
+                                                    panelHost={panelHost(node)}
                                                 />
                                             )}
                                         </Td>
@@ -747,6 +781,7 @@ function SwarmPage({
                 onUpdate={updateNode}
                 onSelfLeave={managing ? selfLeaveFor(managing) : undefined}
                 onLeave={(item) => setPending({ kind: 'leave', server: item })}
+                panelHost={managing !== null && panelHost(managing)}
             />
             {joinRequest && (
                 <JoinSwarmSheet

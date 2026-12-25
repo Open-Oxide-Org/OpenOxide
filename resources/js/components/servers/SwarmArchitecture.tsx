@@ -50,7 +50,7 @@ import { CardMenu } from '../ListKit';
 import { DropdownMenuItem } from '../ui/dropdown';
 import { Tooltip } from '../ui/tooltip';
 import { OsLogo } from '../OsLogo';
-import { nodeHealth, nodeTitle, unknownReason, type DotTone } from './swarmShared';
+import { PANEL_HOST_LOCK, PanelHostLockItem, nodeHealth, nodeTitle, unknownReason, type DotTone } from './swarmShared';
 import type { Pending } from './swarmShared';
 import type { JoinRequest, MoveRequest, NodeChange, StandaloneServer, SwarmNode, SwarmOverview } from './swarmTypes';
 
@@ -79,6 +79,7 @@ interface GraphActions {
     init: (server: StandaloneServer) => void;
     join: (server: StandaloneServer) => void;
     selfLeaveFor: (node: SwarmNode) => (() => void) | undefined;
+    panelHost: (node: SwarmNode) => boolean;
 }
 const ActionsContext = createContext<GraphActions | null>(null);
 const EDGE_COLOR = 'color-mix(in srgb, var(--foreground) 45%, transparent)';
@@ -229,21 +230,29 @@ function MemberMenu({ node, server, actions }: { node: SwarmNode; server?: Stand
             <DropdownMenuItem className={item} onClick={() => actions.edit(node)}>
                 <Pencil className="size-3.5" /> Edit details
             </DropdownMenuItem>
-            {selfLeave && (
-                <DropdownMenuItem variant="destructive" className={item} onClick={selfLeave}>
-                    <LogOut className="size-3.5" /> Leave cluster (force)
-                </DropdownMenuItem>
+            {actions.panelHost(node) ? (
+                <PanelHostLockItem />
+            ) : (
+                <>
+                    {selfLeave && (
+                        <DropdownMenuItem variant="destructive" className={item} onClick={selfLeave}>
+                            <LogOut className="size-3.5" /> Leave cluster (force)
+                        </DropdownMenuItem>
+                    )}
+                    <DropdownMenuItem
+                        variant="destructive"
+                        className={item}
+                        disabled={locked}
+                        onClick={() =>
+                            protectedNode
+                                ? actions.reject(node.id, reason(node, 'remove'))
+                                : actions.ask('remove', node)
+                        }
+                    >
+                        <Trash2 className="size-3.5" /> {unreachable ? 'Remove (no manager reachable)' : 'Remove'}
+                    </DropdownMenuItem>
+                </>
             )}
-            <DropdownMenuItem
-                variant="destructive"
-                className={item}
-                disabled={locked}
-                onClick={() =>
-                    protectedNode ? actions.reject(node.id, reason(node, 'remove')) : actions.ask('remove', node)
-                }
-            >
-                <Trash2 className="size-3.5" /> {unreachable ? 'Remove (no manager reachable)' : 'Remove'}
-            </DropdownMenuItem>
         </CardMenu>
     );
 }
@@ -595,7 +604,13 @@ function matrixRole(from: string | null, to: string | null, targetRole: Tier): T
 }
 
 /** Decide what a link means: `from` is always the dragged node and becomes the role the matrix gives. */
-function interpret(nodes: Node[], from: End, to: End, soleManagers: Set<string>): Action {
+function interpret(
+    nodes: Node[],
+    from: End,
+    to: End,
+    soleManagers: Set<string>,
+    panelHost: (node: SwarmNode) => boolean,
+): Action {
     const find = (id: string) => nodes.find((node) => node.id === id);
     const a = find(from.id);
     const b = find(to.id);
@@ -641,6 +656,7 @@ function interpret(nodes: Node[], from: End, to: End, soleManagers: Set<string>)
         const managerId = Number(targetKey);
         if (!server || !cluster || !Number.isFinite(managerId))
             return bad('This node is not a registered server', a.id);
+        if (panelHost(node)) return bad(PANEL_HOST_LOCK, a.id);
         if (soleManagers.has(node.id)) return bad(reason(node, 'remove'), node.id);
         const sourceCluster = find(`cluster:${node.server_id ?? 'cluster'}`);
         const sourceClusterData = sourceCluster?.data as ClusterData | undefined;
@@ -693,6 +709,7 @@ function Canvas({
     onMove,
     onInit,
     selfLeaveFor,
+    panelHost,
 }: SwarmArchitectureProps) {
     const [saved, setSaved] = useState<SavedLayout>(loadSaved);
     const computed = useMemo(
@@ -802,8 +819,8 @@ function Canvas({
     );
 
     const check = useCallback(
-        (from: End, to: End) => interpret(graph.nodes, from, to, soleManagers),
-        [graph.nodes, soleManagers],
+        (from: End, to: End) => interpret(graph.nodes, from, to, soleManagers, panelHost),
+        [graph.nodes, soleManagers, panelHost],
     );
     const ends = useCallback(
         (
@@ -864,6 +881,7 @@ function Canvas({
             init: onInit,
             join: (server) => onJoin({ server }),
             selfLeaveFor,
+            panelHost,
         }),
         [
             errorId,
@@ -879,6 +897,7 @@ function Canvas({
             onInit,
             onJoin,
             selfLeaveFor,
+            panelHost,
         ],
     );
 
@@ -981,6 +1000,8 @@ interface SwarmArchitectureProps {
     onMove: (request: MoveRequest) => void;
     onInit: (server: StandaloneServer) => void;
     selfLeaveFor: (node: SwarmNode) => (() => void) | undefined;
+    /** Whether the node is the panel's own machine, which may not leave or move. */
+    panelHost: (node: SwarmNode) => boolean;
 }
 
 export function SwarmArchitecture(props: SwarmArchitectureProps) {

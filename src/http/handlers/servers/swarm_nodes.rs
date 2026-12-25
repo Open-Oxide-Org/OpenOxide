@@ -4,7 +4,7 @@ use laravel::http::StatusCode;
 use laravel::prelude::*;
 use os::docker::core::types::{NodeAvailability, NodeRole};
 
-use super::swarm::{Accepted, accept, docker};
+use super::swarm::{Accepted, accept, docker, panel_host_refused};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::swarm::UpdateSwarmNode;
 use crate::jobs::SwarmOperation;
@@ -75,6 +75,13 @@ pub async fn destroy(
     let server = Server::query().find_or_fail(server_id).await?;
     user.authorize(ServerPolicy::update, &server).await?;
     let node_id = node_id_or_invalid(node_id)?;
+    let panel_node = Server::query()
+        .filter(Server::is_local.eq(Some(true)) & Server::swarm_node_id.eq(Some(node_id.clone())))
+        .exists()
+        .await?;
+    if panel_node {
+        return Err(panel_host_refused());
+    }
 
     docker(&server)?;
 

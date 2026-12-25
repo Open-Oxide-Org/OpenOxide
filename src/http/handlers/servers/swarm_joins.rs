@@ -3,11 +3,12 @@ use laravel::http::StatusCode;
 use laravel::prelude::*;
 use os::docker::core::types::SwarmRole;
 
-use super::swarm::{Accepted, accept, docker};
+use super::swarm::{Accepted, accept, docker, panel_host_refused};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::swarm::StoreSwarmJoin;
 use crate::jobs::SwarmOperation;
 use crate::models::{Server, ServerPolicy, User, Workspace};
+use crate::services::swarm;
 
 /// Joins this panel server to the Swarm another of the user's servers manages.
 pub async fn store(
@@ -18,6 +19,11 @@ pub async fn store(
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
     user.authorize(ServerPolicy::update, &server).await?;
+    // Moving to another cluster leaves the current one.
+    let moving = server.swarm_role.is_some() || server.swarm_cluster_id.is_some();
+    if moving && swarm::is_panel_host(&server) {
+        return Err(panel_host_refused());
+    }
 
     let role = input
         .role
@@ -37,7 +43,6 @@ pub async fn store(
 
     docker(&server)?;
 
-    let moving = server.swarm_role.is_some() || server.swarm_cluster_id.is_some();
     accept(
         &user,
         &server,

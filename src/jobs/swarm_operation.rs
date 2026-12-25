@@ -240,6 +240,9 @@ impl RunSwarmOperation {
 
     async fn leave(&self, server_id: u64, force: bool) -> Result<Done, Failure> {
         let server = load(server_id).await?;
+        if swarm::is_panel_host(&server) {
+            return Err(Failure::panel_host());
+        }
         let docker = docker(&server)?;
         let status = swarm::status(&docker).await.map_err(Failure::remote)?;
         if !force && swarm::is_last_manager(&status) && swarm::stack_count(&docker).await.map_err(Failure::remote)? > 0
@@ -299,6 +302,9 @@ impl RunSwarmOperation {
         let previous_manager = server
             .swarm_manager_server_id
             .filter(|id| *id != server.id && *id != manager.id);
+        if status.active && swarm::is_panel_host(&server) {
+            return Err(Failure::panel_host());
+        }
         if status.active || status.state != "inactive" {
             // An empty one-node Swarm (or a stale leftover) is replaced in the same step; a member of a
             // live cluster is moved out of it cleanly first.
@@ -405,6 +411,7 @@ impl RunSwarmOperation {
                     SwarmFailureCode::CurrentNode,
                     "This is the manager the panel is connected to; use Leave Swarm instead.",
                 ),
+                RemoveNodeError::PanelHost => Failure::panel_host(),
                 RemoveNodeError::Remote(message) => Failure::remote(message),
             })?;
         self.audit(&server, "server.swarm_node_removed").await;
@@ -462,6 +469,10 @@ impl Failure {
             code,
             message: message.into(),
         }
+    }
+
+    fn panel_host() -> Self {
+        Self::new(SwarmFailureCode::HostsPanel, swarm::PANEL_HOST_LEAVE_REFUSED)
     }
 
     fn remote(message: impl ToString) -> Self {

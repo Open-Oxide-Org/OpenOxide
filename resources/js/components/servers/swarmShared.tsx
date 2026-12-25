@@ -27,6 +27,8 @@ import type {
 
 export type { SwarmClusterRef } from './swarmTypes';
 
+export const PANEL_HOST_LOCK = 'The panel runs on this machine, so it cannot leave or be removed from its Swarm.';
+
 export type Pending =
     | { kind: 'leave'; server?: { id: number; name: string } }
     | { kind: 'forceLeave'; server?: { id: number; name: string } }
@@ -185,6 +187,7 @@ export function NodeMenu({
     onSelfLeave,
     onAsk,
     onManage,
+    panelHost = false,
 }: {
     node: SwarmNode;
     server?: { id: number; name: string } | null;
@@ -192,18 +195,21 @@ export function NodeMenu({
     onManage: (node: SwarmNode) => void;
     /** Set when the node's server can only leave on its own. */
     onSelfLeave?: () => void;
+    /** The node is the machine the panel runs on, so leaving and removing are locked. */
+    panelHost?: boolean;
 }) {
     return (
         <RowMenu label={nodeTitle(node, server)}>
             <DropdownMenuItem className="gap-2 text-xs" onClick={() => onManage(node)}>
                 <Pencil className="size-3.5" /> Edit
             </DropdownMenuItem>
-            {onSelfLeave && (
+            {panelHost && <PanelHostLockItem />}
+            {!panelHost && onSelfLeave && (
                 <DropdownMenuItem variant="destructive" className="gap-2 text-xs" onClick={onSelfLeave}>
                     <LogOut className="size-3.5" /> Leave cluster (force)
                 </DropdownMenuItem>
             )}
-            {!node.current && (
+            {!panelHost && !node.current && (
                 <DropdownMenuItem
                     variant="destructive"
                     className="gap-2 text-xs"
@@ -215,6 +221,18 @@ export function NodeMenu({
                 </DropdownMenuItem>
             )}
         </RowMenu>
+    );
+}
+
+/** Stands in for the leave and remove items on the panel's own node. */
+export function PanelHostLockItem() {
+    return (
+        <>
+            <DropdownMenuItem variant="destructive" className="gap-2 text-xs" disabled>
+                <LogOut className="size-3.5" /> Leave Swarm
+            </DropdownMenuItem>
+            <p className="max-w-52 px-2 pb-1.5 text-[11px] leading-snug text-muted-foreground">{PANEL_HOST_LOCK}</p>
+        </>
     );
 }
 

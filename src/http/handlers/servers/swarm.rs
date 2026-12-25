@@ -22,6 +22,10 @@ pub(super) async fn control(server: &Server) -> laravel::Result<(Server, DockerC
         .map_err(|error| ApiError::response(StatusCode::CONFLICT, "host_unavailable", error))
 }
 
+pub(super) fn panel_host_refused() -> laravel::Error {
+    ApiError::response(StatusCode::FORBIDDEN, "hosts_panel", swarm::PANEL_HOST_LEAVE_REFUSED)
+}
+
 pub(super) fn remote_failed(error: String) -> laravel::Error {
     ApiError::response(StatusCode::BAD_GATEWAY, "remote_failed", error)
 }
@@ -66,6 +70,9 @@ pub async fn destroy(
     Query(query): Query<LeaveSwarmQuery>,
 ) -> laravel::Result<Accepted> {
     user.authorize(ServerPolicy::update, &server).await?;
+    if swarm::is_panel_host(&server) {
+        return Err(panel_host_refused());
+    }
     docker(&server)?;
 
     accept(
