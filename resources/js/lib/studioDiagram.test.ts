@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { parseSchemaGraph, tableId } from './studioDiagram';
+import { parseSchemaGraph, scopedGraph, type SchemaGraph, tableId } from './studioDiagram';
 
 describe('postgres schema graph', () => {
     const users = [
@@ -84,5 +84,51 @@ describe('libsql schema graph', () => {
         const { tables, truncated } = parseSchemaGraph('libsql', [[null, 'wide', null, '[[0,"a…', '[]', '[]']], true);
         expect(tables[0].incomplete).toBe(true);
         expect(truncated).toBe(true);
+    });
+});
+
+describe('scoped graph', () => {
+    const table = (id: string) => ({ id }) as SchemaGraph['tables'][number];
+    const link = (child: string, parent: string, columns = ['id']) =>
+        ({ id: `${child}>${parent}`, child, parent, columns }) as SchemaGraph['relations'][number];
+    // items → orders → users → regions, a self-referencing tree and a lone table.
+    const graph: SchemaGraph = {
+        tables: ['items', 'orders', 'users', 'regions', 'tree', 'lone', 'outside'].map(table),
+        relations: [
+            link('items', 'orders', ['order_id', 'order_region']),
+            link('orders', 'users'),
+            link('users', 'regions'),
+            link('tree', 'tree'),
+            link('tree', 'outside'),
+        ],
+        truncated: false,
+    };
+    const ids = (seeds: string[], related: boolean) => {
+        const scoped = scopedGraph(graph, new Set(seeds), related);
+        return [scoped.tables.map((entry) => entry.id), scoped.relations.map((entry) => entry.id)];
+    };
+
+    it('takes one hop in both directions, composite keys included', () => {
+        expect(ids(['orders'], true)).toEqual([
+            ['items', 'orders', 'users'],
+            ['items>orders', 'orders>users'],
+        ]);
+    });
+
+    it('keeps only the selected tables and the relations between them', () => {
+        expect(ids(['orders', 'regions'], false)).toEqual([['orders', 'regions'], []]);
+        expect(ids(['orders', 'users'], false)).toEqual([['orders', 'users'], ['orders>users']]);
+    });
+
+    it('keeps self relations, and drops relations to tables left out', () => {
+        expect(ids(['tree'], false)).toEqual([['tree'], ['tree>tree']]);
+        expect(ids(['tree'], true)).toEqual([
+            ['tree', 'outside'],
+            ['tree>tree', 'tree>outside'],
+        ]);
+    });
+
+    it('shows a table without relations on its own', () => {
+        expect(ids(['lone'], true)).toEqual([['lone'], []]);
     });
 });

@@ -3,11 +3,10 @@ import { EditorView } from '@codemirror/view';
 import { Head, router } from '@inertiajs/react';
 import {
     Copy,
-    Eye,
+    Database,
     EyeOff,
     History,
     KeyRound,
-    ListTree,
     Loader2,
     LockOpen,
     Maximize2,
@@ -32,7 +31,15 @@ import {
     useState,
 } from 'react';
 import { SectionHeader } from '../components/ListKit';
-import { type View, ViewTabs, ViewTabsSpace } from '../components/services/DatabaseStudioTab';
+import { ObjectTree } from '../components/services/studio/ObjectTree';
+import { objectsApi } from '../components/services/studio/objectsApi';
+import {
+    headerMeta,
+    headerTitle,
+    type View,
+    ViewToolbar,
+    Workspace,
+} from '../components/services/studio/WorkspaceHeader';
 import { Badge, Block, Ddl, Empty, Grid, KEY_TONES } from '../components/services/StudioStructurePanel';
 import { JsonCode, JsonInline } from '../components/shared/JsonCode';
 import { Button } from '../components/ui/button';
@@ -192,6 +199,8 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
 
 const failureText = (failure: unknown) =>
     failure instanceof TypeError || !(failure instanceof Error) ? 'The panel could not be reached.' : failure.message;
+
+const OBJECTS = objectsApi('/dev/db');
 
 const runSql = (sql: string) => api<QueryResult>('/dev/db/query', { method: 'POST', body: JSON.stringify({ sql }) });
 
@@ -518,84 +527,71 @@ function Explorer({
     tables,
     selected,
     refreshing,
+    version,
     onRefresh,
     onPick,
+    onBrowse,
     onInspect,
+    onQuery,
+    onChanged,
 }: {
     tables: TableSummary[];
     selected: string | null;
     refreshing: boolean;
+    version: number;
     onRefresh: () => void;
     onPick: (name: string) => void;
+    onBrowse: (name: string) => void;
     onInspect: (name: string) => void;
+    onQuery: (sql: string) => void;
+    onChanged: () => void;
 }) {
     const [search, setSearch] = useState('');
-    const needle = search.trim().toLowerCase();
-    const visible = tables.filter((table) => table.name.toLowerCase().includes(needle));
-    const current = useRef<HTMLDivElement>(null);
-    useEffect(() => {
-        current.current?.scrollIntoView({ block: 'nearest' });
-    }, [selected]);
+    const items = tables.map((table) => ({
+        name: table.name,
+        type: table.kind,
+        meta: formatter.format(table.rows),
+    }));
 
     return (
         <aside className="flex max-h-72 min-h-0 shrink-0 flex-col border-b border-border/60 bg-muted/30 lg:max-h-none lg:w-64 lg:border-r lg:border-b-0">
             <div className="flex h-9 shrink-0 items-stretch border-b border-border/60 bg-muted/30">
                 <div className="flex min-w-0 flex-1 items-center gap-2 pr-2 pl-3">
-                    <span className="truncate text-xs font-medium">Tables</span>
-                    <span className="text-[11px] text-muted-foreground tabular-nums">{tables.length}</span>
+                    <Database className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate text-xs font-medium">main</span>
+                    <span className="text-[11px] text-muted-foreground">SQLite</span>
                 </div>
                 <button
                     type="button"
                     className="flex w-9 shrink-0 cursor-pointer items-center justify-center border-l border-border/60 text-muted-foreground transition-colors outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
-                    aria-label="Refresh tables"
+                    aria-label="Refresh objects"
                     aria-busy={refreshing}
-                    title={refreshing ? 'Refreshing…' : 'Refresh tables'}
+                    title={refreshing ? 'Refreshing…' : 'Refresh objects'}
                     onClick={onRefresh}
                 >
                     <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
                 </button>
             </div>
-            <SearchRow value={search} onChange={setSearch} placeholder="Search tables…" label="Search tables" />
+            <SearchRow value={search} onChange={setSearch} placeholder="Search objects…" label="Search objects" />
             <div className="min-h-0 flex-1 overflow-y-auto p-1">
-                {visible.map((table) => {
-                    const active = table.name === selected;
-                    const Icon = table.kind === 'view' ? Eye : Table2;
-                    return (
-                        <div
-                            key={table.name}
-                            ref={active ? current : undefined}
-                            className={cn('group relative rounded-md hover:bg-muted', active && 'bg-muted')}
-                        >
-                            <button
-                                type="button"
-                                onClick={() => onPick(table.name)}
-                                aria-current={active || undefined}
-                                title={table.name}
-                                className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                            >
-                                <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                                <span className="min-w-0 flex-1 truncate font-mono text-xs">{table.name}</span>
-                                <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums group-hover:opacity-0 group-has-[[data-inspect]:focus-visible]:opacity-0">
-                                    {formatter.format(table.rows)}
-                                </span>
-                            </button>
-                            {/* Takes the place of the row count while the row is hovered. */}
-                            <button
-                                type="button"
-                                data-inspect
-                                onClick={() => onInspect(table.name)}
-                                aria-label={`Structure of ${table.name}`}
-                                title="Structure"
-                                className="absolute inset-y-0 right-1 my-auto grid size-5 cursor-pointer place-items-center rounded text-muted-foreground opacity-0 outline-none group-hover:opacity-100 hover:bg-foreground/10 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:hidden"
-                            >
-                                <ListTree className="size-3.5" />
-                            </button>
-                        </div>
-                    );
-                })}
-                {visible.length === 0 && (
-                    <p className="px-2 py-6 text-center text-xs text-muted-foreground">No tables found.</p>
-                )}
+                <ObjectTree
+                    api={OBJECTS}
+                    engine="libsql"
+                    items={items}
+                    more={false}
+                    search={search}
+                    database={null}
+                    active={selected === null ? null : { name: selected }}
+                    loading={refreshing}
+                    version={version}
+                    locked={false}
+                    onPick={(item) => onPick(item.name)}
+                    onOpen={(item) => onBrowse(item.name)}
+                    onRefresh={onRefresh}
+                    onStructure={(item) => onInspect(item.name)}
+                    onDefinitionToQuery={onQuery}
+                    onChanged={onChanged}
+                />
             </div>
         </aside>
     );
@@ -614,19 +610,6 @@ function ToolButton({ label, ...props }: ComponentProps<typeof Button> & { label
             title={label}
             {...props}
         />
-    );
-}
-
-function Toolbar({ expand, children, actions }: { expand: ReactNode; children?: ReactNode; actions?: ReactNode }) {
-    return (
-        <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-1.5 sm:gap-x-3 gap-y-1 border-b border-border/60 bg-muted/30 px-2 py-0.5 text-xs text-muted-foreground tabular-nums">
-            <ViewTabsSpace />
-            {children}
-            <div className="ml-auto flex shrink-0 items-center gap-0.5 sm:gap-1.5">
-                {actions}
-                {expand}
-            </div>
-        </div>
     );
 }
 
@@ -723,14 +706,12 @@ function StructureView({ data, onJump }: { data: TableData; onJump: (name: strin
 function TablePane({
     name,
     view,
-    expand,
     refreshKey,
     onQuery,
     onJump,
 }: {
     name: string;
     view: View;
-    expand: ReactNode;
     refreshKey: number;
     onQuery: (sql: string) => void;
     onJump: (name: string) => void;
@@ -790,8 +771,8 @@ function TablePane({
     const structure = view === 'structure';
     return (
         <div className={view === 'query' ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
-            <Toolbar
-                expand={expand}
+            <ViewToolbar
+                show={view !== 'query'}
                 actions={
                     <ToolButton
                         label="Query this table"
@@ -801,12 +782,12 @@ function TablePane({
                     </ToolButton>
                 }
             >
-                <span className="min-w-0 flex-1 truncate font-mono font-medium text-foreground sm:flex-none">
+                <span title={name} className={headerTitle}>
                     {name}
                 </span>
-                {data && !structure && <span className="max-sm:hidden">{rowCount(data.total)}</span>}
-                {loading && data && <Loader2 aria-label="Loading" className="size-3.5 animate-spin" />}
-            </Toolbar>
+                {data && !structure && <span className={headerMeta}>{rowCount(data.total)}</span>}
+                {loading && data && <Loader2 aria-label="Loading" className="size-3.5 shrink-0 animate-spin" />}
+            </ViewToolbar>
             {!structure && (
                 <div className={cn('shrink-0', reveal)}>
                     <SearchRow
@@ -1009,7 +990,6 @@ const NO_COLUMNS: string[] = [];
 
 function QueryPane({
     active,
-    expand,
     pane,
     tables,
     sql,
@@ -1017,7 +997,6 @@ function QueryPane({
     onWrite,
 }: {
     active: boolean;
-    expand: ReactNode;
     pane: RefObject<HTMLDivElement | null>;
     tables: TableSummary[];
     sql: string;
@@ -1070,8 +1049,8 @@ function QueryPane({
     return (
         <div className={active ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
             <div onKeyDownCapture={runShortcut} className="contents">
-                <Toolbar
-                    expand={expand}
+                <ViewToolbar
+                    show={active}
                     actions={
                         <>
                             <DropdownMenu>
@@ -1097,14 +1076,14 @@ function QueryPane({
                             </DropdownMenu>
                             <Button
                                 size="sm"
-                                className="order-last h-7"
+                                className="h-7"
                                 title="Run (Ctrl/⌘ + Enter)"
                                 disabled={running || !sql.trim()}
                                 onClick={() => void execute()}
                             >
                                 {running ? <Loader2 className="animate-spin" /> : <Play />}
                                 Run
-                                <kbd className="font-sans text-[10px] font-normal opacity-60 max-sm:hidden">
+                                <kbd className="font-sans text-[10px] font-normal opacity-60 @max-4xl/bar:hidden">
                                     Ctrl/⌘ ↵
                                 </kbd>
                             </Button>
@@ -1207,9 +1186,16 @@ export default function DevDb({
                         tables={tables}
                         selected={selected}
                         refreshing={refreshing}
+                        version={refreshKey}
                         onRefresh={refresh}
                         onPick={(name) => open(name, view === 'query' ? 'data' : view)}
+                        onBrowse={(name) => open(name, 'data')}
                         onInspect={(name) => open(name, 'structure')}
+                        onQuery={(next) => {
+                            setSql(next);
+                            setView('query');
+                        }}
+                        onChanged={refresh}
                     />
                     <div
                         ref={pane}
@@ -1220,41 +1206,40 @@ export default function DevDb({
                                 : 'relative h-[36rem] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1 lg:shrink',
                         )}
                     >
-                        <ViewTabs view={view} onView={setView} />
-                        {selected ? (
-                            <TablePane
-                                key={selected}
-                                name={selected}
-                                view={view}
-                                expand={expand}
-                                refreshKey={refreshKey}
-                                onQuery={(next) => {
-                                    setSql(next);
-                                    setView('query');
-                                }}
-                                onJump={(name) => open(name, 'structure')}
+                        <Workspace view={view} onView={setView} expand={expand}>
+                            {selected ? (
+                                <TablePane
+                                    key={selected}
+                                    name={selected}
+                                    view={view}
+                                    refreshKey={refreshKey}
+                                    onQuery={(next) => {
+                                        setSql(next);
+                                        setView('query');
+                                    }}
+                                    onJump={(name) => open(name, 'structure')}
+                                />
+                            ) : (
+                                view !== 'query' && (
+                                    <>
+                                        <ViewToolbar />
+                                        <TableEmpty
+                                            className={cn('min-h-0 flex-1 py-8', flush)}
+                                            icon={<Table2 className="size-6" />}
+                                            title="No tables yet"
+                                        />
+                                    </>
+                                )
+                            )}
+                            <QueryPane
+                                active={view === 'query'}
+                                pane={pane}
+                                tables={tables}
+                                sql={sql}
+                                onSql={setSql}
+                                onWrite={refresh}
                             />
-                        ) : (
-                            view !== 'query' && (
-                                <>
-                                    <Toolbar expand={expand} />
-                                    <TableEmpty
-                                        className={cn('min-h-0 flex-1 py-8', flush)}
-                                        icon={<Table2 className="size-6" />}
-                                        title="No tables yet"
-                                    />
-                                </>
-                            )
-                        )}
-                        <QueryPane
-                            active={view === 'query'}
-                            expand={expand}
-                            pane={pane}
-                            tables={tables}
-                            sql={sql}
-                            onSql={setSql}
-                            onWrite={refresh}
-                        />
+                        </Workspace>
                     </div>
                 </div>
             </div>

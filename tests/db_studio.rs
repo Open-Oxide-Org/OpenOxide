@@ -500,6 +500,11 @@ async fn a_swarm_database_uses_its_published_port_and_otherwise_its_task(_app: A
     assert_eq!((target.host.as_str(), target.port), ("127.0.0.1", 37017));
 
     let swarm_service = format!("openoxide-svc-{}_app", service.id);
+    service.swarm_settings = None;
+    let target = studio_target(&service).unwrap();
+    assert_eq!((target.host.as_str(), target.port), ("127.0.0.1", 27017));
+
+    service.external_port = None;
     // Publishing some other port does not lead to the database.
     for settings in [None, Some(publishing(8081))] {
         service.swarm_settings = settings;

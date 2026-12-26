@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use axum::extract::Path;
+use host_runner::db_studio::DbEngine;
 use laravel::auth::Authenticated;
 use laravel::db::{self, AssertSqlSafe, Row};
 use laravel::http::Json;
@@ -11,7 +12,11 @@ use laravel::prelude::*;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::http::dto::db_studio::{
+    StudioDefinition, StudioDefinitionQuery, StudioObjectForm, StudioObjects, StudioObjectsQuery,
+};
 use crate::models::User;
+use crate::services::studio_objects::{self, ObjectKind, ObjectRef, StudioObject};
 
 const MAX_PER_PAGE: u64 = 500;
 const MAX_QUERY_ROWS: usize = 1000;
@@ -110,6 +115,15 @@ fn grid(rows: &[Row]) -> (Vec<String>, Vec<Vec<Value>>) {
         .map(|row| (0..row.len()).map(|index| cell(row, index)).collect())
         .collect();
     (columns, data)
+}
+
+/// Runs one catalog statement or object action on the panel's own database.
+async fn run(statement: String) -> laravel::Result<Vec<Vec<Value>>> {
+    let rows = db::default_connection()?
+        .query(AssertSqlSafe(statement))
+        .select()
+        .await?;
+    Ok(grid(&rows).1)
 }
 
 async fn table_exists(name: &str) -> laravel::Result<bool> {
@@ -359,5 +373,78 @@ pub async fn decrypt(
         Err(_) => {
             json!({ "ok": false, "error": "Not an encrypted value, or it was encrypted with a different app key." })
         }
+    }))
+}
+
+const ENGINE: DbEngine = DbEngine::LibSql;
+
+pub async fn objects(
+    Authenticated(_user): Authenticated<User>,
+    Query(query): Query<StudioObjectsQuery>,
+) -> laravel::Result<Json<StudioObjects>> {
+    let table = query.table.as_deref().map(|table| (table, None));
+    let kinds = match table {
+        Some(_) => &[ObjectKind::Column][..],
+        None => studio_objects::tree_kinds(ENGINE),
+    };
+    let mut objects = Vec::new();
+    for &kind in kinds {
+        if let Some(statement) = studio_objects::listing(ENGINE, kind, None, table) {
+            objects.extend(studio_objects::objects(kind, &run(statement).await?));
+        }
+    }
+    Ok(Json(StudioObjects {
+        objects,
+        truncated: false,
+        warnings: Vec::new(),
+    }))
+}
+
+async fn lookup(wanted: Option<ObjectRef>) -> laravel::Result<StudioObject> {
+    let wanted = wanted.ok_or_else(|| laravel::abort(422))?;
+    let statement =
+        studio_objects::listing(ENGINE, wanted.kind, Some(&wanted.name), None).ok_or_else(|| laravel::abort(422))?;
+    studio_objects::find(studio_objects::objects(wanted.kind, &run(statement).await?), &wanted)
+        .ok_or_else(|| laravel::abort(404))
+}
+
+pub async fn definition(
+    Authenticated(_user): Authenticated<User>,
+    Query(query): Query<StudioDefinitionQuery>,
+) -> laravel::Result<Json<StudioDefinition>> {
+    let object = lookup(query.object()).await?;
+    let lookup = studio_objects::definition(ENGINE, &object).ok_or_else(|| laravel::abort(422))?;
+    let definition = run(lookup.statement)
+        .await?
+        .first()
+        .and_then(|row| row.get(lookup.column))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| laravel::abort(404))?;
+    Ok(Json(StudioDefinition { definition }))
+}
+
+pub async fn destroy(
+    Authenticated(_user): Authenticated<User>,
+    Valid(form): Valid<StudioObjectForm>,
+) -> laravel::Result<Json<Value>> {
+    let object = lookup(form.object()).await?;
+    act(studio_objects::drop_statement(ENGINE, &object)).await
+}
+
+pub async fn truncate(
+    Authenticated(_user): Authenticated<User>,
+    Valid(form): Valid<StudioObjectForm>,
+) -> laravel::Result<Json<Value>> {
+    let object = lookup(form.object()).await?;
+    act(studio_objects::truncate_statement(ENGINE, &object)).await
+}
+
+/// A refused statement, such as a foreign key violation, is reported rather than failing the request.
+async fn act(statement: Option<String>) -> laravel::Result<Json<Value>> {
+    let statement = statement.ok_or_else(|| laravel::abort(422))?;
+    Ok(Json(match run(statement).await {
+        Ok(_) => json!({ "ok": true }),
+        Err(error) => json!({ "ok": false, "error": error.to_string() }),
     }))
 }

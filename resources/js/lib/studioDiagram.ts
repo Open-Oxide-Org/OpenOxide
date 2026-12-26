@@ -320,3 +320,19 @@ export async function loadSchemaGraph(engine: StudioEngine, read: StudioRead): P
     const { rows, truncated } = await read(SCHEMA_GRAPH_QUERIES[dialect], 30);
     return parseSchemaGraph(dialect, rows, truncated);
 }
+
+/** The seed tables, and with `related` their direct foreign key neighbours, with the relations among those shown. */
+export function scopedGraph(graph: SchemaGraph, seeds: Set<string>, related: boolean): SchemaGraph {
+    const kept = new Set(seeds);
+    if (related) {
+        for (const { child, parent } of graph.relations) {
+            if (seeds.has(child)) kept.add(parent);
+            if (seeds.has(parent)) kept.add(child);
+        }
+    }
+    return {
+        ...graph,
+        tables: graph.tables.filter((table) => kept.has(table.id)),
+        relations: graph.relations.filter((relation) => kept.has(relation.child) && kept.has(relation.parent)),
+    };
+}
