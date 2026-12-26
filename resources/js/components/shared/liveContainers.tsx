@@ -2,6 +2,7 @@ import { useHttp } from '@inertiajs/react';
 import { useEcho } from '@laravel/echo-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { echoEnabled } from '../../lib/reverb';
+import { loadSwarmTasks } from '../services/swarm/api';
 import type { ServiceStats } from './serviceStats';
 
 export interface LiveContainer {
@@ -27,9 +28,28 @@ interface Sample {
     containers: LiveContainer[];
 }
 
+/** One Swarm task, with the panel server its node is registered as. */
+export interface LiveTask {
+    desired_state: string;
+    current_state: string;
+    server_id: number | null;
+}
+
+/** Its containers are Swarm tasks, which may run on any node of the cluster. */
+export function runsOnCluster(service: {
+    kind: string;
+    deploy_mode?: string | null;
+    compose_type?: string | null;
+}): boolean {
+    if (service.kind === 'compose') return service.compose_type?.toLowerCase() === 'stack';
+    return service.deploy_mode === 'swarm';
+}
+
 type OnContainers = (serverId: number, containers: LiveContainer[] | null) => void;
 
 const POLL_MS = 5_000;
+/** Reading tasks asks a manager, so it is slower than reading containers. */
+const TASK_POLL_MS = 10_000;
 /** Broadcasts older than this mean the push channel is down, so the page polls instead. */
 const PUSH_STALE_MS = 12_000;
 
@@ -85,29 +105,110 @@ function ServerFeed({ serverId, onContainers }: { serverId: number; onContainers
     return echoEnabled ? <Push serverId={serverId} onSample={onSample} /> : null;
 }
 
+function TaskFeed({
+    serviceId,
+    onTasks,
+}: {
+    serviceId: number;
+    onTasks: (serviceId: number, tasks: LiveTask[] | null) => void;
+}) {
+    useEffect(() => {
+        let current = true;
+        let polling = false;
+        const load = async () => {
+            if (polling || document.hidden) return;
+            polling = true;
+            const result = await loadSwarmTasks(serviceId).catch(() => null);
+            polling = false;
+            if (current) onTasks(serviceId, result?.ok ? result.data : null);
+        };
+        void load();
+        const timer = setInterval(() => void load(), TASK_POLL_MS);
+        return () => {
+            current = false;
+            clearInterval(timer);
+        };
+    }, [serviceId, onTasks]);
+    return null;
+}
+
+const wantedTasks = (tasks: LiveTask[]) => tasks.filter((task) => task.desired_state.toLowerCase() === 'running');
+const taskRuns = (task: LiveTask) => task.current_state.toLowerCase().startsWith('running');
+
+type LiveService = { id: number; server_id: number | null };
+
 /**
  * Live containers of the given servers, pushed over Echo with polling as the fallback.
  * Render `feeds`; `containersFor` answers `null` while a server has not reported or cannot be reached.
+ *
+ * Services listed in `clusterServiceIds` are followed to whichever nodes their tasks run on.
  */
-export function useLiveContainers(serverIds: (number | null)[]) {
+export function useLiveContainers(serverIds: (number | null)[], clusterServiceIds: number[] = []) {
     const [servers, setServers] = useState<Record<number, LiveContainer[] | null>>({});
+    const [tasks, setTasks] = useState<Record<number, LiveTask[] | null>>({});
 
     const onContainers = useCallback<OnContainers>((serverId, containers) => {
         setServers((previous) => ({ ...previous, [serverId]: containers }));
     }, []);
+    const onTasks = useCallback((serviceId: number, listed: LiveTask[] | null) => {
+        setTasks((previous) => ({ ...previous, [serviceId]: listed }));
+    }, []);
 
-    const feeds = [...new Set(serverIds.filter((id) => id !== null))].map((id) => (
-        <ServerFeed key={id} serverId={id} onContainers={onContainers} />
-    ));
+    const clusterIds = new Set(clusterServiceIds);
+    const taskServers = [...clusterIds].flatMap((id) => wantedTasks(tasks[id] ?? []).map((task) => task.server_id));
+    const feeds = [
+        ...[...new Set([...serverIds, ...taskServers].filter((id) => id !== null))].map((id) => (
+            <ServerFeed key={`server-${id}`} serverId={id} onContainers={onContainers} />
+        )),
+        ...[...clusterIds].map((id) => <TaskFeed key={`service-${id}`} serviceId={id} onTasks={onTasks} />),
+    ];
 
-    const containersFor = (service: { id: number; server_id: number | null }): LiveContainer[] | null =>
-        (service.server_id === null ? null : servers[service.server_id])?.filter((c) => c.service_id === service.id) ??
-        null;
+    /** `null` for a standalone service, and while the cluster has not said where the tasks are. */
+    const tasksFor = (serviceId: number): LiveTask[] | null =>
+        clusterIds.has(serviceId) ? (tasks[serviceId] ?? null) : null;
+
+    /** The servers whose containers make up the service. */
+    const serversFor = (service: LiveService): number[] => {
+        const listed = tasksFor(service.id);
+        const nodes = listed ? wantedTasks(listed).flatMap((task) => task.server_id ?? []) : [];
+        if (nodes.length > 0) return [...new Set(nodes)];
+        return service.server_id === null ? [] : [service.server_id];
+    };
+
+    const onServer = (serverId: number, serviceId: number) =>
+        servers[serverId]?.filter((c) => c.service_id === serviceId) ?? null;
+
+    const containersFor = (service: LiveService): LiveContainer[] | null => {
+        if (!clusterIds.has(service.id)) {
+            return service.server_id === null ? null : onServer(service.server_id, service.id);
+        }
+        const listed = tasksFor(service.id);
+        const lists = serversFor(service).map((id) => onServer(id, service.id));
+        const found = lists.flatMap((list) => list ?? []);
+        if (found.length > 0) return found;
+        // Finding nothing only means something when every node with a task has answered.
+        const complete =
+            listed !== null &&
+            wantedTasks(listed).every((task) => task.server_id !== null) &&
+            lists.every((list) => list !== null);
+        return complete ? found : null;
+    };
+
+    /** Usage across every node; `null` rather than a total that leaves a running task out. */
+    const usageFor = (service: LiveService): ServiceStats | null => {
+        const containers = containersFor(service);
+        if (!containers) return null;
+        const listed = tasksFor(service.id);
+        const missing = listed
+            ?.filter((task) => task.desired_state.toLowerCase() === 'running' && taskRuns(task))
+            .some((task) => task.server_id === null || !servers[task.server_id]);
+        return missing ? null : sumUsage(containers);
+    };
 
     const serverContainers = (serverId: number | null | undefined): LiveContainer[] | null =>
         serverId == null ? null : (servers[serverId] ?? null);
 
-    return { containersFor, serverContainers, feeds };
+    return { containersFor, serverContainers, serversFor, tasksFor, usageFor, feeds };
 }
 
 /** Combined usage of the running containers; the limit is only known when every one of them is capped. */
@@ -123,11 +224,22 @@ export function sumUsage(containers: LiveContainer[]): ServiceStats | null {
 
 /**
  * The status to show for a service: what Docker reports now, unless the panel is itself in the middle
- * of an operation.
+ * of an operation. A Swarm service is judged by its tasks, which cover every node.
  */
-export function liveStatus(status: string, containers: LiveContainer[] | null, deploying = false): string {
+export function liveStatus(
+    status: string,
+    containers: LiveContainer[] | null,
+    deploying = false,
+    tasks: LiveTask[] | null = null,
+): string {
     const recorded = status.toLowerCase();
-    if (!containers || deploying || /stopping|cancelling|deploying|building|starting/.test(recorded)) return status;
+    if (deploying || /stopping|cancelling|deploying|building|starting/.test(recorded)) return status;
+    if (tasks) {
+        const wanted = wantedTasks(tasks);
+        if (wanted.length === 0) return /running|active|healthy/.test(recorded) ? 'stopped' : status;
+        return wanted.some(taskRuns) ? 'running' : 'restarting';
+    }
+    if (!containers) return status;
     if (containers.length === 0) return /running|active|healthy/.test(recorded) ? 'stopped' : status;
     const running = containers.filter((c) => c.state === 'running').length;
     if (running === containers.length) return 'running';
@@ -140,14 +252,17 @@ export const SERVER_OFFLINE_HINT = 'Server offline';
 
 /**
  * Whether a recorded "running" can no longer be trusted: the server is offline and no container still
- * reports in. It is unknown rather than stopped, since Swarm tasks may run on other nodes.
+ * reports in. It is unknown rather than stopped, since Swarm tasks may run on other nodes. With the
+ * tasks read from a manager it is known either way.
  */
 export function isStatusUnknown(
     status: string,
     serverStatus: string | null | undefined,
     containers: LiveContainer[] | null,
+    tasks: LiveTask[] | null = null,
 ): boolean {
     return (
+        !tasks &&
         serverStatus === 'offline' &&
         /running|active|healthy/.test(status.toLowerCase()) &&
         !containers?.some((c) => c.state === 'running')

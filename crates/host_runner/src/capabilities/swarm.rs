@@ -38,11 +38,12 @@ pub(super) fn stack_args(policy: &Policy, args: &[String]) -> Result<(), ExecErr
         "services" => rule(LIST_VALUES, LIST_SWITCHES, ONE),
         "ps" => rule(LIST_VALUES, LIST_SWITCHES, ONE),
         "ls" => rule(&["--format"], &[], NONE),
+        "config" => rule(&["--compose-file", "-c"], &["--skip-interpolation"], NONE),
         _ => return Err(denied(format!("docker stack `{action}` is not allow-listed"))),
     };
     let (flags, names) = parse(&format!("stack {action}"), &rule, rest)?;
     check_names(action, &names, is_name)?;
-    if action != "deploy" {
+    if !["deploy", "config"].contains(&action) {
         return Ok(());
     }
     let mut files = flags
@@ -51,7 +52,7 @@ pub(super) fn stack_args(policy: &Policy, args: &[String]) -> Result<(), ExecErr
         .map(|(_, path)| *path)
         .peekable();
     if files.peek().is_none() {
-        return Err(denied("docker stack deploy needs --compose-file".into()));
+        return Err(denied(format!("docker stack {action} needs --compose-file")));
     }
     match files.find(|path| !is_inside(Path::new(path), &policy.fs_roots)) {
         Some(path) => Err(denied(format!("compose file `{path}` is outside the allowed roots"))),
@@ -89,6 +90,7 @@ pub(super) fn service_args(args: &[String]) -> Result<(), ExecError> {
                 "--limit-cpu",
                 "--reserve-cpu",
                 "--reserve-memory",
+                "--health-cmd",
                 "--health-interval",
                 "--health-timeout",
                 "--health-retries",
@@ -136,16 +138,13 @@ pub(super) fn service_args(args: &[String]) -> Result<(), ExecError> {
 /// overlay names (`host`, `none`, ...) stay out because they would reach the node's own stack.
 fn service_flag_value_ok(flag: &str, value: &str) -> bool {
     let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
-    let duration = |v: &str| {
-        !v.is_empty()
-            && v.starts_with(|c: char| c.is_ascii_digit())
-            && v.chars().all(|c| c.is_ascii_digit() || c == '.' || "nsumh".contains(c))
-    };
     match flag {
+        // Runs inside the service's own container, so any command is fine; empty is not one.
+        "--health-cmd" => !value.trim().is_empty(),
         "--update-order" | "--rollback-order" => ["stop-first", "start-first"].contains(&value),
         "--update-failure-action" => ["pause", "continue", "rollback"].contains(&value),
         "--rollback-parallelism" | "--health-retries" => digits(value),
-        "--rollback-delay" | "--health-interval" | "--health-timeout" | "--health-start-period" => duration(value),
+        "--rollback-delay" | "--health-interval" | "--health-timeout" | "--health-start-period" => is_duration(value),
         "--limit-cpu" | "--reserve-cpu" => {
             !value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || c == '.') && value != "."
         }
@@ -171,21 +170,52 @@ fn is_constraint(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-/:".contains(c))
 }
 
-/// `args` follow `docker swarm`. The panel bootstraps its own host, joins it to a manager it was
-/// given a token for, and leaves; forcing a new cluster or changing cluster settings stays out.
+/// `args` follow `docker swarm`. The panel bootstraps or joins a host, leaves, and runs the few
+/// cluster-wide changes of `swarm_admin`; external CAs and caller-supplied CA keys stay out.
 pub(super) fn swarm_args(args: &[String]) -> Result<(), ExecError> {
     let (action, rest) = action("swarm", args)?;
     let rule = match action {
-        "init" => rule(&["--advertise-addr", "--listen-addr"], &[], NONE),
+        "init" => rule(
+            &[
+                "--advertise-addr",
+                "--listen-addr",
+                "--default-addr-pool",
+                "--default-addr-pool-mask-length",
+            ],
+            &["--force-new-cluster"],
+            NONE,
+        ),
         "join" => rule(&["--token", "--advertise-addr", "--listen-addr"], &[], ONE),
         "leave" => rule(&[], &["--force", "-f"], NONE),
         "join-token" => rule(&[], &["--quiet", "-q", "--rotate"], ONE),
+        // `--autolock` is a switch to the docker CLI, so its value must be attached with `=`.
+        "update" => rule(&["--task-history-limit", "--cert-expiry"], &["--autolock"], NONE),
+        "ca" => rule(
+            &["--cert-expiry"],
+            &["--rotate", "--detach", "-d", "--quiet", "-q"],
+            NONE,
+        ),
+        // The key is read from stdin, never from the arguments.
+        "unlock" => rule(&[], &[], NONE),
+        "unlock-key" => rule(&[], &["--rotate", "--quiet", "-q"], NONE),
         _ => return Err(denied(format!("docker swarm `{action}` is not allow-listed"))),
     };
     let (flags, names) = parse(&format!("swarm {action}"), &rule, rest)?;
+    if action == "ca" && !rest.iter().any(|arg| arg == "--rotate") {
+        return Err(denied("docker swarm ca only rotates the CA".into()));
+    }
+    if action == "update" && rest.iter().any(|arg| arg == "--autolock") {
+        return Err(denied(
+            "docker swarm update needs `--autolock=true` or `--autolock=false`".into(),
+        ));
+    }
     for (flag, value) in flags {
         let valid = match flag {
             "--token" => is_join_token(value),
+            "--default-addr-pool" => is_ipv4_subnet(value),
+            "--default-addr-pool-mask-length" => value.parse::<u8>().is_ok_and(|len| (8..=29).contains(&len)),
+            "--task-history-limit" => value.parse::<u32>().is_ok(),
+            "--cert-expiry" => is_duration(value),
             _ => is_address(value),
         };
         if !valid {
@@ -199,6 +229,19 @@ pub(super) fn swarm_args(args: &[String]) -> Result<(), ExecError> {
         "join" => is_address(name),
         _ => true,
     })
+}
+
+fn is_ipv4_subnet(value: &str) -> bool {
+    value.split_once('/').is_some_and(|(address, prefix)| {
+        address.parse::<std::net::Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|len| (1..=32).contains(&len))
+    })
+}
+
+fn is_duration(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_ascii_digit())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || "nsumh".contains(c))
 }
 
 fn is_join_token(token: &str) -> bool {
@@ -221,6 +264,7 @@ pub(super) fn node_args(args: &[String]) -> Result<(), ExecError> {
         "inspect" => rule(&["--format", "-f"], &["--pretty"], SOME),
         "update" => rule(&["--role", "--availability", "--label-add", "--label-rm"], &[], ONE),
         "rm" => rule(&[], &["--force", "-f"], SOME),
+        "ps" => rule(LIST_VALUES, LIST_SWITCHES, ONE),
         _ => return Err(denied(format!("docker node `{action}` is not allow-listed"))),
     };
     let (flags, names) = parse(&format!("node {action}"), &rule, rest)?;

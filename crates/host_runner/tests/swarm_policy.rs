@@ -130,7 +130,6 @@ fn anything_that_widens_what_docker_may_do_is_denied() {
         vec!["stack", "deploy", "-c", &traversal, "x"],
         vec!["stack", "deploy", "x"],
         vec!["stack", "deploy", "-c", inside, "--orchestrator", "kubernetes", "x"],
-        vec!["stack", "config", "x"],
         // Services cannot be created, and `update` cannot add mounts or capabilities.
         vec!["service", "create", "--name", "x", "alpine"],
         vec!["service", "update", "--mount-add", "type=bind,src=/,dst=/host", "x"],
@@ -139,7 +138,6 @@ fn anything_that_widens_what_docker_may_do_is_denied() {
         vec!["service", "update", "--network-add", "host", "x"],
         vec!["service", "rm"],
         // Cluster verbs stay narrow.
-        vec!["swarm", "init", "--force-new-cluster"],
         vec!["swarm", "join", "--token", "not-a-token", "10.0.0.5:2377"],
         vec!["swarm", "join", "--token", TOKEN, "10.0.0.5:2377;reboot"],
         vec!["swarm", "join", "--token", TOKEN, "$(id)"],
@@ -162,9 +160,6 @@ fn anything_that_widens_what_docker_may_do_is_denied() {
             "drain",
             "10.0.0.5:2377",
         ],
-        vec!["swarm", "ca", "--rotate"],
-        vec!["swarm", "update", "--autolock=true"],
-        vec!["swarm", "unlock-key"],
         vec!["node", "update", "--role", "manager", "$(id)"],
         vec!["node", "update", "--role", "manager", ";reboot"],
         vec!["node", "update", "--role", "manager", "-abc"],
@@ -251,7 +246,6 @@ fn update_flag_values_cannot_carry_anything_but_their_shape() {
         vec!["service", "update", "--constraint-add", "label=x", "svc"],
         vec!["service", "update", "--limit-cpu", "$(id)", "svc"],
         vec!["service", "update", "--health-retries", "-1", "svc"],
-        vec!["service", "update", "--health-cmd", "curl x", "svc"],
         vec!["service", "update", "--entrypoint", "sh", "svc"],
         vec!["service", "update", "--host-add", "evil:1.2.3.4", "svc"],
         vec!["service", "update", "--config-add", "c", "svc"],
@@ -324,6 +318,221 @@ fn secret_and_config_commands_cannot_read_outside_the_roots_or_smuggle_flags() {
         vec!["secret", "rm", "-abc"],
         vec!["secret", "ls", "--bogus"],
         vec!["secret"],
+    ];
+    for case in cases {
+        assert!(
+            matches!(check(tmp.path(), &case), Err(ExecError::Denied(_))),
+            "docker {case:?} should be denied"
+        );
+    }
+}
+
+#[test]
+fn node_tasks_can_be_listed_for_one_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["node", "ps", "abc123"],
+        vec!["node", "ps", "self"],
+        vec![
+            "node",
+            "ps",
+            "--filter",
+            "desired-state=running",
+            "--format",
+            "{{json .}}",
+            "abc123",
+        ],
+        vec![
+            "node",
+            "ps",
+            "-f",
+            "desired-state=running",
+            "-q",
+            "--no-trunc",
+            "worker-1",
+        ],
+    ];
+    for case in cases {
+        assert!(check(tmp.path(), &case).is_ok(), "docker {case:?} should be allowed");
+    }
+}
+
+#[test]
+fn node_task_listing_takes_one_plain_name_and_only_list_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["node", "ps"],
+        vec!["node", "ps", "abc", "def"],
+        vec!["node", "ps", "$(id)"],
+        vec!["node", "ps", "../abc"],
+        vec!["node", "ps", "-abc"],
+        vec!["node", "ps", "--no-resolve", "abc"],
+        vec!["node", "ps", "abc", "--filter"],
+    ];
+    for case in cases {
+        assert!(
+            matches!(check(tmp.path(), &case), Err(ExecError::Denied(_))),
+            "docker {case:?} should be denied"
+        );
+    }
+}
+
+#[test]
+fn a_compose_file_under_the_roots_can_be_validated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stack = tmp.path().join("stacks/app/stack.yml");
+    let stack = stack.to_str().unwrap();
+    let inline = format!("--compose-file={stack}");
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["stack", "config", "--compose-file", stack],
+        vec!["stack", "config", "-c", stack, "--skip-interpolation"],
+        vec!["stack", "config", &inline],
+    ];
+    for case in cases {
+        assert!(check(tmp.path(), &case).is_ok(), "docker {case:?} should be allowed");
+    }
+}
+
+#[test]
+fn stack_config_cannot_read_outside_the_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inside = tmp.path().join("stack.yml");
+    let inside = inside.to_str().unwrap();
+    let traversal = format!("{}/../../etc/passwd", tmp.path().display());
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["stack", "config"],
+        vec!["stack", "config", "x"],
+        vec!["stack", "config", "-c", "/etc/passwd"],
+        vec!["stack", "config", "-c", &traversal],
+        vec!["stack", "config", "-c", "-"],
+        vec!["stack", "config", "--compose-file=/etc/passwd"],
+        vec!["stack", "config", "-c", inside, "-c", "/etc/passwd"],
+        // `docker stack config` takes no stack name.
+        vec!["stack", "config", "-c", inside, "x"],
+        vec!["stack", "config", "-c", inside, "--prune"],
+    ];
+    for case in cases {
+        assert!(
+            matches!(check(tmp.path(), &case), Err(ExecError::Denied(_))),
+            "docker {case:?} should be denied"
+        );
+    }
+}
+
+#[test]
+fn a_service_healthcheck_can_be_updated_with_all_the_builder_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec![
+            "service",
+            "update",
+            "--health-cmd",
+            "curl -fsS http://localhost:3000/up || exit 1",
+            "--health-interval",
+            "30s",
+            "--health-timeout",
+            "5s",
+            "--health-retries",
+            "3",
+            "--health-start-period",
+            "1m30s",
+            "svc",
+        ],
+        vec!["service", "update", "--health-cmd=pg_isready -U app", "svc"],
+    ];
+    for case in cases {
+        assert!(check(tmp.path(), &case).is_ok(), "docker {case:?} should be allowed");
+    }
+}
+
+#[test]
+fn a_health_command_is_one_non_empty_value_of_update_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["service", "update", "--health-cmd", "", "svc"],
+        vec!["service", "update", "--health-cmd=", "svc"],
+        vec!["service", "update", "--health-cmd", "  ", "svc"],
+        vec!["service", "update", "--health-cmd", "true", "--mount-add", "x", "svc"],
+        vec!["service", "update", "--health-cmd", "true", "svc", "other"],
+        vec!["service", "update", "--no-healthcheck", "svc"],
+        vec!["service", "rollback", "--health-cmd", "true", "svc"],
+    ];
+    for case in cases {
+        assert!(
+            matches!(check(tmp.path(), &case), Err(ExecError::Denied(_))),
+            "docker {case:?} should be denied"
+        );
+    }
+}
+
+#[test]
+fn the_cluster_administration_commands_are_accepted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec![
+            "swarm",
+            "init",
+            "--force-new-cluster",
+            "--advertise-addr",
+            "10.0.0.5",
+            "--listen-addr",
+            "0.0.0.0:2377",
+        ],
+        vec![
+            "swarm",
+            "init",
+            "--default-addr-pool",
+            "10.20.0.0/16",
+            "--default-addr-pool",
+            "10.30.0.0/16",
+            "--default-addr-pool-mask-length",
+            "24",
+        ],
+        vec!["swarm", "update", "--autolock=true"],
+        vec!["swarm", "update", "--autolock=false"],
+        vec!["swarm", "update", "--task-history-limit", "10"],
+        vec!["swarm", "update", "--cert-expiry", "2160h"],
+        vec!["swarm", "ca", "--rotate", "--detach", "--quiet"],
+        vec!["swarm", "ca", "--rotate", "--cert-expiry", "720h"],
+        vec!["swarm", "unlock"],
+        vec!["swarm", "unlock-key", "--quiet"],
+        vec!["swarm", "unlock-key", "--rotate", "--quiet"],
+    ];
+    for case in cases {
+        assert!(check(tmp.path(), &case).is_ok(), "docker {case:?}");
+    }
+}
+
+#[test]
+fn cluster_administration_takes_only_its_own_flags_and_shapes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["swarm", "init", "--data-path-port", "4789"],
+        vec!["swarm", "init", "--external-ca", "protocol=cfssl,url=http://evil"],
+        vec!["swarm", "init", "--default-addr-pool", "10.0.0.0"],
+        vec!["swarm", "init", "--default-addr-pool", "10.0.0.0/33"],
+        vec!["swarm", "init", "--default-addr-pool-mask-length", "31"],
+        vec!["swarm", "update", "--autolock"],
+        vec!["swarm", "update", "--autolock", "true"],
+        vec!["swarm", "update", "--autolock=yes"],
+        vec!["swarm", "update", "--task-history-limit", "-1"],
+        vec!["swarm", "update", "--cert-expiry", "forever"],
+        vec!["swarm", "update", "--external-ca", "protocol=cfssl,url=http://evil"],
+        vec!["swarm", "update", "--snapshot-interval", "1"],
+        vec!["swarm", "ca"],
+        vec!["swarm", "ca", "--rotate=false"],
+        vec!["swarm", "ca", "--rotate", "--ca-cert", "/etc/passwd"],
+        vec!["swarm", "ca", "--rotate", "--ca-key", "/etc/shadow"],
+        vec![
+            "swarm",
+            "ca",
+            "--rotate",
+            "--external-ca",
+            "protocol=cfssl,url=http://evil",
+        ],
+        vec!["swarm", "unlock", "SWMKEY-1-abc"],
+        vec!["swarm", "unlock-key", "--help"],
+        vec!["swarm", "unlock-key", "extra"],
     ];
     for case in cases {
         assert!(

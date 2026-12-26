@@ -13,7 +13,7 @@ import { INPUT_SURFACE_CLS, Input } from '../ui/input';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
 import { Switch } from '../ui/switch';
-import { ServerOptionIcon } from '../OsLogo';
+import { type ClusterServer, serverSelectOption, useClusterNodes } from '../services/swarm/cluster';
 
 type ServiceKind = 'app' | 'compose' | 'database';
 
@@ -129,10 +129,9 @@ export function Disclosure({ title, hint, children }: { title: string; hint: str
     );
 }
 
-type Server = Named & {
+type Server = ClusterServer & {
     host: string;
     status: string;
-    os_info?: string | null;
     is_local?: boolean | null;
 };
 
@@ -180,6 +179,7 @@ function ServerSelect({
     value: string;
     onValueChange: (value: string) => void;
 }) {
+    const nodes = useClusterNodes(servers);
     return (
         <WizardField label="Server">
             <SearchSelect
@@ -189,12 +189,7 @@ function ServerSelect({
                 onValueChange={onValueChange}
                 placeholder="No servers yet. Add one before deploying."
                 searchable
-                options={servers.map((s) => ({
-                    value: String(s.id),
-                    label: s.name,
-                    detail: `${s.host} · ${s.status}`,
-                    icon: <ServerOptionIcon server={s} />,
-                }))}
+                options={servers.map((s) => serverSelectOption(s, nodes, true))}
             />
         </WizardField>
     );

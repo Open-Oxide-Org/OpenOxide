@@ -1,4 +1,3 @@
-import { ServerOptionIcon } from '../OsLogo';
 import { router } from '@inertiajs/react';
 import {
     Activity,
@@ -39,6 +38,15 @@ import { SwitchRow } from '../shared/SheetFields';
 import { ItemList, ItemRow, SettingsSheet, SheetField } from './SettingsSheet';
 import { NumberStepper, PresetChips } from './swarm/fields';
 import { useSwarmOptions } from './swarm/useSwarmOptions';
+import {
+    defaultTarget,
+    type DeployMode,
+    nodesBeside,
+    serverSelectOption,
+    SwarmChoice,
+    type SwarmTarget,
+    useClusterNodes,
+} from './swarm/cluster';
 import { ResourceChoices } from './swarm/SwarmSectionForms';
 import {
     baseUpdatePayload,
@@ -210,6 +218,11 @@ export function AdvancedTab({
     const [autoDeploy, setAutoDeploy] = useState(service.auto_deploy);
     const [serverId, setServerId] = useState(String(service.server_id ?? 'none'));
     const [envId, setEnvId] = useState(String(service.environment_id ?? 'none'));
+    // Fields the page serialises that the shared service type does not declare.
+    const stored = service as ServiceDetail & { swarm_target?: SwarmTarget | null; last_deployed_at?: string | null };
+    const storedMode: DeployMode = service.deploy_mode ?? 'standalone';
+    const [deployMode, setDeployMode] = useState<DeployMode>(storedMode);
+    const [swarmTarget, setSwarmTarget] = useState<SwarmTarget | null>(stored.swarm_target ?? null);
     const [savingGeneral, setSavingGeneral] = useState(false);
 
     // Ports
@@ -264,6 +277,8 @@ export function AdvancedTab({
         setAutoDeploy(service.auto_deploy);
         setServerId(String(service.server_id ?? 'none'));
         setEnvId(String(service.environment_id ?? 'none'));
+        setDeployMode(service.deploy_mode ?? 'standalone');
+        setSwarmTarget(stored.swarm_target ?? null);
         setCpuLimit(service.cpu_limit || '');
         setMemLimit(service.memory_limit || '');
         setMemRes(service.memory_reservation || '');
@@ -286,9 +301,19 @@ export function AdvancedTab({
     const isCompose = service.kind === 'compose';
     const onSwarm = service.deploy_mode === 'swarm' && !isCompose && !isLibsql(service);
     const isDatabase = service.kind === 'database';
+    const keepsData = isDatabase || mounts.some((mount) => mount.mount_type !== 'file');
+    const clusterNodes = useClusterNodes(servers);
+    const chosenServer = servers.find((s) => String(s.id) === serverId);
+    const savedServer = servers.find((s) => s.id === service.server_id);
+    const hasSwarmChoice =
+        !isCompose && !isLibsql(service) && !!chosenServer && (!!chosenServer.swarm_role || storedMode === 'swarm');
+    // A standalone database that moves starts on an empty volume, and no server check catches it.
+    const serverLocked = isDatabase && storedMode === 'standalone' && !!stored.last_deployed_at && !!savedServer;
+    const moved = serverId !== String(service.server_id ?? 'none');
     const swarm = useSwarmOptions(service.id, onSwarm, {
         isDatabase,
-        keepsLocalData: isDatabase || mounts.some((mount) => mount.mount_type !== 'file'),
+        keepsLocalData: keepsData,
+        clusterHostnames: nodesBeside(savedServer, clusterNodes).map((node) => node.hostname),
     });
     const isStack = service.compose_type?.toUpperCase() === 'STACK';
 
@@ -322,6 +347,10 @@ export function AdvancedTab({
                 pull_images: pullImages,
                 server_id: serverId === 'none' ? null : Number(serverId),
                 environment_id: envId === 'none' ? null : Number(envId),
+                ...(hasSwarmChoice && deployMode !== storedMode ? { deploy_mode: deployMode } : {}),
+                ...(hasSwarmChoice && deployMode === 'swarm' && swarmTarget !== (stored.swarm_target ?? null)
+                    ? { swarm_target: swarmTarget }
+                    : {}),
             },
             setSavingGeneral,
         );
@@ -511,7 +540,7 @@ export function AdvancedTab({
                             ? 'Container command, arguments and git watch behaviour'
                             : isCompose
                               ? 'Command, auto-deploy, target server and environment'
-                              : 'Startup overrides for the database container'
+                              : 'Startup overrides, target server and Swarm placement'
                     }
                     icon={<Settings2 className="size-4" />}
                     footer={
@@ -568,30 +597,56 @@ export function AdvancedTab({
                             />
                         </SheetField>
                     )}
+                    <SheetField
+                        label="Target server"
+                        hint={
+                            serverLocked
+                                ? `The data is on ${savedServer.name}; moving would start empty. Back up and restore instead.`
+                                : (moved || deployMode !== storedMode) && !isCompose
+                                  ? `Saving does not stop the old copy${keepsData ? ' or move its data' : ''}.`
+                                  : (errors.server_id ?? undefined)
+                        }
+                    >
+                        <SearchSelect
+                            searchable
+                            aria-label="Target server"
+                            searchPlaceholder="Search servers…"
+                            disabled={serverLocked}
+                            value={serverId}
+                            onValueChange={(next) => {
+                                setServerId(next);
+                                // A target picked for the old server says nothing about the new one.
+                                setSwarmTarget(
+                                    next === String(service.server_id) ? (stored.swarm_target ?? null) : null,
+                                );
+                            }}
+                            options={[
+                                {
+                                    value: 'none',
+                                    label: 'No server',
+                                    icon: <Server className="size-4 shrink-0 text-muted-foreground" />,
+                                },
+                                ...servers.map((s) => serverSelectOption(s, clusterNodes)),
+                            ]}
+                        />
+                    </SheetField>
+                    {hasSwarmChoice && (
+                        <SwarmChoice
+                            server={chosenServer}
+                            nodes={clusterNodes}
+                            mode={deployMode}
+                            target={swarmTarget ?? defaultTarget(chosenServer)}
+                            onModeChange={setDeployMode}
+                            onTargetChange={setSwarmTarget}
+                            buildsImage={isApp && !service.registry_id && service.source_type !== 'DOCKER'}
+                            keepsData={keepsData}
+                        />
+                    )}
+                    {(errors.deploy_mode || errors.swarm_target) && (
+                        <p className="text-xs text-destructive">{errors.deploy_mode ?? errors.swarm_target}</p>
+                    )}
                     {(isApp || isCompose) && (
                         <>
-                            <SheetField label="Target server">
-                                <SearchSelect
-                                    searchable
-                                    aria-label="Target server"
-                                    searchPlaceholder="Search servers…"
-                                    value={serverId}
-                                    onValueChange={setServerId}
-                                    options={[
-                                        {
-                                            value: 'none',
-                                            label: 'No server',
-                                            icon: <Server className="size-4 shrink-0 text-muted-foreground" />,
-                                        },
-                                        ...servers.map((s) => ({
-                                            value: String(s.id),
-                                            label: s.name,
-                                            detail: s.host,
-                                            icon: <ServerOptionIcon server={s} />,
-                                        })),
-                                    ]}
-                                />
-                            </SheetField>
                             <SheetField
                                 label="Environment"
                                 hint={

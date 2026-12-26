@@ -60,6 +60,19 @@ pub fn routes(route: &mut Router) {
     route.get("/services/{service}/studio/targets", projects::db_studio::targets);
     route.get("/services/{service}/studio/schema", projects::db_studio::schema);
     route.post("/services/{service}/studio/query", projects::db_studio::query);
+    route.get("/services/{service}/studio/objects", projects::db_studio_objects::index);
+    route.get(
+        "/services/{service}/studio/definition",
+        projects::db_studio_objects::show,
+    );
+    route.delete(
+        "/services/{service}/studio/objects",
+        projects::db_studio_objects::destroy,
+    );
+    route.post(
+        "/services/{service}/studio/truncations",
+        projects::db_studio_truncations::store,
+    );
     route.get(
         "/services/{service}/database-metrics",
         projects::service_database_metrics::index,

@@ -98,7 +98,11 @@ function preview(settings: SwarmSettings, id: SwarmSectionId): string {
 export function useSwarmOptions(
     serviceId: number,
     enabled: boolean,
-    { isDatabase, keepsLocalData }: { isDatabase: boolean; keepsLocalData: boolean },
+    {
+        isDatabase,
+        keepsLocalData,
+        clusterHostnames = [],
+    }: { isDatabase: boolean; keepsLocalData: boolean; clusterHostnames?: string[] },
 ) {
     const [view, setView] = useState<SwarmSettingsView | null>(null);
     const [section, setSection] = useState<SwarmSheetSection>('healthcheck');
@@ -106,7 +110,7 @@ export function useSwarmOptions(
     const [opened, setOpened] = useState(0);
     const [saving, setSaving] = useState(false);
     const [errors, setErrors] = useState<Record<string, string>>({});
-    const [nodeHostnames, setNodeHostnames] = useState<string[]>([]);
+    const [taskHostnames, setTaskHostnames] = useState<string[]>([]);
 
     useEffect(() => {
         if (!enabled) return;
@@ -114,9 +118,12 @@ export function useSwarmOptions(
             if (result.ok) setView(result.data);
         });
         void loadSwarmTasks(serviceId).then((result) => {
-            if (result.ok) setNodeHostnames([...new Set(result.data.map((task) => task.node).filter(Boolean))]);
+            if (result.ok) setTaskHostnames([...new Set(result.data.map((task) => task.node).filter(Boolean))]);
         });
     }, [serviceId, enabled]);
+
+    // Every cluster node can be constrained to, including ones that run nothing yet.
+    const nodeHostnames = [...new Set([...clusterHostnames, ...taskHostnames].filter(Boolean))];
 
     const openSection = async (next: SwarmSheetSection) => {
         // Scaling, rollbacks and deploys change these too, and saving an older copy would undo them.

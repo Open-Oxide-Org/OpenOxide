@@ -82,7 +82,7 @@ async fn view(service: &Service) -> laravel::Result<SwarmSettingsView> {
         settings,
         defaults,
         replicas: service.replicas,
-        registry_id: service.swarm_registry_id,
+        registry_id: service.registry_id,
         last_update_state: service.swarm_last_update_state.clone(),
         image_digest: service.swarm_image_digest.clone(),
         notices,

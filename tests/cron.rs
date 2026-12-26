@@ -1,9 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use app::console::{is_due, is_due_in};
-use app::jobs::run_schedule::{Finished, run_in_containers, running_task_nodes};
+use app::jobs::run_schedule::{Finished, run_in_containers};
 use app::models::{Project, Schedule, ScheduleStatus, Server, Service, ServiceKind, User};
-use app::services::deploy::swarm::rollout::Task;
 use async_trait::async_trait;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -30,33 +29,6 @@ fn cron_expressions_are_read_in_their_time_zone() {
 
     assert!(is_due_in("30 7 * * *", "Asia/Kolkata", at));
     assert!(!is_due_in("0 2 * * *", "Asia/Kolkata", at));
-}
-
-fn task(node: &str, desired: &str, current: &str) -> Task {
-    Task {
-        id: format!("t-{node}-{current}"),
-        name: "svc_app.1".into(),
-        image: "img".into(),
-        node: node.into(),
-        desired_state: desired.into(),
-        current_state: current.into(),
-        error: String::new(),
-    }
-}
-
-#[test]
-fn a_swarm_schedule_picks_one_running_task_or_every_node() {
-    let tasks = vec![
-        task("old", "Shutdown", "Shutdown 2 minutes ago"),
-        task("node-a", "Running", "Running 5 minutes ago"),
-        task("node-a", "Running", "Running 5 minutes ago"),
-        task("node-b", "Running", "Running 1 minute ago"),
-        task("node-c", "Running", "Starting 3 seconds ago"),
-    ];
-
-    assert_eq!(running_task_nodes(&tasks, false), ["node-a"]);
-    assert_eq!(running_task_nodes(&tasks, true), ["node-a", "node-b"]);
-    assert!(running_task_nodes(&tasks[..1], true).is_empty());
 }
 
 #[test]

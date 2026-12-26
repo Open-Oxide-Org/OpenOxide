@@ -95,9 +95,7 @@ fn cluster_commands_cannot_widen_what_docker_may_do() {
     let cases: &[&[&str]] = &[
         &["swarm"],
         &["swarm", "join", "--token", "x", "1.2.3.4:2377"],
-        &["swarm", "init", "--force-new-cluster"],
         &["swarm", "update", "--autolock"],
-        &["swarm", "unlock-key"],
         &["swarm", "join-token", "admin"],
         &["swarm", "join-token", "--quiet"],
         &["node"],

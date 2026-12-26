@@ -4,6 +4,7 @@ use serde::Serialize;
 use crate::http::dto::schedules::{CronExpression, TimeZoneName};
 use crate::models::{
     CertificateType, DeployMode, Schedule, ScheduleShell, Server, ServerStatus, Service, ServiceKind, ServiceStatus,
+    SwarmTarget,
 };
 use crate::services::routing::valid_host;
 use crate::services::topology::EdgeKind;
@@ -84,6 +85,10 @@ pub struct StoreService {
     pub sqld_primary_url: Option<String>,
     #[serde(default)]
     pub enable_namespaces: bool,
+    /// Left out, a server in a Swarm gets `swarm` and any other `standalone`.
+    pub deploy_mode: Option<DeployMode>,
+    /// Left out, a worker is pinned and a manager leaves placement to the scheduler.
+    pub swarm_target: Option<SwarmTarget>,
 }
 
 #[laravel::query]
@@ -207,8 +212,8 @@ pub struct UpdateService {
     pub replicas: Sometimes<i32>,
     /// `standalone` or `swarm`; switching to Swarm is checked against the server's cluster.
     pub deploy_mode: Sometimes<DeployMode>,
-    /// Registry that built images are pushed to when the service runs on more than one node.
-    pub swarm_registry_id: Sometimes<Option<u64>>,
+    /// `pinned` or `anywhere`; sent empty, it follows the server's role again.
+    pub swarm_target: Sometimes<Option<SwarmTarget>>,
     pub external_port: Sometimes<Option<i32>>,
     #[fill(skip)]
     pub clear_external_port: Option<bool>,

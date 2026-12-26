@@ -1,6 +1,6 @@
 import { EditorView } from '@codemirror/view';
 import CodeMirror from '@uiw/react-codemirror';
-import { Copy, Loader2, SquarePen, Table2 } from 'lucide-react';
+import { Copy, Loader2, SquarePen } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { codeExtensions } from '../../lib/codemirror';
@@ -17,6 +17,7 @@ import {
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
+import { headerMeta, headerTitle, ViewToolbar } from './studio/WorkspaceHeader';
 
 /** Structures kept per database and table until the explorer reloads or a statement writes. */
 export function useStructureCache(items: StudioItem[], writes: number) {
@@ -316,7 +317,7 @@ export function StudioStructurePanel({
     database,
     item,
     read,
-    tabs,
+    actions,
     onJump,
     onLoad,
 }: {
@@ -325,8 +326,8 @@ export function StudioStructurePanel({
     database: string | null;
     item: StudioItem;
     read: StudioRead;
-    /** The Data | Structure toggle, which shares this view's header. */
-    tabs: ReactNode;
+    /** This view's buttons in the workspace header. */
+    actions: ReactNode;
     onJump: (item: StudioItem) => void;
     onLoad: (query: string) => void;
 }) {
@@ -335,18 +336,16 @@ export function StudioStructurePanel({
 
     return (
         <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/60 px-2 py-1 text-xs">
-                {tabs}
-                <span className="flex min-w-0 items-center gap-1.5 font-mono font-medium">
-                    <Table2 className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span className="truncate">{item.name}</span>
+            <ViewToolbar actions={actions}>
+                <span title={item.name} className={headerTitle}>
+                    {item.name}
                 </span>
                 {structure?.badges.map((badge) => (
-                    <Badge key={badge} className="tabular-nums">
+                    <span key={badge} className={headerMeta}>
                         {badge}
-                    </Badge>
+                    </span>
                 ))}
-            </div>
+            </ViewToolbar>
             {!loaded ? (
                 <div role="status" className="flex items-center gap-2 p-4 text-xs text-muted-foreground">
                     <Loader2 className="size-4 animate-spin" />

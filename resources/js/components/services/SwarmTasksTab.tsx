@@ -39,7 +39,7 @@ import type { DotTone } from '../shared/OptionIcons';
 import { Button } from '../ui/button';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
 import { loadSwarmTasks, rollbackSwarm, type SwarmTask, taskSlot } from './swarm/api';
-import type { ServerItem, ServiceDetail } from './types';
+import { isStack, type ServerItem, type ServiceDetail } from './types';
 
 const POLL_MS = 5000;
 
@@ -133,6 +133,7 @@ interface SwarmTasksTabProps {
 
 /** Where each replica runs, with a shell and logs per task and Docker's one-step rollback. */
 export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
+    const stack = isStack(service);
     const [tasks, setTasks] = useState<SwarmTask[] | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [refreshing, setRefreshing] = useState(false);
@@ -230,8 +231,21 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
         const sorted = [...runnable].sort((a, b) => Number(b.id === shellTask?.id) - Number(a.id === shellTask?.id));
         return {
             ...terminalTarget(service),
-            swarmTasks: sorted.map((task) => ({ id: task.id, label: `${taskSlot(task)} · ${task.node}` })),
+            // A stack's task already says which compose service it is.
+            ...(stack && { composeServices: [] }),
+            swarmTasks: sorted.map((task) => ({
+                id: task.id,
+                label: `${stack ? taskLabel(task) : taskSlot(task)} · ${task.node}`,
+            })),
         };
+    };
+
+    // A stack's logs are read per compose service, a replicated service's per replica.
+    const openLogs = (task: SwarmTask) => {
+        const params = new URLSearchParams({ tab: 'Logs' });
+        if (stack) params.set('container', taskLabel(task).split('.')[0]);
+        else params.set('replica', taskSlot(task));
+        router.visit(`/services/${service.id}?${params}`);
     };
 
     return (
@@ -240,18 +254,25 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
                 title="Swarm tasks"
                 description="Where each replica of this service runs."
                 action={
-                    <Button
-                        type="button"
-                        size="icon"
-                        variant="outline"
-                        className="size-8"
-                        aria-label="Roll back to the previous Swarm version"
-                        title="Roll back to the previous Swarm version"
-                        disabled={rollingBack}
-                        onClick={() => setConfirming(true)}
-                    >
-                        {rollingBack ? <Loader2 className="size-3.5 animate-spin" /> : <Undo2 className="size-3.5" />}
-                    </Button>
+                    // Docker rolls back one Swarm service at a time, and a stack is several.
+                    !stack && (
+                        <Button
+                            type="button"
+                            size="icon"
+                            variant="outline"
+                            className="size-8"
+                            aria-label="Roll back to the previous Swarm version"
+                            title="Roll back to the previous Swarm version"
+                            disabled={rollingBack}
+                            onClick={() => setConfirming(true)}
+                        >
+                            {rollingBack ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                                <Undo2 className="size-3.5" />
+                            )}
+                        </Button>
+                    )
                 }
             />
             <Toolbar>
@@ -411,7 +432,7 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
                                             className="size-7"
                                             aria-label={`Logs of ${task.name}`}
                                             title="Logs"
-                                            onClick={() => router.visit(`/services/${service.id}?tab=Logs`)}
+                                            onClick={() => openLogs(task)}
                                         >
                                             <ScrollText className="size-3.5" />
                                         </Button>

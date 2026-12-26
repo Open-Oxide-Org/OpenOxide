@@ -671,6 +671,8 @@ pub(super) async fn postgres_schema(
 
 // ---- MySQL and MariaDB -----------------------------------------------------------------------
 
+const UNSUPPORTED_PREPARE: u16 = 1295;
+
 /// The charset number MySQL gives columns of raw bytes.
 const BINARY_CHARSET: u16 = 63;
 
@@ -777,7 +779,18 @@ async fn mysql_statement(
     last: bool,
 ) -> Result<Output, StudioError> {
     // The prepared protocol takes a single statement.
-    let mut result = conn.exec_iter(sql, ()).await.map_err(mysql_error)?;
+    let mut result = match conn.exec_iter(sql, ()).await {
+        // MySQL cannot prepare trigger and routine DDL. It returns no rows, and the text protocol
+        // still takes one statement only, as this connection never asks for more.
+        Err(mysql_async::Error::Server(error)) if error.code == UNSUPPORTED_PREPARE => {
+            conn.query_drop(sql).await.map_err(mysql_error)?;
+            return Ok(Output {
+                affected_rows: Some(conn.affected_rows()),
+                ..Output::default()
+            });
+        }
+        result => result.map_err(mysql_error)?,
+    };
     let described = result.columns();
     let described = described.as_deref().unwrap_or_default();
     let columns: Vec<String> = described.iter().map(|column| column.name_str().into_owned()).collect();

@@ -23,6 +23,8 @@ use crate::services::swarm_stacks::{
     EDGE_NODE_LABEL, TRAEFIK_SERVICE, TRAEFIK_STACK, assert_host_ports, render_traefik_stack, stack_file,
 };
 
+const HOST_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyLifecycle {
     Start,
@@ -132,21 +134,21 @@ pub async fn create_directory(server: &Server, relative_path: &str) -> Result<St
     if exists(&executor, &full_path).await? {
         return Err(format!("{clean} already exists."));
     }
-    run(&executor, "mkdir", &["-p", &full_path], b"", 20).await?;
+    create_dir(&executor, &full_path).await?;
     Ok(clean)
 }
 
 /// Replaces a file the panel generates under `dynamic/`, which Traefik reloads by itself.
 pub(crate) async fn write_dynamic(executor: &ServerExecutor, name: &str, content: &str) -> Result<(), String> {
     let dir = format!("{TRAEFIK_HOST_DIR}/dynamic");
-    run(executor, "mkdir", &["-p", &dir], b"", 20).await?;
+    create_dir(executor, &dir).await?;
     replace_file(executor, &format!("{dir}/{name}"), content).await
 }
 
 pub(crate) async fn remove_dynamic(executor: &ServerExecutor, name: &str) -> Result<(), String> {
     let path = format!("{TRAEFIK_HOST_DIR}/dynamic/{name}");
     if exists(executor, &path).await? {
-        host_tool(executor, "rm", &["-f", &path]).await?;
+        delete_host_file(executor, &path).await?;
     }
     Ok(())
 }
@@ -162,7 +164,7 @@ pub async fn delete_file(server: &Server, relative_path: &str) -> Result<String,
     if !exists(&executor, &full_path).await? {
         return Err(format!("{clean} does not exist."));
     }
-    host_tool(&executor, "rm", &["-f", &full_path]).await?;
+    delete_host_file(&executor, &full_path).await?;
     Ok(clean)
 }
 
@@ -255,7 +257,7 @@ pub async fn read_file(server: &Server, relative_path: &str) -> Result<TraefikFi
     let content = if clean.ends_with(".log") {
         host_tool(&executor, "tail", &["-n", "2000", &full_path]).await?
     } else {
-        host_tool(&executor, "cat", &[&full_path]).await?
+        read_host_file(&executor, &full_path).await?
     };
     Ok(TraefikFileContent {
         path: clean,
@@ -285,7 +287,7 @@ pub async fn write_file(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| TRAEFIK_HOST_DIR.to_string());
 
-    run(&executor, "mkdir", &["-p", &parent_dir], b"", 20).await?;
+    create_dir(&executor, &parent_dir).await?;
     // Input trimming strips the final newline.
     replace_file(&executor, &full_path, &format!("{}\n", content.trim_end())).await
 }
@@ -307,16 +309,58 @@ async fn exists(executor: &ServerExecutor, path: &str) -> Result<bool, String> {
 /// partial file. The file provider loads neither `.bak` nor `.tmp`.
 async fn replace_file(executor: &ServerExecutor, path: &str, content: &str) -> Result<(), String> {
     if exists(executor, path).await? {
-        if host_tool(executor, "cat", &[path]).await? == content {
+        if read_host_file(executor, path).await? == content {
             return Ok(());
         }
-        let backup = format!("{path}.bak");
-        host_tool(executor, "cp", &["-p", path, &backup]).await?;
+        let builders = executor.builders(HOST_TIMEOUT);
+        let backup = OsCli::new(&builders)
+            .file(path)
+            .copy(format!("{path}.bak"))
+            .force(false)
+            .preserve(true)
+            .command();
+        host_command(executor, backup).await?;
     }
     let staged = format!("{path}.tmp");
-    run(executor, "tee", &[&staged], content.as_bytes(), 20).await?;
-    host_tool(executor, "mv", &["-f", &staged, path]).await?;
-    Ok(())
+    let builders = executor.builders(HOST_TIMEOUT);
+    let os = OsCli::new(&builders);
+    os.file(&staged)
+        .write(content)
+        .execute()
+        .await
+        .map_err(|error| format!("write {staged} failed: {error}"))?;
+    let rename = os.file(&staged).move_to(path).force().command();
+    host_command(executor, rename).await.map(drop)
+}
+
+async fn create_dir(executor: &ServerExecutor, path: &str) -> Result<(), String> {
+    let builders = executor.builders(HOST_TIMEOUT);
+    OsCli::new(&builders)
+        .dir(path)
+        .create()
+        .parents(true)
+        .run()
+        .await
+        .map(drop)
+        .map_err(|error| format!("mkdir {path} failed: {error}"))
+}
+
+async fn read_host_file(executor: &ServerExecutor, path: &str) -> Result<String, String> {
+    let builders = executor.builders(HOST_TIMEOUT);
+    let read = OsCli::new(&builders).file(path).read().command();
+    host_command(executor, read).await
+}
+
+async fn delete_host_file(executor: &ServerExecutor, path: &str) -> Result<(), String> {
+    let builders = executor.builders(HOST_TIMEOUT);
+    let delete = OsCli::new(&builders).file(path).delete().command();
+    host_command(executor, delete).await.map(drop)
+}
+
+/// [`host_tool`] for a command described by a typed `os` builder.
+async fn host_command(executor: &ServerExecutor, (program, args): (&str, Vec<String>)) -> Result<String, String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    host_tool(executor, program, &args).await
 }
 
 /// Runs a program that is not on the host's exec allow-list (`cat`, `find`, `touch`...) inside the
@@ -342,19 +386,6 @@ async fn in_traefik_image(executor: &ServerExecutor, program: &str, args: &[&str
         .await
         .map_err(|error| error.to_string())?;
     Ok(output.stdout)
-}
-
-async fn run(
-    executor: &ServerExecutor,
-    program: &str,
-    args: &[&str],
-    stdin: &[u8],
-    timeout_seconds: u64,
-) -> Result<String, String> {
-    executor
-        .exec(program, args, stdin, Duration::from_secs(timeout_seconds))
-        .await?
-        .into_success()
 }
 
 struct TreeEntry {
@@ -595,7 +626,7 @@ async fn has_outdated_config(server: &Server) -> Result<bool, String> {
     if !exists(&executor, &path).await? {
         return Ok(false);
     }
-    let content = host_tool(&executor, "cat", &[&path]).await?;
+    let content = read_host_file(&executor, &path).await?;
     let (email, https) = (server.proxy_acme_email.as_deref(), server.proxy_https_enabled);
     let swarm = server.traefik_swarm_provider();
     Ok(
@@ -656,7 +687,7 @@ async fn stage_host_files(executor: &ServerExecutor, config_content: &str) -> Re
     let acme_path = format!("{TRAEFIK_HOST_DIR}/acme.json");
     let dynamic_dir = format!("{TRAEFIK_HOST_DIR}/dynamic");
     ensure_network(&executor.docker(Duration::from_secs(30))).await?;
-    run(executor, "mkdir", &["-p", &dynamic_dir], b"", 20).await?;
+    create_dir(executor, &dynamic_dir).await?;
     let middlewares_path = format!("{dynamic_dir}/middlewares.yml");
     if !exists(executor, &middlewares_path).await? {
         replace_file(
@@ -666,14 +697,7 @@ async fn stage_host_files(executor: &ServerExecutor, config_content: &str) -> Re
         )
         .await?;
     }
-    let builders = executor.builders(Duration::from_secs(20));
-    OsCli::new(&builders)
-        .dir(format!("{TRAEFIK_HOST_DIR}/logs"))
-        .create()
-        .parents(true)
-        .run()
-        .await
-        .map_err(|error| error.to_string())?;
+    create_dir(executor, &format!("{TRAEFIK_HOST_DIR}/logs")).await?;
     replace_file(executor, &yml_path, config_content).await?;
     in_traefik_image(executor, "touch", &[&acme_path]).await?;
     in_traefik_image(executor, "chmod", &["600", &acme_path]).await?;

@@ -8,7 +8,7 @@ use os::docker::core::types::NodeRole;
 use crate::events::{ClusterSnapshot, SwarmServerState, SwarmSnapshotsChanged};
 use crate::jobs::SyncSwarm;
 use crate::models::{Server, ServerStatus, SwarmSnapshot, Workspace};
-use crate::services::{agent, swarm};
+use crate::services::{agent, swarm, swarm_workload};
 
 /// A snapshot younger than this is served as it is; no host is asked.
 const FRESH_SECONDS: u64 = 25;
@@ -211,6 +211,7 @@ pub fn shows_in(server: &Server, workspace_id: Option<u64>) -> bool {
 /// server is not shown outside it, so one workspace never names the other's hosts.
 pub fn conceal_nodes(mut snapshot: ClusterSnapshot, hidden: &[Server]) -> ClusterSnapshot {
     if let Some(overview) = snapshot.overview.as_mut() {
+        let listed = overview.nodes.len();
         overview.nodes.retain(|node| {
             !hidden.iter().any(|server| {
                 server.swarm_node_id.as_deref() == Some(node.id.as_str())
@@ -218,6 +219,7 @@ pub fn conceal_nodes(mut snapshot: ClusterSnapshot, hidden: &[Server]) -> Cluste
                     || server.public_ip.as_deref() == Some(node.addr.as_str())
             })
         });
+        swarm_workload::conceal(&mut overview.workloads, &overview.nodes, overview.nodes.len() < listed);
     }
 
     snapshot

@@ -13,16 +13,18 @@ use tokio_util::sync::CancellationToken;
 use super::archive::{self, ArchiveKind, MAX_ARCHIVE_BYTES};
 use super::compose_restore::{self, wait_until_up};
 use super::detect;
-use super::plan::{ComposePlan, ComposeSource, ContainerPlan, DeployPlan, DropSource, Released};
+use super::plan::{ComposePlan, ComposeSource, ContainerPlan, DeployPlan, DropSource, Released, stack_build};
 use super::registry::RegistryLogin;
 use super::rollout::{STARTUP_LOG_LINES, Swap, roll_out, sync_repository};
 use super::source::RepositoryAuth;
 use super::stack::{self, is_stale_network_error};
 use super::stream::{follow, follow_plan};
+use super::swarm::execute::SwarmDeploy;
 use crate::jobs::deploy_log::DeployLog;
 use crate::services::agent::types::TRAEFIK_IMAGE;
 use crate::services::proxy::ensure_network;
 use crate::services::server_executor::{Route, ServerExecutor};
+use crate::services::swarm::{ClusterRoute, PlacementTarget};
 
 const KEY_DIR: &str = "/opt/openoxide/keys";
 const MANIFEST_BYTES: u64 = 256 * 1024;
@@ -431,6 +433,96 @@ async fn prepare_compose(
     Ok(())
 }
 
+/// The text of the compose file the stack deploys.
+async fn stack_yaml(compose: &ComposePlan, cli: &OsCli<'_>, uploader: &ServerExecutor) -> Result<String, String> {
+    match &compose.source {
+        ComposeSource::Raw { yaml } => Ok(yaml.clone()),
+        ComposeSource::Git { .. } => {
+            let dir = compose
+                .file
+                .rsplit_once('/')
+                .map_or(compose.dir.as_str(), |(dir, _)| dir);
+            read_remote_file(uploader, cli, dir, &compose.file)
+                .await
+                .ok_or_else(|| format!("{} could not be read.", compose.file))
+        }
+    }
+}
+
+/// `docker stack deploy` ignores `build:`, so those images are built (and pushed, when the service
+/// has a registry) first. Returns the compose file that names them.
+async fn build_stack_images(
+    compose: &ComposePlan,
+    yaml: &str,
+    docker: &DockerCli,
+    cli: &OsCli<'_>,
+    on_cluster: bool,
+    log: &mut DeployLog,
+) -> Result<Option<String>, String> {
+    let repo = compose.push_repo.clone().unwrap_or_else(|| compose.image_repo());
+    let Some(build) = stack_build(yaml, &repo, compose.release)? else {
+        return Ok(None);
+    };
+    if on_cluster && compose.push_repo.is_none() {
+        stack::require_single_node(docker).await?;
+    }
+    let path = format!("{}/openoxide-build.yml", compose.dir);
+    write_remote_file(cli, &path, &build.yaml).await?;
+
+    let names: Vec<&str> = build.images.iter().map(|(name, _)| name.as_str()).collect();
+    log.step(format!("Building images for {}", names.join(", "))).await;
+    let cancel = CancellationToken::new();
+    let compose_cli = docker.compose();
+    follow(log, |sender| {
+        // Each `file` goes ahead of the last, and the first on the command line anchors build paths.
+        let mut command = compose_cli
+            .build()
+            .project(&compose.project)
+            .env_file(&compose.env_path)
+            .file(&path)
+            .file(&compose.file)
+            .cancel_with(cancel.clone());
+        if compose.pull {
+            command = command.pull();
+        }
+        command.stream(sender)
+    })
+    .await
+    .map_err(|e| format!("docker compose build failed: {e}"))?;
+
+    if compose.push_repo.is_some() {
+        for (_, image) in &build.images {
+            log.step(format!("Pushing {image} so every node can pull it")).await;
+            let out = docker
+                .images()
+                .push(image)
+                .run()
+                .await
+                .map_err(|e| format!("docker push failed: {e}"))?;
+            log.output(&out.stdout);
+        }
+    }
+    Ok(Some(path))
+}
+
+/// Writes the file that places a stack's unconstrained services on the target node.
+async fn write_stack_placement(
+    compose: &ComposePlan,
+    yaml: &str,
+    cli: &OsCli<'_>,
+    node_id: &str,
+    log: &mut DeployLog,
+) -> Result<Option<String>, String> {
+    let Some((content, names)) = stack::placement_override(yaml, node_id)? else {
+        return Ok(None);
+    };
+    let path = format!("{}/openoxide-placement.yml", compose.dir);
+    log.step(format!("Placing {} on the target node", names.join(", ")))
+        .await;
+    write_remote_file(cli, &path, &content).await?;
+    Ok(Some(path))
+}
+
 /// Logs as it goes, so a failed step still shows what ran before it.
 pub(crate) async fn execute(
     plan: &DeployPlan,
@@ -438,6 +530,7 @@ pub(crate) async fn execute(
     auth: Option<&RepositoryAuth>,
     swap: &Swap,
     uploader: &ServerExecutor,
+    cluster: Option<&ClusterRoute>,
     log: &mut DeployLog,
 ) -> Result<(), String> {
     let cli = OsCli::new(executor);
@@ -452,6 +545,10 @@ pub(crate) async fn execute(
             log.step(ready_summary(container)).await;
         }
         DeployPlan::Compose(compose) => {
+            let cluster = cluster.filter(|_| compose.stack);
+            if let Some(cluster) = cluster {
+                stack::preflight(&docker, cluster, log).await?;
+            }
             // Read before anything is overwritten.
             let previous = compose_restore::snapshot(&cli, &docker, uploader, compose).await;
             if let Err(error) = prepare_compose(compose, &cli, auth, log).await {
@@ -462,7 +559,16 @@ pub(crate) async fn execute(
             }
 
             if compose.stack {
-                stack::deploy(&docker, compose, log).await?;
+                let yaml = stack_yaml(compose, &cli, uploader).await?;
+                let built = build_stack_images(compose, &yaml, &docker, &cli, cluster.is_some(), log).await?;
+                let placement = match cluster.map(|cluster| &cluster.target) {
+                    Some(PlacementTarget::Node { node_id, .. }) => {
+                        write_stack_placement(compose, &yaml, &cli, node_id, log).await?
+                    }
+                    _ => None,
+                };
+                let overrides: Vec<String> = built.into_iter().chain(placement).collect();
+                stack::deploy(&docker, compose, &overrides, log).await?;
             } else {
                 stack::remove_previous(&docker, &compose.project, log).await?;
                 if let Err(error) = compose_up(&docker, compose, compose.pull, log).await {
@@ -555,15 +661,8 @@ pub(super) async fn read_remote_file(
 
 /// Deploys a plan that carries a [`SwarmPlan`] and returns what it released; the Swarm sibling of
 /// [`execute`] followed by [`released`].
-pub(crate) async fn execute_swarm(
-    plan: &DeployPlan,
-    executor: &CommandExecutor,
-    auth: Option<&RepositoryAuth>,
-    swap: &Swap,
-    uploader: &ServerExecutor,
-    log: &mut DeployLog,
-) -> Result<Released, String> {
-    super::swarm::execute::deploy(plan, executor, auth, swap, uploader, log).await
+pub(crate) async fn execute_swarm(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Result<Released, String> {
+    super::swarm::execute::deploy(deploy, log).await
 }
 
 /// Read after a successful `execute`. Anything that cannot be read only disables rollback.

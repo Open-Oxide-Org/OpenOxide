@@ -6,6 +6,7 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{ServerMetric, Service, SshKey, User, Workspace, WorkspaceRole, can_use};
+use crate::services::swarm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +172,11 @@ impl Server {
         self.swarm_role.as_deref() == Some("manager")
     }
 
+    /// In a Swarm without managing it.
+    pub fn swarm_worker(&self) -> bool {
+        self.swarm_role.is_some() && !self.swarm_manager()
+    }
+
     /// Whether Traefik reads Swarm services too: on every manager, and wherever it runs as a Swarm service.
     pub fn traefik_swarm_provider(&self) -> bool {
         self.swarm_manager() || self.proxy_runtime() == ProxyMode::SwarmService
@@ -183,22 +189,37 @@ impl Server {
         }
     }
 
-    /// The server that runs cluster commands for this one: itself when it is a manager (or in no
-    /// Swarm), else the manager it joined through. Failing closed beats sending `stack deploy` to a worker.
+    /// Whether the two servers may run each other's cluster commands: the same workspace, or the same
+    /// owner when either sits outside any workspace or is the panel's own host.
+    pub fn shares_access_with(&self, other: &Server) -> bool {
+        let same_workspace = self.workspace_id.is_some() && self.workspace_id == other.workspace_id;
+        let unbound = |server: &Server| server.workspace_id.is_none() || server.is_local == Some(true);
+        same_workspace || (self.user_id == other.user_id && (unbound(self) || unbound(other)))
+    }
+
+    /// Every server this one shares access with, itself included.
+    pub async fn accessible_peers(&self) -> laravel::Result<Vec<Server>> {
+        let peers = Server::query()
+            .filter(Server::user_id.eq(self.user_id) | Server::workspace_id.eq(self.workspace_id))
+            .get()
+            .await?;
+        Ok(peers.into_iter().filter(|peer| self.shares_access_with(peer)).collect())
+    }
+
+    /// The server that runs cluster commands for this one, from stored state only: itself when it is
+    /// a manager (or in no Swarm), else the preferred manager of its cluster. Failing closed beats
+    /// sending `stack deploy` to a worker. `services::swarm::control` also checks that it answers.
     pub async fn control_server(&self) -> Result<Server, String> {
         if self.swarm_manager() || self.swarm_role.is_none() {
             return Ok(self.clone());
         }
-        let manager_id = self
-            .swarm_manager_server_id
-            .filter(|id| *id != self.id)
-            .ok_or_else(|| format!("{} is a Swarm worker and its manager is not a panel server.", self.name))?;
-        Server::query()
-            .filter(Server::id.eq(manager_id) & Server::user_id.eq(self.user_id))
-            .first()
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "The Swarm manager of this server no longer exists.".to_string())
+        let managers = swarm::managers_of(self).await.map_err(|error| error.to_string())?;
+        let total = managers.total;
+        managers
+            .candidates
+            .into_iter()
+            .next()
+            .ok_or_else(|| swarm::no_manager_message(self, total))
     }
 
     /// Rejects a `server_id` input that doesn't name one of the user's servers.

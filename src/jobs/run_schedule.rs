@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use laravel::model::update;
@@ -11,13 +12,14 @@ use tokio_util::sync::CancellationToken;
 use crate::actions::schedules::{self, target_server};
 use crate::events::AuditRecorded;
 use crate::models::{
-    InAppNotification, NotificationLevel, Project, Schedule, ScheduleRunRecord, ScheduleScope, ScheduleStatus, Server,
-    Service, ServiceKind, User,
+    InAppNotification, NotificationLevel, Schedule, ScheduleRunRecord, ScheduleScope, ScheduleStatus, Server, Service,
+    ServiceKind, User,
 };
-use crate::services::deploy::swarm::rollout::Task;
+use crate::services::deploy::swarm::task_location::{Cluster, is_running, runs_tasks, service_tasks, stack_of};
 use crate::services::log_files;
 use crate::services::notifications::{self, NotificationEvent};
 use crate::services::server_executor::ServerExecutor;
+use crate::services::swarm;
 
 const MAX_OUTPUT_CHARS: usize = 4000;
 /// What a run's log file keeps; the schedule row itself only shows the first `MAX_OUTPUT_CHARS`.
@@ -200,32 +202,30 @@ async fn cancelled(run_id: &str) {
     }
 }
 
+async fn server_executor(server: &Server) -> Result<CommandExecutor, String> {
+    ServerExecutor::new(server)?.script_executor().await
+}
+
 /// `None` once cancelled.
 async fn run(schedule: &Schedule, run_id: &str) -> laravel::Result<Option<Finished>> {
     let failed = |reason: String| Ok(Some(Finished::failed(reason)));
     let Some(server) = target_server(schedule).await? else {
         return failed("The schedule has no server to run on.".to_string());
     };
-    let executor = match ServerExecutor::new(&server) {
-        Ok(executor) => executor.script_executor().await,
-        Err(error) => Err(error),
-    };
-    let executor = match executor {
-        Ok(executor) => executor,
-        Err(error) => return failed(error),
-    };
-
     if let (Some(target), Some(service_id)) = (&schedule.service_name, schedule.service_id) {
         let service = Service::query().find_or_fail(service_id).await?;
         // A Swarm task runs on one node, which may not be the server the schedule names.
-        let swarm = service.is_stack() || (service.on_swarm() && service.kind != ServiceKind::Compose);
+        let swarm = runs_tasks(&service);
         let targets = if swarm {
-            match swarm_task_executors(&service, target, &server, schedule.all_replicas).await {
-                Ok(targets) => targets,
-                Err(error) => return failed(error),
-            }
+            swarm_task_executors(&service, target, &server, schedule.all_replicas).await
         } else {
-            vec![(server.name.clone(), executor)]
+            server_executor(&server)
+                .await
+                .map(|executor| vec![(server.name.clone(), executor)])
+        };
+        let targets = match targets {
+            Ok(targets) => targets,
+            Err(error) => return failed(error),
         };
         let all = swarm && schedule.all_replicas;
         let finished = tokio::select! {
@@ -246,6 +246,10 @@ async fn run(schedule: &Schedule, run_id: &str) -> laravel::Result<Option<Finish
         return Ok(Some(finished));
     }
 
+    let executor = match server_executor(&server).await {
+        Ok(executor) => executor,
+        Err(error) => return failed(error),
+    };
     let script = schedule.script.as_deref().unwrap_or(&schedule.command);
     let pid_file = format!("/tmp/openoxide-schedule-{run_id}.pid");
     let executor = match executor {
@@ -266,61 +270,41 @@ async fn run(schedule: &Schedule, run_id: &str) -> laravel::Result<Option<Finish
     Ok(Some(finished))
 }
 
-/// Hostnames of the nodes with a running task: the first one, or every distinct node when the
-/// command must reach all replicas.
-pub fn running_task_nodes(tasks: &[Task], all_replicas: bool) -> Vec<String> {
-    let mut nodes: Vec<String> = Vec::new();
-    for task in tasks
-        .iter()
-        .filter(|task| task.desired_state.eq_ignore_ascii_case("running") && task.current_state.starts_with("Running"))
-    {
-        if !nodes.contains(&task.node) {
-            nodes.push(task.node.clone());
-        }
-        if !all_replicas {
-            break;
-        }
-    }
-    nodes
-}
-
-/// One executor per node running the service's task(s), labelled by node hostname.
+/// One executor per node running the service's task(s), labelled by node hostname: the first
+/// running task's node, or every distinct one when the command must reach all replicas.
 async fn swarm_task_executors(
     service: &Service,
     target: &str,
     server: &Server,
     all_replicas: bool,
 ) -> Result<Vec<(String, CommandExecutor)>, String> {
-    let control = server.control_server().await?;
-    let docker = crate::services::swarm::docker(&control)?;
-    let name = if service.is_stack() {
-        format!("{}_{target}", service.id)
-    } else {
-        format!("{}_app", crate::services::deploy::swarm::stack_name(service.id as i64))
-    };
-    let tasks = crate::services::deploy::swarm::rollout::tasks(&docker, &name).await?;
-    let nodes = running_task_nodes(&tasks, all_replicas);
-    if nodes.is_empty() {
+    let control = swarm::resolve(server).await?.control;
+    let docker = swarm::docker(&control)?;
+    let running: Vec<_> = service_tasks(&docker, service, Some(target))
+        .await?
+        .into_iter()
+        .filter(is_running)
+        .collect();
+    if running.is_empty() {
         return Err(format!("No running task of {} was found in the Swarm.", service.name));
     }
-    let status = crate::services::swarm::status(&docker).await?;
-    let here = crate::services::swarm::node_hostname(&docker, status.node_id.as_deref()).await;
-    let owner = Project::query()
-        .find_or_fail(service.project_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .user_id;
-    let mut executors = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        let target = if here.as_deref() == Some(node.as_str()) {
-            control.clone()
-        } else {
-            crate::services::swarm::node_server(&docker, owner, &node)
-                .await?
-                .ok_or_else(|| format!("Add node {node} as a server to run schedules in its containers."))?
-        };
-        let executor = ServerExecutor::new(&target)?.script_executor().await?;
-        executors.push((node, executor));
+    let cluster = Cluster::read(&docker, &control).await?;
+    let stack = stack_of(service);
+    let mut seen = HashSet::new();
+    let mut executors = Vec::new();
+    for task in running {
+        let server = cluster
+            .locate(&stack, &task)
+            .await
+            .server
+            .ok_or_else(|| format!("Add node {} as a server to run schedules in its containers.", task.node))?;
+        if !seen.insert(server.id) {
+            continue;
+        }
+        executors.push((task.node, ServerExecutor::new(&server)?.script_executor().await?));
+        if !all_replicas {
+            break;
+        }
     }
     Ok(executors)
 }

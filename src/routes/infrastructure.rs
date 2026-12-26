@@ -3,8 +3,9 @@ use laravel::prelude::*;
 use laravel::routing::resource;
 
 use crate::http::handlers::servers::{
-    agent, agent_commands, agent_upgrades, cleanups, container_metrics, firewall_rules, firewalls, package_removals,
-    package_runs, packages, reboots, setup, swarm, swarm_join_tokens, swarm_joins, swarm_nodes, updates,
+    agent, agent_commands, agent_upgrades, cleanups, cluster_cleanups, container_metrics, firewall_rules, firewalls,
+    package_removals, package_runs, packages, reboots, setup, swarm, swarm_drain_previews, swarm_join_tokens,
+    swarm_joins, swarm_nodes, updates,
 };
 use crate::http::handlers::{
     certificate_installations, certificate_regenerations, certificates, infra, proxy_modes, schedule_cancellations,
@@ -55,6 +56,10 @@ pub fn routes(route: &mut Router) {
     route.post("/servers/{server}/swarm/joins", swarm_joins::store);
     route.patch("/servers/{server}/swarm/nodes/{node}", swarm_nodes::update);
     route.delete("/servers/{server}/swarm/nodes/{node}", swarm_nodes::destroy);
+    route.get(
+        "/servers/{server}/swarm/nodes/{node}/drain-preview",
+        swarm_drain_previews::show,
+    );
 
     route.post("/servers/{server}/proxy/modes", proxy_modes::store);
 
@@ -102,6 +107,9 @@ pub fn routes(route: &mut Router) {
     route.put("/servers/{server}/cleanup/settings", cleanups::update);
     route
         .post("/servers/{server}/cleanup/run", cleanups::run)
+        .middleware(Timeout::after(35.minutes()));
+    route
+        .post("/servers/{server}/cleanup/cluster", cluster_cleanups::store)
         .middleware(Timeout::after(35.minutes()));
     route.get("/servers/{server}/agent", agent::show);
     route.post("/servers/{server}/agent/upgrades", agent_upgrades::store);

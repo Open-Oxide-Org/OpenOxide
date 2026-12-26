@@ -584,3 +584,15 @@
         transition: none !important;
     }
 }
+
+/* A card being dragged drops its soft shadow, which would be repainted each frame; its ring stays. */
+.erd-canvas .react-flow__node.dragging > div {
+    --tw-shadow: 0 0 #0000;
+}
+
+/* Set on every frame of an explorer resize; not inherited, so the whole tree is not restyled with it. */
+@property --explorer-w {
+    syntax: '<length>';
+    inherits: false;
+    initial-value: 256px;
+}

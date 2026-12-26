@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use app::jobs::DeployService;
 use app::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, DeployMode, Deployment, DeploymentStatus, Project, Server,
-    ServerTransport, Service, ServiceKind, ServiceMount, User,
+    ServerStatus, ServerTransport, Service, ServiceKind, ServiceMount, User,
 };
 use app::services::deploy::replica_lines;
 use app::services::deploy::swarm::distribute::{Distribution, decide, digest_for, spreads_across_nodes};
@@ -116,8 +116,17 @@ fn engine(outcome: Outcome, state: &Mutex<bool>) -> impl Fn(&str) -> (i32, Strin
         if has(r#""node""#) && has(r#""inspect""#) {
             return (
                 0,
-                json!([{ "ID": "node1", "Description": { "Hostname": "manager-1" } }]).to_string(),
+                json!([{
+                    "ID": "node1",
+                    "Spec": { "Role": "manager", "Availability": "active" },
+                    "Description": { "Hostname": "manager-1" },
+                    "Status": { "State": "ready", "Addr": "10.0.0.9" },
+                }])
+                .to_string(),
             );
+        }
+        if has(r#""node""#) && has(r#""ls""#) {
+            return (0, json!({ "ID": "node1" }).to_string());
         }
         if has(r#""service""#) && has(r#""inspect""#) {
             if !*deployed {
@@ -355,21 +364,24 @@ fn replicated(count: u64) -> SwarmSettings {
 fn images_built_here_need_a_registry_unless_they_stay_on_one_node() {
     let registry = Some("registry.example.com/team/app:7");
     assert_eq!(
-        decide(&replicated(3), 3, true, registry),
+        decide(&replicated(3), 3, true, registry, false),
         Ok(Distribution::Push {
             target: "registry.example.com/team/app:7".into()
         })
     );
-    let blocked = decide(&replicated(3), 3, true, None).unwrap_err();
+    let blocked = decide(&replicated(3), 3, true, None, false).unwrap_err();
     assert!(blocked.contains("registry"), "{blocked}");
     let global = SwarmSettings {
         mode: Some(ModeSettings::global()),
         ..SwarmSettings::default()
     };
-    assert!(decide(&global, 1, true, None).is_err());
-    assert_eq!(decide(&replicated(1), 1, true, None), Ok(Distribution::PinToBuildNode));
+    assert!(decide(&global, 1, true, None, false).is_err());
+    assert_eq!(
+        decide(&replicated(1), 1, true, None, false),
+        Ok(Distribution::PinToBuildNode)
+    );
     // Pulled images need nothing, whatever the spread.
-    assert_eq!(decide(&replicated(9), 9, false, None), Ok(Distribution::Pulled));
+    assert_eq!(decide(&replicated(9), 9, false, None, false), Ok(Distribution::Pulled));
     assert!(spreads_across_nodes(&replicated(2), 1));
     assert!(!spreads_across_nodes(&SwarmSettings::default(), 1));
 }
@@ -508,5 +520,193 @@ async fn scaling_and_rolling_back_leave_the_service_with_the_count_docker_runs(
     let service = Service::find_or_fail(service.id).await?;
     assert_eq!(service.replicas, 2);
     assert_eq!(service.desired_replicas(), 2);
+    Ok(())
+}
+
+/// Another manager of the fixture's cluster.
+async fn manager(f: &Fixture, name: &str) -> laravel::Result<Server> {
+    let mut server = create!(Server {
+        user_id: f.user.id,
+        name: name,
+        host: "10.0.0.11",
+    })
+    .await?;
+    update!(server {
+        transport: ServerTransport::Agent,
+        status: ServerStatus::Online,
+        agent_status: AgentStatus::Connected,
+        last_heartbeat_at: Some(laravel::now()),
+        agent_arch: Some("x86_64"),
+        swarm_state: Some("active"),
+        swarm_role: Some("manager"),
+        swarm_node_id: Some(name),
+        swarm_cluster_id: Some("cluster1"),
+    })
+    .await?;
+    let id = server.id;
+    update!(server {
+        swarm_manager_server_id: Some(id),
+    })
+    .await?;
+    Ok(server)
+}
+
+#[laravel::test]
+async fn a_rollout_is_watched_through_another_manager_when_the_first_one_drops(
+    _app: Application,
+) -> laravel::Result<()> {
+    let mut f = fixture("failover", ServiceKind::App).await?;
+    update!(f.server {
+        status: ServerStatus::Online,
+        swarm_cluster_id: Some("cluster1"),
+    })
+    .await?;
+    let second = manager(&f, "manager-2").await?;
+    manager(&f, "manager-3").await?;
+    let mut worker = manager(&f, "worker-1").await?;
+    let first_id = f.server.id;
+    update!(worker {
+        swarm_role: Some("worker"),
+        swarm_manager_server_id: Some(first_id),
+    })
+    .await?;
+
+    let state = Mutex::new(false);
+    let reply = engine(Outcome::Converges, &state);
+    let job = DeployService {
+        deployment_id: f.deployment.id,
+    };
+    let answering = async {
+        loop {
+            let pending = AgentCommand::query()
+                .filter(AgentCommand::status.eq(AgentCommandStatus::Pending))
+                .get()
+                .await?;
+            for mut command in pending {
+                // The first manager's daemon goes away as soon as it has taken the stack.
+                let dropped = command.server_id == f.server.id
+                    && *state.lock().unwrap()
+                    && !command.payload.contains(r#""deploy""#);
+                let (exit_code, output) = if dropped {
+                    (1, "Cannot connect to the Docker daemon".to_string())
+                } else {
+                    reply(&command.payload)
+                };
+                let status = if exit_code == 0 {
+                    AgentCommandStatus::Succeeded
+                } else {
+                    AgentCommandStatus::Failed
+                };
+                let log_path = LogKind::AgentCommand.path(command.id);
+                log_files::write(&log_path, &output).await?;
+                update!(command {
+                    status: status,
+                    exit_code: Some(exit_code),
+                    log_path: Some(log_path.as_str()),
+                    finished_at: Some(laravel::now()),
+                })
+                .await?;
+            }
+            let deployment = Deployment::query().find_or_fail(f.deployment.id).await?;
+            if matches!(
+                deployment.status,
+                DeploymentStatus::Succeeded | DeploymentStatus::Failed
+            ) {
+                return Ok::<(), laravel::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    };
+    let (result, answered) = tokio::join!(job.handle(), answering);
+    result?;
+    answered?;
+
+    let deployment = Deployment::query().find_or_fail(f.deployment.id).await?;
+    assert_eq!(deployment.status, DeploymentStatus::Succeeded);
+    let commands = AgentCommand::query().get().await?;
+    let deploys: Vec<_> = commands
+        .iter()
+        .filter(|command| command.payload.contains(r#""stack""#) && command.payload.contains(r#""deploy""#))
+        .collect();
+    assert_eq!(deploys.len(), 1);
+    assert_eq!(deploys[0].server_id, f.server.id);
+    assert!(commands.iter().any(|command| command.server_id == second.id
+        && command.payload.contains(r#""service""#)
+        && command.payload.contains(r#""inspect""#)));
+    assert_eq!(
+        Server::find_or_fail(worker.id).await?.swarm_manager_server_id,
+        Some(second.id)
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn only_variables_asked_for_as_files_become_docker_secrets(_app: Application) -> laravel::Result<()> {
+    let mut f = fixture("secrets", ServiceKind::App).await?;
+    update!(f.service {
+        env_vars_encrypted: Some("API_KEY=hunter2\nAPI_KEY_FILE=/run/secrets/API_KEY\nPLAIN_TOKEN=visible\nOTHER=kept\nOTHER_FILE=/etc/other"),
+    })
+    .await?;
+    let commands = run(&f, Outcome::Converges).await?;
+
+    let deployment = Deployment::query().find_or_fail(f.deployment.id).await?;
+    let logs = deployment.logs().await;
+    assert_eq!(deployment.status, DeploymentStatus::Succeeded, "{logs}");
+    assert!(
+        used(&commands, &[r#""secret""#, r#""create""#, "-env-"]),
+        "{commands:#?}"
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| command.contains(r#""secret""#) && command.contains(r#""create""#))
+            .count(),
+        1,
+        "{commands:#?}"
+    );
+
+    let snapshot = deployment.compose_snapshot.unwrap_or_default();
+    assert!(snapshot.contains("target: API_KEY"), "{snapshot}");
+    assert!(!snapshot.contains("API_KEY: "), "{snapshot}");
+    assert!(snapshot.contains("API_KEY_FILE: "), "{snapshot}");
+    for kept in ["PLAIN_TOKEN: ", "OTHER: "] {
+        assert!(snapshot.contains(kept), "{snapshot}");
+    }
+    assert!(!logs.contains("hunter2"), "{logs}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_service_without_file_variables_creates_no_secrets(_app: Application) -> laravel::Result<()> {
+    let mut f = fixture("no-secrets", ServiceKind::App).await?;
+    update!(f.service {
+        env_vars_encrypted: Some("API_KEY=hunter2"),
+    })
+    .await?;
+    let commands = run(&f, Outcome::Converges).await?;
+
+    assert!(!used(&commands, &[r#""secret""#, r#""create""#]), "{commands:#?}");
+    let deployment = Deployment::query().find_or_fail(f.deployment.id).await?;
+    let snapshot = deployment.compose_snapshot.unwrap_or_default();
+    assert!(snapshot.contains("API_KEY: "), "{snapshot}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn custom_networks_are_joined_beside_the_overlay_on_swarm(_app: Application) -> laravel::Result<()> {
+    let mut f = fixture("networks", ServiceKind::App).await?;
+    update!(f.service {
+        custom_networks: Some("cache, backend, cache, openoxide-swarm"),
+    })
+    .await?;
+    run(&f, Outcome::Converges).await?;
+
+    let deployment = Deployment::query().find_or_fail(f.deployment.id).await?;
+    let logs = deployment.logs().await;
+    assert_eq!(deployment.status, DeploymentStatus::Succeeded, "{logs}");
+    let snapshot = deployment.compose_snapshot.unwrap_or_default();
+    for network in ["backend", "cache", "openoxide-swarm"] {
+        assert!(snapshot.contains(&format!("name: {network}\n")), "{snapshot}");
+    }
     Ok(())
 }

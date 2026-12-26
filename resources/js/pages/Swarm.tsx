@@ -221,15 +221,19 @@ function SwarmPage({
 
     const status = overview?.status;
     const nodes = useMemo(() => overview?.nodes ?? [], [overview]);
-    const filtered = useMemo(() => {
-        const q = search.trim().toLowerCase();
-        return nodes.filter(
-            (node) =>
-                (role === 'all' || node.role === role) &&
-                (availability === 'all' || node.availability === availability) &&
-                (!q || `${node.hostname} ${node.addr} ${node.id} ${labelText(node)}`.toLowerCase().includes(q)),
-        );
-    }, [nodes, search, role, availability]);
+    const matching = useCallback(
+        (list: SwarmNode[]) => {
+            const q = search.trim().toLowerCase();
+            return list.filter(
+                (node) =>
+                    (role === 'all' || node.role === role) &&
+                    (availability === 'all' || node.availability === availability) &&
+                    (!q || `${node.hostname} ${node.addr} ${node.id} ${labelText(node)}`.toLowerCase().includes(q)),
+            );
+        },
+        [search, role, availability],
+    );
+    const filtered = useMemo(() => matching(nodes), [matching, nodes]);
     // "All servers" also lists every server that sits idle outside a cluster, so it can be joined to one.
     const standalone = useMemo(() => {
         if (!allServers || role !== 'all' || availability !== 'all') return [];
@@ -774,6 +778,7 @@ function SwarmPage({
             <NodeSheet
                 node={managing ? (nodes.find((node) => node.id === managing.id) ?? managing) : null}
                 server={managing ? nodeServer(managing) : null}
+                workload={managing ? overview?.workloads?.[managing.id] : undefined}
                 lastManager={lastManager}
                 hasWorkers={nodes.some((node) => node.role === 'worker' && node.server_id === managing?.server_id)}
                 busy={managing !== null && busy === managing.id}

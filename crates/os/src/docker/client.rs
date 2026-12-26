@@ -583,6 +583,10 @@ impl DockerCli {
         crate::docker::handles::SwarmHandle::new(self)
     }
 
+    pub fn tasks(&self) -> crate::docker::handles::TasksHandle<'_> {
+        crate::docker::handles::TasksHandle::new(self)
+    }
+
     pub fn nodes(&self) -> crate::docker::handles::NodesHandle<'_> {
         crate::docker::handles::NodesHandle::new(self)
     }

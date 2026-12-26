@@ -1,7 +1,8 @@
-//! Docker disk usage and pruning on one server, through the agent, or over SSH.
+//! Docker disk usage and pruning on one server or across its Swarm, through the agent or over SSH.
 
 use std::fmt;
 
+use futures_util::future::join_all;
 use laravel::cache;
 use laravel::prelude::*;
 use os::docker::DockerCli;
@@ -9,12 +10,13 @@ use os::exec::{CommandExecutor, ExecError};
 use os::{DockerDiskUsage, OsCli, parse_reclaimed_bytes};
 use serde::Serialize;
 
-use crate::models::Server;
 use crate::models::server_cleanup::{
     CleanupStatus, CleanupTarget, CleanupTrigger, ServerCleanupRun, create_run, finish_run,
 };
+use crate::models::{Server, ServerStatus};
 use crate::services::agent::types::TRAEFIK_CONTAINER;
 use crate::services::server_executor::ServerExecutor;
+use crate::services::swarm;
 
 /// Containers go first so the images they held become unused in the same run.
 const PRUNE_ORDER: [CleanupTarget; 5] = [
@@ -52,6 +54,16 @@ pub struct CleanupOutcome {
     pub run: ServerCleanupRun,
     /// Read after pruning; `None` when the server could not be asked.
     pub disk_usage: Option<DockerDiskUsage>,
+}
+
+/// What a cluster-wide cleanup did on one node.
+#[derive(Debug, Serialize)]
+pub struct NodeCleanup {
+    pub server_id: u64,
+    pub name: String,
+    /// `None` when nothing was attempted on the node.
+    pub run: Option<ServerCleanupRun>,
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -101,6 +113,53 @@ pub async fn run_cleanup(
         .get(async || prune(server, targets, trigger).await)
         .await?
         .ok_or(CleanupError::AlreadyRunning)
+}
+
+/// The servers of this one's Swarm that share access with it; only itself outside a Swarm.
+pub async fn cluster_members(server: &Server) -> laravel::Result<Vec<Server>> {
+    let mut peers = server.accessible_peers().await?;
+    let Some(cluster) = swarm::clusters(&peers)
+        .into_iter()
+        .find(|cluster| cluster.server_ids.contains(&server.id))
+    else {
+        return Ok(vec![server.clone()]);
+    };
+    peers.retain(|peer| cluster.server_ids.contains(&peer.id));
+    peers.sort_by_key(|peer| peer.id);
+    Ok(peers)
+}
+
+/// Runs [`run_cleanup`] on every online node at once. A node that cannot be cleaned is reported
+/// with a warning and never stops the others.
+pub async fn run_cluster_cleanup(
+    members: &[Server],
+    targets: &[CleanupTarget],
+    trigger: CleanupTrigger,
+) -> Result<Vec<NodeCleanup>, CleanupError> {
+    if targets.is_empty() {
+        return Err(CleanupError::NoTargets);
+    }
+    Ok(join_all(members.iter().map(|server| clean_node(server, targets, trigger))).await)
+}
+
+async fn clean_node(server: &Server, targets: &[CleanupTarget], trigger: CleanupTrigger) -> NodeCleanup {
+    let (run, warning) = if server.status != ServerStatus::Online {
+        (None, Some("Skipped because the server is not online.".to_string()))
+    } else {
+        match run_cleanup(server, targets, trigger).await {
+            Ok(outcome) => {
+                let warning = outcome.run.error.clone();
+                (Some(outcome.run), warning)
+            }
+            Err(error) => (None, Some(error.to_string())),
+        }
+    };
+    NodeCleanup {
+        server_id: server.id,
+        name: server.name.clone(),
+        run,
+        warning,
+    }
 }
 
 async fn prune(

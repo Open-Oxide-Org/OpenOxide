@@ -325,7 +325,35 @@ function ContainerCharts({
     );
 }
 
-export function ServiceMonitoringTab({ service }: { service: ServiceDetail }) {
+/** The history of each server the service runs on, as one; a server that cannot answer adds nothing. */
+async function loadHistory(serverIds: number[], range: MonitoringRange, signal: AbortSignal): Promise<History> {
+    const answers = await Promise.allSettled(
+        serverIds.map(async (id) => {
+            const res = await fetch(`/servers/${id}/container-metrics?range=${range}`, {
+                headers: { Accept: 'application/json' },
+                signal,
+            });
+            if (!res.ok) throw new Error();
+            return (await res.json()) as History;
+        }),
+    );
+    const read = answers.flatMap((answer) => (answer.status === 'fulfilled' ? [answer.value] : []));
+    if (read.length === 0) throw new Error();
+    return {
+        range,
+        available: read.some((history) => history.available),
+        containers: read.flatMap((history) => history.containers),
+    };
+}
+
+export function ServiceMonitoringTab({
+    service,
+    serverIds,
+}: {
+    service: ServiceDetail;
+    /** Where the service's containers run, when that is not just its own server. */
+    serverIds?: number[];
+}) {
     const live = useContext(ContainerStatesContext);
     const [range, setRange] = useState<MonitoringRange>('1h');
     const [history, setHistory] = useState<History | null>(null);
@@ -334,21 +362,17 @@ export function ServiceMonitoringTab({ service }: { service: ServiceDetail }) {
     const [selected, setSelected] = useState('');
     const inFlight = useRef<AbortController | null>(null);
     const serverId = service.server_id;
+    const sources = (serverIds?.length ? serverIds : serverId === null ? [] : [serverId]).join(',');
 
     const load = useCallback(async () => {
-        if (serverId === null) return;
+        if (!sources) return;
         // A slow response for an earlier range must not overwrite a newer one.
         inFlight.current?.abort();
         const request = new AbortController();
         inFlight.current = request;
         setLoading(true);
         try {
-            const res = await fetch(`/servers/${serverId}/container-metrics?range=${range}`, {
-                headers: { Accept: 'application/json' },
-                signal: request.signal,
-            });
-            if (!res.ok) throw new Error();
-            const data = (await res.json()) as History;
+            const data = await loadHistory(sources.split(',').map(Number), range, request.signal);
             if (request.signal.aborted) return;
             setHistory(data);
             setError('');
@@ -357,7 +381,7 @@ export function ServiceMonitoringTab({ service }: { service: ServiceDetail }) {
         } finally {
             if (inFlight.current === request) setLoading(false);
         }
-    }, [serverId, range]);
+    }, [sources, range]);
 
     useEffect(() => {
         void load();

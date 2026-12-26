@@ -7,7 +7,7 @@ use laravel::prelude::*;
 use laravel::queue::{Queueable, job};
 use os::OsCli;
 use os::docker::DockerCli;
-use os::docker::query::filter::{ContainerFilter, ContainerStatus};
+use os::docker::query::filter::{ContainerFilter, ContainerStatus, VolumeFilter};
 use os::exec::CommandExecutor;
 use platform::utils::backup::database::{DatabaseDumper, ENCRYPTED_SUFFIX, S3Destination};
 use platform::utils::backup::retention::{self, StoredObject};
@@ -20,12 +20,15 @@ use crate::actions::deployments::operation_lock;
 use crate::events::BackupFailed;
 use crate::models::{
     Deployment, DeploymentStatus, InAppNotification, NotificationLevel, Project, ScheduleStatus, Server, Service,
-    ServiceBackup, ServiceBackupRun, ServiceKind,
+    ServiceBackup, ServiceBackupRun, ServiceKind, SwarmTarget,
 };
 use crate::services::deploy::DatabaseDump;
+use crate::services::deploy::swarm::distribute::spreads_across_nodes;
+use crate::services::deploy::swarm::task_location::{Cluster, is_running, service_tasks, stack_of};
 use crate::services::log_files::{self, LogKind};
 use crate::services::notifications::{self, NotificationEvent};
 use crate::services::server_executor::ServerExecutor;
+use crate::services::swarm;
 
 const MAX_OUTPUT_CHARS: usize = 4000;
 /// Shorter than the job timeout, so containers stopped for a transfer are always started again.
@@ -33,6 +36,7 @@ const TRANSFER_LIMIT: Duration = Duration::from_secs(25 * 60);
 const SWARM_SERVICE_LABEL: &str = "com.docker.swarm.service.name";
 const TASK_STOP_CHECKS: u32 = 60;
 const TASK_STOP_INTERVAL: Duration = Duration::from_secs(1);
+const NODE_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a crashed transfer's record stays around for `failed` to read.
 const JOURNAL_TTL: Duration = Duration::from_secs(2 * 24 * 60 * 60);
@@ -46,6 +50,38 @@ enum Stopped {
         name: String,
         replicas: u32,
     },
+}
+
+/// The two hosts of a transfer: Swarm services are scaled through `control`, a manager, while
+/// volumes and containers are only reachable on `data`. One executor serves as both off a cluster.
+#[derive(Clone, Copy)]
+pub struct Hosts<'a> {
+    pub control: &'a CommandExecutor,
+    pub data: &'a CommandExecutor,
+}
+
+impl<'a> From<&'a CommandExecutor> for Hosts<'a> {
+    fn from(executor: &'a CommandExecutor) -> Self {
+        Self {
+            control: executor,
+            data: executor,
+        }
+    }
+}
+
+/// The servers behind [`Hosts`].
+struct BackupNodes {
+    control: Server,
+    data: Server,
+}
+
+impl BackupNodes {
+    fn single(server: Server) -> Self {
+        Self {
+            control: server.clone(),
+            data: server,
+        }
+    }
 }
 
 /// History entries kept per rule.
@@ -165,13 +201,25 @@ impl RunServiceBackup {
         };
         // Boxed: with every kind of transfer inline, the job overflows a worker thread's stack.
         let transferred = Box::pin(async {
-            let server = swarm_backup_server(&service, server, logical).await?;
-            let server = ServerExecutor::new(&server)?;
-            let mut executor = server.command_executor().await?;
+            let nodes = swarm_backup_nodes(&service, server, &volume, backup.compose_service.as_deref()).await?;
+            let server = ServerExecutor::new(&nodes.data)?;
+            let mut executor = server
+                .command_executor()
+                .await
+                .map_err(|error| unreachable_node(&nodes.data, error))?;
             // A compose database has no directory shared with the host, so its dump has to be piped.
             if logical && backup.compose_service.is_some() && matches!(executor, CommandExecutor::Agent(_)) {
                 executor = server.script_executor().await?;
             }
+            // A dump is taken from the live container, so nothing is scaled for it.
+            let control = match !logical && nodes.control.id != nodes.data.id {
+                true => Some(command_executor(&nodes.control).await?),
+                false => None,
+            };
+            let hosts = Hosts {
+                control: control.as_ref().unwrap_or(&executor),
+                data: &executor,
+            };
             let s3 = destination.s3();
             destination.readable(&object_key)?;
             let keep_latest = usize::try_from(backup.keep_latest).unwrap_or_default();
@@ -188,7 +236,7 @@ impl RunServiceBackup {
                 (_, Some(Err(reason))) if logical => return Err(reason.clone()),
                 (BackupOperation::Backup, _) => {
                     back_up(
-                        &executor,
+                        hosts,
                         backup.service_id,
                         &volume,
                         &s3,
@@ -200,7 +248,7 @@ impl RunServiceBackup {
                 }
                 (BackupOperation::Restore, _) => {
                     transfer(
-                        &executor,
+                        hosts,
                         self.operation,
                         backup.service_id,
                         &volume,
@@ -278,10 +326,7 @@ impl RunServiceBackup {
             .map_err(|e| e.to_string())?;
         let result = match stopped {
             None => Ok(()),
-            Some(_) => match self.executor(backup).await {
-                Ok(executor) => restart_stopped(&executor, backup.service_id, &volume).await,
-                Err(reason) => Err(reason),
-            },
+            Some(stopped) => self.restart(backup, &volume, &stopped).await,
         };
         if let Some(owner) = owner {
             let lock = cache::restore_lock(&operation_lock(backup.service_id), &owner).map_err(|e| e.to_string())?;
@@ -290,18 +335,32 @@ impl RunServiceBackup {
         result
     }
 
-    async fn executor(&self, backup: &ServiceBackup) -> Result<CommandExecutor, String> {
+    async fn restart(&self, backup: &ServiceBackup, volume: &str, stopped: &[Stopped]) -> Result<(), String> {
         let service = Service::query()
             .find_or_fail(backup.service_id)
             .await
             .map_err(|e| e.to_string())?;
         let (server, _) = target(backup, None).await.map_err(|e| e.to_string())??;
-        let server = swarm_backup_server(&service, server, false).await?;
-        ServerExecutor::new(&server)
-            .map_err(|e| e.to_string())?
-            .command_executor()
-            .await
-            .map_err(|e| e.to_string())
+        // With its services scaled to zero no task says where the data is, and none is needed to
+        // scale them back.
+        let nodes = if stopped.iter().all(|item| matches!(item, Stopped::Service { .. })) {
+            BackupNodes::single(match service.runs_on_cluster() {
+                true => swarm::resolve(&server).await?.control,
+                false => server,
+            })
+        } else {
+            swarm_backup_nodes(&service, server, volume, backup.compose_service.as_deref()).await?
+        };
+        let data = command_executor(&nodes.data).await?;
+        let control = match nodes.control.id != nodes.data.id {
+            true => Some(command_executor(&nodes.control).await?),
+            false => None,
+        };
+        let hosts = Hosts {
+            control: control.as_ref().unwrap_or(&data),
+            data: &data,
+        };
+        restart_stopped(hosts, backup.service_id, volume).await
     }
 
     /// Records the outcome unless a newer run has taken over the backup.
@@ -468,8 +527,8 @@ impl RunServiceBackup {
 
 /// Uploads a new backup, then applies retention to its siblings. A pruning failure is returned as a
 /// warning because the new backup is already stored.
-pub async fn back_up(
-    executor: &CommandExecutor,
+pub async fn back_up<'a>(
+    hosts: impl Into<Hosts<'a>>,
     service_id: u64,
     volume: &str,
     destination: &S3Destination,
@@ -478,15 +537,9 @@ pub async fn back_up(
     turn_off: bool,
 ) -> Result<Option<String>, String> {
     let operation = BackupOperation::Backup;
-    let copied = transfer(
-        executor,
-        operation,
-        service_id,
-        volume,
-        destination,
-        object_key,
-        turn_off,
-    );
+    let hosts = hosts.into();
+    let executor = hosts.data;
+    let copied = transfer(hosts, operation, service_id, volume, destination, object_key, turn_off);
     if let Err(error) = copied.await {
         // A broken stream can still upload a truncated object, which retention would count as a backup...
         let _ = retention::delete(executor, destination, object_key).await;
@@ -600,11 +653,11 @@ async fn without_deployments<T>(
     Ok(result?.unwrap_or_else(busy))
 }
 
-/// Streams a named volume or database directory to or from S3 on the server behind `executor`.
+/// Streams a named volume or database directory to or from S3 on the data host.
 /// A database directory is only consistent while its container is stopped, so it is stopped for
 /// backups too; a named volume's containers are stopped to restore, and to back up with `turn_off`.
-pub async fn transfer(
-    executor: &CommandExecutor,
+pub async fn transfer<'a>(
+    hosts: impl Into<Hosts<'a>>,
     operation: BackupOperation,
     service_id: u64,
     volume: &str,
@@ -612,6 +665,10 @@ pub async fn transfer(
     object_key: &str,
     turn_off: bool,
 ) -> Result<(), String> {
+    let Hosts {
+        control,
+        data: executor,
+    } = hosts.into();
     let source = volume_source(service_id, volume)?;
     let cli = OsCli::new(executor);
     // The gRPC host runs rclone from its toolbox and has no shell for `command -v`.
@@ -672,12 +729,13 @@ pub async fn transfer(
     let runner = VolumeBackupRunner::new(executor, &backup, destination);
     let cancel = CancellationToken::new();
 
+    let managers = OsCli::new(control).docker();
     // Files must not change underneath a process while they are copied or overwritten.
     let mut stopped = Journal::new(service_id, volume);
     let mut result = Ok(());
     for container in users {
         result = match swarm_service(&container.labels) {
-            Some(service) => scale_to_zero(&docker, service, &mut stopped).await,
+            Some(service) => scale_to_zero(&managers, &docker, service, &mut stopped).await,
             None => match stopped.record(Stopped::Container(container.id.clone())).await {
                 Ok(()) => docker
                     .container(&container.id)
@@ -712,7 +770,7 @@ pub async fn transfer(
             Err(_) => Err("The transfer did not finish in time.".to_string()),
         };
     }
-    if let Err(e) = start_again(&docker, std::mem::take(&mut stopped.stopped)).await {
+    if let Err(e) = start_again(&managers, &docker, std::mem::take(&mut stopped.stopped)).await {
         result = Err(e);
     } else {
         let _ = cache::forget(&stopped.key).await;
@@ -721,7 +779,8 @@ pub async fn transfer(
 }
 
 /// Starts what a transfer of `volume` stopped and never started again, because its worker died.
-pub async fn restart_stopped(executor: &CommandExecutor, service_id: u64, volume: &str) -> Result<(), String> {
+pub async fn restart_stopped<'a>(hosts: impl Into<Hosts<'a>>, service_id: u64, volume: &str) -> Result<(), String> {
+    let hosts = hosts.into();
     let journal = Journal::new(service_id, volume);
     let Some(stopped) = cache::get::<Vec<Stopped>>(&journal.key)
         .await
@@ -729,23 +788,24 @@ pub async fn restart_stopped(executor: &CommandExecutor, service_id: u64, volume
     else {
         return Ok(());
     };
-    start_again(&OsCli::new(executor).docker(), stopped).await?;
+    let control = OsCli::new(hosts.control).docker();
+    start_again(&control, &OsCli::new(hosts.data).docker(), stopped).await?;
     cache::forget(&journal.key).await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
 /// Brings back everything a transfer stopped; the last failure is returned after trying them all.
-async fn start_again(docker: &DockerCli, stopped: Vec<Stopped>) -> Result<(), String> {
+async fn start_again(control: &DockerCli, data: &DockerCli, stopped: Vec<Stopped>) -> Result<(), String> {
     let mut result = Ok(());
     for item in stopped {
         match item {
             Stopped::Container(id) => {
-                if let Err(e) = docker.container(&id).start().run().await {
+                if let Err(e) = data.container(&id).start().run().await {
                     result = Err(format!("Could not restart container {id}: {e}"));
                 }
             }
             Stopped::Service { name, replicas } => {
-                if let Err(e) = docker.services().scale().detach().service(&name, replicas).run().await {
+                if let Err(e) = control.services().scale().detach().service(&name, replicas).run().await {
                     result = Err(format!("Could not scale service {name} back to {replicas}: {e}"));
                 }
             }
@@ -754,38 +814,171 @@ async fn start_again(docker: &DockerCli, stopped: Vec<Stopped>) -> Result<(), St
     result
 }
 
-/// Where a Swarm service's backup runs: the node holding its data. Databases are single-replica and
-/// pinned, so refusing anything else keeps a dump or a stopped-directory copy consistent.
-async fn swarm_backup_server(service: &Service, server: Server, logical: bool) -> Result<Server, String> {
-    if !service.on_swarm() {
-        return Ok(server);
+fn unreachable_node(server: &Server, error: impl std::fmt::Display) -> String {
+    format!("Cannot reach {}: {error}", server.name)
+}
+
+async fn command_executor(server: &Server) -> Result<CommandExecutor, String> {
+    ServerExecutor::new(server)
+        .map_err(|error| unreachable_node(server, error))?
+        .command_executor()
+        .await
+        .map_err(|error| unreachable_node(server, error))
+}
+
+/// Where a cluster service is scaled and where its data is. Anything that could leave the data on
+/// more than one node is refused, so a copy is never taken from, or restored to, the wrong disk.
+async fn swarm_backup_nodes(
+    service: &Service,
+    server: Server,
+    volume: &str,
+    component: Option<&str>,
+) -> Result<BackupNodes, String> {
+    if service.is_stack() {
+        return stack_backup_nodes(service, server, volume, component).await;
     }
-    let settings = service.swarm()?;
-    if crate::services::deploy::swarm::distribute::spreads_across_nodes(&settings, service.desired_replicas()) {
+    if !service.on_swarm() {
+        return Ok(BackupNodes::single(server));
+    }
+    let mut settings = service.swarm()?;
+    if spreads_across_nodes(&settings, service.desired_replicas()) {
         return Err("A Swarm service can only be backed up with a single replica; scale it to 1 first.".into());
     }
-    let control = server.control_server().await?;
-    let docker = crate::services::swarm::docker(&control)?;
-    let status = crate::services::swarm::status(&docker).await?;
-    let here = crate::services::swarm::node_hostname(&docker, status.node_id.as_deref()).await;
-    let Some(pinned) = settings.pinned_node.filter(|pinned| Some(pinned) != here.as_ref()) else {
-        return Ok(control);
-    };
-    let owner = Project::query()
-        .find_or_fail(service.project_id)
+    let control = swarm::resolve(&server).await?.control;
+    let docker = swarm::docker(&control)?;
+    let cluster = swarm::nodes(&docker, None).await?;
+    if swarm::heal_pin(&mut settings, &control, &cluster).await? {
+        let mut stored = service.clone();
+        update!(stored {
+            swarm_settings: Some(settings.to_json()),
+        })
         .await
-        .map_err(|e| e.to_string())?
-        .user_id;
-    let node = crate::services::swarm::node_server(&docker, owner, &pinned)
-        .await?
-        .ok_or_else(|| format!("The data lives on node {pinned}. Add it as a server to back this service up."))?;
-    if !logical {
-        // Stopping the service means scaling it, which only a manager can do.
-        return Err(format!(
-            "The data directory is on worker node {pinned}; use a logical database dump, or pin the service to a manager."
-        ));
+        .map_err(|e| e.to_string())?;
     }
-    Ok(node)
+    // Healing already chose the node the pin means. A hostname several nodes share is left to the
+    // running tasks to tell apart.
+    let holder = settings.pinned_in(&cluster, None).map(|node| node.id.clone());
+    let pinned = settings.pinned_node.clone().filter(|name| {
+        holder.is_some() || settings.data_node_id().is_some() || cluster.iter().all(|node| node.hostname != *name)
+    });
+    let data = match pinned {
+        Some(pinned) => {
+            let missing = || format!("The data lives on node {pinned}. Add it as a server to back this service up.");
+            let node = holder.ok_or_else(missing)?;
+            if swarm::status(&docker).await?.node_id.as_ref() == Some(&node) {
+                control.clone()
+            } else {
+                let owner = Project::query()
+                    .find_or_fail(service.project_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .user_id;
+                swarm::node_server(&docker, owner, &node).await?.ok_or_else(missing)?
+            }
+        }
+        _ if cluster.len() <= 1 => control.clone(),
+        pinned => match task_servers(&docker, &control, service, None).await?.as_slice() {
+            [node] => node.clone(),
+            // Stopped, but its target still names the one node it may run on.
+            [] if pinned.is_none() && service.swarm_target_on(&server) == SwarmTarget::Pinned => server,
+            [] => {
+                return Err(
+                    "Which node holds the data is unknown. Start the service, or pin it to one node, and try again."
+                        .into(),
+                );
+            }
+            nodes => return Err(several_nodes(nodes)),
+        },
+    };
+    Ok(BackupNodes { control, data })
+}
+
+/// A stack places its own services, so its data is wherever its running tasks are.
+async fn stack_backup_nodes(
+    service: &Service,
+    server: Server,
+    volume: &str,
+    component: Option<&str>,
+) -> Result<BackupNodes, String> {
+    if server.swarm_role.is_none() {
+        return Ok(BackupNodes::single(server));
+    }
+    let control = swarm::resolve(&server).await?.control;
+    let docker = swarm::docker(&control)?;
+    if swarm::nodes(&docker, None).await?.len() <= 1 {
+        return Ok(BackupNodes::single(control));
+    }
+    let mut nodes = task_servers(&docker, &control, service, component).await?;
+    // Services spread over nodes usually still keep each volume on only one of them.
+    if nodes.len() > 1 && component.is_none() {
+        let mut holders = Vec::new();
+        for node in &nodes {
+            if has_volume(node, volume).await? {
+                holders.push(node.clone());
+            }
+        }
+        if !holders.is_empty() {
+            nodes = holders;
+        }
+    }
+    let data = match nodes.as_slice() {
+        [node] => node.clone(),
+        [] => {
+            return Err(format!(
+                "No task of stack {} is running, so the node holding {volume} is unknown. Start the stack and try again.",
+                stack_of(service)
+            ));
+        }
+        nodes => return Err(several_nodes(nodes)),
+    };
+    Ok(BackupNodes { control, data })
+}
+
+/// The distinct servers running the service's tasks, or those of one stack member.
+async fn task_servers(
+    docker: &DockerCli,
+    control: &Server,
+    service: &Service,
+    component: Option<&str>,
+) -> Result<Vec<Server>, String> {
+    let tasks = service_tasks(docker, service, component).await?;
+    let cluster = Cluster::read(docker, control).await?;
+    let stack = stack_of(service);
+    let mut servers: Vec<Server> = Vec::new();
+    for task in tasks.iter().filter(|task| is_running(task)) {
+        let server = cluster.locate(&stack, task).await.server.ok_or_else(|| {
+            format!(
+                "The service runs on node {}. Add it as a server to back this service up.",
+                task.node
+            )
+        })?;
+        if !servers.iter().any(|known| known.id == server.id) {
+            servers.push(server);
+        }
+    }
+    Ok(servers)
+}
+
+async fn has_volume(server: &Server, volume: &str) -> Result<bool, String> {
+    let executor = ServerExecutor::new(server).map_err(|error| unreachable_node(server, error))?;
+    let listed = executor
+        .docker(NODE_QUERY_TIMEOUT)
+        .volumes()
+        .list()
+        .filter(VolumeFilter::Name(volume.to_string()))
+        .list()
+        .await
+        .map_err(|error| unreachable_node(server, error))?;
+    // Docker's name filter also matches substrings.
+    Ok(listed.iter().any(|found| found.name == volume))
+}
+
+fn several_nodes(nodes: &[Server]) -> String {
+    let names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
+    format!(
+        "The data could be on any of {}. Pin the service to one node and try again.",
+        names.join(", ")
+    )
 }
 
 /// The Swarm service a container is a task of, from `docker ps`'s `key=value,…` label list.
@@ -795,9 +988,14 @@ fn swarm_service(labels: &str) -> Option<&str> {
         .find_map(|label| label.strip_prefix(SWARM_SERVICE_LABEL)?.strip_prefix('='))
 }
 
-/// Scales `service` to zero once, noting its replica count first, and waits for its local tasks to
-/// exit.
-async fn scale_to_zero(docker: &DockerCli, service: &str, stopped: &mut Journal) -> Result<(), String> {
+/// Scales `service` to zero once, noting its replica count first, and waits for its tasks on the data
+/// host to exit.
+async fn scale_to_zero(
+    control: &DockerCli,
+    data: &DockerCli,
+    service: &str,
+    stopped: &mut Journal,
+) -> Result<(), String> {
     if stopped
         .stopped
         .iter()
@@ -805,7 +1003,7 @@ async fn scale_to_zero(docker: &DockerCli, service: &str, stopped: &mut Journal)
     {
         return Ok(());
     }
-    let inspected = docker.services().inspect(service).await.map_err(|e| e.to_string())?;
+    let inspected = control.services().inspect(service).await.map_err(|e| e.to_string())?;
     let replicas = inspected
         .spec
         .mode
@@ -820,7 +1018,7 @@ async fn scale_to_zero(docker: &DockerCli, service: &str, stopped: &mut Journal)
             replicas,
         })
         .await?;
-    docker
+    control
         .services()
         .scale()
         .detach()
@@ -830,7 +1028,7 @@ async fn scale_to_zero(docker: &DockerCli, service: &str, stopped: &mut Journal)
         .map_err(|e| e.to_string())?;
 
     for _ in 0..TASK_STOP_CHECKS {
-        let running = docker
+        let running = data
             .containers()
             .ps()
             .filter(ContainerFilter::Status(ContainerStatus::Running))

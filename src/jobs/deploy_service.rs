@@ -15,6 +15,7 @@ use crate::models::{
     ServicePort, ServiceStatus,
 };
 use crate::services::deploy::swarm::distribute::attach_registry;
+use crate::services::deploy::swarm::execute::{Host, SwarmDeploy, dropped_out};
 pub use crate::services::deploy::{
     ComposePlan, ComposeSource, ContainerPlan, DeployPlan, Publish, Readiness, RegistryLogin, Released, compose_plan,
     compose_service_names, container_name, merge_env, plan_deploy, readiness,
@@ -24,7 +25,8 @@ use crate::services::deploy::{
     is_serving, needs_password, registry_sign_in, released, resolve_auth, secret_values,
 };
 use crate::services::server_executor::{Route, ServerExecutor};
-use crate::services::{log_files, routing, vault};
+use crate::services::swarm::{ClusterRoute, PlacementTarget};
+use crate::services::{log_files, routing, swarm, vault};
 
 const CANCEL_POLL: Duration = Duration::from_secs(1);
 pub const NO_SERVER: &str = "Service has no server assigned. Pick a server before deploying.";
@@ -57,6 +59,62 @@ enum Stopped {
     TimedOut,
 }
 
+/// The manager that runs the service's cluster commands and where its tasks may run.
+async fn cluster_route(service: &Service, server: &Server) -> Result<ClusterRoute, String> {
+    let mut route = match swarm::resolve(server).await {
+        Ok(route) => route,
+        // A manager that left its cluster is otherwise reported as a lost quorum.
+        Err(error) if server.swarm_manager() => return Err(dropped_out(server).await.unwrap_or(error)),
+        Err(error) => return Err(error),
+    };
+    // A stack gets the target only for the services its file does not place itself.
+    if service.is_stack() || (service.on_swarm() && service.kind != ServiceKind::Compose) {
+        route.target = service.swarm_target_on(server).placement(server)?;
+    }
+    Ok(route)
+}
+
+/// Records the node id of a saved data pin before the plan reads it. A cluster that cannot be read
+/// is left for the deployment's own checks to report.
+async fn heal_data_pin(service: &mut Service, control: &Server) -> laravel::Result<()> {
+    let Ok(mut settings) = service.swarm() else {
+        return Ok(());
+    };
+    if !service.on_swarm() || settings.pinned_node.is_none() {
+        return Ok(());
+    }
+    let Ok(docker) = swarm::docker(control) else {
+        return Ok(());
+    };
+    let Ok(nodes) = swarm::nodes(&docker, None).await else {
+        return Ok(());
+    };
+    if swarm::heal_pin(&mut settings, control, &nodes).await.unwrap_or(false) {
+        update!(service {
+            swarm_settings: Some(settings.to_json()),
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Writes the routes on the service's own server, whose Traefik its domains point at, then clears
+/// the copy a manager that is not that server may still hold.
+async fn publish_routes(service: &Service, server: &Server, control: &Host) -> Result<Vec<String>, String> {
+    if control.server.id == server.id {
+        return routing::sync(service, &control.link, &control.link).await;
+    }
+    let ingress = ServerExecutor::new(server)?;
+    let mut notes = routing::sync(service, &ingress, &control.link).await?;
+    if let Err(error) = routing::remove(service.id, &control.link).await {
+        notes.push(format!(
+            "An old route file may remain on {}: {error}",
+            control.server.name
+        ));
+    }
+    Ok(notes)
+}
+
 /// Deploys through the service's server (the live gRPC host, otherwise SSH); `None` once cancelled.
 /// There is deliberately no local fallback: a service without a server is never run on the panel.
 async fn deploy(
@@ -74,14 +132,22 @@ async fn deploy(
     let Some(server_id) = service.server_id else {
         return Ok(Some(refused(NO_SERVER.to_string())));
     };
-    let mut server = Server::query().find_or_fail(server_id).await?;
+    let server = Server::query().find_or_fail(server_id).await?;
     // Cluster commands run on a manager, never on the worker the service happens to name.
-    if service.on_swarm() {
-        server = match server.control_server().await {
-            Ok(control) => control,
+    let route = if service.runs_on_cluster() {
+        match cluster_route(service, &server).await {
+            Ok(route) => route,
             Err(error) => return Ok(Some(refused(error))),
-        };
-    }
+        }
+    } else {
+        ClusterRoute {
+            control: server.clone(),
+            target: PlacementTarget::Anywhere,
+        }
+    };
+    let mut service = service.clone();
+    heal_data_pin(&mut service, &route.control).await?;
+    let service = &service;
     let ports = ServicePort::query()
         .filter(ServicePort::service_id.eq(service.id))
         .order_by(ServicePort::id.asc())
@@ -125,22 +191,23 @@ async fn deploy(
             plan = plan.rolled_back(release)?;
         }
         let auth = resolve_auth(service, &plan).await?;
-        let server_executor = ServerExecutor::new(&server)?;
-        let via = match server_executor.route() {
+        let control = Host::connect(route.control.clone()).await?;
+        let via = match control.link.route() {
             Route::Grpc => "gRPC host",
             Route::Ssh => "SSH",
         };
-        let executor = server_executor.command_executor().await?;
         let mut secrets = secret_values(service, &env_text);
         secrets.extend(vault_secrets.into_iter().filter(|secret| secret.len() >= 3));
         secrets.extend(registry.iter().map(|registry| registry.password.clone()));
-        Ok::<_, String>((plan, auth, registry, server_executor, executor, via, secrets))
+        Ok::<_, String>((plan, auth, registry, control, via, secrets))
     }
     .await;
-    let (plan, auth, registry, server_executor, executor, via, mut secrets) = match prepared {
+    let (plan, auth, registry, control, via, mut secrets) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return Ok(Some(refused(error))),
     };
+
+    let (server_executor, executor) = (&control.link, &control.commands);
 
     secrets.extend(auth.iter().flat_map(RepositoryAuth::secrets));
     let mut log = DeployLog::new(deployment_id, secrets).for_user(owner);
@@ -149,17 +216,38 @@ async fn deploy(
     // Dropping the deploy future stops further steps and kills the local command or SSH client...
     let result = tokio::select! {
         result = async {
-            if let Some(registry) = &registry {
-                registry_sign_in(registry, &executor, &mut log).await?;
-            }
             let swarm_release = match plan.swarm() {
-                Some(_) => Some(execute_swarm(&plan, &executor, auth.as_ref(), &swap, &server_executor, &mut log).await?),
+                Some(_) => {
+                    let work = SwarmDeploy {
+                        service,
+                        server: &server,
+                        plan: &plan,
+                        control: &control,
+                        target: &route.target,
+                        registry: registry.as_ref(),
+                        auth: auth.as_ref(),
+                        swap: &swap,
+                    };
+                    Some(Box::pin(execute_swarm(&work, &mut log)).await?)
+                }
                 None => {
-                    let done = execute(&plan, &executor, auth.as_ref(), &swap, &server_executor, &mut log).await;
+                    if let Some(registry) = &registry {
+                        registry_sign_in(registry, executor, &mut log).await?;
+                    }
+                    let done = execute(
+                        &plan,
+                        executor,
+                        auth.as_ref(),
+                        &swap,
+                        server_executor,
+                        service.is_stack().then_some(&route),
+                        &mut log,
+                    )
+                    .await;
                     // Restored compose containers are new ones, which have to rejoin the proxy network.
                     if done.is_err()
                         && matches!(&plan, DeployPlan::Compose(compose) if !compose.stack)
-                        && let Err(error) = routing::sync(service, &server_executor).await
+                        && let Err(error) = routing::sync(service, server_executor, server_executor).await
                     {
                         log.step(format!("Domain routing was not updated: {error}")).await;
                     }
@@ -168,7 +256,7 @@ async fn deploy(
                 }
             };
             // The service is up either way, so a routing problem is reported without failing it.
-            match routing::sync(service, &server_executor).await {
+            match publish_routes(service, &server, &control).await {
                 Ok(notes) => {
                     for note in notes {
                         log.step(note).await;
@@ -178,7 +266,7 @@ async fn deploy(
             }
             let mut kept = match swarm_release {
                 Some(kept) => kept,
-                None => released(&plan, &executor, &server_executor).await,
+                None => released(&plan, executor, server_executor).await,
             };
             // The checkout is not touched by an image rollback, so its commit is carried over.
             if let (DeployPlan::Release { .. }, Some(source)) = (&plan, &rollback) {
@@ -194,7 +282,7 @@ async fn deploy(
         Ok(result) => Some(result),
         Err(stopped) => {
             if let Some(swarm) = plan.swarm() {
-                match abandon_swarm(&OsCli::new(&executor).docker(), swarm, &swap).await {
+                match abandon_swarm(&OsCli::new(executor).docker(), swarm, &swap).await {
                     Ok(Some(done)) => log.step(done).await,
                     Ok(None) => {}
                     Err(error) => {
@@ -211,7 +299,7 @@ async fn deploy(
             | DeployPlan::Release { container }
             | DeployPlan::Database { container, .. } = &plan
             {
-                match abandon_rollout(&OsCli::new(&executor).docker(), &container.name, &swap).await {
+                match abandon_rollout(&OsCli::new(executor).docker(), &container.name, &swap).await {
                     Ok(Some(done)) => log.step(done).await,
                     Ok(None) => {}
                     Err(error) => {
@@ -442,10 +530,15 @@ async fn keep_swarm_record(service: &Service, deployment_id: u64, released: &Rel
     let mut service = Service::query().find_or_fail(service.id).await?;
     let mut swarm_settings = service.swarm_settings.clone();
     if let Ok(mut settings) = service.swarm()
-        && record.pinned_node.is_some()
-        && settings.pinned_node.is_none()
+        && let Some(node) = &record.pinned_node
+        && settings
+            .pinned_node
+            .as_deref()
+            .is_none_or(|saved| saved.eq_ignore_ascii_case(node))
     {
         settings.pinned_node = record.pinned_node.clone();
+        settings.pinned_node_id = record.pinned_node_id.clone();
+        settings.pinned_server_id = record.pinned_server_id;
         swarm_settings = Some(settings.to_json());
     }
     update!(service {

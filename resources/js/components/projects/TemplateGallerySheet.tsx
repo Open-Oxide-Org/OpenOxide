@@ -29,7 +29,7 @@ import { SearchSelect } from '../ui/search-select';
 import { Switch } from '../ui/switch';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
 import { YamlCodeEditor } from '../lazy';
-import { ServerOptionIcon } from '../OsLogo';
+import { type ClusterServer, serverSelectOption, useClusterNodes } from '../services/swarm/cluster';
 
 export interface TemplateMeta {
     id: string;
@@ -46,7 +46,7 @@ interface EnvironmentOption {
     name: string;
 }
 
-interface ServerOption {
+interface ServerOption extends ClusterServer {
     id: number;
     name: string;
     host: string;
@@ -193,6 +193,7 @@ export function TemplateGallerySheet({
     const [deployAfter, setDeployAfter] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [submitError, setSubmitError] = useState<string | null>(null);
+    const clusterNodes = useClusterNodes(servers, open && stepIdx === 1);
 
     const loadCatalog = async (refresh = false) => {
         setLoadingCatalog(true);
@@ -726,12 +727,7 @@ export function TemplateGallerySheet({
                                                     onValueChange={setServerId}
                                                     placeholder="No servers yet. Add one before deploying."
                                                     searchable
-                                                    options={servers.map((s) => ({
-                                                        value: String(s.id),
-                                                        label: s.name,
-                                                        detail: s.host,
-                                                        icon: <ServerOptionIcon server={s} />,
-                                                    }))}
+                                                    options={servers.map((s) => serverSelectOption(s, clusterNodes))}
                                                 />
                                             </WizardField>
                                         )}

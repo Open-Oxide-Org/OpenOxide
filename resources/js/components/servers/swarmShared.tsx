@@ -376,6 +376,7 @@ function mergeOverviews(parts: { serverId: number; overview: SwarmOverview }[]):
             error: null,
         },
         nodes,
+        workloads: Object.assign({}, ...active.map((part) => part.overview.workloads)),
         nodes_error: parts.find((part) => part.overview.nodes_error)?.overview.nodes_error ?? null,
         clusters: active.length,
     };
@@ -395,6 +396,8 @@ function describeChange(change: NodeChange): string {
 
 /** The change that puts back what `change` replaced, for the reversible availability and role edits. */
 function undoChange(node: SwarmNode, change: NodeChange): NodeChange | null {
+    // Putting back only one of several saved fields would mislead.
+    if (Object.keys(change).length > 1) return null;
     if (change.availability && node.availability !== change.availability)
         return { availability: node.availability as NodeChange['availability'] };
     if (change.role && node.role !== change.role) return { role: node.role as NodeChange['role'] };

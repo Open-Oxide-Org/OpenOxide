@@ -1,8 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use app::services::deploy::swarm::render::{Mount, RenderInput, SecretRef, pinned_image, render, stack_name};
-use app::services::deploy::swarm::settings::{Context, SwarmSettings};
+use app::models::{DeployMode, Project, Service, ServiceKind, User};
+use app::services::deploy::swarm::render::{
+    Mount, RenderInput, RenderOverrides, SecretRef, pinned_image, render, render_with, stack_name,
+};
+use app::services::deploy::swarm::settings::{Context, SwarmSettings, TargetNode};
+use app::services::deploy::{apply_options, plan_deploy};
+use laravel::model::{create, update};
+use laravel::testing::prelude::*;
 use serde_json::json;
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -295,10 +301,10 @@ fn global_mode_omits_replicas() {
 }
 
 #[test]
-fn replicated_job_forces_no_restart_and_hands_totals_to_the_engine_api() {
+fn replicated_job_forces_no_restart_and_renders_its_count() {
     let rendered = render(
         &input(),
-        &settings(json!({"mode": {"ReplicatedJob": {"MaxConcurrent": 2, "TotalCompletions": 9}}})),
+        &settings(json!({"mode": {"ReplicatedJob": {"MaxConcurrent": 2, "TotalCompletions": 2}}})),
     )
     .unwrap();
     let doc = parsed(&rendered.yaml);
@@ -306,11 +312,52 @@ fn replicated_job_forces_no_restart_and_hands_totals_to_the_engine_api() {
     assert_eq!(doc["services"]["app"]["deploy"]["replicas"], 2);
     assert_eq!(doc["services"]["app"]["deploy"]["restart_policy"]["condition"], "none");
     assert!(doc["services"]["app"]["ports"].is_null());
+    assert_golden("replicated_job", &rendered.yaml);
+}
+
+#[test]
+fn a_job_count_alone_sets_the_replicas_and_differing_counts_are_rejected() {
+    let total = settings(json!({"mode": {"ReplicatedJob": {"TotalCompletions": 9}}}));
     assert_eq!(
-        rendered.api_patch.unwrap()["Mode"]["ReplicatedJob"]["TotalCompletions"],
+        parsed(&yaml(&input(), &total))["services"]["app"]["deploy"]["replicas"],
         9
     );
-    assert_golden("replicated_job", &rendered.yaml);
+    let differing = settings(json!({"mode": {"ReplicatedJob": {"MaxConcurrent": 2, "TotalCompletions": 9}}}));
+    let errors = render(&input(), &differing).unwrap_err();
+    assert_eq!(errors[0].field, "mode.ReplicatedJob");
+}
+
+fn host_port(extra: serde_json::Value) -> SwarmSettings {
+    let mut value =
+        json!({"endpoint_spec": {"Ports": [{"TargetPort": 80, "PublishedPort": 8080, "PublishMode": "host"}]}});
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    settings(value)
+}
+
+#[test]
+fn a_host_port_on_one_node_stops_the_old_task_first() {
+    let rendered = render_with(&input(), &host_port(json!({})), &targeting(None)).unwrap();
+    let doc = parsed(&rendered.yaml);
+    assert_eq!(doc["services"]["app"]["deploy"]["update_config"]["order"], "stop-first");
+    assert_eq!(
+        doc["services"]["app"]["deploy"]["rollback_config"]["order"],
+        "stop-first"
+    );
+    assert_eq!(rendered.warnings.len(), 1);
+
+    let explicit = host_port(json!({"update_config": {"Order": "start-first"}}));
+    let rendered = render_with(&input(), &explicit, &targeting(None)).unwrap();
+    assert!(rendered.warnings[0].starts_with("start-first cannot work"));
+
+    let unpinned = render(&input(), &host_port(json!({}))).unwrap();
+    assert!(unpinned.warnings.is_empty());
+    assert_eq!(
+        parsed(&unpinned.yaml)["services"]["app"]["deploy"]["update_config"]["order"],
+        "start-first"
+    );
 }
 
 #[test]
@@ -362,7 +409,7 @@ fn full_option_set_matches_golden() {
         "resources": {"Limits": {"NanoCPUs": 1_500_000_000u64, "MemoryBytes": 536_870_912u64}, "Reservations": {"NanoCPUs": 250_000_000u64, "MemoryBytes": 134_217_728u64}},
     }));
     let rendered = render(&input, &settings).unwrap();
-    assert_eq!(rendered.api_patch.as_ref().unwrap()["Networks"][0]["Target"], "backend");
+    assert!(rendered.warnings.iter().any(|warning| warning.contains("are ignored")));
     let doc = parsed(&rendered.yaml);
     assert_eq!(doc["services"]["app"]["deploy"]["resources"]["limits"]["cpus"], "1.5");
     assert_eq!(
@@ -448,4 +495,195 @@ fn a_named_volume_is_declared_at_the_top_level_and_a_bind_mount_is_not() {
 
     input.mounts.clear();
     assert!(parsed(&yaml(&input, &SwarmSettings::default()))["volumes"].is_null());
+}
+
+fn volume() -> Mount {
+    Mount::Volume {
+        name: "data".into(),
+        target: "/data".into(),
+        read_only: false,
+    }
+}
+
+fn targeting(hostname: Option<&str>) -> RenderOverrides {
+    let target = TargetNode::new("workerid1");
+    RenderOverrides {
+        target_node: Some(match hostname {
+            Some(hostname) => target.hostname(hostname),
+            None => target,
+        }),
+        ..RenderOverrides::default()
+    }
+}
+
+fn constraints(input: &RenderInput, settings: &SwarmSettings, overrides: &RenderOverrides) -> Vec<String> {
+    let doc = parsed(&render_with(input, settings, overrides).expect("render").yaml);
+    doc["services"]["app"]["deploy"]["placement"]["constraints"]
+        .as_sequence()
+        .map(|list| list.iter().map(|item| item.as_str().unwrap().to_owned()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_target_node_replaces_the_manager_pin() {
+    let mut input = input();
+    input.mounts = vec![volume()];
+    input.first_deploy_node = Some("manager-1");
+    let rendered = render_with(&input, &SwarmSettings::default(), &targeting(Some("worker-1"))).unwrap();
+    assert!(!rendered.yaml.contains("manager"), "{}", rendered.yaml);
+    assert_eq!(rendered.warnings.len(), 1);
+    assert_golden("targeted_worker", &rendered.yaml);
+}
+
+#[test]
+fn a_target_node_is_kept_for_stateless_services_and_beside_other_constraints() {
+    let none = SwarmSettings::default();
+    assert_eq!(constraints(&input(), &none, &targeting(None)), ["node.id == workerid1"]);
+    let user = settings(json!({"placement": {"Constraints": [
+        "node.labels.zone==a", "node.id==workerid1", "node.hostname==WORKER-1", "node.role==worker"
+    ]}}));
+    assert_eq!(
+        constraints(&input(), &user, &targeting(Some("worker-1"))),
+        [
+            "node.labels.zone == a",
+            "node.id == workerid1",
+            "node.hostname == WORKER-1",
+            "node.role == worker"
+        ]
+    );
+}
+
+#[test]
+fn constraints_contradicting_the_target_node_are_rejected() {
+    for constraint in [
+        "node.id==other",
+        "node.id!=workerid1",
+        "node.hostname==manager-1",
+        "node.hostname!=worker-1",
+    ] {
+        let user = settings(json!({"placement": {"Constraints": [constraint]}}));
+        let errors = render_with(&input(), &user, &targeting(Some("worker-1"))).unwrap_err();
+        assert_eq!(errors[0].field, "placement.Constraints", "{constraint}");
+        assert!(errors[0].message.contains("worker-1"), "{}", errors[0].message);
+    }
+    let bad = RenderOverrides {
+        target_node: Some(TargetNode::new("a b")),
+        ..RenderOverrides::default()
+    };
+    let errors = render_with(&input(), &SwarmSettings::default(), &bad).unwrap_err();
+    assert_eq!(errors[0].field, "target_node");
+}
+
+#[test]
+fn data_on_another_node_is_never_left_behind() {
+    let mut input = input();
+    input.mounts = vec![volume()];
+    let pinned = settings(json!({"pinned_node": "manager-1"}));
+    let errors = render_with(&input, &pinned, &targeting(Some("worker-1"))).unwrap_err();
+    assert_eq!(errors[0].field, "target_node");
+    assert!(errors[0].message.contains("manager-1"));
+    assert_eq!(
+        constraints(&input, &pinned, &targeting(None)),
+        ["node.id == workerid1", "node.hostname == manager-1"]
+    );
+    assert_eq!(
+        constraints(&input, &pinned, &targeting(Some("manager-1"))),
+        ["node.id == workerid1"]
+    );
+
+    let moved =
+        settings(json!({"pinned_node": "manager-1", "placement": {"Constraints": ["node.hostname==worker-1"]}}));
+    assert_eq!(render(&input, &moved).unwrap_err()[0].field, "placement.Constraints");
+
+    input.mounts.clear();
+    assert_eq!(
+        constraints(&input, &pinned, &targeting(Some("worker-1"))),
+        ["node.id == workerid1"]
+    );
+}
+
+#[test]
+fn a_platform_constraint_keeps_the_data_pin() {
+    let mut input = input();
+    input.mounts = vec![volume()];
+    input.first_deploy_node = Some("node-a");
+    let user = settings(json!({"placement": {"Constraints": ["node.platform.os==linux"]}}));
+    assert_eq!(
+        constraints(&input, &user, &RenderOverrides::default()),
+        ["node.platform.os == linux", "node.hostname == node-a"]
+    );
+}
+
+#[test]
+fn platforms_become_node_constraints() {
+    let arm = settings(json!({"placement": {"Platforms": [{"Architecture": "arm64", "OS": "linux"}]}}));
+    let out = yaml(&input(), &arm);
+    assert!(!out.contains("platforms:"), "{out}");
+    assert_eq!(
+        constraints(&input(), &arm, &RenderOverrides::default()),
+        ["node.platform.os == linux", "node.platform.arch == aarch64"]
+    );
+
+    let either = settings(json!({"placement": {"Platforms": [
+        {"Architecture": "amd64", "OS": "linux"}, {"Architecture": "arm64", "OS": "linux"}
+    ]}}));
+    assert_eq!(render(&input(), &either).unwrap_err()[0].field, "placement.Platforms");
+}
+
+#[test]
+fn an_entrypoint_is_rendered_only_when_set() {
+    assert!(!yaml(&input(), &SwarmSettings::default()).contains("entrypoint"));
+    let overrides = RenderOverrides {
+        entrypoint: vec!["/bin/$SHELL".into()],
+        ..RenderOverrides::default()
+    };
+    let doc = parsed(
+        &render_with(&input(), &SwarmSettings::default(), &overrides)
+            .unwrap()
+            .yaml,
+    );
+    assert_eq!(doc["services"]["app"]["entrypoint"][0], "/bin/$$SHELL");
+}
+
+#[laravel::test]
+async fn a_libsql_swarm_plan_carries_its_shell_entrypoint(_app: Application) -> laravel::Result<()> {
+    let user = create!(User {
+        name: "Owner",
+        email: "libsql@example.com",
+        password: "password123",
+    })
+    .await?;
+    let project = create!(Project {
+        user_id: user.id,
+        name: "edge",
+        slug: "edge",
+    })
+    .await?;
+    let mut service = create!(Service {
+        project_id: project.id,
+        name: "edge-db",
+        kind: ServiceKind::Database,
+        db_kind: Some("libsql"),
+        port: 8080,
+    })
+    .await?;
+    update!(service {
+        deploy_mode: DeployMode::Swarm,
+    })
+    .await?;
+    let service = Service::find_or_fail(service.id).await?;
+
+    let mut plan = plan_deploy(&service, "", 1).unwrap();
+    apply_options(&mut plan, &service, &[], &[]).unwrap();
+    let container = plan.container().unwrap();
+    let swarm = plan.swarm().unwrap();
+    assert_eq!(swarm.overrides().entrypoint, ["/bin/sh"]);
+
+    let mut input = input();
+    input.command = container.command.clone();
+    let rendered = render_with(&input, &swarm.settings, &swarm.overrides()).unwrap();
+    let doc = parsed(&rendered.yaml);
+    assert_eq!(doc["services"]["app"]["entrypoint"][0], "/bin/sh");
+    assert_eq!(doc["services"]["app"]["command"][0], "-c");
+    Ok(())
 }

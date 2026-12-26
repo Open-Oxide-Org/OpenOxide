@@ -160,13 +160,16 @@ fn published_port(service: &Service, container: u16) -> Result<u16, String> {
         .ok_or_else(|| "Invalid service port.".to_string())
 }
 
-/// Swarm publishes only what the endpoint settings name.
+/// Swarm publishes what the endpoint settings name, and otherwise the database's external port.
 fn swarm_published_port(service: &Service, container: u16) -> Result<Option<u16>, String> {
-    Ok(service
-        .swarm()?
+    let settings = service.swarm()?;
+    let explicit = settings
         .endpoint_spec
         .iter()
         .flat_map(|endpoint| &endpoint.ports)
-        .find(|port| port.target_port == container)
-        .and_then(|port| port.published_port))
+        .find(|port| port.target_port == container);
+    Ok(match explicit {
+        Some(port) => port.published_port,
+        None => service.external_port.and_then(|port| u16::try_from(port).ok()),
+    })
 }

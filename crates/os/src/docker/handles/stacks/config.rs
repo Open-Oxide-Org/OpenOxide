@@ -3,15 +3,13 @@ use crate::docker::{DockerOutput, DockerResult, client::DockerCli, core::ArgBuil
 pub struct StackConfigBuilder<'a> {
     cli: &'a DockerCli,
     args: ArgBuilder,
-    stack_name: String,
 }
 
 impl<'a> StackConfigBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, stack_name: impl Into<String>) -> Self {
+    pub(crate) fn new(cli: &'a DockerCli) -> Self {
         Self {
             cli,
             args: ArgBuilder::cmd(&["stack", "config"]),
-            stack_name: stack_name.into(),
         }
     }
 
@@ -20,8 +18,7 @@ impl<'a> StackConfigBuilder<'a> {
         self
     }
 
-    pub async fn run(mut self) -> DockerResult<DockerOutput> {
-        self.args.push(&self.stack_name);
+    pub async fn run(self) -> DockerResult<DockerOutput> {
         self.cli.execute(&self.args).await
     }
 }
@@ -29,8 +26,6 @@ crate::impl_cli_builder_opts!(StackConfigBuilder);
 
 impl crate::exec::script::IntoCommand for StackConfigBuilder<'_> {
     fn build_str(&self) -> String {
-        let mut a = self.args.clone();
-        a.push(&self.stack_name);
-        a.preview()
+        self.args.preview()
     }
 }

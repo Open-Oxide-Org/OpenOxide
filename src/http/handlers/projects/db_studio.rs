@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use host_runner::db_studio::{self, DbTarget, Limits, StudioError, StudioQueryResult, wire};
+use host_runner::db_studio::{self, DbTarget, Limits, StudioError, StudioQueryRequest, StudioQueryResult, wire};
 use laravel::auth::Authenticated;
 use laravel::http::{Json, StatusCode};
 use laravel::prelude::*;
@@ -14,6 +14,7 @@ use crate::http::dto::db_studio::{ConnectedVia, StudioQuery, StudioSchema, Studi
 use crate::http::dto::errors::ApiError;
 use crate::models::{Server, Service, ServiceKind, ServicePolicy, ServiceStatus, User};
 use crate::services::agent::AgentRegistry;
+use crate::services::deploy::swarm::task_location::{LocationError, runs_tasks, task_location};
 use crate::services::deploy::{
     container_address, studio_container, studio_swarm_service, studio_target, swarm_task_address,
 };
@@ -71,42 +72,63 @@ pub async fn query(
     service: Service,
     Valid(form): Valid<StudioQuery>,
 ) -> laravel::Result<Json<StudioQueryResult>> {
-    let Connection {
-        service,
-        server,
-        source,
-    } = connection(&user, service.id, form.target.as_deref()).await?;
-    let database = form.database.clone();
+    let mut session = Session::open(&user, service.id, form.target.as_deref(), form.database.as_deref()).await?;
     let request = form.into_request();
-    let agent = agent(&server).await?;
-    let target = resolve(&service, &server, source, database.as_deref()).await?;
     if !request.read_only {
-        // Recorded before it runs: a write can take effect and still fail to report back.
+        session.record_write(&user).await;
+    }
+    Ok(Json(session.run(&request).await?))
+}
+
+/// One resolved database, ready to run statements on.
+pub(super) struct Session {
+    service: Service,
+    agent: Option<agent_grpc::client::Client>,
+    pub(super) target: DbTarget,
+}
+
+impl Session {
+    pub(super) async fn open(
+        user: &User,
+        service_id: u64,
+        key: Option<&str>,
+        database: Option<&str>,
+    ) -> laravel::Result<Self> {
+        let Connection {
+            service,
+            server,
+            source,
+        } = connection(user, service_id, key).await?;
+        let agent = agent(&server).await?;
+        let target = resolve(&service, &server, source, database).await?;
+        Ok(Self { service, agent, target })
+    }
+
+    /// Recorded before the statement runs: a write can take effect and still fail to report back.
+    pub(super) async fn record_write(&self, user: &User) {
         AuditRecorded::emit(
-            &user,
+            user,
             "service.database_written",
             "deployments",
             "service",
-            Some(&service.name),
+            Some(&self.service.name),
             None,
         )
         .await;
     }
 
-    let result = match agent {
-        Some(mut client) => {
-            let message = wire::query_request(&target, &request);
-            let limits = Limits::new(request.limit, request.timeout_secs);
-            let response = tokio::time::timeout(limits.timeout + RPC_GRACE, client.db_studio(message))
-                .await
-                .map_err(|_| agent_silent())?
-                .map_err(|status| failure(wire::error_from_status(&status)))?;
-            wire::query_result(target.engine, response.into_inner()).map_err(failure)?
-        }
-        None => db_studio::query(&target, &request).await.map_err(failure)?,
-    };
-
-    Ok(Json(result))
+    pub(super) async fn run(&mut self, request: &StudioQueryRequest) -> laravel::Result<StudioQueryResult> {
+        let Some(client) = self.agent.as_mut() else {
+            return db_studio::query(&self.target, request).await.map_err(failure);
+        };
+        let message = wire::query_request(&self.target, request);
+        let limits = Limits::new(request.limit, request.timeout_secs);
+        let response = tokio::time::timeout(limits.timeout + RPC_GRACE, client.db_studio(message))
+            .await
+            .map_err(|_| agent_silent())?
+            .map_err(|status| failure(wire::error_from_status(&status)))?;
+        wire::query_result(self.target.engine, response.into_inner()).map_err(failure)
+    }
 }
 
 /// The databases of a stack whose compose file the panel does not hold, read from its containers.
@@ -211,6 +233,7 @@ async fn connection(user: &User, service_id: u64, key: Option<&str>) -> laravel:
         ServiceKind::Database => {
             let server = server_of(&service)?;
             let source = database_source(service.clone(), None)?;
+            let server = node_of(&service, server, None).await?;
             Ok(Connection {
                 service,
                 server,
@@ -222,7 +245,8 @@ async fn connection(user: &User, service_id: u64, key: Option<&str>) -> laravel:
             // The application's editor does not get the database's credentials through the link.
             let database = load(user, link.service.id).await?;
             let server = server_of(&database)?;
-            let source = database_source(database, link.database)?;
+            let source = database_source(database.clone(), link.database)?;
+            let server = node_of(&database, server, None).await?;
             Ok(Connection {
                 service,
                 server,
@@ -241,12 +265,35 @@ async fn connection(user: &User, service_id: u64, key: Option<&str>) -> laravel:
                 None => key.map(str::to_string),
             }
             .ok_or_else(not_a_database)?;
+            let server = node_of(&service, server, Some(&name)).await?;
             Ok(Connection {
                 service,
                 server,
                 source: Source::Container { name },
             })
         }
+    }
+}
+
+/// The server whose Docker holds the database. A Swarm task may run on any node of the cluster,
+/// whatever server its service names.
+async fn node_of(service: &Service, server: Server, component: Option<&str>) -> laravel::Result<Server> {
+    if !runs_tasks(service) {
+        return Ok(server);
+    }
+    match task_location(service, &server, component, None).await {
+        Ok(location) => Ok(location.server),
+        Err(LocationError::NotRunning) => Err(ApiError::response(
+            StatusCode::CONFLICT,
+            "container_not_running",
+            "The database has no running task. Start it to browse its data.",
+        )),
+        Err(LocationError::Unregistered(node)) => Err(ApiError::response(
+            StatusCode::CONFLICT,
+            "node_not_registered",
+            format!("The database runs on Swarm node {node}, which is not a server of this panel. Add that server."),
+        )),
+        Err(LocationError::Unavailable(error) | LocationError::Remote(error)) => Err(unreachable(error)),
     }
 }
 

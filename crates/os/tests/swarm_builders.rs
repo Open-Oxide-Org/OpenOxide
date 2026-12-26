@@ -131,3 +131,17 @@ fn service_inspect_reads_update_status_force_update_and_version() {
     assert!(plain.update_status.is_none());
     assert_eq!(plain.force_update(), 0);
 }
+
+#[test]
+fn stack_config_takes_compose_files_and_no_stack_name() {
+    let cli = cli();
+    let config = cli
+        .stacks()
+        .config()
+        .compose_file("/srv/app/stack.yml")
+        .compose_file("/srv/app/override.yml");
+    assert_eq!(
+        config.build_str(),
+        "docker stack config --compose-file /srv/app/stack.yml --compose-file /srv/app/override.yml"
+    );
+}

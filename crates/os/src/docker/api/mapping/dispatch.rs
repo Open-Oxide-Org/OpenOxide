@@ -52,7 +52,6 @@ pub fn map_cli_args(args: &[String]) -> Option<ApiRequest> {
             response_shape: ResponseShape::Raw,
             start_created: false,
         }),
-        ("swarm", Some("update")) => swarm_update(args),
         ("system", Some("info")) | ("info", None) => get("/info"),
         ("version", None) => get("/version"),
         ("swarm", Some("inspect")) => get("/swarm"),

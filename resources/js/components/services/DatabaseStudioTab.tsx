@@ -8,7 +8,6 @@ import {
     FileSpreadsheet,
     Info,
     KeyRound,
-    ListTree,
     Loader2,
     Lock,
     LockOpen,
@@ -25,18 +24,20 @@ import {
 } from 'lucide-react';
 import {
     type ComponentProps,
-    createContext,
+    type CSSProperties,
     Fragment,
     type KeyboardEvent,
+    memo,
     type PointerEvent,
     type ReactNode,
     type RefObject,
     useCallback,
-    useContext,
     useEffect,
+    useMemo,
     useRef,
     useState,
 } from 'react';
+import { useStableCallback } from '../../hooks/useStableCallback';
 import { csrfToken } from '../../lib/csrfToken';
 import { errorMessage } from '../../lib/errorMessage';
 import {
@@ -48,14 +49,16 @@ import {
     type StudioEngine,
     type StudioItem,
 } from '../../lib/studioCompletion';
-import type { StudioRead } from '../../lib/studioStructure';
+import { loadStructure, type StudioRead } from '../../lib/studioStructure';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
-import { SectionHeader, SlidingGroup } from '../ListKit';
+import { SectionHeader } from '../ListKit';
 import { STATE_DOT } from '../servers/ServerSections';
 import { ServiceIcon } from '../shared/ServiceIcon';
 import { StudioDiagramPanel } from '../lazy';
+import type { DiagramSubset } from './studio/StudioDiagramPanel';
 import { type CodeLanguage, YamlCodeEditor } from '../YamlCodeEditor';
+import { ExplorerResizeHandle, ExplorerWidthToggle, useExplorerWidth } from './studio/explorerResize';
 import { Button } from '../ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../ui/dropdown';
 import { SearchSelect } from '../ui/search-select';
@@ -66,6 +69,8 @@ import { NO_CHANGES, stageChanges, useChanges } from './studio/changes';
 import { DataGrid } from './studio/DataGrid';
 import { download, toCsv, toJson } from './studio/export';
 import { FilterBar } from './studio/FilterBar';
+import { ObjectTree, type ObjectTreeProps } from './studio/ObjectTree';
+import { type ObjectRef, objectsApi } from './studio/objectsApi';
 import {
     changeCount,
     changeStatements,
@@ -79,6 +84,7 @@ import {
     tableName,
     transaction,
 } from './studio/sql';
+import { headerMeta, headerTitle, type View, ViewToolbar, Workspace } from './studio/WorkspaceHeader';
 import { StudioStructurePanel, useStructure, useStructureCache } from './StudioStructurePanel';
 import { databaseEngine, type ServiceDetail, type StudioTarget } from './types';
 
@@ -480,7 +486,7 @@ function Explorer({
     onMore,
     onPick,
     active,
-    onInspect,
+    tree,
 }: {
     engine: StudioEngine;
     running: boolean;
@@ -496,11 +502,13 @@ function Explorer({
     onMore: (cursor: string) => void;
     onPick: (item: StudioItem) => void;
     active: StudioItem | null;
-    onInspect: (item: StudioItem) => void;
+    /** SQL engines browse a tree of their objects; the others, a flat list. */
+    tree: Omit<ObjectTreeProps, 'engine' | 'items' | 'more' | 'search' | 'database' | 'active' | 'loading'> | null;
 }) {
     const searchInput = useRef<HTMLInputElement>(null);
+    const explorerWidth = useExplorerWidth();
     const isRedis = engine === 'redis';
-    const noun = isRedis ? 'keys' : engine === 'mongodb' ? 'collections' : 'tables';
+    const noun = isRedis ? 'keys' : engine === 'mongodb' ? 'collections' : tree ? 'objects' : 'tables';
     const needle = search.trim().toLowerCase();
     // Redis filters on the server, where the keys that are not loaded yet live.
     const items = (schema?.items ?? []).filter(
@@ -516,144 +524,149 @@ function Explorer({
         : '';
 
     return (
-        <aside className="flex max-h-72 min-h-0 shrink-0 flex-col border-b border-border/60 bg-muted/30 lg:max-h-none lg:w-64 lg:border-r lg:border-b-0">
-            <div className="flex h-9 shrink-0 items-stretch border-b border-border/60 bg-muted/30">
-                {switchable ? (
-                    <SearchSelect
-                        variant="toolbar"
-                        active
-                        searchable
-                        className="h-full min-w-0 flex-1 gap-2 rounded-none border-0 bg-transparent pr-2 pl-3 text-xs hover:bg-muted/60 focus-visible:-outline-offset-2 data-popup-open:bg-muted/60 [&>span:nth-child(2)]:max-w-none [&>span:nth-child(2)]:min-w-0 [&>span:nth-child(2)]:flex-1 [&>span:nth-child(2)]:text-left [&_svg]:size-3.5"
-                        aria-label="Database"
-                        searchPlaceholder="Search databases…"
-                        emptyText="No databases match"
-                        triggerIcon={<Database />}
-                        options={databases.map((name) => ({ value: name, label: databaseLabel(name) }))}
-                        value={database ?? ''}
-                        onValueChange={onDatabase}
-                    />
-                ) : (
-                    <div className="flex min-w-0 flex-1 items-center gap-2 pr-2 pl-3">
-                        <Database className="size-3.5 shrink-0 text-muted-foreground" />
-                        <span className="truncate text-xs font-medium">{database ?? PROFILES[engine].label}</span>
-                        {database && (
-                            <span className="shrink-0 text-[11px] text-muted-foreground">{PROFILES[engine].label}</span>
-                        )}
-                    </div>
-                )}
-                <button
-                    type="button"
-                    className="flex w-9 shrink-0 cursor-pointer items-center justify-center border-l border-border/60 text-muted-foreground transition-colors outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
-                    aria-label={`Refresh ${noun}`}
-                    aria-busy={status !== 'idle'}
-                    title={`${status === 'idle' ? `Refresh ${noun}` : 'Refreshing…'}${connection}`}
-                    onClick={onRefresh}
-                >
-                    <RefreshCw className={cn('size-3.5', status !== 'idle' && 'animate-spin')} />
-                </button>
-            </div>
-            <div className="relative flex h-8 shrink-0 border-b border-border/60 transition-[color,box-shadow] has-[input:focus-visible]:border-ring has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-ring/25 has-[input:focus-visible]:ring-inset">
-                <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                <input
-                    ref={searchInput}
-                    type="search"
-                    value={search}
-                    onChange={(event) => onSearch(event.target.value)}
-                    placeholder={isRedis ? 'Pattern, e.g. user:*' : `Search ${noun}…`}
-                    aria-label={`Search ${noun}`}
-                    spellCheck={false}
-                    autoComplete="off"
-                    className="h-full min-w-0 flex-1 bg-transparent pr-2 pl-8.5 text-xs outline-none placeholder:text-muted-foreground/80 [&::-webkit-search-cancel-button]:hidden"
-                />
-                {search && (
+        <>
+            <aside
+                style={{ '--explorer-w': `${explorerWidth.width}px` } as CSSProperties}
+                className="flex max-h-72 min-h-0 shrink-0 flex-col border-b border-border/60 bg-muted/30 lg:max-h-none lg:w-(--explorer-w) lg:max-w-[60%] lg:border-r lg:border-b-0"
+            >
+                <div className="flex h-9 shrink-0 items-stretch border-b border-border/60 bg-muted/30">
+                    {switchable ? (
+                        <SearchSelect
+                            variant="toolbar"
+                            active
+                            searchable
+                            className="h-full min-w-0 flex-1 gap-2 rounded-none border-0 bg-transparent pr-2 pl-3 text-xs hover:bg-muted/60 focus-visible:-outline-offset-2 data-popup-open:bg-muted/60 [&>span:nth-child(2)]:max-w-none [&>span:nth-child(2)]:min-w-0 [&>span:nth-child(2)]:flex-1 [&>span:nth-child(2)]:text-left [&_svg]:size-3.5"
+                            aria-label="Database"
+                            searchPlaceholder="Search databases…"
+                            emptyText="No databases match"
+                            triggerIcon={<Database />}
+                            options={databases.map((name) => ({ value: name, label: databaseLabel(name) }))}
+                            value={database ?? ''}
+                            onValueChange={onDatabase}
+                        />
+                    ) : (
+                        <div className="flex min-w-0 flex-1 items-center gap-2 pr-2 pl-3">
+                            <Database className="size-3.5 shrink-0 text-muted-foreground" />
+                            <span className="truncate text-xs font-medium">{database ?? PROFILES[engine].label}</span>
+                            {database && (
+                                <span className="shrink-0 text-[11px] text-muted-foreground">
+                                    {PROFILES[engine].label}
+                                </span>
+                            )}
+                        </div>
+                    )}
                     <button
                         type="button"
-                        className="flex w-9 shrink-0 cursor-pointer items-center justify-center text-muted-foreground transition-colors outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
-                        aria-label="Clear search"
-                        title="Clear search"
-                        onClick={() => {
-                            onSearch('');
-                            searchInput.current?.focus();
-                        }}
+                        className="flex w-9 shrink-0 cursor-pointer items-center justify-center border-l border-border/60 text-muted-foreground transition-colors outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
+                        aria-label={`Refresh ${noun}`}
+                        aria-busy={status !== 'idle'}
+                        title={`${status === 'idle' ? `Refresh ${noun}` : 'Refreshing…'}${connection}`}
+                        onClick={onRefresh}
                     >
-                        <X className="size-3.5" />
+                        <RefreshCw className={cn('size-3.5', status !== 'idle' && 'animate-spin')} />
                     </button>
-                )}
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-1">
-                {error && (
-                    <div className="space-y-2 p-2">
-                        <ErrorBanner message={error} />
-                        {!running && (
-                            <p className="text-[11px] text-muted-foreground">
-                                The database is not running. Start or deploy it, then refresh.
-                            </p>
-                        )}
-                    </div>
-                )}
-                {items.map((item) => {
-                    const current = active !== null && itemKey(item) === itemKey(active);
-                    return (
-                        <div
-                            key={itemKey(item)}
-                            className={cn('group relative rounded-md hover:bg-muted', current && 'bg-muted')}
+                    <ExplorerWidthToggle {...explorerWidth} />
+                </div>
+                <div className="relative flex h-8 shrink-0 border-b border-border/60 transition-[color,box-shadow] has-[input:focus-visible]:border-ring has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-ring/25 has-[input:focus-visible]:ring-inset">
+                    <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <input
+                        ref={searchInput}
+                        type="search"
+                        value={search}
+                        onChange={(event) => onSearch(event.target.value)}
+                        placeholder={isRedis ? 'Pattern, e.g. user:*' : `Search ${noun}…`}
+                        aria-label={`Search ${noun}`}
+                        spellCheck={false}
+                        autoComplete="off"
+                        className="h-full min-w-0 flex-1 bg-transparent pr-2 pl-8.5 text-xs outline-none placeholder:text-muted-foreground/80 [&::-webkit-search-cancel-button]:hidden"
+                    />
+                    {search && (
+                        <button
+                            type="button"
+                            className="flex w-9 shrink-0 cursor-pointer items-center justify-center text-muted-foreground transition-colors outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
+                            aria-label="Clear search"
+                            title="Clear search"
+                            onClick={() => {
+                                onSearch('');
+                                searchInput.current?.focus();
+                            }}
                         >
-                            <button
-                                type="button"
-                                onClick={() => onPick(item)}
-                                aria-current={current || undefined}
-                                title={item.schema ? `${item.schema}.${item.name}` : item.name}
-                                className="flex w-full cursor-pointer items-center gap-2 rounded-md py-1.5 pr-7 pl-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                            >
-                                <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                                <span className="min-w-0 flex-1 truncate font-mono text-xs">
-                                    {item.schema && item.schema !== 'public' && item.schema !== database && (
-                                        <span className="text-muted-foreground">{item.schema}.</span>
-                                    )}
-                                    {item.name}
-                                </span>
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => onInspect(item)}
-                                aria-label={`Structure of ${item.name}`}
-                                title="Structure"
-                                className={cn(
-                                    'absolute inset-y-0 right-1 my-auto grid size-5 cursor-pointer place-items-center rounded text-muted-foreground opacity-0 outline-none group-hover:opacity-100 hover:bg-foreground/10 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring/50',
-                                    current && 'opacity-100',
-                                )}
-                            >
-                                <ListTree className="size-3.5" />
-                            </button>
+                            <X className="size-3.5" />
+                        </button>
+                    )}
+                </div>
+                <div className="min-h-0 flex-1 overflow-y-auto p-1">
+                    {error && (
+                        <div className="space-y-2 p-2">
+                            <ErrorBanner message={error} />
+                            {!running && (
+                                <p className="text-[11px] text-muted-foreground">
+                                    The database is not running. Start or deploy it, then refresh.
+                                </p>
+                            )}
                         </div>
-                    );
-                })}
-                {!error && items.length === 0 && (
-                    <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                        {busy ? 'Loading…' : `No ${noun} found.`}
-                    </p>
-                )}
-                {cursor && (
-                    <Button
-                        variant="ghost"
-                        size="sm"
-                        className="mt-1 w-full"
-                        disabled={busy}
-                        onClick={() => onMore(cursor)}
-                    >
-                        {busy && <Loader2 className="animate-spin" />}
-                        Load more
-                    </Button>
-                )}
-            </div>
-        </aside>
+                    )}
+                    {tree && schema ? (
+                        <ObjectTree
+                            key={database}
+                            {...tree}
+                            engine={engine}
+                            items={schema.items}
+                            more={cursor !== null}
+                            search={search}
+                            database={database}
+                            active={active}
+                            loading={busy}
+                        />
+                    ) : (
+                        items.map((item) => {
+                            const current = active !== null && itemKey(item) === itemKey(active);
+                            return (
+                                <button
+                                    key={itemKey(item)}
+                                    type="button"
+                                    onClick={() => onPick(item)}
+                                    aria-current={current || undefined}
+                                    title={item.name}
+                                    className={cn(
+                                        'flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/50',
+                                        current && 'bg-muted',
+                                    )}
+                                >
+                                    <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+                                    <span className="min-w-0 flex-1 truncate font-mono text-xs">{item.name}</span>
+                                </button>
+                            );
+                        })
+                    )}
+                    {!error && (!tree || !schema) && items.length === 0 && (
+                        <p className="px-2 py-6 text-center text-xs text-muted-foreground">
+                            {busy ? 'Loading…' : `No ${noun} found.`}
+                        </p>
+                    )}
+                    {cursor && (
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            className="mt-1 w-full"
+                            disabled={busy}
+                            onClick={() => onMore(cursor)}
+                        >
+                            {busy && <Loader2 className="animate-spin" />}
+                            Load more
+                        </Button>
+                    )}
+                </div>
+            </aside>
+            <ExplorerResizeHandle {...explorerWidth} />
+        </>
     );
 }
 
 /** Results sit inside the workspace frame, so they drop their own card. */
 const flush = 'rounded-none border-0 bg-transparent';
 
-function ResultTable({ result, sql }: { result: StudioQueryResponse; sql: boolean }) {
+const ResultTable = memo(function ResultTable({ result, sql }: { result: StudioQueryResponse; sql: boolean }) {
     const pagination = usePagination(result.rows, 'studio-results', 50);
     const [cell, setCell] = useState<InspectedCell | null>(null);
     const offset = (pagination.page - 1) * pagination.pageSize;
@@ -705,87 +718,7 @@ function ResultTable({ result, sql }: { result: StudioQueryResponse; sql: boolea
             <CellSheet cell={cell} onClose={() => setCell(null)} sql={sql} />
         </>
     );
-}
-
-export type View = 'data' | 'query' | 'structure' | 'diagram';
-
-const VIEWS: { value: View; label: string }[] = [
-    { value: 'data', label: 'Data' },
-    { value: 'query', label: 'Query' },
-    { value: 'structure', label: 'Structure' },
-];
-/** SQL engines declare their relations, so they alone have a diagram to draw. */
-const SQL_VIEWS: typeof VIEWS = [...VIEWS, { value: 'diagram', label: 'Diagram' }];
-const ViewList = createContext(VIEWS);
-
-const viewTab = 'h-6 rounded px-2.5 text-xs font-medium';
-const viewTabList = 'flex shrink-0 rounded-md bg-muted p-0.5';
-
-/**
- * Every view has its own toolbar, so the tabs float above them as one element: the pill can then glide across a
- * switch, and focus stays put. Belongs in the positioned workspace pane, over a `ViewTabsSpace` in each toolbar.
- */
-export function ViewTabs({ view, onView }: { view: View; onView: (view: View) => void }) {
-    const views = useContext(ViewList);
-    const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-        const index = views.findIndex(({ value }) => value === view);
-        const next = {
-            ArrowRight: (index + 1) % views.length,
-            ArrowLeft: (index + views.length - 1) % views.length,
-            Home: 0,
-            End: views.length - 1,
-        }[event.key];
-        if (next === undefined) return;
-        event.preventDefault();
-        onView(views[next].value);
-        event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus();
-    };
-
-    return (
-        <SlidingGroup
-            role="tablist"
-            aria-label="Workspace view"
-            activeKey={view}
-            pillClassName="rounded bg-card shadow-sm"
-            // The first row of a 36px toolbar, centred.
-            className={cn(viewTabList, 'absolute top-[3.5px] left-2 z-10')}
-            onKeyDown={onKeyDown}
-        >
-            {views.map(({ value, label }) => (
-                <button
-                    key={value}
-                    type="button"
-                    role="tab"
-                    aria-selected={view === value}
-                    data-active={view === value}
-                    tabIndex={view === value ? 0 : -1}
-                    onClick={() => onView(value)}
-                    className={cn(
-                        viewTab,
-                        'relative z-10 cursor-pointer transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                        view === value ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
-                    )}
-                >
-                    {label}
-                </button>
-            ))}
-        </SlidingGroup>
-    );
-}
-
-/** Holds the floating tabs' place in a toolbar. */
-export function ViewTabsSpace() {
-    const views = useContext(ViewList);
-    return (
-        <div aria-hidden="true" className={cn(viewTabList, 'invisible')}>
-            {views.map(({ value, label }) => (
-                <span key={value} className={viewTab}>
-                    {label}
-                </span>
-            ))}
-        </div>
-    );
-}
+});
 
 /** Fades a view in as it is shown. Opacity alone, so nothing the editor or tables measure ever moves. */
 const reveal = 'transition-opacity duration-150 motion-reduce:transition-none starting:opacity-0';
@@ -803,33 +736,29 @@ function ToolButton({ label, className, ...props }: ComponentProps<typeof Button
     );
 }
 
-const toolbarActions = 'ml-auto flex shrink-0 items-center gap-0.5 sm:gap-1.5';
-
-function Toolbar({ children, actions }: { children?: ReactNode; actions: ReactNode }) {
-    return (
-        <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-border/60 bg-muted/30 px-2 py-0.5 text-xs text-muted-foreground tabular-nums sm:gap-x-3">
-            <ViewTabsSpace />
-            {children}
-            <div className={toolbarActions}>{actions}</div>
-        </div>
-    );
-}
-
 function ResultSummary({ result }: { result: StudioQueryResponse }) {
     return (
         <>
-            <span>
+            <span className={headerMeta}>
                 {formatter.format(result.row_count)} {result.row_count === 1 ? 'row' : 'rows'}
             </span>
-            {result.affected_rows != null && <span>{formatter.format(result.affected_rows)} affected</span>}
-            <span>{formatter.format(result.elapsed_ms)} ms</span>
+            {result.affected_rows != null && (
+                <span className={headerMeta}>{formatter.format(result.affected_rows)} affected</span>
+            )}
+            <span className="shrink-0 @max-4xl/bar:hidden">{formatter.format(result.elapsed_ms)} ms</span>
             {result.truncated && (
-                <span className="rounded bg-amber-500/15 px-1.5 py-px font-medium text-amber-700 dark:text-amber-300">
+                <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-px font-medium text-amber-700 dark:text-amber-300">
                     Truncated
                 </span>
             )}
-            {result.notice && <span className="min-w-0 break-words">{result.notice}</span>}
         </>
+    );
+}
+
+/** Below the header, where its text is never cut. */
+function Notice({ text }: { text: string }) {
+    return (
+        <p className="shrink-0 border-b border-border/60 px-3 py-1 text-xs break-words text-muted-foreground">{text}</p>
     );
 }
 
@@ -1005,7 +934,7 @@ function TargetPicker({
 }) {
     return (
         <SearchSelect
-            aria-label="Container"
+            aria-label={`Container: ${targets.find((target) => target.key === value)?.name ?? ''}`}
             className={cn('rounded-md bg-card font-mono text-xs shadow-none', className)}
             searchPlaceholder="Search containers…"
             searchable
@@ -1033,7 +962,20 @@ function StudioHeader({ engine, picker }: { engine: StudioEngine; picker: ReactN
     );
 }
 
-export function DatabaseStudioTab({ service, targets }: { service: ServiceDetail; targets: StudioTargetState[] }) {
+/** All the studio reads of its service, so the live container figures beside these never re-render it. */
+type StudioService = Pick<ServiceDetail, 'id' | 'kind' | 'status' | 'name' | 'db_kind' | 'image'>;
+
+interface StudioTabProps {
+    service: StudioService;
+    targets: StudioTargetState[];
+}
+
+const sameStudio = (a: StudioTabProps, b: StudioTabProps) =>
+    (['id', 'kind', 'status', 'name', 'db_kind', 'image'] as const).every((key) => a.service[key] === b.service[key]) &&
+    JSON.stringify(a.targets) === JSON.stringify(b.targets);
+
+/** The page re-renders on every live sample; the studio only when something it shows has changed. */
+export const DatabaseStudioTab = memo(function DatabaseStudioTab({ service, targets }: StudioTabProps) {
     const [picked, setPicked] = useState<string | null>(null);
     if (service.kind === 'database') {
         return <Studio service={service} target={null} running={service.status === 'running'} picker={false} />;
@@ -1070,14 +1012,13 @@ export function DatabaseStudioTab({ service, targets }: { service: ServiceDetail
             target={target.key}
             engineHint={target.engine}
             running
-            // Flush in the studio's 36px toolbars, like the explorer's database switcher. The negative margin
-            // lets it fill the bar without making the row any taller.
+            // Flush in its cell of the workspace header. On a phone the name gives way to the icon and state.
             picker={picker(
-                '-my-[3.5px] h-[35px] w-32 shrink-0 gap-2 rounded-none border-0 border-x border-border/60 bg-transparent px-2.5 hover:bg-muted/60 focus-visible:ring-inset data-popup-open:bg-muted/60 sm:w-44 sm:px-3',
+                'h-full w-full gap-2 rounded-none border-0 bg-transparent px-2.5 hover:bg-muted/60 focus-visible:ring-inset data-popup-open:bg-muted/60 @max-md/bar:[&_.truncate]:hidden',
             )}
         />
     );
-}
+}, sameStudio);
 
 function Studio({
     service,
@@ -1086,7 +1027,7 @@ function Studio({
     running,
     picker,
 }: {
-    service: ServiceDetail;
+    service: StudioService;
     target: string | null;
     engineHint?: StudioEngine;
     running: boolean;
@@ -1108,10 +1049,12 @@ function Studio({
     const [view, setView] = useState<View>('data');
     const [diagramOpened, setDiagramOpened] = useState(false);
     const [diagramFocus, setDiagramFocus] = useState<{ item: StudioItem; at: number } | null>(null);
+    const [diagramSubset, setDiagramSubset] = useState<DiagramSubset | null>(null);
     const [reloads, setReloads] = useState(0);
     if (view === 'diagram' && !diagramOpened) setDiagramOpened(true);
     const databaseGone = useCallback(() => {
         setActive(null);
+        setDiagramSubset(null);
         setSelected(null);
         setSearch('');
         setPattern('');
@@ -1291,7 +1234,7 @@ function Studio({
         const onKey = (event: globalThis.KeyboardEvent) => {
             // An open cell inspector or editor takes Escape first.
             const busy =
-                '[data-slot="sheet-content"], [data-studio-editor], [role="listbox"], [role="menu"], [role="dialog"], [role="alertdialog"], [data-diagram-search]:focus:not(:placeholder-shown)';
+                '[data-slot="sheet-content"], [data-studio-editor], [data-tree-selection], [role="listbox"], [role="menu"], [role="dialog"], [role="alertdialog"], [data-diagram-search]:focus:not(:placeholder-shown)';
             if (event.key !== 'Escape' || document.querySelector(busy)) {
                 return;
             }
@@ -1343,24 +1286,81 @@ function Studio({
         fetchRows(item, same ? filter : null, same ? sort : null);
     };
 
-    const openFromDiagram = (item: StudioItem, next: View) => {
+    const openFromDiagram = useStableCallback((item: StudioItem, next: View) => {
         // The explorer's own entry carries the row estimate and type that the diagram does not.
         const listed = schema?.items.find(
             (entry) => entry.name === item.name && (!entry.schema || !item.schema || entry.schema === item.schema),
         );
         open(listed ?? item, next);
-    };
+    });
 
     const switchDatabase = (next: string) => {
         if (next === database) return;
         setActive(null);
         setFilter(null);
         setSort(null);
+        setDiagramSubset(null);
         setSelected(next);
         setSearch('');
         setPattern('');
         reset(next);
     };
+
+    const objects = useMemo(
+        () => objectsApi(`/services/${service.id}/studio`, { target: targetKey, database: target }),
+        [service.id, targetKey, target],
+    );
+    const objectChanged = (action: 'drop' | 'truncate', changed: ObjectRef[]) => {
+        const same = (item: StudioItem, object: ObjectRef) =>
+            item.name === object.name && (item.schema ?? null) === (object.schema ?? null);
+        const relations = changed.filter((object) => object.kind === 'table' || object.kind === 'view');
+        setWrites((count) => count + 1);
+        refresh();
+        if (action === 'drop' && diagramSubset) {
+            const left = diagramSubset.tables.filter((item) => !relations.some((object) => same(item, object)));
+            if (left.length !== diagramSubset.tables.length) {
+                setDiagramSubset(left.length ? { ...diagramSubset, tables: left } : null);
+            }
+        }
+        if (action === 'drop' && active && relations.some((object) => same(active, object))) {
+            setActive(null);
+            stageChanges(table, () => NO_CHANGES);
+        } else if (browseQuery) {
+            void browser.execute(browseQuery, true, selected);
+        }
+    };
+    const tableDefinition = async (item: StudioItem) => {
+        const found = await loadStructure(engine, item, read);
+        if (found.kind !== 'sql' || found.ddl.data === undefined) {
+            throw new Error((found.kind === 'sql' && found.ddl.error) || 'The definition could not be read.');
+        }
+        return found.ddl.data;
+    };
+    const toQuery = (statement: string) => {
+        setQuery(statement);
+        setView('query');
+    };
+    const refreshExplorer = () => {
+        setReloads((count) => count + 1);
+        void load();
+    };
+    const pick = (item: StudioItem) =>
+        view === 'diagram' ? setDiagramFocus({ item, at: Date.now() }) : open(item, view === 'query' ? 'data' : view);
+    const showDiagram = (items: StudioItem[]) => {
+        setDiagramSubset({ tables: items, related: items.length === 1 });
+        setDiagramFocus(null);
+        setView('diagram');
+    };
+
+    const onTreeOpen = useStableCallback((item: StudioItem) => open(item, 'data'));
+    const onTreeStructure = useStableCallback((item: StudioItem) => open(item, 'structure'));
+    const onTreePick = useStableCallback(pick);
+    const onTreeRefresh = useStableCallback(refreshExplorer);
+    const onTreeDiagram = useStableCallback(showDiagram);
+    const onTreeQuery = useStableCallback(toQuery);
+    const onTreeChanged = useStableCallback(objectChanged);
+    const onTreeDefinition = useStableCallback(tableDefinition);
+    const unlock = useCallback(() => setReadOnly(false), []);
 
     const expand = (
         <ToolButton label={expanded ? 'Restore (Esc)' : 'Expand'} onClick={() => setExpanded(!expanded)}>
@@ -1382,21 +1382,16 @@ function Studio({
             {readOnly ? <Lock /> : <LockOpen />}
         </ToolButton>
     );
-    const actions = (
-        <>
-            {active && (
-                <ToolButton
-                    label={`Query this ${noun}`}
-                    onClick={() => {
-                        seed(active);
-                        setView('query');
-                    }}
-                >
-                    <SquareTerminal />
-                </ToolButton>
-            )}
-            {expand}
-        </>
+    const actions = active && (
+        <ToolButton
+            label={`Query this ${noun}`}
+            onClick={() => {
+                seed(active);
+                setView('query');
+            }}
+        >
+            <SquareTerminal />
+        </ToolButton>
     );
     const nothingPicked = (title: string) => (
         <TableEmpty
@@ -1430,18 +1425,29 @@ function Studio({
                     error={schemaError}
                     search={search}
                     onSearch={setSearch}
-                    onRefresh={() => {
-                        setReloads((count) => count + 1);
-                        void load();
-                    }}
+                    onRefresh={refreshExplorer}
                     onMore={(cursor) => void load({ cursor })}
-                    onPick={(item) =>
-                        view === 'diagram'
-                            ? setDiagramFocus({ item, at: Date.now() })
-                            : open(item, view === 'query' ? 'data' : view)
-                    }
+                    onPick={pick}
                     active={active}
-                    onInspect={(item) => open(item, 'structure')}
+                    tree={
+                        sql
+                            ? {
+                                  api: objects,
+                                  version: schema?.items,
+                                  locked: readOnly,
+                                  onUnlock: unlock,
+                                  onPick: onTreePick,
+                                  onOpen: onTreeOpen,
+                                  onRefresh: onTreeRefresh,
+                                  onDiagram: onTreeDiagram,
+                                  onStructure: onTreeStructure,
+                                  onDefinitionToQuery: onTreeQuery,
+                                  // PostgreSQL keeps no statement for a table; it is rebuilt from the catalog.
+                                  tableDefinition: engine === 'postgres' ? onTreeDefinition : undefined,
+                                  onChanged: onTreeChanged,
+                              }
+                            : null
+                    }
                 />
                 <div
                     ref={pane}
@@ -1450,14 +1456,13 @@ function Studio({
                         expanded ? 'min-h-0 flex-1' : 'h-[36rem] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1 lg:shrink',
                     )}
                 >
-                    <ViewList.Provider value={sql ? SQL_VIEWS : VIEWS}>
-                        <ViewTabs view={view} onView={setView} />
+                    <Workspace sql={sql} view={view} onView={setView} picker={picker} expand={expand}>
                         {/* Views are hidden rather than unmounted, so pages, open cells and the editor survive a switch. */}
                         <div className={view === 'data' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-                            <Toolbar
+                            <ViewToolbar
+                                show={view === 'data'}
                                 actions={
                                     <>
-                                        {picker}
                                         {sql && active && (
                                             <>
                                                 {(uneditable ?? (readOnly ? 'Unlock writes to edit rows.' : null)) && (
@@ -1514,15 +1519,13 @@ function Studio({
                                 }
                             >
                                 {active && (
-                                    <span
-                                        title={active.name}
-                                        className="min-w-0 flex-1 truncate font-mono font-medium text-foreground sm:flex-none"
-                                    >
+                                    <span title={active.name} className={headerTitle}>
                                         {active.name}
                                     </span>
                                 )}
                                 {active && data && <ResultSummary result={data} />}
-                            </Toolbar>
+                            </ViewToolbar>
+                            {active && data?.notice && <Notice text={data.notice} />}
                             {sql && active && (
                                 <FilterBar
                                     key={table}
@@ -1593,12 +1596,11 @@ function Studio({
                         </div>
                         <div className={view === 'query' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
                             <div onKeyDownCapture={runShortcut} className="contents">
-                                <Toolbar
+                                <ViewToolbar
+                                    show={view === 'query'}
                                     actions={
                                         <>
-                                            {picker}
                                             {lock}
-                                            {expand}
                                             <Button
                                                 size="sm"
                                                 className="h-7"
@@ -1608,13 +1610,16 @@ function Studio({
                                             >
                                                 {runner.running ? <Loader2 className="animate-spin" /> : <Play />}
                                                 Run
-                                                <kbd className="font-sans text-[10px] font-normal opacity-60 max-sm:hidden">
+                                                <kbd className="font-sans text-[10px] font-normal opacity-60 @max-4xl/bar:hidden">
                                                     Ctrl/⌘ ↵
                                                 </kbd>
                                             </Button>
                                         </>
                                     }
-                                />
+                                >
+                                    {runner.result && <ResultSummary result={runner.result} />}
+                                </ViewToolbar>
+                                {runner.result?.notice && <Notice text={runner.result.notice} />}
                                 <div
                                     ref={editor}
                                     style={{ height: editorHeight.height }}
@@ -1643,11 +1648,6 @@ function Studio({
                                 onReset={editorHeight.reset}
                             />
                             <div className={cn('flex min-h-0 flex-1 flex-col', reveal)}>
-                                {runner.result && (
-                                    <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/60 px-3 py-1 text-xs text-muted-foreground tabular-nums">
-                                        <ResultSummary result={runner.result} />
-                                    </div>
-                                )}
                                 <Results
                                     result={runner.result}
                                     error={runner.error}
@@ -1667,40 +1667,21 @@ function Studio({
                         </div>
                         {view === 'structure' &&
                             (active ? (
-                                // The panel brings its own header, dressed here as the toolbar of the other views.
-                                <div className="contents [&>div>div:first-child]:bg-muted/30 [&>div>div:first-child]:py-0.5 [&>div>:last-child]:transition-opacity [&>div>:last-child]:duration-150 motion-reduce:[&>div>:last-child]:transition-none starting:[&>div>:last-child]:opacity-0">
+                                <div className={cn('flex min-h-0 flex-1 flex-col', reveal)}>
                                     <StudioStructurePanel
                                         cache={structures}
                                         engine={engine}
                                         database={database}
                                         item={active}
                                         read={read}
-                                        tabs={
-                                            <>
-                                                <ViewTabsSpace />
-                                                <div className={cn(toolbarActions, 'order-last')}>
-                                                    {picker}
-                                                    {actions}
-                                                </div>
-                                            </>
-                                        }
+                                        actions={actions}
                                         onJump={(item) => open(item, 'structure')}
-                                        onLoad={(ddl) => {
-                                            setQuery(ddl);
-                                            setView('query');
-                                        }}
+                                        onLoad={toQuery}
                                     />
                                 </div>
                             ) : (
                                 <>
-                                    <Toolbar
-                                        actions={
-                                            <>
-                                                {picker}
-                                                {actions}
-                                            </>
-                                        }
-                                    />
+                                    <ViewToolbar />
                                     <div className={cn('flex min-h-0 flex-1 flex-col', reveal)}>
                                         {nothingPicked('No structure to show')}
                                     </div>
@@ -1717,19 +1698,14 @@ function Studio({
                                     visible={view === 'diagram' && schema !== null}
                                     version={writes + reloads}
                                     focus={diagramFocus}
+                                    subset={diagramSubset}
+                                    onSubset={setDiagramSubset}
                                     onOpen={openFromDiagram}
                                     expanded={expanded}
-                                    tabs={<ViewTabsSpace />}
-                                    actions={
-                                        <>
-                                            {picker}
-                                            {expand}
-                                        </>
-                                    }
                                 />
                             </div>
                         )}
-                    </ViewList.Provider>
+                    </Workspace>
                 </div>
             </div>
         </div>

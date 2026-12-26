@@ -6,6 +6,7 @@ mod socket;
 mod transport;
 
 pub use mapping::{ResponseShape, encode_query_public, map_cli_args};
+pub use mutations::patch_swarm_spec;
 pub use socket::{DockerIo, DockerSocket};
 pub use transport::DockerApi;
 

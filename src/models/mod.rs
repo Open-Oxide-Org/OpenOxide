@@ -60,7 +60,7 @@ pub use server::{AgentStatus, ProxyMode, ProxyStatus, Server, ServerPolicy, Serv
 pub use server_metric::{ContainerMetric, MetricRange, Resolution, ServerMetric};
 pub use server_package_run::{PackageOperation, PackageRunStatus, ServerPackageRun};
 pub use server_setup::{ServerSetup, ServerSetupStatus};
-pub use service::{DeployMode, Service, ServiceKind, ServicePolicy, ServiceStatus};
+pub use service::{DeployMode, Service, ServiceKind, ServicePolicy, ServiceStatus, SwarmTarget};
 pub use service_analytics::{AccessLogCursor, ServiceTrafficBreakdown, ServiceTrafficBucket};
 pub use service_resources::{
     CertificateType, ServiceBackup, ServiceBackupPolicy, ServiceBackupRun, ServiceDomain, ServiceDomainPolicy,

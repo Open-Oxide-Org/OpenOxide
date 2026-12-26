@@ -16,6 +16,8 @@ export interface SwarmSettings {
     ulimits?: Ulimit[];
     resources?: Resources;
     pinned_node?: string;
+    pinned_node_id?: string;
+    pinned_server_id?: number;
     detach_default_network?: boolean;
 }
 

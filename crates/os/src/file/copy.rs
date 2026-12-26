@@ -31,16 +31,23 @@ impl<'a> FileCopyBuilder<'a> {
         self
     }
 
+    /// The plain `cp` program and arguments (`force(false)` semantics), for running the copy
+    /// somewhere else (such as a container entrypoint).
+    pub fn command(&self) -> (&'static str, Vec<String>) {
+        let mut args = Vec::new();
+        if self.preserve {
+            args.push("-p".to_owned());
+        }
+        args.extend([self.source.clone(), self.target.clone()]);
+        ("cp", args)
+    }
+
     pub async fn execute(self) -> ExecResult<ExecOutput> {
         if self.force {
             self.script().execute(self.executor).await
         } else {
-            let mut args = Vec::new();
-            if self.preserve {
-                args.push("-p".to_owned());
-            }
-            args.extend([self.source, self.target]);
-            self.executor.run("cp", args).await
+            let (program, args) = self.command();
+            self.executor.run(program, args).await
         }
     }
 

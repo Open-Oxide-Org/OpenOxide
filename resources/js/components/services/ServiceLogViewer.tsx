@@ -61,21 +61,27 @@ export function ServiceLogViewer({
     service,
     containers,
     className,
+    initialContainer,
+    initialReplica,
 }: {
     service: LoggedService;
     /** `null` while the server has not answered, or cannot be reached. */
     containers: LiveContainer[] | null;
     className?: string;
+    initialContainer?: string;
+    initialReplica?: string;
 }) {
     const [logs, setLogs] = useState('');
     const [loading, setLoading] = useState(true);
-    const [selected, setSelected] = useState(ALL_OPTION);
+    const [selected, setSelected] = useState<SearchSelectOption>(() =>
+        initialContainer ? { value: initialContainer, label: initialContainer } : ALL_OPTION,
+    );
     const [missing, setMissing] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const container = selected.value;
     // A Swarm service's logs are gathered from every node; one replica can be picked out of them.
     const swarm = service.deploy_mode === 'swarm' && service.kind !== 'compose';
-    const [replica, setReplica] = useState('');
+    const [replica, setReplica] = useState(initialReplica ?? '');
     const [replicas, setReplicas] = useState<SwarmTask[]>([]);
     useEffect(() => {
         if (!swarm) return;

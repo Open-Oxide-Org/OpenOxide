@@ -83,6 +83,10 @@ export function databaseEngine(service: Pick<ServiceDetail, 'db_kind' | 'image'>
     return 'postgres';
 }
 
+/** A compose service deployed with `docker stack deploy`. */
+export const isStack = (service: Pick<ServiceDetail, 'kind' | 'compose_type'>) =>
+    service.kind === 'compose' && service.compose_type?.toUpperCase() === 'STACK';
+
 /** The host collects no metrics or queries for MySQL and MariaDB. */
 export const hasInsights = (engine: DatabaseEngine) => engine !== 'mysql' && engine !== 'mariadb';
 
@@ -98,7 +102,9 @@ export function tabsForService(
         const at = tabs.indexOf('Monitoring') + 1;
         tabs = [...tabs.slice(0, at), 'DB Metrics', 'Queries', ...tabs.slice(at)];
     }
-    if (service.kind === 'compose' || service.deploy_mode !== 'swarm' || isLibsql(service)) return tabs;
+    const swarmTasks =
+        service.kind === 'compose' ? isStack(service) : service.deploy_mode === 'swarm' && !isLibsql(service);
+    if (!swarmTasks) return tabs;
     const at = tabs.indexOf('Deployments') + 1;
     return [...tabs.slice(0, at), 'Swarm Tasks', ...tabs.slice(at)];
 }

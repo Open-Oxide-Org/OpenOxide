@@ -2,6 +2,17 @@
 
 Notable changes per release. Dates are tag dates (UTC). Release assets and notes are on the [Releases page](https://github.com/open-Oxide-Org/OpenOxide/releases). Entries are summarized from the tagged commit messages. Versions follow `v0.x.y` while the project is pre-1.0.
 
+## [v0.1.24] - 2026-12-26
+
+- feat: choose a Swarm target for a service; new services default to Swarm on servers that are in a cluster
+- feat: stack deploys, node pinning, task locations, and backups and file access on the node that runs the task
+- feat: Swarm workload view, drain previews, cluster cleanup, moving servers between clusters, and alerts
+- feat: Database Studio object tree with context menu, and a new workspace header and ERD diagram
+- fix: Database Studio lag; MySQL 8 permissions in `openoxide-host`
+- fix: the Swarm node sheet applies availability, role and label changes only on Save
+- docs: new README with screenshots and benchmarks
+- upgrade: runs one migration (Swarm target on services); update connected agents to get the new Swarm and Database Studio permissions
+
 ## [v0.1.23] - 2026-12-25
 
 - fix: the Analytics world map stayed empty; the panel now downloads DB-IP's free country database (`OPENOXIDE_GEOIP_DOWNLOAD`, `OPENOXIDE_GEOIP_DB`)

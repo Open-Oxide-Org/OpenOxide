@@ -12,6 +12,8 @@ pub mod analytics_syncs;
 pub mod backup_objects;
 pub mod backup_restores;
 pub mod db_studio;
+pub mod db_studio_objects;
+pub mod db_studio_truncations;
 pub mod environment_variables;
 pub mod environments;
 pub mod service_analytics;

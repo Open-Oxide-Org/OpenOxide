@@ -49,7 +49,6 @@ import {
     type CSSProperties,
     Fragment,
     memo,
-    type ReactNode,
     type RefObject,
     useCallback,
     useContext,
@@ -67,6 +66,7 @@ import {
     type DiagramRelation,
     type DiagramTable,
     loadSchemaGraph,
+    scopedGraph,
     type SchemaGraph,
 } from '../../../lib/studioDiagram';
 import type { StudioRead } from '../../../lib/studioStructure';
@@ -116,6 +116,7 @@ import {
 } from './diagramLayout';
 import { lengthOf } from './diagramRouting';
 import { typeFamily, typeParts } from './diagramTypeColor';
+import { ViewToolbar } from './WorkspaceHeader';
 
 type TableView = 'data' | 'structure';
 
@@ -171,13 +172,14 @@ function KeyIcon({ role, className }: { role: KeyRole; className: string }) {
     return <Icon aria-label={label} className={cn('shrink-0', color, className)} />;
 }
 
-function ColumnRow({
+const ColumnRow = memo(function ColumnRow({
     column,
     prefs,
     lit,
     table,
     relation,
-    target,
+    targetId,
+    targetName,
 }: {
     column: DiagramColumn;
     prefs: DiagramPrefs;
@@ -185,8 +187,9 @@ function ColumnRow({
     table: string;
     /** The line this column starts, when it is a foreign key. */
     relation: string | undefined;
-    /** The table that line leads to. */
-    target: { id: string; name: string } | undefined;
+    /** The table that line leads to, passed as values so an unchanged row is not rendered again. */
+    targetId: string | undefined;
+    targetName: string | undefined;
 }) {
     const highlight = useContext(Highlight);
     const goTo = useContext(GoToTable);
@@ -227,7 +230,7 @@ function ColumnRow({
                     {column.name}
                 </span>
                 {prefs.keys && roles[1] && <KeyIcon role={roles[1]} className="size-2.5 self-center" />}
-                {target && (
+                {targetId !== undefined && (
                     <span className="relative ml-auto size-3 shrink-0 self-center">
                         <span
                             aria-hidden
@@ -236,11 +239,11 @@ function ColumnRow({
                         <button
                             type="button"
                             className="nodrag absolute -inset-0.5 flex cursor-pointer items-center justify-center rounded text-info opacity-0 transition-opacity outline-none group-hover/row:opacity-100 hover:bg-info/15 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring/50 [@media(hover:none)]:opacity-100"
-                            aria-label={`Go to ${target.name}`}
-                            title={`Go to ${target.name}`}
+                            aria-label={`Go to ${targetName}`}
+                            title={`Go to ${targetName}`}
                             onClick={(event) => {
                                 event.stopPropagation();
-                                goTo(target.id, relation);
+                                goTo(targetId, relation);
                             }}
                             onDoubleClick={(event) => event.stopPropagation()}
                         >
@@ -262,7 +265,7 @@ function ColumnRow({
             </span>
         </div>
     );
-}
+});
 
 const summaryTitle = (table: DiagramTable) =>
     [`${table.columns.length} columns`, table.rows ? `about ${table.rows.toLocaleString('en')} rows` : null]
@@ -295,11 +298,15 @@ const CardContent = memo(function CardContent({ id, table, prefs, foreignKeys }:
     const note = tableNote(table);
     const columns = shownColumns(table, prefs.columns);
     const indexes = shownIndexes(table, prefs);
-    const keyOf = new Map(
-        foreignKeys.map((key) => {
-            const [column, relation, parent, name] = JSON.parse(key) as [string, string, string, string];
-            return [column, { relation, target: { id: parent, name } }];
-        }),
+    const keyOf = useMemo(
+        () =>
+            new Map(
+                foreignKeys.map((key) => {
+                    const [column, relation, parent, name] = JSON.parse(key) as [string, string, string, string];
+                    return [column, { relation, id: parent, name }];
+                }),
+            ),
+        [foreignKeys],
     );
     const divider = dividerRow(columns);
     const jumps = (
@@ -380,7 +387,8 @@ const CardContent = memo(function CardContent({ id, table, prefs, foreignKeys }:
                                 lit={lit.includes(column.name)}
                                 table={id}
                                 relation={keyOf.get(column.name)?.relation}
-                                target={keyOf.get(column.name)?.target}
+                                targetId={keyOf.get(column.name)?.id}
+                                targetName={keyOf.get(column.name)?.name}
                             />
                         </Fragment>
                     ))}
@@ -529,6 +537,10 @@ function Lights({
         const began = performance.now();
         let frame = 0;
         const draw = (now: number) => {
+            if (!group.current?.checkVisibility()) {
+                frame = requestAnimationFrame(draw);
+                return;
+            }
             const zoom = Math.max(flow.getState().transform[2], ZOOM_FLOOR);
             const scale = Math.min(Math.max(zoom, LIGHT_ZOOM[0]), LIGHT_ZOOM[1]) / zoom;
             // Rounded as `--erd-zoom` is, for the dashes to match.
@@ -683,6 +695,23 @@ const RelationLine = memo(function RelationLine({ id, source, target, data }: Ed
 const nodeTypes = { table: TableCard };
 const edgeTypes = { relation: RelationLine };
 const FIT = { padding: 0.08, maxZoom: 1 };
+const PRO_OPTIONS = { hideAttribution: true };
+const MINIMAP_STYLE = { width: 140, height: 90 };
+const FLOW_STYLE = {
+    '--xy-background-color': 'var(--erd-canvas)',
+    '--xy-controls-button-background-color': 'var(--card)',
+    '--xy-controls-button-background-color-hover': 'var(--accent)',
+    '--xy-controls-button-color': 'var(--muted-foreground)',
+    '--xy-controls-button-color-hover': 'var(--foreground)',
+    '--xy-controls-button-border-color': 'var(--border)',
+    '--xy-background-pattern-dots-color': 'color-mix(in srgb, var(--foreground) 16%, transparent)',
+    '--xy-background-pattern-color': 'var(--xy-background-pattern-dots-color)',
+} as CSSProperties;
+
+/** A hidden canvas has no size, which React Flow reports as error 004; it measures again when shown. */
+const onFlowError = (code: string, message: string) => {
+    if (code !== '004') console.warn(message);
+};
 
 /** Past this many tables, gliding between arrangements stutters. */
 const LARGE_SCHEMA = 60;
@@ -691,6 +720,10 @@ const WAVE_MS = 450;
 const ENTER_MS = 1700;
 /** The longest a drifting light takes, and how many can be under way. */
 const DRIFT_MS = 2400;
+/** Past this many tables, idle lights cost more frames than they are worth; hover and selection still light up. */
+const AMBIENT_TABLES = 12;
+/** How far the zoom moves, as a ratio's log, before the canvas is restyled mid-gesture. */
+const ZOOM_STEP = 0.2;
 /** Below this zoom, rows are too small to read and cards show their name alone. */
 const FAR_ZOOM = 0.45;
 /** The diagram opens at least this close; a larger one opens on its busiest table. */
@@ -746,7 +779,16 @@ const TOGGLES: [keyof DiagramPrefs & ('types' | 'keys' | 'indexes' | 'nullabilit
     ['nullability', 'Nullability (?)'],
 ];
 
-function ViewOptions({ prefs, onChange }: { prefs: DiagramPrefs; onChange: (next: Partial<DiagramPrefs>) => void }) {
+function ViewOptions({
+    prefs,
+    scoped,
+    onChange,
+}: {
+    prefs: DiagramPrefs;
+    /** A scoped diagram shows what was asked for, related or not. */
+    scoped: boolean;
+    onChange: (next: Partial<DiagramPrefs>) => void;
+}) {
     const row = (label: string, checked: boolean, change: (checked: boolean) => void) => (
         <div key={label} className="flex items-center justify-between gap-4 px-2.5 py-1">
             <span>{label}</span>
@@ -786,7 +828,8 @@ function ViewOptions({ prefs, onChange }: { prefs: DiagramPrefs; onChange: (next
                     </div>
                 </div>
                 {TOGGLES.map(([key, label]) => row(label, prefs[key], (checked) => onChange({ [key]: checked })))}
-                {row('Hide unrelated tables', prefs.hideUnrelated, (hideUnrelated) => onChange({ hideUnrelated }))}
+                {!scoped &&
+                    row('Hide unrelated tables', prefs.hideUnrelated, (hideUnrelated) => onChange({ hideUnrelated }))}
                 {row('Minimap', prefs.minimap, (minimap) => onChange({ minimap }))}
                 <p className="mt-1 border-t border-border/60 px-2.5 pt-1.5 text-xs text-muted-foreground">
                     Fork: many. Bar: one. Circle: optional. Dashed line: nullable foreign key. ?: nullable.
@@ -870,9 +913,12 @@ function RelationCard({
 interface CanvasProps {
     graph: SchemaGraph;
     prefs: DiagramPrefs;
-    positionsKey: string;
+    /** Where dragged places are kept; `null` keeps none. */
+    positionsKey: string | null;
     /** Changes to throw away the dragged places. */
     arranged: number;
+    /** A hidden canvas is kept, so returning to it lays nothing out again. */
+    visible: boolean;
     /** Changes when the space around the canvas does. */
     expanded: boolean;
     flow: RefObject<ReactFlowInstance<TableNode, RelationEdge> | null>;
@@ -888,6 +934,7 @@ const DiagramCanvas = memo(function DiagramCanvas({
     prefs,
     positionsKey,
     arranged,
+    visible,
     expanded,
     flow,
     viewport,
@@ -904,6 +951,8 @@ const DiagramCanvas = memo(function DiagramCanvas({
     /** Where the cards rest; lines are routed from these, so only a finished move reroutes them. */
     const [placed, setPlaced] = useState<Map<string, Rect>>(() => new Map());
     const [picked, setPicked] = useState<string | null>(null);
+    // Its card would otherwise stay as an unseen dialog, which holds Escape from the studio.
+    if (!visible && picked !== null) setPicked(null);
     // Only what changes a table's size or place lays the diagram out again.
     const { layout, columns, types, keys, indexes, nullability } = prefs;
     const shape = useMemo<DiagramPrefs>(
@@ -913,11 +962,11 @@ const DiagramCanvas = memo(function DiagramCanvas({
 
     useEffect(() => {
         const slot = arrangement(shape);
-        const positions = stored<Positions>(positionsKey);
+        const positions: Positions = positionsKey === null ? {} : stored<Positions>(positionsKey);
         if (lastArranged.current !== arranged) {
             lastArranged.current = arranged;
             delete positions[slot];
-            store(positionsKey, positions);
+            if (positionsKey !== null) store(positionsKey, positions);
         }
         const rects = layoutTables(graph, shape);
         setEntering(true);
@@ -984,6 +1033,7 @@ const DiagramCanvas = memo(function DiagramCanvas({
     useEffect(() => {
         if (wasExpanded.current === expanded) return;
         wasExpanded.current = expanded;
+        if (!container.current?.clientWidth) return;
         const timer = window.setTimeout(() => void flow.current?.fitView({ ...FIT, duration: 200 }), 80);
         return () => window.clearTimeout(timer);
     }, [expanded, flow]);
@@ -1018,7 +1068,8 @@ const DiagramCanvas = memo(function DiagramCanvas({
 
     // At rest a few lines at a time carry a light, one setting out after another; more when all are in view.
     useEffect(() => {
-        if (entering || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        if (!visible || entering || graph.tables.length > AMBIENT_TABLES) return;
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
         let turn = 0;
         const timer = window.setInterval(() => {
             const view = container.current?.getBoundingClientRect();
@@ -1039,7 +1090,7 @@ const DiagramCanvas = memo(function DiagramCanvas({
             window.clearInterval(timer);
             highlight.drift(null);
         };
-    }, [entering, highlight]);
+    }, [visible, entering, graph, highlight]);
 
     const isolated = useMemo(() => {
         const related = relatedIds(graph.relations);
@@ -1055,12 +1106,16 @@ const DiagramCanvas = memo(function DiagramCanvas({
         };
     }, [graph, placed, shape]);
 
-    // Zoom reaches the cards as CSS, so zooming never re-renders them.
-    const zoomed = useCallback((zoom: number) => {
+    // Zoom reaches the cards as CSS, so zooming never re-renders them. Every element inherits it, so a
+    // gesture restyles the canvas in steps rather than on each frame.
+    const applied = useRef(0);
+    const zoomed = useCallback((zoom: number, settled = true) => {
         const element = container.current;
         if (!element) return;
-        element.style.setProperty('--erd-zoom', String(Math.round(zoom * 50) / 50 || 0.02));
         element.dataset.lod = zoom < FAR_ZOOM ? 'far' : 'near';
+        if (!settled && Math.abs(Math.log(zoom / applied.current)) < ZOOM_STEP) return;
+        applied.current = zoom;
+        element.style.setProperty('--erd-zoom', String(Math.round(zoom * 50) / 50 || 0.02));
     }, []);
 
     const dismiss = useCallback(() => {
@@ -1082,14 +1137,60 @@ const DiagramCanvas = memo(function DiagramCanvas({
         (_: unknown, __: unknown, moved: TableNode[]) => {
             highlight.hold(false);
             const slot = arrangement(shape);
-            const positions = stored<Positions>(positionsKey);
-            positions[slot] = { ...positions[slot] };
-            for (const node of moved) positions[slot][node.id] = node.position;
-            store(positionsKey, positions);
+            if (positionsKey !== null) {
+                const positions = stored<Positions>(positionsKey);
+                positions[slot] = { ...positions[slot] };
+                for (const node of moved) positions[slot][node.id] = node.position;
+                store(positionsKey, positions);
+            }
             setPlaced((before) => new Map([...before, ...moved.map((node) => [node.id, rectOf(node)] as const)]));
         },
         [shape, positionsKey, highlight],
     );
+
+    const onInit = useCallback(
+        (instance: ReactFlowInstance<TableNode, RelationEdge>) => {
+            flow.current = instance;
+            zoomed(instance.getZoom());
+        },
+        [flow, zoomed],
+    );
+    const onMove = useCallback((_: unknown, next: Viewport) => zoomed(next.zoom, false), [zoomed]);
+    const onMoveStart = useCallback(() => highlight.hold(true), [highlight]);
+    const onMoveEnd = useCallback(
+        (_: unknown, next: Viewport) => {
+            zoomed(next.zoom);
+            highlight.hold(false);
+            viewport.current = next;
+        },
+        [zoomed, highlight, viewport],
+    );
+    const onNodeDragStart = useCallback(() => {
+        setGliding(false);
+        highlight.hold(true);
+    }, [highlight]);
+    const onNodeClick = useCallback(
+        (_: unknown, node: TableNode) => {
+            setPicked(null);
+            onSelect(node.id);
+        },
+        [onSelect],
+    );
+    const onEdgeClick = useCallback(
+        (_: unknown, edge: RelationEdge) => {
+            setPicked(edge.id);
+            onSelect(edge.id);
+        },
+        [onSelect],
+    );
+    const onNodeDoubleClick = useCallback(
+        (_: unknown, node: TableNode) => {
+            if (!node.data.table.external) onOpen(node.data.table, 'data');
+        },
+        [onOpen],
+    );
+    const onHover = useCallback((_: unknown, item: { id: string }) => highlight.hover(item.id), [highlight]);
+    const onUnhover = useCallback(() => highlight.hover(null), [highlight]);
 
     return (
         <Highlight.Provider value={highlight}>
@@ -1109,63 +1210,35 @@ const DiagramCanvas = memo(function DiagramCanvas({
                                 nodeTypes={nodeTypes}
                                 edgeTypes={edgeTypes}
                                 onNodesChange={onNodesChange}
-                                onInit={(instance) => {
-                                    flow.current = instance;
-                                    zoomed(instance.getZoom());
-                                }}
-                                onMove={(_, next) => zoomed(next.zoom)}
+                                onInit={onInit}
+                                onMove={onMove}
                                 defaultViewport={viewport.current ?? undefined}
-                                onMoveStart={() => highlight.hold(true)}
-                                onMoveEnd={(_, next) => {
-                                    highlight.hold(false);
-                                    viewport.current = next;
-                                }}
-                                onNodeDragStart={() => {
-                                    setGliding(false);
-                                    highlight.hold(true);
-                                }}
+                                onMoveStart={onMoveStart}
+                                onMoveEnd={onMoveEnd}
+                                onNodeDragStart={onNodeDragStart}
                                 onNodeDragStop={remember}
-                                onNodeClick={(_, node) => {
-                                    setPicked(null);
-                                    onSelect(node.id);
-                                }}
-                                onEdgeClick={(_, edge) => {
-                                    setPicked(edge.id);
-                                    onSelect(edge.id);
-                                }}
-                                onEdgeMouseEnter={(_, edge) => highlight.hover(edge.id)}
-                                onEdgeMouseLeave={() => highlight.hover(null)}
-                                onNodeDoubleClick={(_, node) => {
-                                    if (!node.data.table.external) onOpen(node.data.table, 'data');
-                                }}
-                                onNodeMouseEnter={(_, node) => highlight.hover(node.id)}
-                                onNodeMouseLeave={() => highlight.hover(null)}
+                                onNodeClick={onNodeClick}
+                                onEdgeClick={onEdgeClick}
+                                onEdgeMouseEnter={onHover}
+                                onEdgeMouseLeave={onUnhover}
+                                onNodeDoubleClick={onNodeDoubleClick}
+                                onNodeMouseEnter={onHover}
+                                onNodeMouseLeave={onUnhover}
                                 onPaneClick={dismiss}
+                                onError={onFlowError}
                                 nodesConnectable={false}
                                 selectNodesOnDrag={false}
                                 zoomOnDoubleClick={false}
                                 onlyRenderVisibleElements={graph.tables.length > VIRTUALIZE_ABOVE}
                                 minZoom={0.03}
                                 maxZoom={2}
-                                proOptions={{ hideAttribution: true }}
+                                proOptions={PRO_OPTIONS}
                                 className={cn(
                                     '[&_.react-flow\\_\\_controls]:overflow-hidden [&_.react-flow\\_\\_controls]:rounded-lg [&_.react-flow\\_\\_node:focus-visible>div]:ring-2 [&_.react-flow\\_\\_node:focus-visible>div]:ring-info',
                                     gliding &&
                                         '[&_.react-flow\\_\\_node]:transition-transform [&_.react-flow\\_\\_node]:duration-250 motion-reduce:[&_.react-flow\\_\\_node]:transition-none',
                                 )}
-                                style={
-                                    {
-                                        '--xy-background-color': 'var(--erd-canvas)',
-                                        '--xy-controls-button-background-color': 'var(--card)',
-                                        '--xy-controls-button-background-color-hover': 'var(--accent)',
-                                        '--xy-controls-button-color': 'var(--muted-foreground)',
-                                        '--xy-controls-button-color-hover': 'var(--foreground)',
-                                        '--xy-controls-button-border-color': 'var(--border)',
-                                        '--xy-background-pattern-dots-color':
-                                            'color-mix(in srgb, var(--foreground) 16%, transparent)',
-                                        '--xy-background-pattern-color': 'var(--xy-background-pattern-dots-color)',
-                                    } as CSSProperties
-                                }
+                                style={FLOW_STYLE}
                             >
                                 <Background gap={24} />
                                 <Controls position="bottom-left" showInteractive={false} fitViewOptions={FIT} />
@@ -1196,7 +1269,7 @@ const DiagramCanvas = memo(function DiagramCanvas({
                                         zoomable
                                         ariaLabel="Diagram minimap"
                                         position="bottom-right"
-                                        style={{ width: 140, height: 90 }}
+                                        style={MINIMAP_STYLE}
                                         className="overflow-hidden rounded-lg border border-border max-sm:hidden"
                                         bgColor="var(--card)"
                                         maskColor="color-mix(in srgb, var(--foreground) 10%, transparent)"
@@ -1212,6 +1285,17 @@ const DiagramCanvas = memo(function DiagramCanvas({
     );
 });
 
+export interface DiagramSubset {
+    tables: StudioItem[];
+    /** Also shows the tables one foreign key away. */
+    related: boolean;
+}
+
+const findTable = (graph: SchemaGraph, item: StudioItem) =>
+    graph.tables.find(
+        (entry) => entry.name === item.name && (!item.schema || !entry.schema || entry.schema === item.schema),
+    );
+
 export interface DiagramProps {
     engine: StudioEngine;
     /** Names the database, for remembered preferences and exported files. */
@@ -1224,14 +1308,15 @@ export interface DiagramProps {
     version: number;
     /** A table picked in the explorer. */
     focus: { item: StudioItem; at: number } | null;
+    /** The tables to draw instead of the whole schema. */
+    subset: DiagramSubset | null;
+    onSubset: (next: DiagramSubset | null) => void;
     onOpen: (item: StudioItem, view: TableView) => void;
     /** Whether the studio fills the window. */
     expanded: boolean;
-    tabs: ReactNode;
-    actions: ReactNode;
 }
 
-export function StudioDiagramPanel({
+export const StudioDiagramPanel = memo(function StudioDiagramPanel({
     engine,
     scope,
     name,
@@ -1239,10 +1324,10 @@ export function StudioDiagramPanel({
     visible,
     version,
     focus,
+    subset,
+    onSubset,
     onOpen,
     expanded,
-    tabs,
-    actions,
 }: DiagramProps) {
     const storageKey = `studio-diagram:${scope}`;
     const [saved, setSaved] = useState(() => stored<Partial<DiagramPrefs>>(storageKey));
@@ -1251,6 +1336,8 @@ export function StudioDiagramPanel({
     const [loading, setLoading] = useState(false);
     const [reloads, setReloads] = useState(0);
     const loaded = useRef<string | null>(null);
+    /** The load the graph on screen came from. */
+    const [current, setCurrent] = useState<string | null>(null);
     const wanted = `${version}:${reloads}`;
 
     useEffect(() => {
@@ -1262,6 +1349,7 @@ export function StudioDiagramPanel({
             (next) => {
                 if (loaded.current !== wanted) return;
                 setGraph(next);
+                setCurrent(wanted);
                 setLoading(false);
             },
             (failure: unknown) => {
@@ -1280,17 +1368,37 @@ export function StudioDiagramPanel({
         store(storageKey, merged);
     };
 
+    const seeds = useMemo(() => {
+        if (!graph || !subset) return null;
+        return new Set(subset.tables.flatMap((item) => findTable(graph, item)?.id ?? []));
+    }, [graph, subset]);
+
     const shown = useMemo<SchemaGraph | null>(() => {
-        if (!graph || !prefs.hideUnrelated) return graph;
+        if (!graph) return null;
+        if (seeds) return scopedGraph(graph, seeds, subset!.related);
+        if (!prefs.hideUnrelated) return graph;
         const related = relatedIds(graph.relations);
         return { ...graph, tables: graph.tables.filter((table) => related.has(table.id)) };
-    }, [graph, prefs.hideUnrelated]);
+    }, [graph, seeds, subset, prefs.hideUnrelated]);
+
+    // Only a graph that is up to date can say a table is not in it.
+    useEffect(() => {
+        if (!subset || !seeds || seeds.size || current !== wanted) return;
+        toast.info(`${subset.tables.map((item) => item.name).join(', ')} is not in the diagram.`);
+        onSubset(null);
+    }, [subset, seeds, current, wanted, onSubset]);
 
     const flow = useRef<ReactFlowInstance<TableNode, RelationEdge> | null>(null);
     const canvas = useRef<HTMLDivElement>(null);
-    const viewport = useRef<Viewport | null>(null);
+    // Each scope starts from its own fit, not the last one's pan and zoom.
+    const viewport = useMemo<{ current: Viewport | null; subset: DiagramSubset | null }>(
+        () => ({ current: null, subset }),
+        [subset],
+    );
     const [arranged, setArranged] = useState(0);
     const [highlight] = useState(createHighlightStore);
+    const [drawn, setDrawn] = useState(false);
+    if (visible && !drawn) setDrawn(true);
     useEffect(() => highlight.graph(shown), [highlight, shown]);
 
     const [search, setSearch] = useState('');
@@ -1326,16 +1434,15 @@ export function StudioDiagramPanel({
         if (!focus || !shown || handledFocus.current === focus.at) return;
         handledFocus.current = focus.at;
         const { item } = focus;
-        const table = shown.tables.find(
-            (entry) => entry.name === item.name && (!item.schema || !entry.schema || entry.schema === item.schema),
-        );
-        if (!table) {
-            toast.info(`${item.name} is not in the diagram.`);
+        const table = findTable(shown, item);
+        if (table) {
+            highlight.select(table.id);
+            centre([table.id]);
             return;
         }
-        highlight.select(table.id);
-        centre([table.id]);
-    }, [focus, shown, centre, highlight]);
+        if (graph && findTable(graph, item)) onSubset({ tables: [item], related: true });
+        else toast.info(`${item.name} is not in the diagram.`);
+    }, [focus, graph, shown, centre, highlight, onSubset]);
 
     const open = useCallback(
         (table: DiagramTable, view: TableView) => onOpen({ name: table.name, schema: table.schema }, view),
@@ -1356,15 +1463,104 @@ export function StudioDiagramPanel({
     const LayoutIcon = LAYOUT_ICONS[prefs.layout];
     const notice = graph?.truncated
         ? 'The schema is too large to read at once, so this diagram is incomplete.'
-        : graph && graph.tables.length > 0 && graph.relations.length === 0
-          ? 'No foreign keys are declared, so tables have no relations to draw.'
-          : null;
+        : seeds?.size && !shown?.relations.length
+          ? 'No foreign keys between these tables.'
+          : !subset && graph && graph.tables.length > 0 && graph.relations.length === 0
+            ? 'No foreign keys are declared, so tables have no relations to draw.'
+            : null;
+    const extra = seeds && shown ? shown.tables.length - seeds.size : 0;
+    const scopeLabel =
+        seeds && subset
+            ? [
+                  seeds.size === 1
+                      ? subset.tables.find((item) => graph && findTable(graph, item))?.name
+                      : `${seeds.size} selected${subset.related ? '' : ' tables'}`,
+                  extra > 0 && `${extra} related`,
+              ]
+                  .filter(Boolean)
+                  .join(' + ')
+            : null;
 
     return (
         <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-border/60 bg-muted/30 px-2 py-0.5 text-xs text-muted-foreground tabular-nums sm:gap-x-2">
-                {tabs}
-                <div className="relative min-w-32 flex-1 sm:max-w-56 sm:min-w-24">
+            <ViewToolbar
+                show={visible}
+                actions={
+                    <>
+                        <Tool
+                            label={prefs.columns === 'all' ? 'Show key columns only' : 'Show all columns'}
+                            aria-pressed={prefs.columns === 'all'}
+                            disabled={empty}
+                            className={cn(
+                                '[&_svg]:size-3.5',
+                                prefs.columns === 'all' ? 'bg-accent text-foreground' : 'text-muted-foreground',
+                            )}
+                            onClick={() => change({ columns: prefs.columns === 'all' ? 'keys' : 'all' })}
+                        >
+                            <Columns3 />
+                        </Tool>
+                        <DropdownMenu>
+                            <DropdownMenuTrigger
+                                disabled={empty}
+                                render={
+                                    <Tool label={`Layout: ${LAYOUTS[prefs.layout]}`}>
+                                        <LayoutIcon />
+                                    </Tool>
+                                }
+                            />
+                            <DropdownMenuContent align="end" className="min-w-48">
+                                {(Object.keys(LAYOUTS) as Layout[]).map((layout) => {
+                                    const Icon = LAYOUT_ICONS[layout];
+                                    return (
+                                        <Fragment key={layout}>
+                                            {layout === 'circle' && <DropdownMenuSeparator />}
+                                            <DropdownMenuItem
+                                                role="menuitemradio"
+                                                aria-checked={prefs.layout === layout}
+                                                onClick={() => change({ layout })}
+                                            >
+                                                <Icon />
+                                                {LAYOUTS[layout]}
+                                                {prefs.layout === layout && <Check className="ml-auto" />}
+                                            </DropdownMenuItem>
+                                        </Fragment>
+                                    );
+                                })}
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem onClick={() => setArranged((count) => count + 1)}>
+                                    <Wand2 />
+                                    Auto-arrange
+                                </DropdownMenuItem>
+                            </DropdownMenuContent>
+                        </DropdownMenu>
+                        <ViewOptions prefs={prefs} scoped={subset !== null} onChange={change} />
+                        <DropdownMenu>
+                            <DropdownMenuTrigger
+                                disabled={empty}
+                                render={
+                                    <Tool label="Export diagram">
+                                        <Download />
+                                    </Tool>
+                                }
+                            />
+                            <DropdownMenuContent align="end" className="min-w-40">
+                                <DropdownMenuItem onClick={() => save('svg')}>
+                                    <FileCode2 />
+                                    Export as SVG
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => save('png')}>
+                                    <ImageIcon />
+                                    Export as PNG
+                                </DropdownMenuItem>
+                            </DropdownMenuContent>
+                        </DropdownMenu>
+                        <Tool label="Reload schema" disabled={loading} onClick={() => setReloads((count) => count + 1)}>
+                            <RefreshCw className={cn(loading && 'animate-spin')} />
+                        </Tool>
+                    </>
+                }
+            >
+                <div className="relative min-w-28 flex-1 @3xl/bar:max-w-56">
                     <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2" />
                     <input
                         data-diagram-search
@@ -1378,7 +1574,11 @@ export function StudioDiagramPanel({
                         }}
                         aria-label="Find tables"
                         placeholder="Find tables…"
-                        className="h-7 w-full rounded-md border border-border/60 bg-card pr-16 pl-7 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+                        className={cn(
+                            'h-7 w-full rounded-md border border-border/60 bg-card pl-7 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring/50',
+                            // Room for the match count and the clear button, only once there is something to count.
+                            search ? 'pr-16' : 'pr-1.5',
+                        )}
                     />
                     {shown && term && (
                         <span role="status" className="pointer-events-none absolute top-1/2 right-6 -translate-y-1/2">
@@ -1398,85 +1598,30 @@ export function StudioDiagramPanel({
                     )}
                 </div>
                 {shown && (
-                    <span className="max-2xl:hidden">
+                    <span className="shrink-0 @max-5xl/bar:hidden">
                         {shown.tables.length} {shown.tables.length === 1 ? 'table' : 'tables'} ·{' '}
                         {shown.relations.length} {shown.relations.length === 1 ? 'relation' : 'relations'}
                     </span>
                 )}
-                <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-0.5 sm:gap-1">
-                    <Tool
-                        label={prefs.columns === 'all' ? 'Show key columns only' : 'Show all columns'}
-                        aria-pressed={prefs.columns === 'all'}
-                        disabled={empty}
-                        className={cn(
-                            '[&_svg]:size-3.5',
-                            prefs.columns === 'all' ? 'bg-accent text-foreground' : 'text-muted-foreground',
-                        )}
-                        onClick={() => change({ columns: prefs.columns === 'all' ? 'keys' : 'all' })}
-                    >
-                        <Columns3 />
-                    </Tool>
-                    <DropdownMenu>
-                        <DropdownMenuTrigger
-                            disabled={empty}
-                            render={
-                                <Tool label={`Layout: ${LAYOUTS[prefs.layout]}`}>
-                                    <LayoutIcon />
-                                </Tool>
-                            }
+            </ViewToolbar>
+            {subset && scopeLabel && (
+                <div className="flex shrink-0 items-center gap-3 border-b border-border/60 px-3 py-1 text-xs">
+                    <span role="status" className="min-w-0 flex-1 truncate font-medium" title={scopeLabel}>
+                        {scopeLabel}
+                    </span>
+                    <label className="flex shrink-0 cursor-pointer items-center gap-2 text-muted-foreground">
+                        Include related tables
+                        <Switch
+                            aria-label="Include related tables"
+                            checked={subset.related}
+                            onCheckedChange={(related) => onSubset({ ...subset, related })}
                         />
-                        <DropdownMenuContent align="end" className="min-w-48">
-                            {(Object.keys(LAYOUTS) as Layout[]).map((layout) => {
-                                const Icon = LAYOUT_ICONS[layout];
-                                return (
-                                    <Fragment key={layout}>
-                                        {layout === 'circle' && <DropdownMenuSeparator />}
-                                        <DropdownMenuItem
-                                            role="menuitemradio"
-                                            aria-checked={prefs.layout === layout}
-                                            onClick={() => change({ layout })}
-                                        >
-                                            <Icon />
-                                            {LAYOUTS[layout]}
-                                            {prefs.layout === layout && <Check className="ml-auto" />}
-                                        </DropdownMenuItem>
-                                    </Fragment>
-                                );
-                            })}
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem onClick={() => setArranged((count) => count + 1)}>
-                                <Wand2 />
-                                Auto-arrange
-                            </DropdownMenuItem>
-                        </DropdownMenuContent>
-                    </DropdownMenu>
-                    <ViewOptions prefs={prefs} onChange={change} />
-                    <DropdownMenu>
-                        <DropdownMenuTrigger
-                            disabled={empty}
-                            render={
-                                <Tool label="Export diagram">
-                                    <Download />
-                                </Tool>
-                            }
-                        />
-                        <DropdownMenuContent align="end" className="min-w-40">
-                            <DropdownMenuItem onClick={() => save('svg')}>
-                                <FileCode2 />
-                                Export as SVG
-                            </DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => save('png')}>
-                                <ImageIcon />
-                                Export as PNG
-                            </DropdownMenuItem>
-                        </DropdownMenuContent>
-                    </DropdownMenu>
-                    <Tool label="Reload schema" disabled={loading} onClick={() => setReloads((count) => count + 1)}>
-                        <RefreshCw className={cn(loading && 'animate-spin')} />
+                    </label>
+                    <Tool label="Show full diagram" onClick={() => onSubset(null)}>
+                        <X />
                     </Tool>
-                    {actions}
                 </div>
-            </div>
+            )}
             {notice && (
                 <p className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1 text-xs text-muted-foreground">
                     <TriangleAlert className="size-3.5 shrink-0 text-warning" />
@@ -1509,11 +1654,12 @@ export function StudioDiagramPanel({
                         }
                     />
                 ) : (
-                    visible && (
+                    drawn && (
                         <DiagramCanvas
+                            visible={visible}
                             graph={shown!}
                             prefs={prefs}
-                            positionsKey={`${storageKey}:positions`}
+                            positionsKey={subset ? null : `${storageKey}:positions`}
                             arranged={arranged}
                             expanded={expanded}
                             flow={flow}
@@ -1527,4 +1673,4 @@ export function StudioDiagramPanel({
             </div>
         </div>
     );
-}
+});

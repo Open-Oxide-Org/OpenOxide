@@ -2,7 +2,7 @@
 
 use host_runner::db_studio::DbEngine;
 
-use crate::models::{Environment, Service, ServiceKind};
+use crate::models::{Environment, Server, Service, ServiceKind};
 use crate::services::deploy::{container_name, merge_env, named_env_values, studio_target};
 
 const SQLD_GRPC_PORT: u16 = 5001;
@@ -29,7 +29,7 @@ pub async fn plan_link(
     if environment_of(source) != environment_of(target) {
         return Ok(Err("Both services must be in the same environment.".to_string()));
     }
-    if source.server_id.is_none() || source.server_id != target.server_id {
+    if source.server_id.is_none() || (source.server_id != target.server_id && !share_overlay(source, target).await?) {
         return Ok(Err(
             "Services on different servers need a published port; add the URL under Environment.".to_string(),
         ));
@@ -50,6 +50,24 @@ pub async fn plan_link(
         .map(|vars| vars.as_str());
     let local = source.env_vars_encrypted.as_ref().map(|vars| vars.as_str());
     Ok(variable(env_key, target, shared, local))
+}
+
+/// Whether both run as Swarm services of one cluster and joined to the panel's overlay, where each
+/// answers to its name from any node.
+async fn share_overlay(source: &Service, target: &Service) -> laravel::Result<bool> {
+    let attached = |service: &Service| {
+        service.on_swarm() && service.swarm().is_ok_and(|settings| !settings.detach_default_network)
+    };
+    if !attached(source) || !attached(target) {
+        return Ok(false);
+    }
+    let (Some(from), Some(to)) = (source.server_id, target.server_id) else {
+        return Ok(false);
+    };
+    let (Some(from), Some(to)) = (Server::find(from).await?, Server::find(to).await?) else {
+        return Ok(false);
+    };
+    Ok(from.swarm_cluster_id.is_some() && from.swarm_cluster_id == to.swarm_cluster_id)
 }
 
 fn replica_of(source: &Service, target: &Service, siblings: &[Service]) -> Result<LinkChange, String> {
@@ -106,7 +124,7 @@ fn variable(
     }))
 }
 
-/// How another container on the same server reaches the target.
+/// How another container on the same Docker network reaches the target.
 fn internal_url(target: &Service) -> Result<String, String> {
     let host = container_name(target.id);
     match target.kind {

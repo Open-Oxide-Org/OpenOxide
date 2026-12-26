@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     Deployment, Project, Schedule, Server, ServiceBackup, ServiceDomain, ServiceMount, ServicePort, ServiceRedirect,
-    User, can_use,
+    SwarmSnapshot, User, can_use,
 };
 use crate::services::deploy::swarm::SwarmSettings;
 use crate::services::deploy::swarm::settings::MAX_DATABASE_REPLICAS;
+use crate::services::swarm::PlacementTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +28,35 @@ pub enum DeployMode {
     #[default]
     Standalone,
     Swarm,
+}
+
+/// Which cluster node a Swarm service may run on. Unset follows the chosen server's role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "lowercase")]
+pub enum SwarmTarget {
+    /// Only the node of the service's own server.
+    Pinned,
+    /// Wherever the scheduler puts it.
+    Anywhere,
+}
+
+impl SwarmTarget {
+    /// Choosing a worker means that worker; choosing a manager leaves it to the scheduler.
+    pub fn default_for(server: &Server) -> Self {
+        if server.swarm_worker() {
+            Self::Pinned
+        } else {
+            Self::Anywhere
+        }
+    }
+
+    /// The route target for a service on `server`; pinning needs the server's node id.
+    pub fn placement(self, server: &Server) -> Result<PlacementTarget, String> {
+        match self {
+            Self::Pinned => PlacementTarget::node(server),
+            Self::Anywhere => Ok(PlacementTarget::Anywhere),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
@@ -71,7 +101,9 @@ pub struct Service {
     pub deploy_mode: DeployMode,
     /// `SwarmSettings` as JSON; only read when `deploy_mode` is `swarm`.
     pub swarm_settings: Option<String>,
-    /// Registry that built images are pushed to so every node can pull them.
+    /// The user's explicit choice; read it through `swarm_target_on`.
+    pub swarm_target: Option<SwarmTarget>,
+    /// Retired: deploys push to `registry_id`. Kept because the column exists.
     pub swarm_registry_id: Option<u64>,
     pub swarm_last_update_state: Option<String>,
     pub swarm_image_digest: Option<String>,
@@ -101,7 +133,6 @@ pub struct Service {
     pub build_type: Option<String>,
     pub runtime: Option<String>,
     pub build_path: Option<String>,
-    /// Where the uploaded archive is kept on the application's storage disk.
     /// Where the uploaded archive is kept on the application's storage disk.
     pub drop_archive_path: Option<String>,
     pub drop_archive_name: Option<String>,
@@ -204,6 +235,79 @@ impl Service {
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("stack"))
     }
 
+    /// Its workload is Swarm tasks, so cluster commands go to a manager.
+    pub fn runs_on_cluster(&self) -> bool {
+        self.on_swarm() || self.is_stack()
+    }
+
+    /// The target that applies when the service sits on `server`.
+    pub fn swarm_target_on(&self, server: &Server) -> SwarmTarget {
+        self.swarm_target.unwrap_or_else(|| SwarmTarget::default_for(server))
+    }
+
+    /// Why deploying as `mode`/`target` on `to` would start the service away from the data it
+    /// already has, which it would see as an empty disk. `None` when the data stays reachable.
+    pub async fn stranded_data(
+        &self,
+        mode: DeployMode,
+        target: Option<SwarmTarget>,
+        to: &Server,
+    ) -> laravel::Result<Option<String>> {
+        let stays_standalone = !self.on_swarm() && mode == DeployMode::Standalone;
+        if self.kind == ServiceKind::Compose || stays_standalone {
+            return Ok(None);
+        }
+        let Some(from) = self.server_id else {
+            return Ok(None);
+        };
+        let pin = self
+            .swarm()
+            .ok()
+            .and_then(|settings| settings.pinned_node)
+            .filter(|_| self.on_swarm());
+        if (pin.is_none() && self.last_deployed_at.is_none()) || !self.keeps_data().await? {
+            return Ok(None);
+        }
+        let Some(from) = Server::find(from).await? else {
+            return Ok(None);
+        };
+
+        let anywhere = mode == DeployMode::Swarm
+            && target.unwrap_or_else(|| SwarmTarget::default_for(to)) == SwarmTarget::Anywhere;
+        let same_cluster = from.swarm_cluster_id.is_some() && from.swarm_cluster_id == to.swarm_cluster_id;
+        let same_node = from.id == to.id
+            || (same_cluster && from.swarm_node_id.is_some() && from.swarm_node_id == to.swarm_node_id);
+        let reachable = match &pin {
+            // The saved pin keeps an unpinned service next to its data, inside one cluster.
+            Some(_) if anywhere => from.id == to.id || same_cluster,
+            Some(node) => {
+                (from.id == to.id || same_cluster)
+                    && hostname_of(to)
+                        .await?
+                        .is_some_and(|name| name.eq_ignore_ascii_case(node))
+            }
+            // A first Swarm deploy pins the data to the manager that runs it.
+            None if anywhere => from.id == to.id && (self.on_swarm() || from.swarm_manager()),
+            None => same_node,
+        };
+
+        Ok((!reachable).then(|| {
+            let holder = pin.unwrap_or(from.name);
+            format!("Data is on {holder}. Move it first, or set the target back.")
+        }))
+    }
+
+    /// Databases, and anything with a volume or bind mount, leave data on the node they ran on.
+    async fn keeps_data(&self) -> laravel::Result<bool> {
+        if self.kind == ServiceKind::Database {
+            return Ok(true);
+        }
+        ServiceMount::query()
+            .filter(ServiceMount::service_id.eq(self.id) & ServiceMount::mount_type.ne("file"))
+            .exists()
+            .await
+    }
+
     /// The replica count to deploy and show, wherever it was set from.
     pub fn desired_replicas(&self) -> u64 {
         let replicas = u64::try_from(self.replicas).unwrap_or(1);
@@ -225,6 +329,25 @@ impl Service {
             None => Ok(SwarmSettings::default()),
         }
     }
+}
+
+/// The node's hostname as the last stored read of a cluster reported it.
+async fn hostname_of(server: &Server) -> laravel::Result<Option<String>> {
+    let Some(node_id) = server.swarm_node_id.as_deref() else {
+        return Ok(None);
+    };
+    let peers = server.accessible_peers().await?;
+    let mut snapshots = SwarmSnapshot::query()
+        .filter(SwarmSnapshot::server_id.is_in(peers.iter().map(|peer| peer.id).collect::<Vec<_>>()))
+        .get()
+        .await?;
+    snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.synced_at));
+    Ok(snapshots
+        .iter()
+        .filter_map(SwarmSnapshot::overview)
+        .flat_map(|overview| overview.nodes)
+        .find(|node| node.id == node_id)
+        .map(|node| node.hostname))
 }
 
 pub struct ServicePolicy;

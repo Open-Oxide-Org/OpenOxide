@@ -7,11 +7,10 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use serde_json::{Value, json};
 
 use super::settings::{
-    Context, ModeKind, SWARM_NETWORK, SettingsError, SwarmSettings, UpdateConfig, UpdateOrder, format_duration,
-    is_token,
+    Constraint, ConstraintKey, ConstraintOperator, Context, ModeKind, Platform, SWARM_NETWORK, SettingsError,
+    SwarmSettings, TargetNode, UpdateConfig, UpdateOrder, format_duration, is_token,
 };
 
 #[derive(Debug, Clone)]
@@ -60,12 +59,19 @@ pub struct RenderInput<'a> {
     pub context: Context,
 }
 
+/// What a plan adds to a [`RenderInput`]; the default changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderOverrides {
+    /// Every task runs on this node, in place of the `first_deploy_node` pin.
+    pub target_node: Option<TargetNode>,
+    /// Replaces the image's entrypoint; empty keeps it.
+    pub entrypoint: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rendered {
     pub yaml: String,
     pub warnings: Vec<String>,
-    /// Parts compose cannot express (job counts, per-network driver options), for the Engine-API path.
-    pub api_patch: Option<Value>,
 }
 
 pub fn stack_name(service_id: i64) -> String {
@@ -73,6 +79,14 @@ pub fn stack_name(service_id: i64) -> String {
 }
 
 pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered, Vec<SettingsError>> {
+    render_with(input, settings, &RenderOverrides::default())
+}
+
+pub fn render_with(
+    input: &RenderInput,
+    settings: &SwarmSettings,
+    overrides: &RenderOverrides,
+) -> Result<Rendered, Vec<SettingsError>> {
     settings.validate(&input.context)?;
     let image = pinned_image(input.image, input.image_digest).map_err(|message| {
         vec![SettingsError {
@@ -83,37 +97,24 @@ pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered,
 
     let kind = settings.mode_kind();
     let mut warnings = Vec::new();
-    let mut patch = serde_json::Map::new();
 
     let (mode, replicas) = match kind {
         ModeKind::Replicated => ("replicated", settings.effective_replicas(input.replicas)),
         ModeKind::Global => ("global", None),
-        ModeKind::ReplicatedJob => ("replicated-job", job_concurrency(settings)),
+        ModeKind::ReplicatedJob => {
+            check_job_counts(settings)?;
+            ("replicated-job", Some(settings.job_completions()))
+        }
         ModeKind::GlobalJob => ("global-job", None),
     };
-    if let Some(job) = settings.mode.as_ref().and_then(|mode| mode.replicated_job.as_ref()) {
-        patch.insert(
-            "Mode".into(),
-            json!({"ReplicatedJob": {"MaxConcurrent": job.max_concurrent, "TotalCompletions": job.total_completions}}),
-        );
-    }
-
     let has_local_mounts = input.mounts.iter().any(Mount::is_node_local);
     let keeps_local_data = input.context.is_database || has_local_mounts;
-    let mut placement = placement(settings);
-    if placement.constraints.is_empty() {
-        let node = settings.pinned_node.as_deref().or(input.first_deploy_node);
-        match (node, has_local_mounts) {
-            (Some(node), _) => placement.constraints.push(format!("node.hostname == {node}")),
-            (None, true) => placement.constraints.push("node.role == manager".into()),
-            (None, false) => {}
-        }
-        if has_local_mounts {
-            warnings.push(
-                "Volumes and bind mounts are node-local: the service is pinned to one node so its data stays reachable."
-                    .into(),
-            );
-        }
+    let placement = placement(input, settings, overrides.target_node.as_ref())?;
+    if has_local_mounts && placement.pinned {
+        warnings.push(
+            "Volumes and bind mounts are node-local: the service is pinned to one node so its data stays reachable."
+                .into(),
+        );
     }
 
     let restart = if kind.is_job() {
@@ -154,15 +155,9 @@ pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered,
         );
         if !network.driver_opts.is_empty() {
             warnings.push(format!(
-                "Driver options for network `{}` are applied through the Engine API.",
+                "Driver options for network `{}` are ignored: a stack file cannot set them.",
                 network.target
             ));
-            patch
-                .entry("Networks")
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .expect("array")
-                .push(json!({"Target": network.target, "DriverOpts": network.driver_opts}));
         }
     }
 
@@ -264,8 +259,30 @@ pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered,
             .collect::<BTreeMap<_, _>>()
     });
 
+    // The old task holds the node's port until it stops, so a new one started first never gets it.
+    let single_node = placement.names_one_node();
+    let holds_host_port = single_node && ports.iter().any(|port| port.mode == "host" && port.published.is_some());
+    let update_defaults = UpdateConfig::update_default(keeps_local_data || holds_host_port);
+    let rollback_defaults = UpdateConfig::rollback_default(keeps_local_data || holds_host_port);
+    let starts_first = [&settings.update_config, &settings.rollback_config]
+        .into_iter()
+        .flatten()
+        .any(|config| config.order.as_deref() == Some(UpdateOrder::StartFirst.as_str()));
+    if holds_host_port && starts_first {
+        warnings.push(
+            "start-first cannot work with a host-mode published port on a single node: the new task waits for a port the old one still holds. Use stop-first or ingress mode."
+                .into(),
+        );
+    } else if holds_host_port && !keeps_local_data && settings.update_config.is_none() {
+        warnings.push(
+            "A host-mode published port on a single node cannot start the new task first: updates stop the old task first."
+                .into(),
+        );
+    }
+
     let service = ServiceOut {
         image,
+        entrypoint: overrides.entrypoint.iter().map(|part| escape(part)).collect(),
         command: input.command.iter().map(|part| escape(part)).collect(),
         environment,
         labels: BTreeMap::from([("openoxide.service_id".to_owned(), input.service_id.to_string())]),
@@ -275,14 +292,8 @@ pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered,
             endpoint_mode: endpoint.and_then(|spec| spec.mode.clone()),
             labels,
             placement: placement.into_out(),
-            update_config: Some(update_out(
-                settings.update_config.as_ref(),
-                UpdateConfig::update_default(keeps_local_data),
-            )),
-            rollback_config: Some(update_out(
-                settings.rollback_config.as_ref(),
-                UpdateConfig::rollback_default(keeps_local_data),
-            )),
+            update_config: Some(update_out(settings.update_config.as_ref(), update_defaults)),
+            rollback_config: Some(update_out(settings.rollback_config.as_ref(), rollback_defaults)),
             restart_policy: restart,
             resources: settings.resources.as_ref().map(resources_out),
         },
@@ -334,11 +345,7 @@ pub fn render(input: &RenderInput, settings: &SwarmSettings) -> Result<Rendered,
         }]
     })?;
 
-    Ok(Rendered {
-        yaml,
-        warnings,
-        api_patch: (!patch.is_empty()).then(|| Value::Object(patch)),
-    })
+    Ok(Rendered { yaml, warnings })
 }
 
 impl UpdateConfig {
@@ -361,12 +368,29 @@ impl UpdateConfig {
     }
 }
 
-fn job_concurrency(settings: &SwarmSettings) -> Option<u64> {
-    settings
-        .mode
-        .as_ref()
-        .and_then(|mode| mode.replicated_job.as_ref())
-        .and_then(|job| job.max_concurrent)
+/// A stack file has one job count, which Docker uses as both the total and the concurrency.
+fn check_job_counts(settings: &SwarmSettings) -> Result<(), Vec<SettingsError>> {
+    let job = settings.mode.as_ref().and_then(|mode| mode.replicated_job.as_ref());
+    match job.map(|job| (job.max_concurrent, job.total_completions)) {
+        Some((Some(concurrent), Some(total))) if concurrent != total => Err(error(
+            "mode.ReplicatedJob",
+            format!(
+                "a stack cannot run {total} completions {concurrent} at a time; set MaxConcurrent and TotalCompletions to the same number"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+impl SwarmSettings {
+    /// How many tasks of a replicated job have to complete.
+    pub fn job_completions(&self) -> u64 {
+        self.mode
+            .as_ref()
+            .and_then(|mode| mode.replicated_job.as_ref())
+            .and_then(|job| job.total_completions.or(job.max_concurrent))
+            .unwrap_or(1)
+    }
 }
 
 /// `repo:tag` -> `repo@sha256:...`; keeps registry ports (`host:5000/repo`) intact.
@@ -403,55 +427,179 @@ fn sorted(mut values: Vec<String>) -> Vec<String> {
     values
 }
 
-#[derive(Default)]
 struct PlacementParts {
     constraints: Vec<String>,
     preferences: Vec<String>,
     max_replicas: Option<u64>,
-    platforms: Vec<(String, String)>,
+    /// Whether the renderer, not the user's constraints, chose the node.
+    pinned: bool,
 }
 
-fn placement(settings: &SwarmSettings) -> PlacementParts {
-    let Some(placement) = &settings.placement else {
-        return PlacementParts::default();
-    };
-    PlacementParts {
-        constraints: placement.constraints.iter().map(|c| normalize_constraint(c)).collect(),
-        preferences: placement
-            .preferences
+/// The user's constraints and platforms, plus the pin that keeps tasks on the target node or
+/// next to their data. A pin that could never be satisfied together with them is an error.
+fn placement(
+    input: &RenderInput,
+    settings: &SwarmSettings,
+    target: Option<&TargetNode>,
+) -> Result<PlacementParts, Vec<SettingsError>> {
+    let spec = settings.placement.as_ref();
+    let user: Vec<Constraint> = spec
+        .iter()
+        .flat_map(|spec| &spec.constraints)
+        .filter_map(|text| Constraint::parse(text))
+        .collect();
+    let mut constraints = user.clone();
+    constraints.extend(platform_constraints(spec.map_or(&[], |spec| &spec.platforms))?);
+
+    let has_local_mounts = input.mounts.iter().any(Mount::is_node_local);
+    // The node whose disk already holds this service's data, if any.
+    let data_node = settings
+        .pinned_node
+        .as_deref()
+        .filter(|_| input.context.is_database || has_local_mounts);
+    let mut errors = Vec::new();
+    let mut pinned = true;
+
+    if let Some(target) = target {
+        if !is_token(&target.id) {
+            return Err(error("target_node", "the node id is not a plain identifier".into()));
+        }
+        let name = target.hostname.as_deref().unwrap_or(&target.id);
+        for constraint in user.iter().filter(|constraint| target.contradicted_by(constraint)) {
+            errors.extend(error(
+                "placement.Constraints",
+                format!(
+                    "`{constraint}` contradicts the target node {name} (`{}`); remove the constraint or choose another server",
+                    target.constraint()
+                ),
+            ));
+        }
+        constraints.push(target.constraint());
+        if let Some(node) = data_node {
+            match target.hostname.as_deref() {
+                _ if settings.data_node_id().is_some_and(|id| id != target.id) => errors.extend(error(
+                    "target_node",
+                    format!("this service's data is on {node}, which is a different node from the target {name}; move the data first or choose {node}"),
+                )),
+                _ if settings.data_node_id().is_some() => {}
+                Some(hostname) if hostname.eq_ignore_ascii_case(node) => {}
+                Some(hostname) => errors.extend(error(
+                    "target_node",
+                    format!("this service's data is on {node}, but the target node is {hostname}; move the data first or choose {node}"),
+                )),
+                // Unverifiable without a hostname, so both stand: a task that stays pending
+                // is safer than one that starts on an empty disk.
+                None => constraints.push(Constraint::equals(ConstraintKey::NodeHostname, node)),
+            }
+        }
+    } else if user.iter().any(Constraint::chooses_node) {
+        pinned = false;
+        if let Some(node) = data_node {
+            let id = settings.data_node_id();
+            for constraint in user.iter().filter(|constraint| {
+                constraint.contradicts(&ConstraintKey::NodeHostname, node)
+                    || id.is_some_and(|id| constraint.contradicts(&ConstraintKey::NodeId, id))
+            }) {
+                errors.extend(error(
+                    "placement.Constraints",
+                    format!("`{constraint}` contradicts `node.hostname == {node}`, where this service's data is"),
+                ));
+            }
+        }
+    } else {
+        match settings.pinned_node.as_deref().or(input.first_deploy_node) {
+            Some(_) if settings.data_node_id().is_some() => {
+                constraints.extend(
+                    settings
+                        .data_node_id()
+                        .map(|id| Constraint::equals(ConstraintKey::NodeId, id)),
+                );
+            }
+            Some(node) => constraints.push(Constraint::equals(ConstraintKey::NodeHostname, node)),
+            None if has_local_mounts => constraints.push(Constraint::equals(ConstraintKey::NodeRole, "manager")),
+            None => pinned = false,
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let mut rendered: Vec<String> = Vec::new();
+    for constraint in constraints.iter().map(ToString::to_string) {
+        if !rendered.contains(&constraint) {
+            rendered.push(constraint);
+        }
+    }
+    Ok(PlacementParts {
+        constraints: rendered,
+        preferences: spec
             .iter()
-            .map(|p| p.spread.spread_descriptor.clone())
+            .flat_map(|spec| &spec.preferences)
+            .map(|preference| preference.spread.spread_descriptor.clone())
             .collect(),
-        max_replicas: placement.max_replicas,
-        platforms: placement
-            .platforms
-            .iter()
-            .map(|p| (p.architecture.clone(), p.os.clone()))
-            .collect(),
+        max_replicas: spec.and_then(|spec| spec.max_replicas),
+        pinned,
+    })
+}
+
+fn error(field: &str, message: String) -> Vec<SettingsError> {
+    vec![SettingsError {
+        field: field.into(),
+        message,
+    }]
+}
+
+/// Stack files have no `platforms` key, so a platform becomes constraints. Constraints are ANDed,
+/// which cannot say "either of these".
+fn platform_constraints(platforms: &[Platform]) -> Result<Vec<Constraint>, Vec<SettingsError>> {
+    let os = platforms.iter().map(|platform| platform.os.to_ascii_lowercase());
+    let arch = platforms
+        .iter()
+        .map(|platform| node_architecture(&platform.architecture));
+    let mut constraints = Vec::new();
+    for (key, values) in [
+        (ConstraintKey::PlatformOs, sorted(os.collect())),
+        (ConstraintKey::PlatformArch, sorted(arch.collect())),
+    ] {
+        match values.as_slice() {
+            [] => {}
+            [value] => constraints.push(Constraint::equals(key, value)),
+            _ => {
+                return Err(error(
+                    "placement.Platforms",
+                    format!(
+                        "a stack cannot allow more than one `{}`; keep one platform",
+                        key.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(constraints)
+}
+
+/// Constraints match what the node reports (`uname -m`), not the image platform's name.
+fn node_architecture(architecture: &str) -> String {
+    match architecture.to_ascii_lowercase().as_str() {
+        "amd64" => "x86_64".into(),
+        "arm64" => "aarch64".into(),
+        other => other.into(),
     }
 }
 
-/// `node.role==worker` -> `node.role == worker`; operator order is preserved.
-fn normalize_constraint(constraint: &str) -> String {
-    let operator = if constraint
-        .find("==")
-        .is_some_and(|eq| constraint.find("!=").is_none_or(|ne| eq < ne))
-    {
-        "=="
-    } else {
-        "!="
-    };
-    let (key, value) = constraint.split_once(operator).unwrap_or((constraint, ""));
-    format!("{} {operator} {}", key.trim(), value.trim())
-}
-
 impl PlacementParts {
+    fn names_one_node(&self) -> bool {
+        self.constraints
+            .iter()
+            .filter_map(|text| Constraint::parse(text))
+            .any(|constraint| {
+                matches!(constraint.key, ConstraintKey::NodeId | ConstraintKey::NodeHostname)
+                    && constraint.operator == ConstraintOperator::Equals
+            })
+    }
+
     fn into_out(self) -> Option<PlacementOut> {
-        if self.constraints.is_empty()
-            && self.preferences.is_empty()
-            && self.max_replicas.is_none()
-            && self.platforms.is_empty()
-        {
+        if self.constraints.is_empty() && self.preferences.is_empty() && self.max_replicas.is_none() {
             return None;
         }
         Some(PlacementOut {
@@ -462,11 +610,6 @@ impl PlacementParts {
                 .map(|spread| PreferenceOut { spread })
                 .collect(),
             max_replicas_per_node: self.max_replicas,
-            platforms: self
-                .platforms
-                .into_iter()
-                .map(|(architecture, os)| PlatformOut { architecture, os })
-                .collect(),
         })
     }
 }
@@ -577,6 +720,8 @@ struct ExternalRef {
 struct ServiceOut {
     image: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    entrypoint: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     command: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     environment: BTreeMap<String, String>,
@@ -631,19 +776,11 @@ struct PlacementOut {
     preferences: Vec<PreferenceOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_replicas_per_node: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    platforms: Vec<PlatformOut>,
 }
 
 #[derive(Serialize)]
 struct PreferenceOut {
     spread: String,
-}
-
-#[derive(Serialize)]
-struct PlatformOut {
-    architecture: String,
-    os: String,
 }
 
 #[derive(Serialize)]

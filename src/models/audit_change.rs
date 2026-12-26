@@ -311,6 +311,8 @@ audited!(SwarmSettings {
         ulimits,
         resources,
         pinned_node,
+        pinned_node_id,
+        pinned_server_id,
         detach_default_network,
     ],
     withheld: [labels, healthcheck, log_driver],

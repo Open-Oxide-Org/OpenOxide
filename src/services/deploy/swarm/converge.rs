@@ -136,11 +136,41 @@ impl TaskInfo {
     pub fn is_running(&self) -> bool {
         self.state == "running"
     }
+
+    pub fn is_complete(&self) -> bool {
+        self.state == "complete"
+    }
 }
 
 /// First deploys and global services report no `UpdateStatus`; they are done when every task runs.
 pub fn all_tasks_running(tasks: &[TaskInfo]) -> bool {
     !tasks.is_empty() && tasks.iter().all(TaskInfo::is_running)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobProgress {
+    Running,
+    Completed,
+    Failed,
+}
+
+/// Jobs report no `UpdateStatus` and their tasks exit, so they are judged by the tasks of the
+/// current run. `completions` is `None` for a global job, where every task has to complete. Jobs
+/// restart nothing, so one failed task means the run cannot finish.
+pub fn job_progress(tasks: &[TaskInfo], completions: Option<u64>) -> JobProgress {
+    if tasks
+        .iter()
+        .any(|task| matches!(task.state.as_str(), "failed" | "rejected" | "orphaned"))
+    {
+        return JobProgress::Failed;
+    }
+    let completed = tasks.iter().filter(|task| task.is_complete()).count();
+    let wanted = completions.map_or(tasks.len(), |count| count as usize);
+    if completed > 0 && completed >= wanted {
+        JobProgress::Completed
+    } else {
+        JobProgress::Running
+    }
 }
 
 /// True when Swarm reports no rollout to wait for: a new service, an unchanged version, or a bumped
@@ -203,7 +233,7 @@ pub struct Tracker {
     pub expected_force_update: u64,
     pub timeout_ms: u64,
     last_state: String,
-    operation_started_at: Option<Option<String>>,
+    operation_started_at: Option<String>,
 }
 
 impl Tracker {
@@ -246,6 +276,8 @@ impl Tracker {
         let state = snapshot.update_state.as_deref();
         self.last_state = state.unwrap_or("pending").to_owned();
 
+        // Swarm clears `UpdateStatus` when it accepts a spec and writes `StartedAt` later, so the
+        // operation is only identified once a start time shows up.
         match &self.operation_started_at {
             None => {
                 let expected_update = snapshot.force_update == Some(self.expected_force_update);
@@ -253,9 +285,9 @@ impl Tracker {
                 if !expected_update && !rollback {
                     return Err(SUPERSEDED);
                 }
-                self.operation_started_at = Some(snapshot.update_started_at.clone());
+                self.operation_started_at.clone_from(&snapshot.update_started_at);
             }
-            Some(started) if *started != snapshot.update_started_at => return Err(SUPERSEDED),
+            Some(_) if self.operation_started_at != snapshot.update_started_at => return Err(SUPERSEDED),
             Some(_) => {}
         }
 

@@ -38,7 +38,7 @@ import {
     isStatusUnknown,
     type LiveContainer,
     liveStatus,
-    sumUsage,
+    runsOnCluster,
     useLiveContainers,
 } from '../components/shared/liveContainers';
 import { statsFromService } from '../components/shared/serviceStats';
@@ -75,7 +75,8 @@ import { setPageContext } from '../lib/pageContextNav';
 import { ServiceIcon } from '../components/shared/ServiceIcon';
 import { GitSourceFields } from '../components/shared/GitSourceFields';
 import { DockerIcon } from '../components/icons/BrandLogos';
-import { registryOption, serverOption } from '../components/shared/ResourceIcons';
+import { registryOption } from '../components/shared/ResourceIcons';
+import { type ClusterServer, serverSelectOption, useClusterNodes } from '../components/services/swarm/cluster';
 import { iconOption } from '../components/shared/OptionIcons';
 import { ShellEditor } from '../components/shared/ShellEditor';
 
@@ -132,7 +133,7 @@ interface ServiceItem {
     stats_at?: string | null;
 }
 
-interface ServerItem {
+interface ServerItem extends ClusterServer {
     id: number;
     name: string;
     host: string;
@@ -250,7 +251,10 @@ export default function ProjectShow({
         ['services'],
     );
 
-    const { containersFor, feeds } = useLiveContainers(services.map((s) => s.server_id));
+    const { containersFor, tasksFor, usageFor, feeds } = useLiveContainers(
+        services.map((s) => s.server_id),
+        services.filter(runsOnCluster).map((s) => s.id),
+    );
     const [selectedEnvId, setSelectedEnvId] = useState<number | null>(environments[0]?.id ?? null);
     const [searchQuery, setSearchQuery] = useState('');
     const [typeFilters, setTypeFilters] = useState<string[]>([]);
@@ -308,17 +312,24 @@ export default function ProjectShow({
 
     const openLogs = (target: { id: number }) => setLogsTarget(target as ServiceItem);
 
-    const liveServices = envServices.map((s) => ({
-        ...s,
-        // An offline server's empty container list must not read as stopped; the card shows Unknown instead.
-        status: isStatusUnknown(s.status, s.server_status, containersFor(s))
-            ? s.status
-            : liveStatus(s.status, containersFor(s), s.has_active_deployment),
-    }));
+    const liveServices = envServices.map((s) => {
+        const tasks = tasksFor(s.id);
+        return {
+            ...s,
+            // Tasks read from a manager settle the status even when the assigned server is offline.
+            server_status: tasks ? null : s.server_status,
+            // An offline server's empty container list must not read as stopped; the card shows Unknown instead.
+            status: isStatusUnknown(s.status, s.server_status, containersFor(s), tasks)
+                ? s.status
+                : liveStatus(s.status, containersFor(s), s.has_active_deployment, tasks),
+        };
+    });
 
     const usageOf = (service: ServiceItem) => {
-        const containers = containersFor(service);
-        return containers ? sumUsage(containers) : statsFromService(service);
+        // A cluster total that would leave a node out falls back to the recorded one.
+        return (
+            usageFor(service) ?? (containersFor(service) && !tasksFor(service.id) ? null : statsFromService(service))
+        );
     };
 
     const filteredServices = (() => {
@@ -756,6 +767,7 @@ function EditServiceForm({
     const [customMem, setCustomMem] = useState(service.memory_limit ?? '');
     // Env values are not in the page props; until they load, `env_vars` is left out of the save.
     const { secrets, failed: secretsFailed } = useServiceSecrets(service.id, true);
+    const clusterNodes = useClusterNodes(servers);
     const [envRows, setEnvRows] = useState<EnvRow[]>([]);
 
     const updateEnvRows = (updater: (prev: EnvRow[]) => EnvRow[]) => {
@@ -870,7 +882,10 @@ function EditServiceForm({
                             searchPlaceholder="Search servers…"
                             value={form.data.server_id}
                             onValueChange={(v) => form.setData('server_id', v)}
-                            options={[iconOption('none', 'No server', CircleSlash), ...servers.map(serverOption)]}
+                            options={[
+                                iconOption('none', 'No server', CircleSlash),
+                                ...servers.map((s) => serverSelectOption(s, clusterNodes)),
+                            ]}
                         />
                     </WizardField>
                 </div>

@@ -3,11 +3,12 @@
 use os::docker::core::{Memory, Mount, Port};
 use os::docker::handles::RestartPolicy;
 
+use super::engine::{Engine, Sqld};
 use super::plan::{ContainerPlan, DeployPlan, SwarmPlan, memory_limit, non_blank};
 use super::swarm::Mount as SwarmMount;
 use super::swarm::settings::{
-    EndpointPort, EndpointSpec, Healthcheck as SwarmHealthcheck, LogDriver, NANOS_PER_SECOND, ResourceSpec, Resources,
-    RestartPolicy as SwarmRestart, SwarmSettings, UpdateConfig,
+    EndpointPort, EndpointSpec, Healthcheck as SwarmHealthcheck, LogDriver, NANOS_PER_SECOND, NetworkAttachment,
+    ResourceSpec, Resources, RestartPolicy as SwarmRestart, SWARM_NETWORK, SwarmSettings, UpdateConfig,
 };
 use crate::models::{Service, ServiceKind, ServiceMount, ServicePort};
 
@@ -221,11 +222,36 @@ fn swarm_defaults(settings: &mut SwarmSettings, service: &Service, ports: &[Serv
     if settings.resources.is_none() {
         settings.resources = legacy_resources(service)?;
     }
+    if settings.networks.is_none() {
+        let mut names = parse_networks(service.custom_networks.as_deref().unwrap_or_default())?;
+        // The panel's own network is attached by the renderer.
+        names.retain(|name| name != SWARM_NETWORK);
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            settings.networks = Some(
+                names
+                    .into_iter()
+                    .map(|target| NetworkAttachment {
+                        target,
+                        ..NetworkAttachment::default()
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let external = external_ports(service)?;
     if settings.endpoint_spec.is_none() && !ports.is_empty() {
         settings.endpoint_spec = Some(EndpointSpec {
             mode: None,
             ports: ports
                 .iter()
+                // The database's own external port replaces a port row for the same target.
+                .filter(|row| {
+                    !external
+                        .iter()
+                        .any(|port| i32::from(port.target_port) == row.target_port)
+                })
                 .map(|row| {
                     Ok(EndpointPort {
                         protocol: Some(row.protocol.to_ascii_lowercase()).filter(|p| !p.is_empty()),
@@ -241,7 +267,47 @@ fn swarm_defaults(settings: &mut SwarmSettings, service: &Service, ports: &[Serv
                 .collect::<Result<_, String>>()?,
         });
     }
+    if !external.is_empty() {
+        let spec = settings.endpoint_spec.get_or_insert_with(|| EndpointSpec {
+            mode: None,
+            ports: Vec::new(),
+        });
+        for port in external {
+            if !spec.ports.iter().any(|set| set.target_port == port.target_port) {
+                spec.ports.push(port);
+            }
+        }
+    }
     Ok(())
+}
+
+/// The host ports a database asks for by itself, the same ones its standalone container publishes.
+fn external_ports(service: &Service) -> Result<Vec<EndpointPort>, String> {
+    if service.kind != ServiceKind::Database {
+        return Ok(Vec::new());
+    }
+    let engine = Engine::of(service.db_kind.as_deref(), service.image.as_deref())?;
+    let mut wanted = vec![(service.external_port, engine.port())];
+    if matches!(engine, Engine::LibSql) {
+        wanted.push((service.external_grpc_port, Sqld::GRPC_PORT));
+        wanted.push((service.external_admin_port, Sqld::ADMIN_PORT));
+    }
+    wanted
+        .into_iter()
+        .filter_map(|(published, target)| Some((published?, target)))
+        .map(|(published, target)| {
+            let published = u16::try_from(published)
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or("Invalid service port")?;
+            Ok(EndpointPort {
+                protocol: Some("tcp".into()),
+                target_port: target,
+                published_port: Some(published),
+                publish_mode: None,
+            })
+        })
+        .collect()
 }
 
 /// Whether tasks open files that exist on one node only; every database has a data directory there.
@@ -318,6 +384,7 @@ fn attach_swarm(
     fill_swarm_defaults(&mut settings, service, ports, mounts)?;
     let replicas = service.desired_replicas();
     let mut plan = SwarmPlan::new(container.service_id, settings, replicas, is_database);
+    plan.entrypoint = container.entrypoint.iter().map(ToString::to_string).collect();
     swarm_mounts(&mut plan, container, mounts);
     container.swarm = Some(plan);
     Ok(())

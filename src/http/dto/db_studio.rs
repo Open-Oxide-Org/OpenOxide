@@ -1,6 +1,8 @@
 use host_runner::db_studio::{SchemaPage, SchemaRequest, StudioQueryRequest};
 use serde::Serialize;
 
+use crate::services::studio_objects::{ObjectKind, ObjectRef, StudioObject};
+
 #[laravel::input]
 #[validate(authenticated)]
 pub struct StudioQuery {
@@ -59,4 +61,83 @@ pub struct StudioSchema {
     #[serde(flatten)]
     pub page: SchemaPage,
     pub connected_via: ConnectedVia,
+}
+
+#[laravel::query]
+pub struct StudioObjectsQuery {
+    pub database: Option<String>,
+    pub target: Option<String>,
+    /// Asks for this table's columns instead of the tree.
+    pub table: Option<String>,
+    pub schema: Option<String>,
+}
+
+#[laravel::query]
+pub struct StudioDefinitionQuery {
+    pub database: Option<String>,
+    pub target: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub id: Option<String>,
+}
+
+/// An object to drop or empty.
+#[laravel::input]
+#[validate(authenticated)]
+pub struct StudioObjectForm {
+    pub database: Option<String>,
+    pub target: Option<String>,
+    #[validate(required)]
+    pub kind: String,
+    #[validate(required, max_length(255))]
+    pub name: String,
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub id: Option<String>,
+}
+
+impl StudioObjectForm {
+    pub fn object(&self) -> Option<ObjectRef> {
+        object_ref(&self.kind, &self.name, &self.schema, &self.table, &self.id)
+    }
+}
+
+impl StudioDefinitionQuery {
+    pub fn object(&self) -> Option<ObjectRef> {
+        object_ref(&self.kind, &self.name, &self.schema, &self.table, &self.id)
+    }
+}
+
+fn object_ref(
+    kind: &str,
+    name: &str,
+    schema: &Option<String>,
+    table: &Option<String>,
+    id: &Option<String>,
+) -> Option<ObjectRef> {
+    let kind: ObjectKind = serde_json::from_value(kind.into()).ok()?;
+    let given = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
+    Some(ObjectRef {
+        kind,
+        name: name.to_string(),
+        schema: given(schema),
+        table: given(table),
+        id: given(id),
+    })
+}
+
+#[derive(Serialize)]
+pub struct StudioObjects {
+    pub objects: Vec<StudioObject>,
+    /// Some kind has more objects than one reply carries.
+    pub truncated: bool,
+    /// Kinds the database refused to list.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct StudioDefinition {
+    pub definition: String,
 }
