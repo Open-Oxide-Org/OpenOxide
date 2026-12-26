@@ -5,18 +5,25 @@ use std::time::Duration;
 
 use os::docker::DockerCli;
 use os::docker::TaskSummary;
+use os::exec::ExecError;
+use serde_json::Value;
 use tokio::time::Instant;
 
 use super::converge::{
-    DEFAULT_POLL_INTERVAL_MS, Observation, ServiceSnapshot, TaskInfo, Tracker, UpdateState, all_tasks_running,
-    failure_message, latest_task_failure, no_rollout_reported, update_timeout_ms,
+    DEFAULT_POLL_INTERVAL_MS, JobProgress, Observation, ServiceSnapshot, TaskInfo, Tracker, UpdateState,
+    all_tasks_running, failure_message, job_progress, latest_task_failure, no_rollout_reported, update_timeout_ms,
 };
-use super::settings::SwarmSettings;
+use super::settings::{ModeKind, SwarmSettings};
 use crate::jobs::deploy_log::DeployLog;
+use crate::models::Server;
 use crate::services::deploy::rollout::Swap;
+use crate::services::swarm;
 
 /// Polls with a task list that never settles are reported as unschedulable after this many.
 const UNSCHEDULABLE_POLLS: u32 = 8;
+
+/// A read that takes this long means the manager is gone, long before the transport gives up.
+const READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// What the service looked like before the rollout touched it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -70,13 +77,20 @@ pub fn task_info(row: &TaskSummary, expected_force_update: u64) -> TaskInfo {
 }
 
 async fn task_rows(docker: &DockerCli, service: &str) -> Vec<TaskSummary> {
-    docker
-        .services()
-        .ps(service)
-        .no_trunc()
-        .run_json()
+    let services = docker.services();
+    let read = services.ps(service).no_trunc().run_json();
+    match tokio::time::timeout(READ_TIMEOUT, read).await {
+        Ok(rows) => rows.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn inspect_service(docker: &DockerCli, service: &str) -> Result<Value, ExecError> {
+    tokio::time::timeout(READ_TIMEOUT, docker.services().inspect_raw(service))
         .await
-        .unwrap_or_default()
+        .unwrap_or(Err(ExecError::Timeout {
+            seconds: READ_TIMEOUT.as_secs(),
+        }))
 }
 
 /// Tasks the scheduler still wants running.
@@ -86,16 +100,25 @@ fn wanted(rows: &[TaskSummary]) -> Vec<&TaskSummary> {
         .collect()
 }
 
-fn unschedulable(rows: &[TaskSummary]) -> Option<String> {
-    wanted(rows)
-        .into_iter()
+/// Tasks of a job's current run; those of earlier runs are no longer wanted complete.
+fn job_tasks(rows: &[TaskSummary]) -> Vec<&TaskSummary> {
+    rows.iter()
+        .filter(|row| row.desired_state.to_ascii_lowercase().starts_with("complete"))
+        .collect()
+}
+
+fn unschedulable(live: &[&TaskSummary]) -> Option<String> {
+    live.iter()
         .find(|row| row.error.contains("no suitable node"))
         .map(|row| row.error.trim().to_owned())
 }
 
-/// Blocks until the service converged, rolled back, paused or timed out.
+/// Blocks until the service converged, rolled back, paused or timed out. When the manager stops
+/// answering, another manager of its cluster takes over the watching and `docker` is replaced with
+/// its client. Nothing is deployed again.
 pub async fn wait(
-    docker: &DockerCli,
+    manager: &Server,
+    docker: &mut DockerCli,
     service: &str,
     settings: &SwarmSettings,
     replicas: u64,
@@ -110,27 +133,61 @@ pub async fn wait(
     let mut tracker = Tracker::new(before.version, before.force_update, timeout);
     let started = Instant::now();
     let (mut settled, mut stuck, mut reported) = (0u32, 0u32, String::new());
+    let kind = settings.mode_kind();
+    let completions = (kind == ModeKind::ReplicatedJob).then(|| settings.job_completions());
+    let mut job_seen = (JobProgress::Running, 0u32);
+    let mut manager = manager.clone();
+    let mut lost = false;
 
     loop {
-        let raw = docker
-            .services()
-            .inspect_raw(service)
-            .await
-            .map_err(|e| format!("docker service inspect failed: {e}"))?;
+        let raw = match inspect_service(docker, service).await {
+            Ok(raw) => raw,
+            Err(error) if swarm::manager_unreachable(&error) => {
+                if tracker.expired(started.elapsed().as_millis() as u64) {
+                    return Err(format!(
+                        "Lost the connection to the Swarm managers while waiting for {service}, so its result is unknown. The cluster carries on with the rollout: {error}"
+                    ));
+                }
+                if !lost {
+                    log.step(format!("Lost the connection to {}: {error}", manager.name))
+                        .await;
+                    lost = true;
+                }
+                // With no manager to take over yet, the next poll asks again.
+                if let Ok((next, client)) = swarm::control(&manager).await {
+                    if next.id != manager.id {
+                        log.step(format!("Watching the rollout through {}", next.name)).await;
+                        lost = false;
+                    }
+                    manager = next;
+                    *docker = client;
+                }
+                tokio::time::sleep(poll_interval()).await;
+                continue;
+            }
+            Err(error) => return Err(format!("docker service inspect failed: {error}")),
+        };
+        lost = false;
         let snapshot = ServiceSnapshot::from_inspect(&raw);
         let rows = task_rows(docker, service).await;
-        let infos: Vec<TaskInfo> = wanted(&rows)
-            .into_iter()
-            .map(|row| task_info(row, before.force_update))
-            .collect();
+        let live = if kind.is_job() { job_tasks(&rows) } else { wanted(&rows) };
+        let infos: Vec<TaskInfo> = live.iter().map(|row| task_info(row, before.force_update)).collect();
 
         let observation = tracker.observe(&snapshot).map_err(str::to_owned)?;
-        let progress = format!(
-            "{}: {}/{} tasks running",
-            snapshot.update_state.as_deref().unwrap_or("pending"),
-            infos.iter().filter(|task| task.is_running()).count(),
-            replicas.max(infos.len() as u64)
-        );
+        let progress = if kind.is_job() {
+            format!(
+                "job: {}/{} tasks complete",
+                infos.iter().filter(|task| task.is_complete()).count(),
+                completions.unwrap_or(infos.len() as u64)
+            )
+        } else {
+            format!(
+                "{}: {}/{} tasks running",
+                snapshot.update_state.as_deref().unwrap_or("pending"),
+                infos.iter().filter(|task| task.is_running()).count(),
+                replicas.max(infos.len() as u64)
+            )
+        };
         if progress != reported {
             log.step(format!("Convergence {progress}")).await;
             reported = progress;
@@ -152,7 +209,28 @@ pub async fn wait(
 
         // First deploys, unchanged stacks and spec-only edits (a bumped version whose tasks need no
         // replacement) never report an `UpdateStatus`; they are done when every task runs.
-        let quiet = no_rollout_reported(before.version, &snapshot);
+        let quiet = !kind.is_job() && no_rollout_reported(before.version, &snapshot);
+        if kind.is_job() {
+            // Seen twice in a row, since right after a redeploy the previous run is still listed.
+            let seen = job_progress(&infos, completions);
+            job_seen = (seen, if seen == job_seen.0 { job_seen.1 + 1 } else { 1 });
+            match job_seen {
+                (JobProgress::Completed, 2..) => {
+                    return Ok(Converged {
+                        version: snapshot.version_index,
+                        state: "completed".into(),
+                    });
+                }
+                (JobProgress::Failed, 2..) => {
+                    let failure = latest_task_failure(&infos, before.force_update);
+                    return Err(format!(
+                        "Swarm job {service} failed{}",
+                        failure.map(|failure| format!(": {failure}")).unwrap_or_default()
+                    ));
+                }
+                _ => {}
+            }
+        }
         if quiet && replicas == 0 {
             return Ok(Converged {
                 version: snapshot.version_index,
@@ -171,7 +249,7 @@ pub async fn wait(
             settled = 0;
         }
 
-        if let Some(reason) = unschedulable(&rows) {
+        if let Some(reason) = unschedulable(&live) {
             stuck += 1;
             if stuck >= UNSCHEDULABLE_POLLS {
                 return Err(format!(

@@ -1,4 +1,9 @@
-use crate::docker::{DockerOutput, DockerResult, client::DockerCli, core::ArgBuilder};
+use super::specs::{MountTarget, PayloadMount, PayloadName, PublishedPort, ServiceMount, SpreadPreference};
+use crate::docker::{
+    DockerOutput, DockerResult,
+    client::DockerCli,
+    core::{ArgBuilder, Protocol},
+};
 
 /// `--update-order` / `--rollback-order`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +129,47 @@ impl<'a> ServiceUpdateBuilder<'a> {
     }
     pub fn constraint_rm(mut self, constraint: impl AsRef<str>) -> Self {
         self.args.pair("--constraint-rm", constraint);
+        self
+    }
+    pub fn publish_add(mut self, port: PublishedPort) -> Self {
+        self.args.pair("--publish-add", port.value());
+        self
+    }
+    /// Docker identifies the port to remove by its container side.
+    pub fn publish_rm(mut self, target: u16, protocol: Protocol) -> Self {
+        self.args.pair("--publish-rm", format!("{target}/{protocol}"));
+        self
+    }
+    pub fn mount_add(mut self, mount: ServiceMount) -> Self {
+        self.args.pair("--mount-add", mount.value());
+        self
+    }
+    pub fn mount_rm(mut self, target: &MountTarget) -> Self {
+        self.args.pair("--mount-rm", target.as_str());
+        self
+    }
+    pub fn config_add(mut self, config: PayloadMount) -> Self {
+        self.args.pair("--config-add", config.value());
+        self
+    }
+    pub fn config_rm(mut self, name: &PayloadName) -> Self {
+        self.args.pair("--config-rm", name.as_str());
+        self
+    }
+    pub fn secret_add(mut self, secret: PayloadMount) -> Self {
+        self.args.pair("--secret-add", secret.value());
+        self
+    }
+    pub fn secret_rm(mut self, name: &PayloadName) -> Self {
+        self.args.pair("--secret-rm", name.as_str());
+        self
+    }
+    pub fn placement_pref_add(mut self, preference: &SpreadPreference) -> Self {
+        self.args.pair("--placement-pref-add", preference.value());
+        self
+    }
+    pub fn placement_pref_rm(mut self, preference: &SpreadPreference) -> Self {
+        self.args.pair("--placement-pref-rm", preference.value());
         self
     }
     pub fn limit_cpu(mut self, v: impl AsRef<str>) -> Self {

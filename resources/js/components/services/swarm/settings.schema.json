@@ -56,5 +56,7 @@
         "Reservations": { "NanoCPUs": 1, "MemoryBytes": 7000000 }
     },
     "pinned_node": "n1",
+    "pinned_node_id": "id1",
+    "pinned_server_id": 1,
     "detach_default_network": true
 }

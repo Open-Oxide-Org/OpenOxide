@@ -306,3 +306,45 @@ fn spec_only_update_without_update_status_converges_when_tasks_run() {
     assert!(!no_rollout_reported(36265, &updating));
     assert!(no_rollout_reported(0, &updating));
 }
+
+#[test]
+fn a_first_snapshot_without_a_start_time_is_not_superseded() {
+    let mut tracker = Tracker::new(10, 7, 600_000);
+    let accepted = ServiceSnapshot {
+        update_started_at: None,
+        ..snapshot(11, None, 7, "unused")
+    };
+    assert_eq!(tracker.observe(&accepted), Ok(Observation::Waiting));
+    assert_eq!(
+        tracker.observe(&snapshot(12, Some("updating"), 7, "t1")),
+        Ok(Observation::Waiting)
+    );
+    // Once a start time is known, a different one is still a takeover.
+    assert_eq!(
+        tracker.observe(&snapshot(13, Some("updating"), 7, "t2")),
+        Err(SUPERSEDED)
+    );
+}
+
+#[test]
+fn jobs_converge_when_their_tasks_complete() {
+    let complete = task(1, 0, "complete", None, None, None);
+    let running = task(2, 0, "running", None, None, None);
+    let failed = task(3, 0, "failed", Some("boom"), None, None);
+    assert_eq!(job_progress(&[], None), JobProgress::Running);
+    assert_eq!(job_progress(&[], Some(1)), JobProgress::Running);
+    assert_eq!(job_progress(&[complete.clone(), running], None), JobProgress::Running);
+    assert_eq!(
+        job_progress(std::slice::from_ref(&complete), Some(2)),
+        JobProgress::Running
+    );
+    assert_eq!(
+        job_progress(&[complete.clone(), complete.clone()], Some(2)),
+        JobProgress::Completed
+    );
+    assert_eq!(
+        job_progress(std::slice::from_ref(&complete), None),
+        JobProgress::Completed
+    );
+    assert_eq!(job_progress(&[complete, failed], Some(1)), JobProgress::Failed);
+}

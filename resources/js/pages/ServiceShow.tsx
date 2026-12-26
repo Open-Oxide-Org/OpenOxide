@@ -57,7 +57,7 @@ import {
     tabsForService,
 } from '../components/services/types';
 import { ContainerStatesContext } from '../components/services/containerStates';
-import { liveStatus, sumUsage, useLiveContainers, isStatusUnknown } from '../components/shared/liveContainers';
+import { liveStatus, useLiveContainers, isStatusUnknown } from '../components/shared/liveContainers';
 import { useDeploymentFallbackPolling } from '../hooks/useDeploymentFallbackPolling';
 import { deploymentTone, serviceStatusForDeployment, TONE_STYLE } from '../lib/deployment-format';
 import { type ContextGroupId, setPageContext } from '../lib/pageContextNav';
@@ -84,6 +84,8 @@ interface ServiceShowProps {
     dependencies: ServiceDependency[];
     /** `null` for a stack whose compose file lives in its repository: its containers have to be asked. */
     studioTargets: StudioTarget[] | null;
+    /** This project's services whose containers are Swarm tasks. */
+    clusterServices?: number[];
 }
 
 const TAB_ICONS: Record<ServiceTabId, LucideIcon> = {
@@ -164,6 +166,7 @@ export default function ServiceShow({
     schedules,
     dependencies: recordedDependencies,
     studioTargets: declaredTargets,
+    clusterServices = [],
 }: ServiceShowProps) {
     const [deployRequestPending, setDeployRequestPending] = useState(false);
     const [confirmDeploy, setConfirmDeploy] = useState(false);
@@ -184,15 +187,17 @@ export default function ServiceShow({
         );
     };
 
-    const { containersFor, feeds } = useLiveContainers([
-        loadedService.server_id,
-        ...recordedDependencies.map((dependency) => dependency.server_id),
-    ]);
+    const shownIds = new Set([loadedService.id, ...recordedDependencies.map((dependency) => dependency.service_id)]);
+    const { containersFor, serversFor, tasksFor, usageFor, feeds } = useLiveContainers(
+        [loadedService.server_id, ...recordedDependencies.map((dependency) => dependency.server_id)],
+        clusterServices.filter((id) => shownIds.has(id)),
+    );
     const dependencyStatus = (dependency: ServiceDependency) => {
         const live = containersFor({ id: dependency.service_id, server_id: dependency.server_id });
-        return isStatusUnknown(dependency.status, dependency.server_status, live)
+        const tasks = tasksFor(dependency.service_id);
+        return isStatusUnknown(dependency.status, dependency.server_status, live, tasks)
             ? 'unknown'
-            : liveStatus(dependency.status, live);
+            : liveStatus(dependency.status, live, false, tasks);
     };
     // Neighbours are judged by their own containers, the same source as this service, not by the recorded status.
     const dependencies = recordedDependencies.map((dependency) => ({
@@ -206,25 +211,28 @@ export default function ServiceShow({
         return () => clearInterval(timer);
     }, [recordedDependencies.length]);
     const containers = containersFor(loadedService);
-    const usage = containers && sumUsage(containers);
+    const tasks = tasksFor(loadedService.id);
+    const usage = usageFor(loadedService);
     // A running deploy explains the service better than its containers do.
     const deployStatus = activeDeployment ? serviceStatusForDeployment(activeDeployment.status) : null;
     const recordedService = deployStatus ? { ...loadedService, status: deployStatus } : loadedService;
     const latestFailed = !activeDeployment && deploymentTone(deployments[0]?.status) === 'failed';
-    const settledStatus = liveStatus(loadedService.status, containers, !!activeDeployment);
-    const unknown = !activeDeployment && isStatusUnknown(loadedService.status, loadedService.server_status, containers);
-    const observed: ServiceDetail = containers
-        ? {
-              ...recordedService,
-              // A failed latest deploy only outranks the containers when none of them is still serving.
-              status: deployStatus ?? (latestFailed && settledStatus !== 'running' ? 'failed' : settledStatus),
-              stats_cpu_percent: usage?.cpu_percent,
-              stats_mem_used: usage?.mem_used,
-              // The strip compares this with the configured limit, and Docker reports no cap as `0`.
-              stats_mem_limit: usage?.mem_limit,
-              stats_at: usage ? new Date().toISOString() : null,
-          }
-        : recordedService;
+    const settledStatus = liveStatus(loadedService.status, containers, !!activeDeployment, tasks);
+    const unknown =
+        !activeDeployment && isStatusUnknown(loadedService.status, loadedService.server_status, containers, tasks);
+    const observed: ServiceDetail =
+        containers || tasks
+            ? {
+                  ...recordedService,
+                  // A failed latest deploy only outranks the containers when none of them is still serving.
+                  status: deployStatus ?? (latestFailed && settledStatus !== 'running' ? 'failed' : settledStatus),
+                  stats_cpu_percent: usage?.cpu_percent,
+                  stats_mem_used: usage?.mem_used,
+                  // The strip compares this with the configured limit, and Docker reports no cap as `0`.
+                  stats_mem_limit: usage?.mem_limit,
+                  stats_at: usage ? new Date().toISOString() : null,
+              }
+            : recordedService;
     const service: ServiceDetail = unknown ? { ...observed, status: 'unknown', stats_at: null } : observed;
     const discovered = useDiscoveredTargets(declaredTargets === null ? service.id : null);
     const targets = declaredTargets ?? discovered;
@@ -394,7 +402,11 @@ export default function ServiceShow({
                             {effectiveTab === 'Swarm Tasks' && <SwarmTasksTab service={service} servers={servers} />}
                             {effectiveTab === 'Logs' && <LogsTab service={service} />}
                             {effectiveTab === 'Monitoring' && (
-                                <ServiceMonitoringTab key={service.id} service={service} />
+                                <ServiceMonitoringTab
+                                    key={service.id}
+                                    service={service}
+                                    serverIds={serversFor(service)}
+                                />
                             )}
                             {effectiveTab === 'Analytics' && <AnalyticsTab service={service} />}
                             {effectiveTab === 'Schedules' && <SchedulesTab service={service} schedules={schedules} />}

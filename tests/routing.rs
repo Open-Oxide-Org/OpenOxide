@@ -311,6 +311,53 @@ async fn stop_restart_and_logs_address_the_compose_project(app: Application) -> 
 }
 
 #[laravel::test]
+async fn a_stack_on_a_worker_is_operated_through_its_manager(app: Application) -> laravel::Result<()> {
+    let (user, mut service) = live_service(ServiceKind::Compose).await?;
+    update!(service {
+        compose_type: Some("stack")
+    })
+    .await?;
+    let mut worker = Server::find_or_fail(service.server_id.unwrap()).await?;
+    let mut manager = create!(Server {
+        user_id: user.id,
+        name: "manager",
+        host: "10.0.0.3",
+    })
+    .await?;
+    update!(manager {
+        agent_status: AgentStatus::Connected,
+        last_heartbeat_at: Some(laravel::now()),
+        agent_arch: Some("x86_64"),
+        swarm_role: Some("manager"),
+        swarm_cluster_id: Some("c1"),
+    })
+    .await?;
+    update!(worker {
+        swarm_role: Some("worker"),
+        swarm_cluster_id: Some("c1"),
+        swarm_node_id: Some("node-w1"),
+        swarm_manager_server_id: Some(manager.id),
+    })
+    .await?;
+
+    let request = app.post(format!("/services/{}/stop", service.id)).acting_as(&user);
+    let (response, commands) = agent_answering(async { request.await }, |payload| {
+        if payload.contains(r#""info""#) {
+            r#"{"LocalNodeState":"active","ControlAvailable":true,"NodeID":"node-m1"}"#
+        } else {
+            ""
+        }
+    })
+    .await?;
+
+    response.assert_status(302);
+    find(&commands, &[r#""stack""#, r#""rm""#]);
+    let sent = AgentCommand::query().get().await?;
+    assert!(sent.iter().all(|command| command.server_id == manager.id), "{sent:#?}");
+    Ok(())
+}
+
+#[laravel::test]
 async fn logs_of_one_container_are_read_only_from_the_services_own_stack(app: Application) -> laravel::Result<()> {
     let (user, service) = live_service(ServiceKind::Compose).await?;
     let logs = |container: &str| app.get(format!("/services/{}/logs?container={container}", service.id));
@@ -551,7 +598,7 @@ async fn synced_answering(
 ) -> laravel::Result<(Vec<String>, Vec<String>)> {
     let server = Server::find_or_fail(service.server_id.unwrap()).await?;
     let executor = app::services::server_executor::ServerExecutor::new(&server).unwrap();
-    let (notes, commands) = agent_answering(routing::sync(service, &executor), respond).await?;
+    let (notes, commands) = agent_answering(routing::sync(service, &executor, &executor), respond).await?;
     Ok((notes.unwrap(), commands))
 }
 

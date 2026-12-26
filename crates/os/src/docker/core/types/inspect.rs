@@ -356,6 +356,17 @@ pub struct NodeDescription {
     pub hostname: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub engine: NodeEngine,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub resources: ResourceQuantity,
+}
+
+/// CPU and memory as the engine states them: a node's capacity or a task's reservation.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResourceQuantity {
+    #[serde(rename = "NanoCPUs", default, deserialize_with = "deserialize_null_default")]
+    pub nano_cpus: u64,
+    #[serde(rename = "MemoryBytes", default, deserialize_with = "deserialize_null_default")]
+    pub memory_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -396,6 +407,40 @@ pub struct NodeStatus {
     pub state: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub addr: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TaskInspect {
+    #[serde(rename = "ID", default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(rename = "NodeID", default, deserialize_with = "deserialize_null_default")]
+    pub node_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub spec: TaskSpec,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: TaskStatus,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TaskSpec {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub resources: TaskResources,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TaskResources {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reservations: ResourceQuantity,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TaskStatus {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub state: String,
 }
 
 // ==========================================

@@ -28,12 +28,13 @@ pub use options::{
     parse_labels, parse_networks,
 };
 pub use plan::{
-    ComposePlan, ComposeSource, ContainerPlan, DeployPlan, DropSource, Publish, Released, SwarmPlan, SwarmRecord,
-    compose_error, compose_includes, compose_plan, compose_service_names, container_name, data_dir, memory_limit,
-    plan_deploy,
+    ComposePlan, ComposeSource, ContainerPlan, DeployPlan, DropSource, Publish, Released, StackBuild, SwarmPlan,
+    SwarmRecord, compose_error, compose_includes, compose_plan, compose_service_names, container_name, data_dir,
+    memory_limit, plan_deploy, stack_build,
 };
 pub use registry::RegistryLogin;
-pub use remove::remove_from_host;
+pub(crate) use remove::remove_stack_objects;
+pub use remove::{remove_from_host, retire_from_host};
 pub use rollout::{Readiness, readiness};
 pub use secrets::{merge_env, named_env_values};
 pub use source::{RepositoryAuth, app_auth, clone_auth, repository_aliases, repository_auth};

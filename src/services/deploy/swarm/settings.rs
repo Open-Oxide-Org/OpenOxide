@@ -7,6 +7,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::services::swarm::{NodeState, SwarmNode};
+
 pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
 pub const MAX_STOP_GRACE_NS: u64 = 3_600 * NANOS_PER_SECOND;
 pub const MAX_REPLICAS: u64 = 1000;
@@ -109,6 +111,14 @@ pub struct SwarmSettings {
     /// Node hostname chosen at first deploy; keeps data-bearing services where their volumes are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_node: Option<String>,
+    /// That node's cluster id, which unlike `pinned_node` is never shared by two nodes. Absent on
+    /// pins saved before it was recorded, and meaningless without `pinned_node`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_node_id: Option<String>,
+    /// The panel server registered as that node, which keeps its identity when it joins again
+    /// under a new node id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_server_id: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub detach_default_network: bool,
 }
@@ -467,8 +477,56 @@ impl SwarmSettings {
         {
             fail("pinned_node", "must be a plain node hostname".into());
         }
+        if let Some(id) = &self.pinned_node_id
+            && !is_token(id)
+        {
+            fail("pinned_node_id", "must be a plain node id".into());
+        }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+
+    /// The recorded id of the node holding the data.
+    pub fn data_node_id(&self) -> Option<&str> {
+        self.pinned_node.as_ref()?;
+        self.pinned_node_id.as_deref()
+    }
+
+    /// Whether the data pin names this node: by id when one is recorded, else by hostname.
+    pub fn pins(&self, node_id: &str, hostname: &str) -> bool {
+        match (self.data_node_id(), self.pinned_node.as_deref()) {
+            (Some(id), _) => id == node_id,
+            (None, Some(name)) => name.eq_ignore_ascii_case(hostname),
+            (None, None) => false,
+        }
+    }
+
+    /// The node the data pin means among the cluster's `nodes`. `server_node` is the node the
+    /// pinned server is on now, which identifies it after it joined again. `None` when no single
+    /// node can be told apart, so nothing is guessed.
+    pub fn pinned_in<'a>(&self, nodes: &'a [SwarmNode], server_node: Option<&str>) -> Option<&'a SwarmNode> {
+        let name = self.pinned_node.as_deref()?;
+        let named = |node: &&SwarmNode| node.hostname.eq_ignore_ascii_case(name);
+        let rejoined = || {
+            nodes
+                .iter()
+                .filter(named)
+                .find(|node| node.status != NodeState::Down && Some(node.id.as_str()) == server_node)
+        };
+        let only = || {
+            let mut matches = nodes.iter().filter(named);
+            matches.next().filter(|_| matches.next().is_none())
+        };
+        let Some(id) = self.pinned_node_id.as_deref() else {
+            return only();
+        };
+        match nodes.iter().find(|node| node.id == id) {
+            // Docker keeps the old entry of a node that joined again, as down.
+            Some(node) if node.status == NodeState::Down => rejoined().or(Some(node)),
+            Some(node) => Some(node),
+            None if self.pinned_server_id.is_some() => rejoined(),
+            None => only(),
+        }
     }
 
     fn validate_mode(&self, context: &Context, fail: &mut impl FnMut(&str, String)) {
@@ -627,6 +685,140 @@ fn validate_placement(placement: &Placement, fail: &mut impl FnMut(&str, String)
                 );
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintOperator {
+    Equals,
+    NotEquals,
+}
+
+impl ConstraintOperator {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Equals => "==",
+            Self::NotEquals => "!=",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstraintKey {
+    NodeId,
+    NodeHostname,
+    NodeRole,
+    PlatformOs,
+    PlatformArch,
+    /// Node and engine labels, and anything else Docker may accept.
+    Other(String),
+}
+
+impl ConstraintKey {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::NodeId => "node.id",
+            Self::NodeHostname => "node.hostname",
+            Self::NodeRole => "node.role",
+            Self::PlatformOs => "node.platform.os",
+            Self::PlatformArch => "node.platform.arch",
+            Self::Other(key) => key,
+        }
+    }
+
+    fn parse(key: &str) -> Self {
+        [
+            Self::NodeId,
+            Self::NodeHostname,
+            Self::NodeRole,
+            Self::PlatformOs,
+            Self::PlatformArch,
+        ]
+        .into_iter()
+        .find(|known| known.as_str() == key)
+        .unwrap_or_else(|| Self::Other(key.to_owned()))
+    }
+}
+
+/// One placement constraint; displays in the spelling written to the stack file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Constraint {
+    pub key: ConstraintKey,
+    pub operator: ConstraintOperator,
+    pub value: String,
+}
+
+impl Constraint {
+    pub fn equals(key: ConstraintKey, value: impl Into<String>) -> Self {
+        Self {
+            key,
+            operator: ConstraintOperator::Equals,
+            value: value.into(),
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let (position, operator) = [ConstraintOperator::Equals, ConstraintOperator::NotEquals]
+            .into_iter()
+            .filter_map(|operator| text.find(operator.as_str()).map(|position| (position, operator)))
+            .min_by_key(|(position, _)| *position)?;
+        Some(Self {
+            key: ConstraintKey::parse(text[..position].trim()),
+            operator,
+            value: text[position + 2..].trim().to_owned(),
+        })
+    }
+
+    /// Whether this narrows which node runs the task. A platform does not: it says what the node
+    /// must be, so data still has to be pinned somewhere.
+    pub fn chooses_node(&self) -> bool {
+        !matches!(self.key, ConstraintKey::PlatformOs | ConstraintKey::PlatformArch)
+    }
+
+    /// Whether no task can satisfy both this and `key == value`. Swarm compares ignoring case.
+    pub fn contradicts(&self, key: &ConstraintKey, value: &str) -> bool {
+        self.key == *key && (self.operator == ConstraintOperator::Equals) != self.value.eq_ignore_ascii_case(value)
+    }
+}
+
+impl fmt::Display for Constraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} {}", self.key.as_str(), self.operator.as_str(), self.value)
+    }
+}
+
+/// The node the user chose to run a service on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetNode {
+    /// The cluster's node id; unlike a hostname it is never shared by two nodes.
+    pub id: String,
+    /// Used to read the user's `node.hostname` constraints and the saved data pin.
+    pub hostname: Option<String>,
+}
+
+impl TargetNode {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            hostname: None,
+        }
+    }
+
+    pub fn hostname(mut self, hostname: impl Into<String>) -> Self {
+        self.hostname = Some(hostname.into());
+        self
+    }
+
+    pub fn constraint(&self) -> Constraint {
+        Constraint::equals(ConstraintKey::NodeId, &self.id)
+    }
+
+    pub fn contradicted_by(&self, constraint: &Constraint) -> bool {
+        constraint.contradicts(&ConstraintKey::NodeId, &self.id)
+            || self
+                .hostname
+                .as_deref()
+                .is_some_and(|hostname| constraint.contradicts(&ConstraintKey::NodeHostname, hostname))
     }
 }
 

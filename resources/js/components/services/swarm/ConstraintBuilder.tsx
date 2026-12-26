@@ -51,7 +51,7 @@ interface ConstraintBuilderProps {
     onChange: (value: string[]) => void;
     /** Node label keys known from the cluster, offered as one-click `node.labels.<key>==` presets. */
     nodeLabels?: string[];
-    /** Hostnames of nodes this service already runs on, offered as `node.hostname==` presets. */
+    /** Hostnames of the cluster's nodes, offered as `node.hostname` values and presets. */
     nodeHostnames?: string[];
 }
 
@@ -77,7 +77,7 @@ export function ConstraintBuilder({ value, onChange, nodeLabels = [], nodeHostna
                     ? KNOWN_KEYS
                     : [...KNOWN_KEYS, { value: kind, label: kind || 'Custom key', values: undefined }];
                 const isLabel = LABEL_PREFIXES.includes(kind);
-                const values = known?.values;
+                const values = kind === 'node.hostname' && nodeHostnames.length ? nodeHostnames : known?.values;
                 const valueOptions =
                     values && row.value && !values.includes(row.value) ? [...values, row.value] : values;
                 return (

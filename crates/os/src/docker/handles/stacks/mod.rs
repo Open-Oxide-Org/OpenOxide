@@ -38,8 +38,9 @@ impl<'a> StacksHandle<'a> {
         StackServicesBuilder::new(self.cli, stack_name)
     }
 
-    pub fn config(&self, stack_name: impl Into<String>) -> StackConfigBuilder<'a> {
-        StackConfigBuilder::new(self.cli, stack_name)
+    /// `docker stack config` renders compose files and takes no stack name.
+    pub fn config(&self) -> StackConfigBuilder<'a> {
+        StackConfigBuilder::new(self.cli)
     }
 }
 

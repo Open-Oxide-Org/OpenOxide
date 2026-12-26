@@ -1,4 +1,5 @@
 import { Menu as MenuPrimitive } from '@base-ui/react/menu';
+import { ChevronRight } from 'lucide-react';
 import { cn } from '../../lib/utils';
 
 function DropdownMenu({ ...props }: MenuPrimitive.Root.Props) {
@@ -14,9 +15,11 @@ function DropdownMenuContent({
     alignOffset = 0,
     side = 'bottom',
     sideOffset = 4,
+    anchor,
     className,
     ...props
-}: MenuPrimitive.Popup.Props & Pick<MenuPrimitive.Positioner.Props, 'align' | 'alignOffset' | 'side' | 'sideOffset'>) {
+}: MenuPrimitive.Popup.Props &
+    Pick<MenuPrimitive.Positioner.Props, 'align' | 'alignOffset' | 'side' | 'sideOffset' | 'anchor'>) {
     return (
         <MenuPrimitive.Portal>
             <MenuPrimitive.Positioner
@@ -25,6 +28,7 @@ function DropdownMenuContent({
                 alignOffset={alignOffset}
                 side={side}
                 sideOffset={sideOffset}
+                anchor={anchor}
             >
                 <MenuPrimitive.Popup
                     data-slot="dropdown-menu-content"
@@ -39,6 +43,9 @@ function DropdownMenuContent({
     );
 }
 
+const itemClass =
+    "relative flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] outline-hidden select-none transition-colors focus:bg-accent/70 focus:text-accent-foreground data-[variant=destructive]:text-danger data-[variant=destructive]:focus:bg-danger/10 data-[variant=destructive]:focus:text-danger data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4";
+
 function DropdownMenuItem({
     className,
     variant = 'default',
@@ -50,10 +57,7 @@ function DropdownMenuItem({
         <MenuPrimitive.Item
             data-slot="dropdown-menu-item"
             data-variant={variant}
-            className={cn(
-                "relative flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] outline-hidden select-none transition-colors focus:bg-accent/70 focus:text-accent-foreground data-[variant=destructive]:text-danger data-[variant=destructive]:focus:bg-danger/10 data-[variant=destructive]:focus:text-danger data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
-                className,
-            )}
+            className={cn(itemClass, className)}
             {...props}
         />
     );
@@ -69,4 +73,34 @@ function DropdownMenuSeparator({ className, ...props }: MenuPrimitive.Separator.
     );
 }
 
-export { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator };
+function DropdownMenuSub({ ...props }: MenuPrimitive.SubmenuRoot.Props) {
+    return <MenuPrimitive.SubmenuRoot data-slot="dropdown-menu-sub" {...props} />;
+}
+
+function DropdownMenuSubTrigger({ className, children, ...props }: MenuPrimitive.SubmenuTrigger.Props) {
+    return (
+        <MenuPrimitive.SubmenuTrigger
+            data-slot="dropdown-menu-sub-trigger"
+            className={cn(itemClass, 'data-popup-open:bg-accent/70', className)}
+            {...props}
+        >
+            {children}
+            <ChevronRight className="ml-auto text-muted-foreground" />
+        </MenuPrimitive.SubmenuTrigger>
+    );
+}
+
+function DropdownMenuSubContent(props: React.ComponentProps<typeof DropdownMenuContent>) {
+    return <DropdownMenuContent side="right" alignOffset={-4} sideOffset={2} {...props} />;
+}
+
+export {
+    DropdownMenu,
+    DropdownMenuTrigger,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuSeparator,
+    DropdownMenuSub,
+    DropdownMenuSubTrigger,
+    DropdownMenuSubContent,
+};

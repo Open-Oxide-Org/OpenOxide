@@ -8,6 +8,30 @@ use crate::models::{Deployment, DeploymentStatus, Server, Service, ServiceDomain
 use crate::services::deploy::archive::forget;
 use crate::services::deploy::remove_from_host;
 use crate::services::server_executor::ServerExecutor;
+use crate::services::swarm;
+
+/// The job that takes a routed service's files off `server` and its manager. A service without
+/// domains had them cleared when the last one was removed.
+async fn route_cleanup(service_id: u64, server: &Server) -> laravel::Result<Option<SyncRoutes>> {
+    let routed = ServiceDomain::query()
+        .filter(ServiceDomain::service_id.eq(service_id))
+        .exists()
+        .await?;
+    Ok(routed.then_some(SyncRoutes {
+        service_id,
+        server_id: server.id,
+    }))
+}
+
+/// Queues the removal of the route files a service left behind on the server it moved away from.
+pub async fn forget_routes(service_id: u64, previous: u64) -> laravel::Result<()> {
+    if let Some(server) = Server::find(previous).await?
+        && let Some(job) = route_cleanup(service_id, &server).await?
+    {
+        job.dispatch().await?;
+    }
+    Ok(())
+}
 
 /// Takes the service off its host, then deletes it. The record stays whenever the host could not be
 /// cleared, so nothing keeps running unlisted. `Err` is the reason to show; `Ok` holds warnings.
@@ -40,8 +64,8 @@ pub async fn delete(service: Service, remove_volumes: bool) -> laravel::Result<R
             if let Some(server) = server.as_ref().filter(|_| deployed) {
                 let removed = async {
                     // A Swarm stack is removed from a manager, not from the worker the service names.
-                    let control = match service.on_swarm() {
-                        true => server.control_server().await?,
+                    let control = match service.runs_on_cluster() {
+                        true => swarm::resolve(server).await?.control,
                         false => server.clone(),
                     };
                     let executor = ServerExecutor::new(&control)?;
@@ -54,14 +78,10 @@ pub async fn delete(service: Service, remove_volumes: bool) -> laravel::Result<R
                 }
             }
 
-            let routed = ServiceDomain::query()
-                .filter(ServiceDomain::service_id.eq(service.id))
-                .exists()
-                .await?;
-            let route = server.filter(|_| routed).map(|server| SyncRoutes {
-                service_id: service.id,
-                server_id: server.id,
-            });
+            let route = match &server {
+                Some(server) => route_cleanup(service.id, server).await?,
+                None => None,
+            };
             let logs = log_cleanup::service(service.id).await?;
             service.clone().delete().await?;
             log_cleanup::remove(logs).await;

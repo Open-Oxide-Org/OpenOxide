@@ -52,7 +52,16 @@ import { Tooltip } from '../ui/tooltip';
 import { OsLogo } from '../OsLogo';
 import { PANEL_HOST_LOCK, PanelHostLockItem, nodeHealth, nodeTitle, unknownReason, type DotTone } from './swarmShared';
 import type { Pending } from './swarmShared';
-import type { JoinRequest, MoveRequest, NodeChange, StandaloneServer, SwarmNode, SwarmOverview } from './swarmTypes';
+import type {
+    JoinRequest,
+    MoveRequest,
+    NodeChange,
+    NodeWorkload,
+    StandaloneServer,
+    SwarmNode,
+    SwarmOverview,
+} from './swarmTypes';
+import { taskCount } from './swarmWorkload';
 
 const NODE_SHADOW =
     'shadow-[0_1px_2px_rgb(0_0_0/0.05),0_4px_12px_rgb(0_0_0/0.08)] dark:shadow-[0_2px_12px_rgb(0_0_0/0.4)]';
@@ -120,6 +129,7 @@ interface ClusterData extends Record<string, unknown> {
 interface MemberData extends Record<string, unknown> {
     node: SwarmNode;
     server?: StandaloneServer;
+    workload?: NodeWorkload;
 }
 
 type Tier = 'manager' | 'worker';
@@ -264,7 +274,7 @@ function reason(node: SwarmNode, action: 'demote' | 'remove'): string {
 }
 
 function MemberNode({ id, data }: NodeProps<Node<MemberData>>) {
-    const { node, server } = data;
+    const { node, server, workload } = data;
     const actions = useContext(ActionsContext);
     const failed = actions?.errorId === id;
     const activity = actions?.activity[node.id] ?? (server && actions?.activity[`server:${server.id}`]) ?? undefined;
@@ -282,7 +292,7 @@ function MemberNode({ id, data }: NodeProps<Node<MemberData>>) {
             aria-busy={Boolean(activity)}
             className={cn(
                 CARD,
-                'relative h-[92px] w-[260px] cursor-pointer border-border px-3.5 pt-3 pb-2.5 transition-colors hover:border-muted-foreground',
+                'relative h-[86px] w-[260px] cursor-pointer border-border px-3.5 pt-3 pb-2.5 transition-colors hover:border-muted-foreground',
                 failed && 'animate-node-shake border-destructive hover:border-destructive',
             )}
         >
@@ -313,6 +323,7 @@ function MemberNode({ id, data }: NodeProps<Node<MemberData>>) {
             </div>
             <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                 <span className="truncate">{details.join(' · ')}</span>
+                {workload && <span className="shrink-0 tabular-nums">{taskCount(workload.running_tasks)}</span>}
             </div>
             <RoleHandle id="bottom" position={Position.Bottom} />
         </div>
@@ -372,7 +383,7 @@ const nodeTypes = {
 
 const SIZE = {
     cluster: { w: 240, h: 84 },
-    member: { w: 260, h: 92 },
+    member: { w: 260, h: 86 },
     standalone: { w: 240, h: 84 },
     caption: { w: 240, h: 20 },
 };
@@ -405,7 +416,7 @@ const rowWidth = (count: number, w: number) => {
     return inRow * w + Math.max(0, inRow - 1) * GAP_X;
 };
 
-const POSITIONS_KEY = 'swarm-architecture-positions';
+const POSITIONS_KEY = 'swarm-architecture-positions-v2';
 type Positions = Record<string, { x: number; y: number }>;
 
 /** Manual positions only make sense for the exact set of cards and tiers they were saved against. */
@@ -501,6 +512,8 @@ function buildGraph(
                     data: {
                         node,
                         server: nodeServer(node),
+                        // Numbers last read from an unreachable or failing cluster would look live.
+                        workload: node.stale ? undefined : overview.workloads?.[node.id],
                     } satisfies MemberData,
                 });
             });

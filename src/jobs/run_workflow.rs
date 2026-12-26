@@ -491,14 +491,11 @@ impl Executor {
         }
     }
 
-    async fn service_control(&self, node_id: &str, service_id: u64, action: ServiceAction) -> StepResult {
+    async fn service_control(&self, service_id: u64, action: ServiceAction) -> StepResult {
         let service = match self.workspace_service(service_id).await {
             Ok(service) => service,
             Err(failed) => return failed,
         };
-        if action == ServiceAction::Start && service.on_swarm() {
-            return self.deploy(node_id, service_id).await;
-        }
         let (operation, status, past) = match action {
             ServiceAction::Start => (ContainerOperation::Start, ServiceStatus::Running, "started"),
             ServiceAction::Stop => (ContainerOperation::Stop, ServiceStatus::Stopped, "stopped"),
@@ -826,9 +823,7 @@ impl NodeExecutor for Executor {
                 title,
                 message,
             } => self.notify(*channel_id, title, message).await,
-            NodeConfig::ServiceControl { service_id, action } => {
-                self.service_control(node_id, *service_id, *action).await
-            }
+            NodeConfig::ServiceControl { service_id, action } => self.service_control(*service_id, *action).await,
             NodeConfig::BackupService { service_id } => self.backup_service(*service_id).await,
             NodeConfig::SwarmScale { service_id, replicas } => self.swarm_scale(*service_id, *replicas).await,
             NodeConfig::RunWorkflow { workflow_id } => self.sub_workflow(*workflow_id).await,

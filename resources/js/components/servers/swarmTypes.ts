@@ -42,11 +42,24 @@ export interface ClusterProblem {
     readAt: string | null;
 }
 
+/** What a node holds and what is scheduled on it. */
+export interface NodeWorkload {
+    nano_cpus: number;
+    memory_bytes: number;
+    reserved_nano_cpus: number;
+    reserved_memory_bytes: number;
+    running_tasks: number;
+    /** `name` is null when this workspace may not see what runs there. */
+    services: { name: string | null; running_tasks: number }[];
+}
+
 export interface SwarmOverview {
     status: SwarmStatus;
     nodes: SwarmNode[];
     /** Why the node list is empty although the Swarm is active. */
     nodes_error?: string | null;
+    /** Keyed by node id; a node is absent when its workload was not read. */
+    workloads?: Record<string, NodeWorkload>;
     control_server_id?: number | null;
     /** When this was last read successfully. */
     read_at?: string | null;

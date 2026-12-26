@@ -11,7 +11,7 @@ use crate::services::deploy::registry::RegistryLogin;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Distribution {
-    /// The image comes from a registry already (Image, Database and rollback deployments).
+    /// The image comes from a registry already (Image, Database and rollbacks to a pushed image).
     Pulled,
     /// Built here and pushed to `target`.
     Push { target: String },
@@ -27,12 +27,14 @@ pub fn spreads_across_nodes(settings: &SwarmSettings, replicas: u64) -> bool {
     }
 }
 
-/// How a built image reaches the nodes; an error names what the user must configure.
+/// How a built image reaches the nodes; an error names what the user must configure. `pinned` says
+/// every task runs on the build node already, where any number of replicas can share the image.
 pub fn decide(
     settings: &SwarmSettings,
     replicas: u64,
     built_here: bool,
     push_to: Option<&str>,
+    pinned: bool,
 ) -> Result<Distribution, String> {
     if !built_here {
         return Ok(Distribution::Pulled);
@@ -42,10 +44,11 @@ pub fn decide(
             target: target.to_owned(),
         });
     }
-    if spreads_across_nodes(settings, replicas) {
+    if !pinned && spreads_across_nodes(settings, replicas) {
         return Err(
-            "This service runs on more than one node but its image is built on the manager only. \
-             Select a registry for the service so the other nodes can pull it, or run a single replica."
+            "This service runs on more than one node but its image is built on one only. \
+             Select a registry for the service so the other nodes can pull it, pin the service to its server, \
+             or run a single replica."
                 .into(),
         );
     }
@@ -54,6 +57,10 @@ pub fn decide(
 
 /// Names the registry a built image will be pushed to.
 pub fn attach_registry(plan: &mut DeployPlan, registry: &RegistryLogin) {
+    if let DeployPlan::Compose(compose) = plan {
+        compose.push_repo = compose.stack.then(|| registry.qualify(&compose.image_repo()));
+        return;
+    }
     let local = match plan {
         DeployPlan::App { container, .. } => container.image.clone(),
         _ => return,

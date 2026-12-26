@@ -27,6 +27,7 @@ pub use system::{
     DockerBuildCachePruneBuilder, DockerSystemDfBuilder, DockerSystemPruneBuilder, SystemEventsBuilder, SystemHandle,
     SystemInfoBuilder, SystemLoginBuilder, SystemLogoutBuilder,
 };
+pub use tasks::TasksHandle;
 
 pub mod compose;
 pub mod configs;
@@ -39,3 +40,4 @@ pub mod services;
 pub mod stacks;
 pub mod swarm;
 pub mod system;
+pub mod tasks;

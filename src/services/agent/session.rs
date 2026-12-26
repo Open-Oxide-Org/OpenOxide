@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use agent_grpc::client::Client;
 use agent_grpc::v1::CancelExecRequest;
+use laravel::cache;
 use laravel::container::Inject;
 use laravel::model::{create, update};
 use laravel::time::{Dates, Timestamp, ToSpan};
@@ -16,6 +17,7 @@ use crate::events::{AgentRecovered, AgentStatusChanged, ServerMetricsUpdated};
 use crate::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, Resolution, Server, ServerMetric, ServerStatus, Service,
 };
+use crate::services::deploy::swarm::task_location::runs_tasks;
 use crate::services::log_files::{self, LogKind};
 use crate::services::server_executor::REATTACH_GRACE;
 
@@ -191,40 +193,8 @@ impl Session {
             return;
         }
         self.service_stats_written = Some(Instant::now());
-
-        let stats = aggregate_service_stats(containers);
-        let services = Service::query()
-            .filter(Service::server_id.eq(self.server.id))
-            .get()
-            .await
-            .unwrap_or_default();
-
-        for mut service in services {
-            let service_id = service.id;
-            let result = match stats.iter().find(|stat| stat.service_id == service.id) {
-                Some(stat) => {
-                    update!(service {
-                        stats_cpu_percent: Some(stat.cpu_percent),
-                        stats_mem_used: Some(clamp(stat.mem_used)),
-                        stats_mem_limit: Some(clamp(stat.mem_limit)),
-                        stats_at: Some(laravel::now()),
-                    })
-                    .await
-                }
-                None if service.stats_at.is_some() => {
-                    update!(service {
-                        stats_cpu_percent: None::<f64>,
-                        stats_mem_used: None::<i64>,
-                        stats_mem_limit: None::<i64>,
-                        stats_at: None::<laravel::time::Timestamp>,
-                    })
-                    .await
-                }
-                None => continue,
-            };
-            if let Err(error) = result {
-                tracing::warn!(service_id, %error, "Could not record service stats");
-            }
+        if let Err(error) = store_service_stats(self.server.id, containers).await {
+            tracing::warn!(server_id = self.server.id, %error, "Could not record service stats");
         }
     }
 
@@ -508,11 +478,108 @@ fn lease_deadline() -> Timestamp {
     laravel::now().plus(COMMAND_LEASE_SECONDS.seconds()).into()
 }
 
+/// How long one node's reading counts towards a Swarm service's total.
+const NODE_SAMPLE_TTL: Duration = Duration::from_secs(45);
+
+/// CPU, memory used and memory limit.
+type Usage = (f64, u64, u64);
+
+/// Records the usage one server reports. A standalone service takes it from its own server only; a
+/// Swarm service or STACK is the sum over the nodes of its cluster, each reporting separately.
+pub async fn store_service_stats(server_id: u64, containers: &[ContainerStat]) -> laravel::Result<()> {
+    let Some(server) = Server::find(server_id).await? else {
+        return Ok(());
+    };
+    let mut nodes = vec![server.id];
+    if let Some(cluster) = &server.swarm_cluster_id {
+        let peers = server.accessible_peers().await?;
+        nodes.extend(
+            peers
+                .iter()
+                .filter(|peer| peer.id != server.id && peer.swarm_cluster_id.as_ref() == Some(cluster))
+                .map(|peer| peer.id),
+        );
+    }
+    let stats = aggregate_service_stats(containers);
+    let services = Service::query().filter(Service::server_id.is_in(&nodes)).get().await?;
+
+    for mut service in services {
+        let own = stats
+            .iter()
+            .find(|stat| stat.service_id == service.id)
+            .map(|stat| (stat.cpu_percent, stat.mem_used, stat.mem_limit));
+        let usage = if runs_tasks(&service) {
+            cluster_usage(service.id, server_id, own, &nodes).await?
+        } else if service.server_id == Some(server_id) {
+            own
+        } else {
+            continue;
+        };
+        match usage {
+            Some((cpu_percent, mem_used, mem_limit)) => {
+                update!(service {
+                    stats_cpu_percent: Some(cpu_percent),
+                    stats_mem_used: Some(clamp(mem_used)),
+                    stats_mem_limit: Some(clamp(mem_limit)),
+                    stats_at: Some(laravel::now()),
+                })
+                .await?;
+            }
+            None if service.stats_at.is_some() => {
+                update!(service {
+                    stats_cpu_percent: None::<f64>,
+                    stats_mem_used: None::<i64>,
+                    stats_mem_limit: None::<i64>,
+                    stats_at: None::<laravel::time::Timestamp>,
+                })
+                .await?;
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+async fn cluster_usage(
+    service_id: u64,
+    reporting: u64,
+    own: Option<Usage>,
+    nodes: &[u64],
+) -> laravel::Result<Option<Usage>> {
+    let key = |node: u64| format!("service-stats:{service_id}:{node}");
+    match own {
+        Some(usage) => cache::put(&key(reporting), &usage, NODE_SAMPLE_TTL).await?,
+        None => {
+            cache::forget(&key(reporting)).await?;
+        }
+    }
+    let mut total: Option<Usage> = None;
+    for node in nodes {
+        let sample = if *node == reporting {
+            own
+        } else {
+            cache::get::<Usage>(&key(*node)).await?
+        };
+        if let Some((cpu, used, limit)) = sample {
+            let sum = total.get_or_insert((0.0, 0, 0));
+            *sum = (sum.0 + cpu, sum.1 + used, sum.2 + limit);
+        }
+    }
+    Ok(total)
+}
+
 /// The panel service a container belongs to.
 pub(crate) fn service_id_of(name: &str, compose_project: Option<&str>) -> Option<u64> {
     name.strip_prefix("openoxide-svc-")
         .and_then(|_| crate::services::containers::panel_service_id(name))
         .or_else(|| compose_project?.parse().ok())
+        .or_else(|| stack_task_service_id(name))
+}
+
+/// A STACK's task container is named `{service id}_{member}.{slot}.{task id}`.
+fn stack_task_service_id(name: &str) -> Option<u64> {
+    let (id, task) = name.split_once('_')?;
+    task.contains('.').then(|| id.parse().ok()).flatten()
 }
 
 /// Sums container usage per service: `openoxide-svc-{id}` for apps and databases,

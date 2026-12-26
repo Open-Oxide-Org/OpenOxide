@@ -27,7 +27,9 @@ impl<'a> FileDeleteBuilder<'a> {
         self
     }
 
-    pub async fn run(self) -> ExecResult<ExecOutput> {
+    /// The program and arguments, for running the delete somewhere else (such as a container
+    /// entrypoint).
+    pub fn command(&self) -> (&'static str, Vec<String>) {
         let mut args = Vec::new();
         if self.force {
             args.push("-f".to_string());
@@ -35,8 +37,13 @@ impl<'a> FileDeleteBuilder<'a> {
         if self.interactive {
             args.push("-i".to_string());
         }
-        args.push(self.path);
-        self.executor.run("rm", &args).await
+        args.push(self.path.clone());
+        ("rm", args)
+    }
+
+    pub async fn run(self) -> ExecResult<ExecOutput> {
+        let (program, args) = self.command();
+        self.executor.run(program, args).await
     }
 }
 

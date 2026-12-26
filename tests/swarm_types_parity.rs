@@ -122,6 +122,8 @@ fn populated() -> SwarmSettings {
             reservations: Some(spec()),
         }),
         pinned_node: Some("n1".into()),
+        pinned_node_id: Some("id1".into()),
+        pinned_server_id: Some(1),
         detach_default_network: true,
     }
 }

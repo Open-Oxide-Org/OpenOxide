@@ -6,6 +6,7 @@ pub mod execute;
 pub mod render;
 pub mod rollout;
 pub mod settings;
+pub mod task_location;
 
 pub use converge::{
     Observation, Tracker, UpdateState, failure_message, latest_task_failure, phase_timeout_ms, update_timeout_ms,

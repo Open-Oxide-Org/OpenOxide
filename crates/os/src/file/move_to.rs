@@ -24,13 +24,20 @@ impl<'a> FileMoveBuilder<'a> {
         self
     }
 
+    /// The program and arguments, for running the move somewhere else (such as a container
+    /// entrypoint).
+    pub fn command(&self) -> (&'static str, Vec<String>) {
+        let mut args = Vec::new();
+        if self.force {
+            args.push("-f".to_owned());
+        }
+        args.extend([self.source.clone(), self.target.clone()]);
+        ("mv", args)
+    }
+
     pub async fn execute(self) -> ExecResult<ExecOutput> {
-        let args: Vec<String> = if self.force {
-            vec!["-f".into(), self.source, self.target]
-        } else {
-            vec![self.source, self.target]
-        };
-        self.executor.run("mv", args).await
+        let (program, args) = self.command();
+        self.executor.run(program, args).await
     }
 }
 

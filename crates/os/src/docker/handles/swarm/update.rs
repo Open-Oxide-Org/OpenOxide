@@ -14,11 +14,15 @@ impl<'a> SwarmUpdateBuilder<'a> {
     }
 
     pub fn autolock(mut self, lock: bool) -> Self {
-        self.args.pair("--autolock", lock.to_string());
+        self.args.flag(&format!("--autolock={lock}"));
         self
     }
     pub fn task_history_limit(mut self, limit: u32) -> Self {
         self.args.pair("--task-history-limit", limit.to_string());
+        self
+    }
+    pub fn cert_expiry(mut self, duration: impl AsRef<str>) -> Self {
+        self.args.pair("--cert-expiry", duration);
         self
     }
     pub fn snapshot_interval(mut self, interval: u32) -> Self {

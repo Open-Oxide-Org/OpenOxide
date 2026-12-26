@@ -1,4 +1,4 @@
-use app::models::{Environment, Project, Server, Service, ServiceKind, User};
+use app::models::{DeployMode, Environment, Project, Server, Service, ServiceKind, User};
 use app::services::topology::project_edges;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
@@ -237,5 +237,75 @@ async fn only_the_owner_links_services_and_only_within_one_project(app: Applicat
         .await
         .assert_status(422);
     assert_eq!(env_of(&web).await?, "");
+    Ok(())
+}
+
+#[laravel::test]
+async fn swarm_services_of_one_cluster_link_across_servers(app: Application) -> laravel::Result<()> {
+    let stack = stack().await?;
+    let mut manager = Server::find_or_fail(stack.server.id).await?;
+    update!(manager {
+        swarm_cluster_id: Some("cluster-a"),
+    })
+    .await?;
+    let mut worker = create!(Server {
+        user_id: stack.user.id,
+        name: "two",
+        host: "10.0.0.2",
+    })
+    .await?;
+    update!(worker {
+        swarm_cluster_id: Some("cluster-a"),
+    })
+    .await?;
+    let mut web = stack.service("web", ServiceKind::App, None).await?;
+    let mut api = stack.service("api", ServiceKind::App, None).await?;
+    update!(web {
+        deploy_mode: DeployMode::Swarm
+    })
+    .await?;
+    update!(api {
+        server_id: Some(worker.id)
+    })
+    .await?;
+    let api_id = api.id;
+    let link = |key: &str| {
+        app.post(format!("/services/{}/links", web.id))
+            .acting_as(&stack.user)
+            .json(serde_json::json!({ "target_service_id": api_id, "env_key": key }))
+    };
+
+    // A standalone container on another server is not on the overlay.
+    link("API_URL").await.assert_status(422);
+
+    update!(api {
+        deploy_mode: DeployMode::Swarm
+    })
+    .await?;
+    update!(worker {
+        swarm_cluster_id: Some("cluster-b")
+    })
+    .await?;
+    link("API_URL").await.assert_status(422);
+
+    update!(worker {
+        swarm_cluster_id: Some("cluster-a")
+    })
+    .await?;
+    update!(api {
+        swarm_settings: Some(r#"{"detach_default_network":true}"#)
+    })
+    .await?;
+    link("API_URL").await.assert_status(422);
+
+    update!(api {
+        swarm_settings: None::<&str>
+    })
+    .await?;
+    link("API_URL").await.assert_redirect();
+    assert_eq!(
+        env_of(&web).await?,
+        format!("API_URL=http://openoxide-svc-{}:3000", api.id)
+    );
     Ok(())
 }

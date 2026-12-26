@@ -5,6 +5,7 @@ pub use list::ServiceListBuilder;
 pub use logs::ServiceLogsBuilder;
 pub use ps::ServicePsBuilder;
 pub use remove::ServiceRemoveBuilder;
+pub use specs::{MountTarget, PayloadMount, PayloadName, PublishMode, PublishedPort, ServiceMount, SpreadPreference};
 pub use update::{FailureAction, ServiceRollbackBuilder, ServiceScaleBuilder, ServiceUpdateBuilder, UpdateOrder};
 
 // ── ServicesHandle ──────────────────────────────────────────────────────────
@@ -103,4 +104,5 @@ pub mod list;
 pub mod logs;
 pub mod ps;
 pub mod remove;
+pub mod specs;
 pub mod update;

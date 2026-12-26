@@ -11,6 +11,7 @@ use super::stack::stack_containers;
 use super::swarm::stack_name;
 use crate::models::{Server, Service, ServiceKind};
 use crate::services::server_executor::ServerExecutor;
+use crate::services::swarm;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -28,8 +29,8 @@ async fn probe(service: &Service) -> Result<bool, String> {
         .find_or_fail(server_id)
         .await
         .map_err(|e| e.to_string())?;
-    if service.on_swarm() {
-        server = server.control_server().await?;
+    if service.runs_on_cluster() {
+        server = swarm::resolve(&server).await?.control;
     }
     let executor = ServerExecutor::new(&server)?.command_executor().await?;
     let docker = OsCli::new(&executor).docker();

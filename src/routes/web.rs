@@ -66,6 +66,10 @@ pub fn routes(route: &mut Router) {
             route.get("/dev/db/tables/{name}", dev_db::show);
             route.post("/dev/db/query", dev_db::query);
             route.post("/dev/db/decrypt", dev_db::decrypt);
+            route.get("/dev/db/objects", dev_db::objects);
+            route.delete("/dev/db/objects", dev_db::destroy);
+            route.get("/dev/db/definition", dev_db::definition);
+            route.post("/dev/db/truncations", dev_db::truncate);
         }
     });
 

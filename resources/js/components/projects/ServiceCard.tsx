@@ -1,4 +1,5 @@
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
+import { useRunningNodes } from '../services/swarm/cluster';
 import { Link, router } from '@inertiajs/react';
 import {
     Box,
@@ -47,6 +48,7 @@ export interface ServiceCardItem {
     project_id: number;
     environment_id: number | null;
     server_id: number | null;
+    deploy_mode?: 'standalone' | 'swarm';
     name: string;
     kind: ServiceCardKind;
     status: string;
@@ -687,7 +689,16 @@ export function ServiceCard({
 
     const srvServer = servers.find((s) => s.id === service.server_id);
     const isUnassigned = service.server_id === null;
-    const serverName = isUnassigned ? 'Pick a server' : srvServer?.name || `Server ${service.server_id}`;
+    // A Swarm task may run on any node, so the assigned server says nothing about where it is.
+    const onSwarm = service.deploy_mode === 'swarm' && service.kind !== 'compose';
+    const runningNodes = useRunningNodes(service.id, onSwarm && !flags.isStopped, servers, service.status);
+    const assignedName = isUnassigned ? 'Pick a server' : srvServer?.name || `Server ${service.server_id}`;
+    const serverName =
+        !onSwarm || isUnassigned
+            ? assignedName
+            : runningNodes?.length
+              ? runningNodes.map((node) => node.name).join(', ')
+              : 'Swarm';
 
     const subtitle = {
         app: 'Application',
@@ -767,7 +778,7 @@ export function ServiceCard({
                             )}{' '}
                             ·{' '}
                             <span className={cn(isUnassigned && 'text-amber-700 dark:text-amber-400')}>
-                                <span title={typeof serverName === 'string' ? serverName : undefined}>
+                                <span title={onSwarm && runningNodes?.length ? `Running on ${serverName}` : serverName}>
                                     {serverName}
                                 </span>
                             </span>

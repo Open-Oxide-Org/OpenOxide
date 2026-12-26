@@ -17,6 +17,14 @@ impl<'a> SwarmCaBuilder<'a> {
         self.args.flag("--rotate");
         self
     }
+    pub fn detach(mut self) -> Self {
+        self.args.flag("--detach");
+        self
+    }
+    pub fn cert_expiry(mut self, duration: impl AsRef<str>) -> Self {
+        self.args.pair("--cert-expiry", duration);
+        self
+    }
     pub fn external_ca(mut self, ca: impl AsRef<str>) -> Self {
         self.args.pair("--external-ca", ca);
         self

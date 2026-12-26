@@ -246,7 +246,8 @@ async fn stack_upstream(
 async fn upstreams<'a>(
     service: &Service,
     server: &Server,
-    executor: &ServerExecutor,
+    ingress: &ServerExecutor,
+    control: &ServerExecutor,
     domains: &'a [ServiceDomain],
     notes: &mut Vec<String>,
 ) -> Result<Vec<(&'a ServiceDomain, String)>, String> {
@@ -254,13 +255,13 @@ async fn upstreams<'a>(
     if service.kind != ServiceKind::Compose {
         let name = container_name(service.id);
         if service.on_swarm() {
-            if let Err(error) = attach_traefik(server, executor).await {
+            if let Err(error) = attach_traefik(server, ingress).await {
                 notes.push(swarm_unreachable_note(&error));
             }
             return Ok(domains.iter().map(|domain| (domain, name.clone())).collect());
         }
         // Not deployed yet is fine: the deployment creates the container on the network.
-        if let Err(error) = connect(executor, network, &name).await {
+        if let Err(error) = connect(ingress, network, &name).await {
             notes.push(format!("{name} is not on the proxy network yet: {error}"));
         }
         return Ok(domains.iter().map(|domain| (domain, name.clone())).collect());
@@ -268,9 +269,10 @@ async fn upstreams<'a>(
 
     let stack = compose_plan(service, "")?;
     if stack.stack {
-        let docker = executor.docker(TIMEOUT);
-        let swarm_dns = server.swarm_manager();
-        if swarm_dns && let Err(error) = attach_traefik(server, executor).await {
+        // Tasks are read from this server's own containers, services from the manager.
+        let docker = ingress.docker(TIMEOUT);
+        let swarm_dns = server.swarm_role.is_some();
+        if swarm_dns && let Err(error) = attach_traefik(server, ingress).await {
             notes.push(swarm_unreachable_note(&error));
         }
         let mut routes = Vec::new();
@@ -280,7 +282,7 @@ async fn upstreams<'a>(
                 .as_deref()
                 .map(str::trim)
                 .filter(|name| !name.is_empty());
-            if swarm_dns && let Some(upstream) = stack_upstream(executor, &stack.project, wanted, notes).await? {
+            if swarm_dns && let Some(upstream) = stack_upstream(control, &stack.project, wanted, notes).await? {
                 routes.push((domain, upstream));
                 continue;
             }
@@ -294,12 +296,12 @@ async fn upstreams<'a>(
                 ));
                 continue;
             };
-            connect(executor, network, &container).await?;
+            connect(ingress, network, &container).await?;
             routes.push((domain, container));
         }
         return Ok(routes);
     }
-    let containers = executor
+    let containers = ingress
         .docker(TIMEOUT)
         .compose()
         .ps()
@@ -329,7 +331,7 @@ async fn upstreams<'a>(
             ));
             continue;
         };
-        connect(executor, network, &container.name).await?;
+        connect(ingress, network, &container.name).await?;
         routes.push((domain, container.name.clone()));
     }
     Ok(routes)
@@ -359,8 +361,19 @@ pub fn proxy_notes(server: &Server, domains: &[ServiceDomain]) -> Vec<String> {
     notes
 }
 
+/// Deletes the service's route file from the host behind `executor`, if it has one.
+pub async fn remove(service_id: u64, executor: &ServerExecutor) -> Result<(), String> {
+    proxy::remove_dynamic(executor, &config_file(service_id)).await
+}
+
 /// Brings the proxy in line with the service's domains and returns what the user should know.
-pub async fn sync(service: &Service, executor: &ServerExecutor) -> Result<Vec<String>, String> {
+/// `ingress` is the service's own server, whose Traefik serves the domains; `control` runs cluster
+/// commands and is the same host outside a Swarm.
+pub async fn sync(
+    service: &Service,
+    ingress: &ServerExecutor,
+    control: &ServerExecutor,
+) -> Result<Vec<String>, String> {
     let domains = ServiceDomain::query()
         .filter(ServiceDomain::service_id.eq(service.id))
         .order_by(ServiceDomain::id.asc())
@@ -369,7 +382,7 @@ pub async fn sync(service: &Service, executor: &ServerExecutor) -> Result<Vec<St
         .map_err(|error| error.to_string())?;
     let file = config_file(service.id);
     if domains.is_empty() {
-        proxy::remove_dynamic(executor, &file).await?;
+        proxy::remove_dynamic(ingress, &file).await?;
         return Ok(Vec::new());
     }
 
@@ -378,7 +391,7 @@ pub async fn sync(service: &Service, executor: &ServerExecutor) -> Result<Vec<St
         .map_err(|error| error.to_string())?;
     let mut notes = proxy_notes(&server, &domains);
     proxy::ensure(&server).await?;
-    let routes = upstreams(service, &server, executor, &domains, &mut notes).await?;
+    let routes = upstreams(service, &server, ingress, control, &domains, &mut notes).await?;
     // Compose stacks have no redirect or basic auth settings.
     let (redirects, users) = match service.kind {
         ServiceKind::App => (
@@ -403,11 +416,11 @@ pub async fn sync(service: &Service, executor: &ServerExecutor) -> Result<Vec<St
     };
     match render(service.id, &routes, &access) {
         Some(config) => {
-            proxy::write_dynamic(executor, &file, &config).await?;
+            proxy::write_dynamic(ingress, &file, &config).await?;
             let hosts: Vec<&str> = routes.iter().map(|(domain, _)| domain.host.as_str()).collect();
             notes.push(format!("Routing {} through the proxy", hosts.join(", ")));
         }
-        None => proxy::remove_dynamic(executor, &file).await?,
+        None => proxy::remove_dynamic(ingress, &file).await?,
     }
     Ok(notes)
 }

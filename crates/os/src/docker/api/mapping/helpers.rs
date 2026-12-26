@@ -1,17 +1,3 @@
-fn parse_duration_ns(value: &str) -> u64 {
-    value
-        .strip_suffix("ms")
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|v| v * 1_000_000)
-        .or_else(|| {
-            value
-                .strip_suffix('s')
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|v| v * 1_000_000_000)
-        })
-        .unwrap_or(0)
-}
-
 fn positional_arg(args: &[String], start: usize, value_flags: &[&str]) -> Option<String> {
     let mut i = start;
     while i < args.len() {

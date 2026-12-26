@@ -589,11 +589,11 @@ async fn chaos_command_failure_disk_full_and_stalls_leave_a_retryable_error(_app
         app::services::server_executor::ServerExecutor::new(&Server::query().find_or_fail(panel.server.id).await?)
             .unwrap();
     let service = Service::query().find_or_fail(panel.service.id).await?;
-    let synced = routing::sync(&service, &executor).await;
+    let synced = routing::sync(&service, &executor, &executor).await;
     say(format!("route sync on a full disk: {synced:?}"));
     assert!(synced.is_err(), "a full disk must be reported, not swallowed");
     panel.machine.sh(&format!("umount {dynamic}")).await;
-    routing::sync(&service, &executor)
+    routing::sync(&service, &executor, &executor)
         .await
         .expect("sync succeeds once there is space");
     panel.machine.routes("whoami.e2e.test").await;

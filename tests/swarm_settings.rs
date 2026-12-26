@@ -432,6 +432,8 @@ fn full_settings() -> SwarmSettings {
         "ulimits": [{"Name": "nofile", "Soft": 1, "Hard": 2}],
         "resources": {"Limits": {"NanoCPUs": 1, "MemoryBytes": 7_000_000u64}, "Reservations": {"NanoCPUs": 1, "MemoryBytes": 7_000_000u64}},
         "pinned_node": "n1",
+        "pinned_node_id": "id1",
+        "pinned_server_id": 1,
         "detach_default_network": true,
     }))
 }

@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 
 use builder::{Build, BuildStrategy};
 use os::docker::core::{Cpu, Memory, Port};
+use serde_yaml_ng::{Mapping, Value as Yaml};
 
 use super::archive::{self, ArchiveKind};
 use super::engine::{Engine, Sqld};
 use super::options::RuntimeOptions;
 use super::secrets::parse_env_pairs;
+use super::swarm::render::RenderOverrides;
+use super::swarm::settings::TargetNode;
 use super::swarm::{Mount as SwarmMount, SwarmSettings, stack_name};
 use crate::models::{Service, ServiceKind};
 use crate::services::agent::types::TRAEFIK_NETWORK;
@@ -111,6 +114,9 @@ pub struct SwarmPlan {
     pub push_to: Option<String>,
     /// Docker configs for file mounts: name and content, created before the stack deploys.
     pub configs: Vec<(String, String)>,
+    /// The node the user chose; `None` leaves placement to the settings and the data pin.
+    pub target_node: Option<TargetNode>,
+    pub entrypoint: Vec<String>,
 }
 
 impl SwarmPlan {
@@ -126,6 +132,15 @@ impl SwarmPlan {
             mounts: Vec::new(),
             push_to: None,
             configs: Vec::new(),
+            target_node: None,
+            entrypoint: Vec::new(),
+        }
+    }
+
+    pub fn overrides(&self) -> RenderOverrides {
+        RenderOverrides {
+            target_node: self.target_node.clone(),
+            entrypoint: self.entrypoint.clone(),
         }
     }
 }
@@ -161,6 +176,8 @@ pub struct SwarmRecord {
     pub image_digest: Option<String>,
     /// Node hostname that data-bearing services are kept on.
     pub pinned_node: Option<String>,
+    pub pinned_node_id: Option<String>,
+    pub pinned_server_id: Option<u64>,
 }
 
 impl Released {
@@ -238,11 +255,91 @@ pub struct ComposePlan {
     pub revision: Option<String>,
     /// Deployed with `docker stack deploy` instead of `docker compose up`.
     pub stack: bool,
+    /// The registry repository a stack's `build:` images are pushed under; `None` keeps them local.
+    pub push_repo: Option<String>,
+    /// The deployment, which tags the images a stack builds.
+    pub release: u64,
     /// The user's command: `docker compose` arguments, or extra `stack deploy` flags.
     pub command: Vec<String>,
     pub pull: bool,
     /// Config file name and content, written to `{dir}/files`.
     pub files: Vec<(String, String)>,
+}
+
+impl ComposePlan {
+    /// What the names of this stack's built images start with.
+    pub fn image_repo(&self) -> String {
+        format!("openoxide-{}", self.project)
+    }
+}
+
+/// The images `docker stack deploy` needs for services it cannot build itself.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StackBuild {
+    /// A compose file naming the image of every built service, merged over the user's.
+    pub yaml: String,
+    /// The services to build, each with the image it becomes.
+    pub images: Vec<(String, String)>,
+}
+
+/// `None` when no service declares `build:`. `repo` is where the images go and `release` tags them,
+/// so every deployment rolls out its own.
+pub fn stack_build(compose: &str, repo: &str, release: u64) -> Result<Option<StackBuild>, String> {
+    let unreadable = |error: serde_yaml_ng::Error| format!("The compose file could not be read: {error}");
+    if compose.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut document: Yaml = serde_yaml_ng::from_str(compose).map_err(unreadable)?;
+    document.apply_merge().map_err(unreadable)?;
+    let Some(services) = document.get("services").and_then(Yaml::as_mapping) else {
+        return Ok(None);
+    };
+    let built = |service: &Yaml| service.get("build").is_some_and(|build| !build.is_null());
+
+    let mut images = Vec::new();
+    // Other services may run an image one service builds, by the name the file gave it.
+    let mut renamed = BTreeMap::new();
+    for (name, service) in services {
+        let Some(name) = name.as_str().filter(|_| built(service)) else {
+            continue;
+        };
+        let slug = name
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let image = format!("{repo}-{slug}:{release}");
+        if let Some(declared) = service.get("image").and_then(Yaml::as_str) {
+            renamed.insert(declared, image.clone());
+        }
+        images.push((name.to_string(), image));
+    }
+    if images.is_empty() {
+        return Ok(None);
+    }
+
+    let mut overrides = Mapping::new();
+    let named = |image: &str| Yaml::Mapping(Mapping::from_iter([("image".into(), image.into())]));
+    for (name, image) in &images {
+        overrides.insert(name.as_str().into(), named(image));
+    }
+    for (name, service) in services {
+        let declared = service.get("image").and_then(Yaml::as_str);
+        if !built(service)
+            && let Some(image) = declared.and_then(|declared| renamed.get(declared))
+        {
+            overrides.insert(name.clone(), named(image));
+        }
+    }
+    let mut file = Mapping::new();
+    // `stack deploy` refuses to merge files that name different versions.
+    if let Some(version) = document.get("version") {
+        file.insert("version".into(), version.clone());
+    }
+    file.insert("services".into(), Yaml::Mapping(overrides));
+    let yaml = serde_yaml_ng::to_string(&file).map_err(unreadable)?;
+    Ok(Some(StackBuild { yaml, images }))
 }
 
 #[derive(Debug)]
@@ -436,6 +533,8 @@ pub fn compose_plan(service: &Service, env_text: &str) -> Result<ComposePlan, St
             .compose_type
             .as_deref()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("stack")),
+        push_repo: None,
+        release: 0,
         command: Vec::new(),
         pull: service.pull_images,
         revision: None,
@@ -671,6 +770,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
         }
         ServiceKind::Compose => {
             let mut compose = compose_plan(service, env_text)?;
+            compose.release = deployment_id;
             if let Some(command) = non_blank(&service.start_command) {
                 compose.command = compose_command(command, compose.stack)?;
             }

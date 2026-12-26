@@ -1,0 +1,34 @@
+version: '3.8'
+services:
+  app:
+    image: nginx:1.27
+    labels:
+      openoxide.service_id: '42'
+    deploy:
+      mode: replicated
+      replicas: 2
+      placement:
+        constraints:
+        - node.id == workerid1
+      update_config:
+        parallelism: 1
+        failure_action: rollback
+        order: stop-first
+      rollback_config:
+        parallelism: 1
+        order: stop-first
+    networks:
+      openoxide-swarm:
+        aliases:
+        - openoxide-svc-42
+    volumes:
+    - type: volume
+      source: data
+      target: /data
+networks:
+  openoxide-swarm:
+    external: true
+    name: openoxide-swarm
+volumes:
+  data:
+    name: data

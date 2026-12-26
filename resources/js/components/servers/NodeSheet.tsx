@@ -9,7 +9,8 @@ import { Input } from '../ui/input';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
 import { PANEL_HOST_LOCK, nodeTitle, unknownReason } from './swarmShared';
-import { labelChange, labelError, type NodeChange, type SwarmNode } from './swarmTypes';
+import { labelChange, labelError, type NodeChange, type NodeWorkload, type SwarmNode } from './swarmTypes';
+import { WorkloadMeters, taskCount } from './swarmWorkload';
 
 interface LabelRow {
     key: string;
@@ -30,9 +31,33 @@ function toRows(labels: Record<string, string>): LabelRow[] {
         .map(([key, value]) => ({ key, value }));
 }
 
+function ServiceList({ workload }: { workload: NodeWorkload }) {
+    if (workload.running_tasks === 0) {
+        return <p className="text-xs text-muted-foreground">No tasks are running on this node.</p>;
+    }
+    const named = workload.services.filter((service) => service.name !== null);
+    const hidden = workload.running_tasks - named.reduce((sum, service) => sum + service.running_tasks, 0);
+    const rows = [...named, ...(hidden > 0 ? [{ name: 'Other services', running_tasks: hidden }] : [])];
+    return (
+        <ul className="divide-y divide-border rounded-md border border-border text-xs">
+            {rows.map((service) => (
+                <li key={service.name} className="flex items-center justify-between gap-3 px-3 py-2">
+                    <span className="truncate font-mono" title={service.name ?? undefined}>
+                        {service.name}
+                    </span>
+                    <span className="shrink-0 text-muted-foreground tabular-nums">
+                        {taskCount(service.running_tasks)}
+                    </span>
+                </li>
+            ))}
+        </ul>
+    );
+}
+
 export function NodeSheet({
     node: current,
     server,
+    workload,
     lastManager,
     hasWorkers,
     busy,
@@ -45,6 +70,7 @@ export function NodeSheet({
     node: SwarmNode | null;
     /** The registered OpenOxide server this node maps to. */
     server?: { id: number; name: string } | null;
+    workload?: NodeWorkload;
     /** The node is the cluster's only manager, so it cannot be demoted. */
     lastManager: boolean;
     /** Workers still depend on this cluster's manager, so the last manager cannot leave. */
@@ -61,29 +87,32 @@ export function NodeSheet({
     const node = useRetained(current);
     const [rows, setRows] = useState<LabelRow[]>([]);
     const saved = JSON.stringify(node?.labels ?? {});
+    // Unsaved choices; nothing reaches the cluster until Save.
+    const [draftAvailability, setDraftAvailability] = useState<SwarmNode['availability']>();
+    const [draftRole, setDraftRole] = useState<SwarmNode['role']>();
+    const open = current !== null;
 
     useEffect(() => {
         setRows(toRows(JSON.parse(saved)));
-    }, [node?.id, saved]);
+    }, [open, node?.id, saved]);
+    useEffect(() => setDraftAvailability(undefined), [open, node?.id, node?.availability]);
+    useEffect(() => setDraftRole(undefined), [open, node?.id, node?.role]);
 
     const setRow = (index: number, patch: Partial<LabelRow>) =>
         setRows((all) => all.map((row, at) => (at === index ? { ...row, ...patch } : row)));
 
     const filled = rows.filter((row) => row.key.trim());
-    const change = node
-        ? labelChange(node.labels, Object.fromEntries(filled.map((row) => [row.key.trim(), row.value.trim()])))
-        : null;
+    const availability = draftAvailability ?? node?.availability;
+    const role = draftRole ?? node?.role;
+    const edits: NodeChange = node
+        ? {
+              ...(availability !== node.availability && { availability }),
+              ...(role !== node.role && { role }),
+              ...labelChange(node.labels, Object.fromEntries(filled.map((row) => [row.key.trim(), row.value.trim()]))),
+          }
+        : {};
+    const change = Object.keys(edits).length > 0 ? edits : null;
     const errors = rows.map((row) => (row.key.trim() ? labelError(row.key.trim(), row.value.trim()) : null));
-
-    const setAvailability = (value: string) => {
-        if (!node || value === node.availability) return;
-        onUpdate(node, { availability: value as NodeChange['availability'] });
-    };
-
-    const setRole = (value: string) => {
-        if (!node || value === node.role) return;
-        onUpdate(node, { role: value as NodeChange['role'] });
-    };
 
     const cannotDemote = node?.role === 'manager' && lastManager;
     const unreachable = node?.stale === 'unreachable';
@@ -119,17 +148,24 @@ export function NodeSheet({
                                         : `Status unknown (${unknown}). The values below are the last ones read.`}
                                 </p>
                             )}
+                            {workload && !node.stale && (
+                                <Field label="Workload" hint="Reserved is what running services have set aside.">
+                                    <div className="flex flex-col gap-3">
+                                        <WorkloadMeters workload={workload} />
+                                        <ServiceList workload={workload} />
+                                    </div>
+                                </Field>
+                            )}
                             <FormGrid>
-                                <Field
-                                    label="Availability"
-                                    hint="Applies right away. You can undo it from the notification."
-                                >
+                                <Field label="Availability">
                                     <SearchSelect
                                         aria-label="Availability"
-                                        value={node.availability}
+                                        value={availability ?? ''}
                                         options={AVAILABILITY_OPTIONS}
                                         disabled={locked}
-                                        onValueChange={setAvailability}
+                                        onValueChange={(value) =>
+                                            setDraftAvailability(value as SwarmNode['availability'])
+                                        }
                                     />
                                 </Field>
 
@@ -138,15 +174,15 @@ export function NodeSheet({
                                     hint={
                                         cannotDemote
                                             ? "This is the cluster's last manager. Promote another node first."
-                                            : 'Applies right away. Managers also run the cluster.'
+                                            : 'Managers also run the cluster.'
                                     }
                                 >
                                     <SearchSelect
                                         aria-label="Role"
-                                        value={node.role}
+                                        value={role ?? ''}
                                         options={ROLE_OPTIONS}
                                         disabled={locked || cannotDemote}
-                                        onValueChange={setRole}
+                                        onValueChange={(value) => setDraftRole(value as SwarmNode['role'])}
                                     />
                                 </Field>
                             </FormGrid>
@@ -249,7 +285,7 @@ export function NodeSheet({
                                 onClick={() => change && onUpdate(node, change)}
                             >
                                 {busy && <Loader2 className="size-3.5 animate-spin" />}
-                                Save labels
+                                Save changes
                             </Button>
                         </SheetFooter>
                     </>

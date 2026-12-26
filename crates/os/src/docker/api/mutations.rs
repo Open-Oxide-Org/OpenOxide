@@ -21,24 +21,49 @@ pub async fn execute(api: &DockerApi, args: &[String]) -> DockerResult<DockerOut
     }
 }
 
+/// The update must carry the version it was read at, so it cannot be mapped without a read first.
 async fn swarm_update(api: &DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
     let object: serde_json::Value = api.get_json("/swarm").await?;
     let version = object["Version"]["Index"]
         .as_u64()
         .ok_or_else(|| error("swarm has no Version.Index"))?;
     let mut spec = object.get("Spec").cloned().ok_or_else(|| error("swarm has no Spec"))?;
-    for pair in args.windows(2) {
-        match pair[0].as_str() {
-            "--autolock" => spec["AutolockManagers"] = serde_json::json!(pair[1] == "true"),
-            "--task-history-limit" => spec["TaskHistory"] = serde_json::json!(pair[1].parse::<u64>().ok()),
-            "--snapshot-interval" => spec["Raft"]["SnapshotInterval"] = serde_json::json!(pair[1].parse::<u64>().ok()),
-            "--dispatcher-heartbeat" => {
-                spec["Dispatcher"]["HeartbeatPeriod"] = serde_json::json!(parse_duration_ns(&pair[1]))
-            }
-            _ => {}
+    patch_swarm_spec(&mut spec, args)?;
+    let payload = api
+        .request(
+            "POST",
+            &format!("/swarm/update?version={version}"),
+            Some(serde_json::to_vec(&spec).unwrap().into()),
+        )
+        .await?;
+    Ok(output(payload))
+}
+
+/// Applies `docker swarm update` flags, as `--flag value` or `--flag=value`, to a `SwarmSpec`.
+pub fn patch_swarm_spec(spec: &mut serde_json::Value, args: &[String]) -> DockerResult<()> {
+    let mut rest = args.iter().skip(2);
+    while let Some(arg) = rest.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, value),
+            None => (
+                arg.as_str(),
+                rest.next().ok_or_else(|| error("flag needs a value"))?.as_str(),
+            ),
+        };
+        let duration = || match parse_duration_ns(value) {
+            0 => Err(error("invalid duration")),
+            nanos => Ok(serde_json::json!(nanos)),
+        };
+        match flag {
+            "--autolock" => spec["EncryptionConfig"]["AutoLockManagers"] = serde_json::json!(value == "true"),
+            "--task-history-limit" => spec["Orchestration"]["TaskHistoryRetentionLimit"] = number(value)?,
+            "--cert-expiry" => spec["CAConfig"]["NodeCertExpiry"] = duration()?,
+            "--snapshot-interval" => spec["Raft"]["SnapshotInterval"] = number(value)?,
+            "--dispatcher-heartbeat" => spec["Dispatcher"]["HeartbeatPeriod"] = duration()?,
+            _ => return Err(error(format!("unsupported swarm update flag {flag}"))),
         }
     }
-    update(api, "swarm", "update", version, spec, None).await
+    Ok(())
 }
 
 async fn service_update(api: &DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
@@ -221,17 +246,15 @@ fn parse_bytes(value: &str) -> i64 {
     n.parse::<f64>().map(|n| (n * m as f64) as i64).unwrap_or(0)
 }
 fn parse_duration_ns(value: &str) -> u64 {
-    value
-        .strip_suffix("ms")
-        .and_then(|v| v.parse().ok())
-        .map(|v: u64| v * 1_000_000)
-        .or_else(|| {
-            value
-                .strip_suffix('s')
-                .and_then(|v| v.parse().ok())
-                .map(|v: u64| v * 1_000_000_000)
-        })
-        .unwrap_or(0)
+    [
+        ("ms", 1_000_000),
+        ("s", 1_000_000_000),
+        ("m", 60_000_000_000),
+        ("h", 3_600_000_000_000),
+    ]
+    .into_iter()
+    .find_map(|(unit, nanos)| value.strip_suffix(unit)?.parse::<u64>().ok()?.checked_mul(nanos))
+    .unwrap_or(0)
 }
 fn error(message: impl Into<String>) -> DockerError {
     DockerError::Docker(message.into())
