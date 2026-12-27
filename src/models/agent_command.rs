@@ -1,3 +1,4 @@
+use laravel::crypt::Encrypted;
 use laravel::model::{BelongsTo, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
@@ -35,7 +36,9 @@ pub struct AgentCommand {
     pub server_id: u64,
     pub requested_by: Option<u64>,
     pub kind: String,
-    pub payload: String,
+    /// Carries stdin, scripts and env values, so it is encrypted at rest and never serialized.
+    #[serde(skip)]
+    pub payload: Encrypted<String>,
     #[default]
     pub status: AgentCommandStatus,
     pub exit_code: Option<i32>,

@@ -39,7 +39,7 @@ pub use agent_command::{AgentCommand, AgentCommandStatus};
 pub use agent_join_token::AgentJoinToken;
 pub use agent_module::AgentModule;
 pub use agent_release::AgentRelease;
-pub use api_token::{ApiToken, McpScope};
+pub use api_token::{ApiToken, TokenKind, TokenScope};
 pub use audit_change::{AuditChange, Audited, EnvKeyChanges};
 pub use audit_log::AuditLog;
 pub use certificate::{Certificate, CertificatePolicy, CertificateRenewal};

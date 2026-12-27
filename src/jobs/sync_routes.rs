@@ -1,7 +1,7 @@
 use laravel::queue::{Queueable, job};
 
 use crate::models::{Server, Service};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::{routing, swarm};
 
 /// Brings one server in line with a service: its routes when the service sits there, none once the

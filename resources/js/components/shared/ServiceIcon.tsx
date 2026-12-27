@@ -202,7 +202,15 @@ function remoteIconUrls({ name, image, template_id, compose_yaml }: ServiceIconS
 // Outlives the component, so a remount goes straight to the URL that worked instead of retrying 404s.
 const resolvedUrls = new Map<string, string>();
 
-function SourceIcon({ service, className }: { service: ServiceIconSource; className?: string }) {
+function SourceIcon({
+    service,
+    className,
+    bundledOnly,
+}: {
+    service: ServiceIconSource;
+    className?: string;
+    bundledOnly?: boolean;
+}) {
     const [failedUrls, setFailedUrls] = useState<string[]>([]);
     const size = cn('size-5 shrink-0', className);
     const Bundled = bundledLogo(service);
@@ -213,7 +221,9 @@ function SourceIcon({ service, className }: { service: ServiceIconSource; classN
         templateId && logo
             ? `/templates/${encodeURIComponent(templateId)}/logos/${encodeURIComponent(logo)}`
             : undefined;
-    const candidates = [templateLogoUrl, ...remoteIconUrls(service)].filter((candidate) => candidate != null);
+    const candidates = bundledOnly
+        ? []
+        : [templateLogoUrl, ...remoteIconUrls(service)].filter((candidate) => candidate != null);
     const cacheKey = candidates.join(' ');
     const url = [resolvedUrls.get(cacheKey), ...candidates].find(
         (candidate) => candidate && !failedUrls.includes(candidate),
@@ -307,9 +317,18 @@ function RuntimeIcon({ slug, size, fallback }: { slug: string; size: string; fal
 }
 
 /** The detected language or framework of an app, else its source, template logo, or best available image. */
-export function ServiceIcon({ service, className }: { service: ServiceIconSource; className?: string }) {
+export function ServiceIcon({
+    service,
+    className,
+    bundledOnly,
+}: {
+    service: ServiceIconSource;
+    className?: string;
+    /** Draws only the logos shipped with the panel, for images the CDNs are unlikely to know. */
+    bundledOnly?: boolean;
+}) {
     const slug = service.kind === 'app' ? runtimeSlug(service.runtime) : undefined;
-    const source = <SourceIcon service={service} className={className} />;
+    const source = <SourceIcon service={service} className={className} bundledOnly={bundledOnly} />;
     if (!slug) return source;
     return <RuntimeIcon key={slug} slug={slug} size={cn('size-5 shrink-0', className)} fallback={source} />;
 }

@@ -7,12 +7,13 @@ use std::time::Duration;
 use os::OsCli;
 use os::docker::DockerCli;
 use os::docker::query::filter::{ImageFilter, VolumeFilter};
+use os::exec::ExecError;
 
 use super::plan::{compose_plan, container_name, data_dir};
 use super::stack;
 use crate::jobs::deploy_log::DeployLog;
 use crate::models::{Server, Service, ServiceKind, SwarmTarget};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
 
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -39,8 +40,9 @@ pub async fn remove_from_host(
         {
             warnings.push(error);
         }
-        if let Err(error) = remove_files(service, host, remove_volumes).await {
-            warnings.push(error);
+        match remove_files(service, host, remove_volumes).await {
+            Ok(kept) => warnings.extend(kept),
+            Err(error) => warnings.push(error),
         }
     }
     if remove_volumes && service.runs_on_cluster() {
@@ -68,7 +70,8 @@ async fn remove_workload(service: &Service, executor: &ServerExecutor, remove_vo
         return remove_compose(&docker, service, remove_volumes).await;
     }
     let name = container_name(service.id);
-    for container in [format!("{name}-previous"), format!("{name}-candidate"), name] {
+    let leftovers = ["previous", "retired", "candidate"].map(|suffix| format!("{name}-{suffix}"));
+    for container in leftovers.into_iter().chain([name]) {
         let mut remove = docker.container(&container).remove().force();
         // Anonymous volumes an image declares for itself.
         if remove_volumes {
@@ -258,7 +261,7 @@ async fn remove_swarm_stack(docker: &DockerCli, service: &Service, executor: &Se
     let host = executor.command_executor().await?;
     OsCli::new(&host)
         .dir_api()
-        .dir(crate::services::swarm_stacks::stack_file(&stack).trim_end_matches("/stack.yml"))
+        .dir(crate::services::swarm::stacks::stack_file(&stack).trim_end_matches("/stack.yml"))
         .delete()
         .run()
         .await
@@ -336,19 +339,40 @@ async fn remove_build_artifacts(docker: &DockerCli, repository: &str) -> Result<
     Ok(())
 }
 
-async fn remove_files(service: &Service, executor: &ServerExecutor, remove_volumes: bool) -> Result<(), String> {
+/// Returns a note about what was deliberately left on the host.
+async fn remove_files(
+    service: &Service,
+    executor: &ServerExecutor,
+    remove_volumes: bool,
+) -> Result<Option<String>, String> {
     let id = service.id;
     let mut paths = vec![format!("/opt/openoxide/mounts/{id}")];
-    let mut emptied = None;
+    let mut adjacent_env = None;
+    let mut kept = None;
     match service.kind {
         ServiceKind::App => paths.push(format!("/opt/openoxide/apps/{id}")),
         ServiceKind::Compose => {
-            let dir = compose_plan(service, "")?.dir;
+            let compose = compose_plan(service, "")?;
+            let dir = compose.dir;
             if remove_volumes {
                 paths.push(dir);
             } else {
-                paths.extend(["docker-compose.yml", ".env", "files", "repo"].map(|name| format!("{dir}/{name}")));
-                emptied = Some(dir);
+                let written = [
+                    "docker-compose.yml",
+                    ".env",
+                    "files",
+                    "openoxide-build.yml",
+                    "openoxide-placement.yml",
+                ];
+                paths.extend(written.map(|name| format!("{dir}/{name}")));
+                // The checkout stays, as relative mounts keep their data in it; the variables do not.
+                let repo = format!("{dir}/repo/");
+                adjacent_env = compose
+                    .file
+                    .rsplit_once('/')
+                    .filter(|_| compose.file.starts_with(&repo))
+                    .map(|(parent, _)| format!("{parent}/.env"));
+                kept = Some(dir);
             }
         }
         ServiceKind::Database => {
@@ -369,9 +393,20 @@ async fn remove_files(service: &Service, executor: &ServerExecutor, remove_volum
             .await
             .map_err(|error| format!("removing {path} failed: {error}"))?;
     }
-    if let Some(dir) = emptied {
-        // Refuses a directory that still holds data the stack wrote, which is the point.
-        let _ = cli.dir_api().dir(dir.as_str()).remove_if_empty().run().await;
+    if let Some(path) = adjacent_env {
+        match cli.file_api().file(path.as_str()).delete().run().await {
+            // A raw or never fetched project has no such file.
+            Ok(_) | Err(ExecError::CommandFailed { .. }) => {}
+            Err(error) => return Err(format!("removing {path} failed: {error}")),
+        }
     }
-    Ok(())
+    let Some(dir) = kept else { return Ok(None) };
+    // Refuses a directory that still holds data the stack wrote, which is the point.
+    let _ = cli.dir_api().dir(dir.as_str()).remove_if_empty().run().await;
+    match cli.dir_api().dir(dir.as_str()).exists().run().await {
+        Err(ExecError::CommandFailed { code: Some(1), .. }) => Ok(None),
+        _ => Ok(Some(format!(
+            "Kept {dir} (a Git checkout is in {dir}/repo): data the stack wrote there stays. Delete it by hand once you no longer need it."
+        ))),
+    }
 }

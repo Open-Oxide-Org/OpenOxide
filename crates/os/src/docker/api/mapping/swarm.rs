@@ -1,72 +1,37 @@
-fn swarm_init(args: &[String]) -> Option<ApiRequest> {
-    let mut body = serde_json::json!({"ListenAddr": "0.0.0.0:2377", "ForceNewCluster": args.iter().any(|v| v == "--force-new-cluster")});
-    for pair in args.windows(2) {
-        match pair[0].as_str() {
-            "--advertise-addr" => body["AdvertiseAddr"] = serde_json::json!(pair[1]),
-            "--listen-addr" => body["ListenAddr"] = serde_json::json!(pair[1]),
-            "--data-path-port" => {
-                body["DataPathPort"] = serde_json::json!(pair[1].parse::<u16>().ok()?)
-            }
-            "--default-addr-pool" => {
-                if !body["DefaultAddrPool"].is_array() {
-                    body["DefaultAddrPool"] = serde_json::json!([]);
-                }
-                body["DefaultAddrPool"].as_array_mut()?.push(serde_json::json!(pair[1]));
-            }
-            "--default-addr-pool-mask-length" => {
-                body["SubnetSize"] = serde_json::json!(pair[1].parse::<u8>().ok()?)
-            }
-            _ => {}
-        }
+fn swarm_init(args: &ApiArgs) -> DockerResult<ApiRequest> {
+    let mut body = serde_json::json!({
+        "ListenAddr": args.value("--listen-addr").unwrap_or("0.0.0.0:2377"),
+        "ForceNewCluster": args.has("--force-new-cluster"),
+    });
+    if let Some(address) = args.value("--advertise-addr") {
+        body["AdvertiseAddr"] = serde_json::json!(address);
     }
-    Some(ApiRequest {
-        method: "POST",
-        path: "/swarm/init".into(),
-        body: Some(body),
-        response_shape: ResponseShape::Raw,
-        start_created: false,
-    })
+    if let Some(port) = args.value("--data-path-port") {
+        body["DataPathPort"] = serde_json::json!(number::<u16>(port)?);
+    }
+    let pools = args.values("--default-addr-pool").collect::<Vec<_>>();
+    if !pools.is_empty() {
+        body["DefaultAddrPool"] = serde_json::json!(pools);
+    }
+    if let Some(length) = args.value("--default-addr-pool-mask-length") {
+        body["SubnetSize"] = serde_json::json!(number::<u8>(length)?);
+    }
+    Ok(ApiRequest::new("POST", "/swarm/init").body(body))
 }
 
-fn swarm_join(args: &[String]) -> Option<ApiRequest> {
-    let remote = positional_arg(
-        args,
-        2,
-        &[
-            "--token",
-            "--advertise-addr",
-            "--listen-addr",
-            "--data-path-port",
-        ],
-    )?;
-    let mut body = serde_json::json!({"ListenAddr": "0.0.0.0:2377", "RemoteAddrs": [remote]});
-    for pair in args.windows(2) {
-        match pair[0].as_str() {
-            "--token" => body["JoinToken"] = serde_json::json!(pair[1]),
-            "--advertise-addr" => body["AdvertiseAddr"] = serde_json::json!(pair[1]),
-            "--listen-addr" => body["ListenAddr"] = serde_json::json!(pair[1]),
-            "--data-path-port" => {
-                body["DataPathPort"] = serde_json::json!(pair[1].parse::<u16>().ok()?)
-            }
-            _ => {}
-        }
+fn swarm_join(args: &ApiArgs) -> DockerResult<ApiRequest> {
+    let mut body = serde_json::json!({
+        "ListenAddr": args.value("--listen-addr").unwrap_or("0.0.0.0:2377"),
+        "RemoteAddrs": [args.positional(0)?],
+    });
+    if let Some(token) = args.value("--token") {
+        body["JoinToken"] = serde_json::json!(token);
     }
-    Some(ApiRequest {
-        method: "POST",
-        path: "/swarm/join".into(),
-        body: Some(body),
-        response_shape: ResponseShape::Raw,
-        start_created: false,
-    })
-}
-
-fn swarm_unlock(args: &[String]) -> Option<ApiRequest> {
-    let key = args.iter().skip(2).find(|arg| !arg.starts_with('-'))?;
-    Some(ApiRequest {
-        method: "POST",
-        path: "/swarm/unlock".into(),
-        body: Some(serde_json::json!({"UnlockKey": key})),
-        response_shape: ResponseShape::Raw,
-        start_created: false,
-    })
+    if let Some(address) = args.value("--advertise-addr") {
+        body["AdvertiseAddr"] = serde_json::json!(address);
+    }
+    if let Some(port) = args.value("--data-path-port") {
+        body["DataPathPort"] = serde_json::json!(number::<u16>(port)?);
+    }
+    Ok(ApiRequest::new("POST", "/swarm/join").body(body))
 }

@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{DockerCli, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent, core::ArgBuilder};
 use tokio::sync::mpsc;
 
@@ -13,18 +14,6 @@ impl<'a> ComposePullBuilder<'a> {
             args: ArgBuilder::cmd(&["compose", "pull"]),
         }
     }
-    pub fn service(mut self, s: impl Into<String>) -> Self {
-        self.args.push(s.into());
-        self
-    }
-    pub fn ignore_pull_failures(mut self) -> Self {
-        self.args.flag("--ignore-pull-failures");
-        self
-    }
-    pub fn parallel(mut self) -> Self {
-        self.args.flag("--parallel");
-        self
-    }
 
     pub async fn run(self) -> DockerResult<DockerOutput> {
         self.cli.execute(&self.args).await
@@ -32,32 +21,18 @@ impl<'a> ComposePullBuilder<'a> {
     pub async fn stream(self, sender: mpsc::Sender<DockerStreamEvent>) -> DockerResult<DockerExitStatus> {
         self.cli.execute_stream(&self.args, sender).await
     }
-    /// Specify an alternate compose file
-    pub fn file(mut self, f: impl Into<String>) -> Self {
-        self.args.insert_pair(1, "--file", f.into());
-        self
-    }
-
-    /// Specify an alternate environment file
-    pub fn env_file(mut self, f: impl Into<String>) -> Self {
-        self.args.insert_pair(1, "--env-file", f.into());
-        self
-    }
-
-    /// Specify an alternate project name
-    pub fn project(mut self, p: impl Into<String>) -> Self {
-        self.args.insert_pair(1, "--project-name", p.into());
-        self
-    }
-
-    /// Specify a profile to enable
-    pub fn profile(mut self, p: impl Into<String>) -> Self {
-        self.args.insert_pair(1, "--profile", p.into());
-        self
-    }
 }
 
 crate::impl_cli_builder_opts!(ComposePullBuilder);
+
+docker_cmd! {
+    impl ComposePullBuilder {
+        arg service;
+        flag ignore_pull_failures = "--ignore-pull-failures";
+        flag parallel = "--parallel";
+        compose_scope;
+    }
+}
 
 impl crate::exec::script::IntoCommand for ComposePullBuilder<'_> {
     fn build_str(&self) -> String {

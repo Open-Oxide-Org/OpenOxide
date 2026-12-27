@@ -9,7 +9,7 @@ use crate::http::dto::errors::ApiError;
 use crate::http::dto::swarm::LeaveSwarmQuery;
 use crate::jobs::{RunSwarmOperation, SwarmOperation};
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::{swarm, swarm_snapshots};
+use crate::services::swarm;
 
 pub(super) fn docker(server: &Server) -> laravel::Result<DockerCli> {
     swarm::docker(server).map_err(|error| ApiError::response(StatusCode::CONFLICT, "host_unavailable", error))
@@ -37,13 +37,13 @@ pub async fn show(
 ) -> laravel::Result<(StatusCode, Json<Value>)> {
     user.authorize(ServerPolicy::view, &server).await?;
 
-    let request = swarm_snapshots::request(server.id, false).await?;
+    let request = swarm::snapshots::request(server.id, false).await?;
     let owned = Server::query().filter(Server::user_id.eq(server.user_id)).get().await?;
-    let snapshot = swarm_snapshots::cached(&[server.id])
+    let snapshot = swarm::snapshots::cached(&[server.id])
         .await?
         .into_iter()
         .next()
-        .map(|snapshot| swarm_snapshots::annotate(snapshot, &owned));
+        .map(|snapshot| swarm::snapshots::annotate(snapshot, &owned));
     let status = if snapshot.is_none() {
         StatusCode::ACCEPTED
     } else {

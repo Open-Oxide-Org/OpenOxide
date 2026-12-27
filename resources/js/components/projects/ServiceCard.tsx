@@ -107,6 +107,7 @@ function getStatusDotColor(flags: ReturnType<typeof getStatusFlags>): string {
         return 'bg-rose-500';
     }
     if (flags.isStartingOrDeploying) return 'bg-amber-500 animate-pulse';
+    if (/stopped|exited/.test(flags.statusKey)) return 'bg-rose-500';
     return 'bg-muted-foreground/40';
 }
 

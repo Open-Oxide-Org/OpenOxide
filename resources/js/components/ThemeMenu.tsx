@@ -3,21 +3,21 @@ import { useSyncExternalStore } from 'react';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 
 type Mode = 'light' | 'dark';
-type PaletteOption = { id: string; name: string; swatches: string[]; only?: Mode };
+type PaletteOption = { id: string; name: string; accent: string; only?: Mode };
 
-// Swatches are each palette's dark background, border and accent (css/palettes.css).
+// Accents mirror css/palettes.css; Obsidian has none, so it follows the text color.
 const PALETTES: PaletteOption[] = [
-    { id: 'default', name: 'Obsidian', swatches: ['#000000', '#ffffff17', '#ededed'] },
-    { id: 'charcoal', name: 'Graphite', swatches: ['#181818', '#2e2e31', '#3d6cf0'] },
+    { id: 'default', name: 'Obsidian', accent: 'var(--foreground)' },
+    { id: 'charcoal', name: 'Graphite', accent: '#3d6cf0' },
     {
         id: 'cloudflare',
         name: 'Azure',
-        swatches: ['oklch(10% 0 0)', 'oklch(32% 0 0)', 'oklch(0.5772 0.2324 260)'],
+        accent: 'oklch(0.5772 0.2324 260)',
     },
-    { id: 'supabase', name: 'Emerald', swatches: ['#121212', '#2e2e2e', '#3ecf8e'] },
-    { id: 'linear', name: 'Indigo', swatches: ['#08090a', '#23252a', '#5e6ad2'] },
-    { id: 'laravel', name: 'Ember', swatches: ['#09090b', '#27272a', '#f53003'] },
-    { id: 'raycast', name: 'Coral', swatches: ['#07080a', '#25272b', '#ff6363'] },
+    { id: 'supabase', name: 'Emerald', accent: '#3ecf8e' },
+    { id: 'linear', name: 'Indigo', accent: '#5e6ad2' },
+    { id: 'laravel', name: 'Ember', accent: '#f53003' },
+    { id: 'raycast', name: 'Coral', accent: '#ff6363' },
 ];
 
 const PALETTE_KEY = 'theme-palette';
@@ -91,7 +91,7 @@ const useTheme = () =>
 export const useDarkMode = () => effectiveMode(useTheme()) === 'dark';
 
 const triggerClass =
-    'flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground';
+    'flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40';
 
 export function ModeToggle() {
     const current = useTheme();
@@ -112,7 +112,11 @@ export function ModeToggle() {
             }}
             className={`${triggerClass} disabled:cursor-not-allowed disabled:opacity-40`}
         >
-            {mode === 'dark' ? <Moon className="size-4" /> : <Sun className="size-4" />}
+            {mode === 'dark' ? (
+                <Moon className="size-4" strokeWidth={1.6} />
+            ) : (
+                <Sun className="size-4" strokeWidth={1.6} />
+            )}
         </button>
     );
 }
@@ -122,46 +126,37 @@ export function PaletteMenu() {
 
     return (
         <Popover>
-            <PopoverTrigger aria-label="Theme" title="Theme" className={triggerClass}>
-                <Palette className="size-4" />
-            </PopoverTrigger>
-            <PopoverContent
-                align="end"
-                sideOffset={8}
-                className="flex max-h-[min(26rem,var(--available-height))] w-64 flex-col overflow-hidden"
+            <PopoverTrigger
+                aria-label="Theme"
+                title="Theme"
+                className={`${triggerClass} aria-expanded:bg-accent aria-expanded:text-foreground`}
             >
-                <p className="px-2 py-1 text-xs font-medium text-muted-foreground">Theme</p>
-                <div className="min-h-0 overflow-y-auto overscroll-contain">
-                    {PALETTES.map((palette) => (
-                        <button
-                            key={palette.id}
-                            type="button"
-                            aria-pressed={palette === current.palette}
-                            onClick={() => {
-                                update({ palette });
-                                write(PALETTE_KEY, palette.id);
-                            }}
-                            className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 text-[13px] hover:bg-accent"
-                        >
-                            <span className="flex shrink-0 -space-x-1">
-                                {palette.swatches.map((color, index) => (
-                                    <span
-                                        key={index}
-                                        className="size-4 rounded-full border border-white/25"
-                                        style={{ backgroundColor: color }}
-                                    />
-                                ))}
+                <Palette className="size-4" strokeWidth={1.6} />
+            </PopoverTrigger>
+            <PopoverContent align="end" sideOffset={6} className="w-48 gap-0 p-1">
+                {PALETTES.map((palette) => (
+                    <button
+                        key={palette.id}
+                        type="button"
+                        aria-pressed={palette === current.palette}
+                        onClick={() => {
+                            update({ palette });
+                            write(PALETTE_KEY, palette.id);
+                        }}
+                        className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[13px] outline-none transition-colors hover:bg-accent/70 focus-visible:bg-accent/70"
+                    >
+                        <span className="size-3 shrink-0 rounded-full" style={{ backgroundColor: palette.accent }} />
+                        <span className="flex-1 truncate text-left">{palette.name}</span>
+                        {palette.only && (
+                            <span className="shrink-0 text-[11px] text-muted-foreground">
+                                {palette.only === 'dark' ? 'Dark only' : 'Light only'}
                             </span>
-                            <span className="flex-1 truncate text-left">{palette.name}</span>
-                            {palette.only && (
-                                <span className="shrink-0 text-[11px] text-muted-foreground">
-                                    {palette.only === 'dark' ? 'Dark only' : 'Light only'}
-                                </span>
-                            )}
-                            {palette === current.palette && <Check className="size-3.5 text-primary" />}
-                        </button>
-                    ))}
-                </div>
+                        )}
+                        {palette === current.palette && (
+                            <Check className="size-3.5 text-muted-foreground" strokeWidth={2} />
+                        )}
+                    </button>
+                ))}
             </PopoverContent>
         </Popover>
     );

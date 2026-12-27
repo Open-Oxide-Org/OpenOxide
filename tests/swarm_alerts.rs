@@ -1,8 +1,8 @@
 use app::events::ClusterSnapshot;
 use app::models::{InAppNotification, NotificationChannel, Server, SwarmSnapshot, User};
 use app::services::notifications::NotificationChannelConfig;
+use app::services::swarm::alerts::{Quorum, QuorumAlert, check, even_manager_advice, quorum_of};
 use app::services::swarm::{SwarmNode, SwarmOverview, SwarmStatus, quorum_message};
-use app::services::swarm_alerts::{Quorum, QuorumAlert, check, even_manager_advice, quorum_of};
 use laravel::http::client;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;

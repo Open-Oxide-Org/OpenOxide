@@ -4,7 +4,7 @@ use laravel::model::{BelongsTo, model};
 use laravel::time::Timestamp;
 use platform::utils::backup::database::{ENCRYPTED_SUFFIX, S3Destination};
 
-use crate::models::{User, can_use};
+use crate::models::{User, Workspace, WorkspaceRole, can_use};
 
 #[model]
 pub struct Destination {
@@ -86,6 +86,21 @@ pub struct DestinationPolicy;
 
 #[policy]
 impl DestinationPolicy {
+    /// Reading and changing what is in the bucket, which holds database dumps: whoever manages the
+    /// destination's workspace, or its owner when it is in none.
+    pub async fn administer(user: &User, destination: &Destination) -> laravel::Result<bool> {
+        if !can_use(user, destination.user_id, destination.workspace_id) {
+            return Ok(false);
+        }
+        let Some(workspace_id) = destination.workspace_id else {
+            return Ok(true);
+        };
+        let Some(workspace) = Workspace::find(workspace_id).await? else {
+            return Ok(false);
+        };
+        Ok(workspace.role_of(user.id).await?.is_some_and(WorkspaceRole::can_manage))
+    }
+
     pub fn view(user: &User, destination: &Destination) -> bool {
         can_use(user, destination.user_id, destination.workspace_id)
     }

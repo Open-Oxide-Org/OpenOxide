@@ -4,7 +4,7 @@ use app::actions::server_leases;
 use app::jobs::{CheckAgentHeartbeat, UpdateAgent};
 use app::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, User};
 use app::services::log_files::{self, LogKind};
-use app::services::server_executor::ServerExecutor;
+use app::services::server::executor::ServerExecutor;
 use laravel::model::{create, update};
 use laravel::queue;
 use laravel::testing::prelude::*;

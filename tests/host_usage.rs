@@ -1,4 +1,4 @@
-use app::services::host_usage::metrics_from;
+use app::services::server::host_usage::metrics_from;
 use os::system::usage::MemInfo;
 
 #[test]

@@ -9,7 +9,7 @@ use std::time::Duration;
 use app::models::{AgentCommand, AgentCommandStatus, Server, User};
 use app::services::agent::AgentRegistry;
 use app::services::agent::commands::CommandKind;
-use app::services::server_executor::ServerExecutor;
+use app::services::server::executor::ServerExecutor;
 use host_runner::service::HostConfig;
 use laravel::model::create;
 use laravel::testing::prelude::*;

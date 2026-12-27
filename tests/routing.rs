@@ -115,7 +115,13 @@ async fn agent_answering<T>(
         }
     };
     let commands = AgentCommand::query().order_by(AgentCommand::id.asc()).get().await?;
-    Ok((result, commands.into_iter().map(|command| command.payload).collect()))
+    Ok((
+        result,
+        commands
+            .into_iter()
+            .map(|command| command.payload.into_inner())
+            .collect(),
+    ))
 }
 
 fn find<'a>(commands: &'a [String], needles: &[&str]) -> &'a String {
@@ -597,7 +603,7 @@ async fn synced_answering(
     respond: fn(&str) -> &'static str,
 ) -> laravel::Result<(Vec<String>, Vec<String>)> {
     let server = Server::find_or_fail(service.server_id.unwrap()).await?;
-    let executor = app::services::server_executor::ServerExecutor::new(&server).unwrap();
+    let executor = app::services::server::executor::ServerExecutor::new(&server).unwrap();
     let (notes, commands) = agent_answering(routing::sync(service, &executor, &executor), respond).await?;
     Ok((notes.unwrap(), commands))
 }

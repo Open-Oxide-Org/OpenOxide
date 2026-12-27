@@ -1,3 +1,4 @@
+use axum::Extension;
 use laravel::auth::Authenticated;
 use laravel::http::{Json, StatusCode};
 use laravel::inertia::{self, Page, props};
@@ -8,7 +9,8 @@ use crate::actions;
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::schedules::{SaveSchedule, ScheduleRun, ScheduleServerOption, SetEnabled, UpdateSchedule};
-use crate::models::{AuditChange, Schedule, SchedulePolicy, ScheduleScope, Server, User, Workspace};
+use crate::http::guards::ApiAccess;
+use crate::models::{AuditChange, Schedule, SchedulePolicy, ScheduleScope, Server, TokenScope, User, Workspace};
 
 /// Script schedules of the panel host and of the user's servers; service schedules live on their
 /// service.
@@ -185,20 +187,34 @@ async fn find_owned(user: &User, id: u64) -> laravel::Result<Schedule> {
 
 pub async fn api_get(
     Authenticated(user): Authenticated<User>,
+    Extension(access): Extension<ApiAccess>,
     Params(id): Params<u64>,
 ) -> laravel::Result<Json<ScheduleRun>> {
-    Ok(Json(find_owned(&user, id).await?.into()))
+    Ok(Json(visible(find_owned(&user, id).await?, &access)))
 }
 
 pub async fn api_run(
     Authenticated(user): Authenticated<User>,
+    Extension(access): Extension<ApiAccess>,
     Params(id): Params<u64>,
 ) -> laravel::Result<(StatusCode, Json<ScheduleRun>)> {
     let schedule = find_owned(&user, id).await?;
 
     actions::schedules::queue_run(schedule.id).await?;
 
-    Ok((StatusCode::ACCEPTED, Json(find_owned(&user, id).await?.into())))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(visible(find_owned(&user, id).await?, &access)),
+    ))
+}
+
+/// The run as this token may see it: the output is a log.
+fn visible(schedule: Schedule, access: &ApiAccess) -> ScheduleRun {
+    let mut run = ScheduleRun::from(schedule);
+    if !access.allows(TokenScope::Logs) {
+        run.output = None;
+    }
+    run
 }
 
 pub async fn destroy(Authenticated(user): Authenticated<User>, schedule: Schedule) -> laravel::Result<Redirect> {

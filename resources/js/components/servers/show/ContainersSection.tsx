@@ -1,7 +1,6 @@
 import { router } from '@inertiajs/react';
 import { Boxes, Loader2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { cn } from '../../../lib/utils';
 import { ClearFilters, FilterMenu, Toolbar, ToolbarSearch } from '../../ListKit';
 import { formatUptime, useNow } from '../../services/containerStates';
 import type { LiveContainer } from '../../shared/liveContainers';
@@ -26,7 +25,7 @@ type StateFilter = 'all' | 'running' | 'stopped';
 const STATE_FILTERS = [
     allOption<StateFilter>('all', 'All states'),
     { ...dotOption('running', 'Running', 'success'), value: 'running' as const },
-    { ...dotOption('stopped', 'Not running', 'muted'), value: 'stopped' as const },
+    { ...dotOption('stopped', 'Not running', 'danger'), value: 'stopped' as const },
 ];
 
 /** A stack's members are told apart by their compose service; a single-image app by its image. */
@@ -39,34 +38,15 @@ export function iconSource(container: LiveContainer, app?: ServerApplication): S
 }
 
 const HEALTH = {
-    starting: { dot: 'restarting', label: 'Health starting' },
+    starting: { dot: 'restarting', label: 'Starting' },
     healthy: { dot: 'running', label: 'Healthy' },
     unhealthy: { dot: 'failed', label: 'Unhealthy' },
 } as const;
 
-function ContainerState({ container }: { container: LiveContainer }) {
-    const health = container.health ? HEALTH[container.health] : null;
-    const restarts = container.restart_count ?? 0;
-    const notes = [health?.label, restarts > 0 && `${restarts} ${restarts === 1 ? 'restart' : 'restarts'}`]
-        .filter(Boolean)
-        .join(' · ');
-
-    return (
-        <div className="min-w-0">
-            <StateDot state={health?.dot ?? container.state} label={container.state} />
-            {notes && (
-                <span
-                    title={notes}
-                    className={cn(
-                        'block truncate pl-3.5 text-[11px]',
-                        container.health === 'unhealthy' ? 'text-danger' : 'text-muted-foreground',
-                    )}
-                >
-                    {notes}
-                </span>
-            )}
-        </div>
-    );
+function ContainerHealth({ container }: { container: LiveContainer }) {
+    if (!container.health) return <span className="text-muted-foreground">—</span>;
+    const health = HEALTH[container.health];
+    return <StateDot state={health.dot} label={health.label} />;
 }
 
 function Uptime({ container }: { container: LiveContainer }) {
@@ -148,12 +128,17 @@ export function ContainersSection({
                 />
             ) : (
                 <DataTable
-                    storageKey="server-containers"
+                    storageKey="server-container-columns"
+                    minWidth={820}
                     className="min-h-64"
                     head={
                         <>
                             <Th first>Container</Th>
-                            <Th width={160}>State</Th>
+                            <Th width={120}>State</Th>
+                            <Th width={120}>Health</Th>
+                            <Th width={100} align="right">
+                                Restarts
+                            </Th>
                             <Th width={120} className="max-[1400px]:hidden">
                                 Uptime
                             </Th>
@@ -163,7 +148,7 @@ export function ContainersSection({
                             <Th width={160} align="right">
                                 Memory
                             </Th>
-                            <Th className="max-[1400px]:hidden">Image</Th>
+                            <Th className="max-[1700px]:hidden">Image</Th>
                             <Th width={150} className="max-lg:hidden">
                                 Service
                             </Th>
@@ -192,7 +177,13 @@ export function ContainersSection({
                                     />
                                 </Td>
                                 <Td>
-                                    <ContainerState container={c} />
+                                    <StateDot state={c.state} />
+                                </Td>
+                                <Td>
+                                    <ContainerHealth container={c} />
+                                </Td>
+                                <Td align="right" mono muted>
+                                    {c.restart_count ?? '—'}
                                 </Td>
                                 <Td className="max-[1400px]:hidden" mono muted>
                                     <Uptime container={c} />
@@ -203,7 +194,7 @@ export function ContainersSection({
                                 <Td align="right" mono>
                                     {c.mem_used === null ? '—' : formatContainerMemory(c.mem_used, c.mem_limit)}
                                 </Td>
-                                <Td className="max-[1400px]:hidden" mono muted>
+                                <Td className="max-[1700px]:hidden" mono muted>
                                     {source.image ?? '—'}
                                 </Td>
                                 <Td className="max-lg:hidden" muted>

@@ -2,7 +2,8 @@
 //! `host:port:password`, e.g. `STUDIO_POSTGRES=127.0.0.1:5432:secret cargo test --test
 //! studio_objects_live -- --ignored`.
 
-use app::services::studio_objects::{self, ObjectKind, ObjectRef, StudioObject};
+use app::services::studio;
+use app::services::studio::objects::{ObjectKind, ObjectRef, StudioObject};
 use host_runner::db_studio::{DbEngine, DbTarget, StudioQueryRequest, StudioQueryResult, query};
 
 fn target(variable: &str, engine: DbEngine, user: &str, database: Option<&str>) -> DbTarget {
@@ -31,8 +32,8 @@ async fn run(target: &DbTarget, text: &str, read_only: bool) -> StudioQueryResul
 }
 
 async fn list(target: &DbTarget, kind: ObjectKind, name: Option<&str>, table: Option<&str>) -> Vec<StudioObject> {
-    let statement = studio_objects::listing(target.engine, kind, name, table.map(|table| (table, None))).unwrap();
-    studio_objects::objects(kind, &run(target, &statement, true).await.rows)
+    let statement = studio::objects::listing(target.engine, kind, name, table.map(|table| (table, None))).unwrap();
+    studio::objects::objects(kind, &run(target, &statement, true).await.rows)
 }
 
 /// Lists, defines and drops one object the way the endpoints do.
@@ -44,23 +45,23 @@ async fn define_and_drop(target: &DbTarget, kind: ObjectKind, name: &str) {
         table: None,
         id: None,
     };
-    let object = studio_objects::find(list(target, kind, Some(name), None).await, &wanted)
+    let object = studio::objects::find(list(target, kind, Some(name), None).await, &wanted)
         .unwrap_or_else(|| panic!("{kind:?} {name} is not listed"));
-    if let Some(lookup) = studio_objects::definition(target.engine, &object) {
+    if let Some(lookup) = studio::objects::definition(target.engine, &object) {
         let result = run(target, &lookup.statement, true).await;
         assert!(result.rows[0][lookup.column].as_str().is_some(), "{kind:?} {name}");
     }
     if kind == ObjectKind::Table {
         run(
             target,
-            &studio_objects::truncate_statement(target.engine, &object).unwrap(),
+            &studio::objects::truncate_statement(target.engine, &object).unwrap(),
             false,
         )
         .await;
     }
     run(
         target,
-        &studio_objects::drop_statement(target.engine, &object).unwrap(),
+        &studio::objects::drop_statement(target.engine, &object).unwrap(),
         false,
     )
     .await;
@@ -76,7 +77,7 @@ async fn exercise(target: DbTarget, setup: &[&str], objects: &[(ObjectKind, &str
         columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(),
         ["id", "label"]
     );
-    for &kind in studio_objects::tree_kinds(target.engine) {
+    for &kind in studio::objects::tree_kinds(target.engine) {
         list(&target, kind, None, None).await;
     }
     for &(kind, name) in objects {

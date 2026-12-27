@@ -6,7 +6,7 @@ use crate::actions;
 use crate::http::handlers::projects::service_domain_zones::{DomainZones, ProviderError};
 use crate::models::{Service, ServicePolicy, User};
 use crate::services::dns::Dns;
-use crate::services::domain_dns;
+use crate::services::domains;
 
 /// Re-reads the zone list of every provider in the service's workspace.
 pub async fn store(
@@ -19,7 +19,7 @@ pub async fn store(
     let Some(project) = service.project.try_loaded() else {
         return Err(laravel::abort(404));
     };
-    let mut providers = domain_dns::providers(&user, project).await?;
+    let mut providers = domains::dns::providers(&user, project).await?;
 
     let mut errors = Vec::new();
     for provider in &mut providers {
@@ -37,7 +37,7 @@ pub async fn store(
 
     let mut zones = DomainZones::of(&providers, &service, errors).await?;
     // The zone list is fresh now; their records are read in the background.
-    zones.refreshing = domain_dns::refresh_stale(&providers).await?;
+    zones.refreshing = domains::dns::refresh_stale(&providers).await?;
 
     Ok(Json(zones))
 }

@@ -1,6 +1,6 @@
 use laravel::event::Event;
 
-use crate::services::containers::LiveContainer;
+use crate::services::server::containers::LiveContainer;
 
 #[derive(Event)]
 #[event(broadcast(name = "agent.status", private = "servers.{server_id}", immediately))]

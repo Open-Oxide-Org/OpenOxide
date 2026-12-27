@@ -3,10 +3,9 @@ use laravel::http::Query;
 use laravel::prelude::*;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::actions::services::ContainerOperation;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::services::{BulkServiceAction, DeleteServiceQuery, DeleteServices};
-use crate::http::handlers::projects::services::{ContainerOperation, load_authorized_service, operate_container};
 use crate::models::{Project, Service, ServicePolicy, ServiceStatus, User, Workspace};
 
 /// The requested services the user owns; ids of anyone else's services are ignored.
@@ -72,15 +71,11 @@ pub(crate) async fn operate(
     operation: ContainerOperation,
     status: ServiceStatus,
 ) -> laravel::Result<()> {
-    let (mut service, executor) = load_authorized_service(user, service.id, ServicePolicy::update).await?;
-    operate_container(&mut service, &executor, operation, status).await?;
-
-    let action = match status {
-        ServiceStatus::Stopped => "service.stopped",
-        _ => "service.restarted",
-    };
-    AuditRecorded::emit(user, action, "deployments", "service", Some(&service.name), None).await;
-    Ok(())
+    let found = Service::query().with(Service::project).find_or_fail(service.id).await?;
+    user.authorize(ServicePolicy::update, &found).await?;
+    actions::services::operate(user, service.id, operation, status)
+        .await
+        .map(drop)
 }
 
 pub async fn destroy(
@@ -97,12 +92,8 @@ pub async fn destroy(
             skipped += 1;
             continue;
         }
-        let name = service.name.clone();
-        match actions::services::delete(service, query.remove_volumes.unwrap_or(false)).await {
-            Ok(Ok(_)) => {
-                AuditRecorded::emit(&user, "service.deleted", "deployments", "service", Some(&name), None).await;
-                deleted += 1;
-            }
+        match actions::services::destroy(&user, service, query.remove_volumes.unwrap_or(false)).await {
+            Ok(Ok(_)) => deleted += 1,
             _ => skipped += 1,
         }
     }

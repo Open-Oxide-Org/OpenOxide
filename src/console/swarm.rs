@@ -1,6 +1,6 @@
 use laravel::console::{Console, command};
 
-use crate::services::swarm_stacks::PanelStack;
+use crate::services::swarm::stacks::PanelStack;
 
 /// Print the `openoxide-panel` Swarm stack that `install.sh --swarm` deploys.
 #[command("swarm:stack")]

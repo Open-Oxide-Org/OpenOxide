@@ -8,7 +8,7 @@ use app::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, AuditLog, Server, SshKey, User, Workspace, WorkspaceRole,
 };
 use app::services::log_files::{self, LogKind};
-use laravel::cache;
+use app::services::server::snapshot::{self, Kind};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use laravel::time::{Dates, ToSpan};
@@ -217,13 +217,7 @@ async fn members_read_the_firewall_but_only_admins_change_it(app: Application) -
 async fn an_admin_adds_a_rule_and_it_is_audited(app: Application) -> laravel::Result<()> {
     let owner = User::factory().create().await?;
     let server = live_server(&owner).await?;
-    cache::put(
-        &format!("servers.{}.firewall", server.id),
-        &"stale",
-        Duration::from_secs(30),
-    )
-    .await?;
-
+    let before = snapshot::cache_key(server.id, Kind::Firewall).await?;
     let request = app
         .post(format!("/servers/{}/firewall/rules", server.id))
         .acting_as(&owner)
@@ -240,7 +234,7 @@ async fn an_admin_adds_a_rule_and_it_is_audited(app: Application) -> laravel::Re
             Some("allow 443/tcp from 10.0.0.0/8".to_string())
         )]
     );
-    assert!(!cache::has(&format!("servers.{}.firewall", server.id)).await?);
+    assert_ne!(snapshot::cache_key(server.id, Kind::Firewall).await?, before);
 
     Ok(())
 }

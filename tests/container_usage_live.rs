@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use app::models::{Server, ServerTransport, SshKey, User};
-use app::services::container_usage;
-use app::services::server_executor::ServerExecutor;
+use app::services::server;
+use app::services::server::executor::ServerExecutor;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use testcontainers::core::{CgroupnsMode, IntoContainerPort, Mount, WaitFor};
@@ -125,7 +125,7 @@ async fn an_ssh_only_server_reports_usage_from_the_engine_api(app: Application) 
         .docker_api_over_ssh()
         .await
         .unwrap();
-    let following = tokio::spawn(container_usage::follow(api, move |stat| {
+    let following = tokio::spawn(server::container_usage::follow(api, move |stat| {
         if stat.name == BUSY {
             recorded.lock().unwrap().push((Instant::now(), stat.cpu_percent));
         }

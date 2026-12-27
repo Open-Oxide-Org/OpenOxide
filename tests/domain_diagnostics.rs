@@ -1,7 +1,7 @@
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use app::services::domain_diagnostics::{
+use app::services::domains::diagnostics::{
     Certificate, CheckStatus, acme_email_check, certificate_check, inspect_certificate, local_host, probe, proxy_check,
     public_host_check,
 };

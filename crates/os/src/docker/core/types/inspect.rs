@@ -11,10 +11,10 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ObjectVersion {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub index: u64,
 }
 
@@ -22,150 +22,114 @@ pub struct ObjectVersion {
 // 1. Container Inspect Schema
 // ==========================================
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerInspect {
-    #[serde(rename = "Id", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "Id")]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub path: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub args: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: ContainerInspectState,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub image: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub restart_count: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub driver: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub platform: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mount_label: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub process_label: String,
-    #[serde(rename = "ExecIDs", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "ExecIDs")]
     pub exec_ids: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_config: serde_json::Value,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub config: ContainerInspectConfig,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub network_settings: ContainerInspectNetworkSettings,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mounts: Vec<ContainerInspectMount>,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerInspectState {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub running: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub paused: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub restarting: bool,
-    #[serde(rename = "OOMKilled", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "OOMKilled")]
     pub oom_killed: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub dead: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pid: i64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub exit_code: i32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub error: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub started_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub finished_at: String,
+    #[serde_with(skip_apply)]
     #[serde(default)]
     pub health: Option<ContainerHealthInspect>,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerHealthInspect {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub failing_streak: i64,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerInspectConfig {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hostname: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub domainname: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub env: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cmd: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub image: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub working_dir: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub entrypoint: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: HashMap<String, String>,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerInspectNetworkSettings {
-    #[serde(rename = "IPAddress", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "IPAddress")]
     pub ip_address: String,
-    #[serde(rename = "IPPrefixLen", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "IPPrefixLen")]
     pub ip_prefix_len: u32,
-    #[serde(rename = "Gateway", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "Gateway")]
     pub gateway: String,
-    #[serde(rename = "MacAddress", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "MacAddress")]
     pub mac_address: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ports: HashMap<String, Option<Vec<ContainerInspectPortBinding>>>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub networks: HashMap<String, serde_json::Value>,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerInspectPortBinding {
-    #[serde(rename = "HostIp", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "HostIp")]
     pub host_ip: String,
-    #[serde(rename = "HostPort", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "HostPort")]
     pub host_port: String,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerInspectMount {
-    #[serde(rename = "Type", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "Type")]
     pub mount_type: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub source: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub destination: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub driver: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mode: String,
-    #[serde(rename = "RW", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "RW")]
     pub rw: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub propagation: String,
 }
 
@@ -173,22 +137,19 @@ pub struct ContainerInspectMount {
 // 2. Swarm Service Inspect Schema
 // ==========================================
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ServiceInspect {
-    #[serde(rename = "ID", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "ID")]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub version: ObjectVersion,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub spec: ServiceSpec,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub endpoint: ServiceEndpoint,
     /// Absent until the service has been updated at least once.
+    #[serde_with(skip_apply)]
     #[serde(default)]
     pub update_status: Option<ServiceUpdateStatus>,
 }
@@ -201,38 +162,31 @@ impl ServiceInspect {
 }
 
 /// `UpdateStatus` of `docker service inspect`.
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ServiceUpdateStatus {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub started_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub completed_at: String,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ServiceSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: HashMap<String, String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mode: HashMap<String, serde_json::Value>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub task_template: serde_json::Value,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ServiceEndpoint {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub spec: serde_json::Value,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ports: Vec<serde_json::Value>,
 }
 
@@ -240,34 +194,25 @@ pub struct ServiceEndpoint {
 // 3. Network Inspect Schema
 // ==========================================
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkInspect {
-    #[serde(rename = "Id", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "Id")]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub scope: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub driver: String,
-    #[serde(rename = "EnableIPv6", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "EnableIPv6")]
     pub enable_ipv6: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub internal: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub attachable: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ingress: bool,
-    #[serde(rename = "IPAM", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "IPAM")]
     pub ipam: serde_json::Value,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub containers: HashMap<String, serde_json::Value>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub options: HashMap<String, String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: HashMap<String, String>,
 }
 
@@ -275,24 +220,17 @@ pub struct NetworkInspect {
 // 4. Volume Inspect Schema
 // ==========================================
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct VolumeInspect {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub driver: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mountpoint: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: HashMap<String, serde_json::Value>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: HashMap<String, String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub scope: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub options: HashMap<String, String>,
 }
 
@@ -300,26 +238,19 @@ pub struct VolumeInspect {
 // 5. Image Inspect Schema
 // ==========================================
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ImageInspect {
-    #[serde(rename = "Id", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "Id")]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub repo_tags: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub repo_digests: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub size: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub virtual_size: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub architecture: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub os: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub config: ContainerInspectConfig,
 }
 
@@ -327,119 +258,109 @@ pub struct ImageInspect {
 // 6. Node Inspect Schema
 // ==========================================
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct NodeInspect {
-    #[serde(rename = "ID", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "ID")]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub version: ObjectVersion,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub spec: NodeSpec,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub description: NodeDescription,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: NodeStatus,
     /// Only present for manager nodes — absent entirely for workers.
+    #[serde_with(skip_apply)]
     #[serde(default)]
     pub manager_status: Option<NodeManagerStatus>,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct NodeDescription {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hostname: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub engine: NodeEngine,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub resources: ResourceQuantity,
 }
 
 /// CPU and memory as the engine states them: a node's capacity or a task's reservation.
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResourceQuantity {
-    #[serde(rename = "NanoCPUs", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "NanoCPUs")]
     pub nano_cpus: u64,
-    #[serde(rename = "MemoryBytes", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "MemoryBytes")]
     pub memory_bytes: u64,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct NodeEngine {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub engine_version: String,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct NodeManagerStatus {
+    #[serde_with(skip_apply)]
     #[serde(default)]
     pub leader: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reachability: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub addr: String,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct NodeSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: HashMap<String, String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub role: NodeRole,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub availability: String,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct NodeStatus {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub addr: String,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct TaskInspect {
-    #[serde(rename = "ID", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "ID")]
     pub id: String,
-    #[serde(rename = "NodeID", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "NodeID")]
     pub node_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub spec: TaskSpec,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: TaskStatus,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct TaskSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub resources: TaskResources,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct TaskResources {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reservations: ResourceQuantity,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct TaskStatus {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: String,
 }
 
@@ -447,41 +368,34 @@ pub struct TaskStatus {
 // 7. Secret & Config Inspect Schemas
 // ==========================================
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct SecretInspect {
-    #[serde(rename = "ID", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "ID")]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub version: ObjectVersion,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub spec: SecretSpec,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct SecretSpec {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: HashMap<String, String>,
 }
 
+#[serde_with::apply(_ => #[serde(default, deserialize_with = "deserialize_null_default")])]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct ConfigInspect {
-    #[serde(rename = "ID", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "ID")]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub version: ObjectVersion,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub spec: SecretSpec,
 }

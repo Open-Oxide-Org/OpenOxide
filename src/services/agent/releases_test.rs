@@ -25,3 +25,14 @@ fn finds_staged_builds_and_their_version() {
     assert!(found.binary.ends_with("x86_64/openoxide-host"));
     assert!(find_staged_host(dir.path(), "aarch64").is_none());
 }
+
+#[test]
+fn reads_the_host_of_full_and_bare_urls() {
+    assert_eq!(
+        host_of("https://user:pass@Panel.test:8443/x").as_deref(),
+        Some("panel.test")
+    );
+    assert_eq!(host_of(" panel.test:8000 ").as_deref(), Some("panel.test"));
+    assert_eq!(host_of("http://[::1]:8000").as_deref(), Some("::1"));
+    assert_eq!(host_of(""), None);
+}

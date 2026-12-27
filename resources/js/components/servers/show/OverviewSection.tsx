@@ -34,7 +34,7 @@ export interface OverviewServer {
     last_checked_at: string | null;
 }
 
-export type OverviewTarget = 'services' | 'containers' | 'monitoring' | 'firewall' | 'updates';
+export type OverviewTarget = 'services' | 'docker/containers' | 'monitoring' | 'firewall' | 'updates';
 
 export interface OverviewSectionProps {
     server: OverviewServer;
@@ -58,7 +58,7 @@ const APP_STATUS: Record<ServerApplication['status'], { order: number; tone: Dot
     failed: { order: 0, tone: 'danger', label: 'Failed' },
     building: { order: 1, tone: 'warning', label: 'Building' },
     running: { order: 2, tone: 'success', label: 'Running' },
-    stopped: { order: 3, tone: 'muted', label: 'Stopped' },
+    stopped: { order: 3, tone: 'danger', label: 'Stopped' },
     idle: { order: 4, tone: 'muted', label: 'Idle' },
 };
 

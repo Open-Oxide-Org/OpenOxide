@@ -4,7 +4,7 @@ import { formatBytes } from '../shared/serviceStats';
 import { formatDuration, formatWhen, fullDate } from '../../lib/deployment-format';
 import { Button } from '../ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
-import { StatusBadge } from '../ui/table';
+import { DotLabel } from '../ui/dot-label';
 import { type ServiceBackupItem, type ServiceBackupRunItem } from './types';
 
 const TONE = {
@@ -12,7 +12,7 @@ const TONE = {
     running: 'info',
     succeeded: 'success',
     failed: 'danger',
-    cancelled: 'neutral',
+    cancelled: 'muted',
 } as const;
 
 export function BackupHistorySheet({
@@ -41,10 +41,10 @@ export function BackupHistorySheet({
                     {rows.map((run) => (
                         <div key={run.id} data-testid="backup-run" className="rounded-lg border bg-card p-3">
                             <div className="flex items-center justify-between gap-2">
-                                <span className="flex items-center gap-2">
-                                    <StatusBadge tone={TONE[run.status]}>
-                                        <span className="capitalize">{run.status}</span>
-                                    </StatusBadge>
+                                <span className="flex items-center gap-3">
+                                    <DotLabel tone={TONE[run.status]} className="text-xs capitalize">
+                                        {run.status}
+                                    </DotLabel>
                                     <span className="text-xs font-medium text-foreground capitalize">
                                         {run.operation}
                                     </span>

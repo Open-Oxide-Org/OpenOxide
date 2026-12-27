@@ -1,21 +1,35 @@
 use super::DockerApi;
-use crate::docker::{DockerError, DockerOutput, DockerResult};
+use super::args::ApiArgs;
+use super::mapping::encode_path;
+use super::stream::demux;
+use crate::docker::{DockerError, DockerOutput, DockerResult, decode};
+use std::time::Duration;
+
+struct Created {
+    id: String,
+    tty: bool,
+    detach: bool,
+}
 
 pub async fn execute(api: &DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
-    let (id, tty, detach) = create(api, args).await?;
-    let start = serde_json::json!({"Detach": detach, "Tty": tty});
+    let exec = create(api, args).await?;
     let payload = api
-        .request(
-            "POST",
-            &format!("/exec/{id}/start"),
-            Some(serde_json::to_vec(&start).unwrap().into()),
-        )
+        .request("POST", &format!("/exec/{}/start", exec.id), Some(start_body(&exec)))
         .await?;
-    Ok(DockerOutput {
+    let (stdout, stderr) = if exec.tty {
+        (payload.to_vec(), Vec::new())
+    } else {
+        demux(&payload)
+    };
+    let output = DockerOutput {
         status: crate::exec::ExecExitStatus::Api(200),
-        stdout: String::from_utf8_lossy(&payload).into_owned(),
-        stderr: String::new(),
-    })
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    };
+    if !exec.detach {
+        check_exit(api, &exec.id, || output.combined_output()).await?;
+    }
+    Ok(output)
 }
 
 pub async fn execute_stream(
@@ -23,101 +37,84 @@ pub async fn execute_stream(
     args: &[String],
     sender: tokio::sync::mpsc::Sender<crate::docker::DockerStreamEvent>,
 ) -> DockerResult<crate::docker::DockerExitStatus> {
-    let (id, tty, detach) = create(api, args).await?;
-    let start = serde_json::json!({"Detach": detach, "Tty": tty});
+    let exec = create(api, args).await?;
     let status = api
         .request_stream(
             "POST",
-            &format!("/exec/{id}/start"),
-            Some(serde_json::to_vec(&start).unwrap().into()),
-            sender,
+            &format!("/exec/{}/start", exec.id),
+            Some(start_body(&exec)),
+            sender.clone(),
         )
         .await?;
+    // A consumer that walked away leaves the command running, with no exit code to read.
+    if !exec.detach && !sender.is_closed() {
+        check_exit(api, &exec.id, || "streamed command failed".into()).await?;
+    }
     Ok(crate::exec::ExecExitStatus::Api(status))
 }
 
-async fn create(api: &DockerApi, args: &[String]) -> DockerResult<(String, bool, bool)> {
-    let container = positional(args, 2)?;
-    let mut command = Vec::new();
-    let mut env = Vec::new();
-    let mut user = None;
-    let mut workdir = None;
-    let mut tty = false;
-    let mut detach = false;
-    let mut seen_container = false;
-    let mut i = 2;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-u" | "--user" => {
-                user = args.get(i + 1).cloned();
-                i += 2;
-            }
-            "-w" | "--workdir" => {
-                workdir = args.get(i + 1).cloned();
-                i += 2;
-            }
-            "--env" | "-e" => {
-                env.push(required(args.get(i + 1), "exec env")?.clone());
-                i += 2;
-            }
-            "-t" | "--tty" => {
-                tty = true;
-                i += 1;
-            }
-            "-i" | "--interactive" => i += 1,
-            "-d" | "--detach" => {
-                detach = true;
-                i += 1;
-            }
-            value if !value.starts_with('-') && !seen_container => {
-                seen_container = true;
-                i += 1;
-            }
-            value if !value.starts_with('-') => {
-                command.extend(args[i..].iter().cloned());
-                break;
-            }
-            _ => i += 1,
+fn start_body(exec: &Created) -> bytes::Bytes {
+    serde_json::json!({"Detach": exec.detach, "Tty": exec.tty})
+        .to_string()
+        .into()
+}
+
+/// The start response says nothing about how the command ended.
+async fn check_exit(api: &DockerApi, id: &str, stderr: impl Fn() -> String) -> DockerResult<()> {
+    for _ in 0..100 {
+        let state: serde_json::Value = api.get_json(&format!("/exec/{id}/json")).await?;
+        if state["Running"].as_bool() != Some(true) {
+            return match state["ExitCode"].as_i64() {
+                Some(0) => Ok(()),
+                Some(code) => Err(DockerError::CommandFailed {
+                    code: i32::try_from(code).ok(),
+                    stderr: stderr(),
+                }),
+                None => Err(api_error("Docker exec inspect returned no ExitCode")),
+            };
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    if command.is_empty() {
+    Err(api_error("Docker exec closed its output but is still running"))
+}
+
+async fn create(api: &DockerApi, args: &[String]) -> DockerResult<Created> {
+    let parsed = ApiArgs::parse(args)?;
+    let container = encode_path(parsed.positional(0)?);
+    if parsed.trailing().is_empty() {
         return Err(api_error("container exec requires a command"));
     }
-    let mut create = serde_json::json!({"AttachStdin": true, "AttachStdout": true, "AttachStderr": true, "Tty": tty, "Cmd": command, "Env": env});
-    if let Some(value) = user {
-        create["User"] = serde_json::json!(value);
+    let tty = parsed.has("--tty");
+    let mut create = serde_json::json!({
+        "AttachStdin": false,
+        "AttachStdout": true,
+        "AttachStderr": true,
+        "Tty": tty,
+        "Cmd": parsed.trailing(),
+        "Env": parsed.values("--env").collect::<Vec<_>>(),
+    });
+    if let Some(user) = parsed.value("--user") {
+        create["User"] = serde_json::json!(user);
     }
-    if let Some(value) = workdir {
-        create["WorkingDir"] = serde_json::json!(value);
+    if let Some(workdir) = parsed.value("--workdir") {
+        create["WorkingDir"] = serde_json::json!(workdir);
     }
     let payload = api
         .request(
             "POST",
             &format!("/containers/{container}/exec"),
-            Some(serde_json::to_vec(&create).unwrap().into()),
+            Some(create.to_string().into()),
         )
         .await?;
-    let id = serde_json::from_slice::<serde_json::Value>(&payload)
-        .ok()
-        .and_then(|value| value.get("Id").and_then(serde_json::Value::as_str).map(str::to_owned))
+    let id = decode::<serde_json::Value>(&payload)?["Id"]
+        .as_str()
+        .map(str::to_owned)
         .ok_or_else(|| api_error("Docker exec create returned no Id"))?;
-    Ok((id, tty, detach))
-}
-
-fn positional(args: &[String], start: usize) -> DockerResult<String> {
-    let mut i = start;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-u" | "--user" | "-w" | "--workdir" | "--env" | "-e" => i += 2,
-            value if value.starts_with('-') => i += 1,
-            _ => return Ok(args[i].clone()),
-        }
-    }
-    Err(api_error("container exec requires a container id"))
-}
-
-fn required<'a>(value: Option<&'a String>, name: &str) -> DockerResult<&'a String> {
-    value.ok_or_else(|| api_error(format!("missing {name}")))
+    Ok(Created {
+        id,
+        tty,
+        detach: parsed.has("--detach"),
+    })
 }
 
 fn api_error(message: impl Into<String>) -> DockerError {

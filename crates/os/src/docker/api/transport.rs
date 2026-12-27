@@ -76,7 +76,7 @@ impl DockerApi {
             .await
     }
 
-    async fn request_with_type_and_auth(
+    pub(crate) async fn request_with_type_and_auth(
         &self,
         method: &str,
         path: &str,
@@ -126,16 +126,19 @@ impl DockerApi {
             .map_err(|e| DockerError::Docker(e.to_string()))?
             .to_bytes();
         if !status.is_success() && status != StatusCode::NO_CONTENT {
-            return Err(DockerError::Docker(format!(
-                "Docker API {method} {uri} returned {status}: {}",
-                String::from_utf8_lossy(&payload).trim()
-            )));
+            return Err(DockerError::DockerApi {
+                status: status.as_u16(),
+                message: format!(
+                    "Docker API {method} {uri} returned {status}: {}",
+                    String::from_utf8_lossy(&payload).trim()
+                ),
+            });
         }
         Ok(payload)
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, DockerError> {
-        serde_json::from_slice(&self.request("GET", path, None).await?).map_err(Into::into)
+        crate::docker::decode(self.request("GET", path, None).await?)
     }
 
     /// `POST`s `body` and takes over the connection, as `exec` start and container attach do.
@@ -164,10 +167,13 @@ impl DockerApi {
         let status = response.status();
         if status != StatusCode::SWITCHING_PROTOCOLS {
             let payload = response.into_body().collect().await.map(|body| body.to_bytes());
-            return Err(DockerError::Docker(format!(
-                "Docker API POST {uri} returned {status}: {}",
-                String::from_utf8_lossy(&payload.unwrap_or_default()).trim()
-            )));
+            return Err(DockerError::DockerApi {
+                status: status.as_u16(),
+                message: format!(
+                    "Docker API POST {uri} returned {status}: {}",
+                    String::from_utf8_lossy(&payload.unwrap_or_default()).trim()
+                ),
+            });
         }
         hyper::upgrade::on(response)
             .await
@@ -194,6 +200,19 @@ impl DockerApi {
         content_type: &str,
         sender: mpsc::Sender<crate::docker::DockerStreamEvent>,
     ) -> Result<u16, DockerError> {
+        self.request_stream_with_auth(method, path, body, content_type, None, sender)
+            .await
+    }
+
+    pub(crate) async fn request_stream_with_auth(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Bytes>,
+        content_type: &str,
+        auth: Option<&str>,
+        sender: mpsc::Sender<crate::docker::DockerStreamEvent>,
+    ) -> Result<u16, DockerError> {
         let stream = self.socket.connect().await?;
         let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
@@ -202,11 +221,15 @@ impl DockerApi {
             let _ = connection.await;
         });
         let uri = format!("/{}{path}", self.api_version().await);
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri(&uri)
             .header("Host", "docker")
-            .header("Content-Type", content_type)
+            .header("Content-Type", content_type);
+        if let Some(auth) = auth {
+            request = request.header("X-Registry-Auth", auth);
+        }
+        let request = request
             .body(http_body_util::Full::new(body.unwrap_or_default()).boxed())
             .map_err(|e| DockerError::Docker(e.to_string()))?;
         let response = client
@@ -215,9 +238,14 @@ impl DockerApi {
             .map_err(|e| DockerError::Docker(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(DockerError::Docker(format!(
-                "Docker API {method} {uri} returned {status}"
-            )));
+            let payload = response.into_body().collect().await.map(|body| body.to_bytes());
+            return Err(DockerError::DockerApi {
+                status: status.as_u16(),
+                message: format!(
+                    "Docker API {method} {uri} returned {status}: {}",
+                    String::from_utf8_lossy(&payload.unwrap_or_default()).trim()
+                ),
+            });
         }
         let mut body = response.into_body();
         let mut buffered = Vec::new();

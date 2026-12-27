@@ -4,14 +4,17 @@ import {
     ArrowUp,
     ArrowUpDown,
     AtSign,
+    Bot,
     Boxes,
     Calendar,
     Check,
     ChevronDown,
     ChevronLeft,
     ChevronRight,
+    CircleAlert,
     Clock,
     Cloud,
+    Container,
     Cpu,
     FileText,
     Fingerprint,
@@ -21,6 +24,8 @@ import {
     Globe,
     HardDrive,
     Hash,
+    HeartPulse,
+    History,
     KeyRound,
     Layers,
     ListTree,
@@ -30,12 +35,15 @@ import {
     Network,
     Palette,
     Plug,
+    RefreshCw,
     Route,
     Rocket,
+    RotateCw,
     Send,
     Server,
     ShieldCheck,
     SlidersHorizontal,
+    Star,
     Tag,
     Tags,
     Target,
@@ -51,6 +59,7 @@ import {
     createContext,
     type PointerEvent,
     type ReactNode,
+    type RefObject,
     useContext,
     useEffect,
     useLayoutEffect,
@@ -58,6 +67,7 @@ import {
     useRef,
     useState,
 } from 'react';
+import { DotLabel } from './dot-label';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './dropdown';
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
@@ -144,6 +154,21 @@ const HEADER_ICONS: Record<string, LucideIcon> = {
     os: Monitor,
     cpu: Cpu,
     memory: MemoryStick,
+    agent: Bot,
+    docker: Container,
+    image: Container,
+    health: HeartPulse,
+    restarts: RotateCw,
+    expires: Calendar,
+    'last checked': Clock,
+    result: Activity,
+    uptime: Timer,
+    'auto-renew': RefreshCw,
+    rollback: History,
+    release: Rocket,
+    error: CircleAlert,
+    dns: Network,
+    default: Star,
     ram: MemoryStick,
     'last updated': Clock,
     updated: Clock,
@@ -198,6 +223,21 @@ const HEADER_ICONS: Record<string, LucideIcon> = {
     records: ListTree,
     zone: Network,
     zones: Network,
+    owner: User,
+    'repository:tag': Tag,
+    id: Hash,
+    size: HardDrive,
+    'used by': Boxes,
+    containers: Boxes,
+    driver: Plug,
+    scope: Globe,
+    subnet: Network,
+    ports: Plug,
+    mode: Layers,
+    replicas: ListTree,
+    task: ListTree,
+    node: Server,
+    desired: Target,
 };
 
 function headerIcon(children: ReactNode): ReactNode {
@@ -222,6 +262,23 @@ const ColumnsContext = createContext<ColumnContext | null>(null);
 
 const MIN_COLUMN_WIDTH = 80;
 
+// The scrollbar track starts under the h-9 header. Only ::-webkit-scrollbar can offset a track, and Chromium
+// ignores it while the standard properties app.css sets on every element are in force.
+const scrollbarBelowHead = [
+    'supports-[selector(::-webkit-scrollbar)]:[scrollbar-color:auto]!',
+    'supports-[selector(::-webkit-scrollbar)]:[scrollbar-width:auto]!',
+    '[&::-webkit-scrollbar]:h-2! [&::-webkit-scrollbar]:w-2!',
+    '[&::-webkit-scrollbar-track:vertical]:mt-9',
+].join(' ');
+
+// Solid at rest; frosted once rows are behind it.
+const headSurface = [
+    'bg-[color-mix(in_srgb,var(--foreground)_3%,var(--background))] transition-[background-color,box-shadow] duration-200',
+    'group-data-scrolled/table:bg-[color-mix(in_srgb,color-mix(in_srgb,var(--foreground)_5%,var(--background))_60%,transparent)]',
+    'group-data-scrolled/table:shadow-[0_1px_0_var(--table-edge),0_6px_16px_-8px_rgb(0_0_0/0.25)]',
+    'group-data-scrolled/table:backdrop-blur-md group-data-scrolled/table:backdrop-saturate-150',
+].join(' ');
+
 function readWidths(storageKey?: string): ColumnWidths {
     if (!storageKey || typeof window === 'undefined') return {};
     try {
@@ -240,7 +297,10 @@ export function DataTable({
     className,
     storageKey,
     minWidth = 640,
+    scrollRef,
 }: {
+    /** The element the rows scroll in, for a caller that mounts only those in view. */
+    scrollRef?: RefObject<HTMLDivElement | null>;
     /** Width below which the table scrolls sideways; lower it when narrow screens drop columns. */
     minWidth?: number;
     head?: ReactNode;
@@ -269,10 +329,12 @@ export function DataTable({
     const rootRef = useRef<HTMLDivElement>(null);
     const headScrollRef = useRef<HTMLDivElement>(null);
     const headTableRef = useRef<HTMLTableElement>(null);
-    const bodyScrollRef = useRef<HTMLDivElement>(null);
+    const ownScrollRef = useRef<HTMLDivElement>(null);
+    const bodyScrollRef = scrollRef ?? ownScrollRef;
     const bodyTableRef = useRef<HTMLTableElement>(null);
     const guideRef = useRef<HTMLSpanElement>(null);
     const [gutter, setGutter] = useState(0);
+    const [headHeight, setHeadHeight] = useState(36);
     const [columnSizes, setColumnSizes] = useState<number[]>([]);
 
     // Written straight to the DOM: the edge is only known after the new widths are laid out.
@@ -297,8 +359,14 @@ export function DataTable({
     };
     useLayoutEffect(placeGuide);
 
-    // The header lives above the vertical scroller, so its scrollbar starts below the labels. The header
-    // follows the body horizontally, and its columns are copied to the body through a <colgroup>.
+    // Toggled on the DOM so scrolling never re-renders the table.
+    const markScrolled = () => {
+        const body = bodyScrollRef.current;
+        if (body) rootRef.current?.toggleAttribute('data-scrolled', body.scrollTop > 0);
+    };
+
+    // The header is a separate table laid over the scroller, so rows pass behind its frosted surface.
+    // It follows the body horizontally, and its columns are copied to the body through a <colgroup>.
     const syncBody = () => {
         const body = bodyScrollRef.current;
         const head = headScrollRef.current;
@@ -307,10 +375,12 @@ export function DataTable({
     const measure = () => {
         const body = bodyScrollRef.current;
         const row = headTableRef.current?.tHead?.rows[0];
-        if (!body) return;
+        // Hidden tabs measure 0; the last sizes are still right when the tab comes back.
+        if (!body || body.offsetWidth === 0) return;
         const nextGutter = body.offsetWidth - body.clientWidth;
         setGutter((prev) => (prev === nextGutter ? prev : nextGutter));
         if (!row) return;
+        setHeadHeight(headTableRef.current!.offsetHeight);
         const sizes = Array.from(row.cells)
             .map((cell) => cell.getBoundingClientRect().width)
             .filter((w) => w > 0);
@@ -318,6 +388,7 @@ export function DataTable({
             prev.length === sizes.length && prev.every((w, i) => Math.abs(w - sizes[i]) < 0.01) ? prev : sizes,
         );
         syncBody();
+        markScrolled();
     };
     useLayoutEffect(measure);
     useLayoutEffect(() => {
@@ -363,47 +434,56 @@ export function DataTable({
             ref={rootRef}
             data-slot="data-table"
             className={cx(
-                'relative flex min-h-0 w-full min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-xl border border-border/70 bg-card/40',
+                'group/table relative flex min-h-0 w-full min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-xl border border-border/70 bg-card/40',
                 className,
             )}
         >
             <ColumnsContext.Provider value={context}>
-                {head && (
-                    <div className="flex shrink-0">
-                        <div ref={headScrollRef} className="min-w-0 flex-1 overflow-hidden">
-                            <table ref={headTableRef} style={{ minWidth: tableMin }} className={tableClass}>
-                                <thead>
-                                    <tr>{head}</tr>
-                                </thead>
-                            </table>
+                <div className="relative flex min-h-0 w-full min-w-0 flex-1 flex-col">
+                    {head && (
+                        <div
+                            data-slot="table-head"
+                            className={cx('pointer-events-none absolute inset-x-0 top-0 z-10 flex', headSurface)}
+                        >
+                            <div ref={headScrollRef} className="pointer-events-auto min-w-0 flex-1 overflow-hidden">
+                                <table ref={headTableRef} style={{ minWidth: tableMin }} className={tableClass}>
+                                    <thead>
+                                        <tr>{head}</tr>
+                                    </thead>
+                                </table>
+                            </div>
+                            {/* Caps the scrollbar's column, whose track starts below the header. */}
+                            {gutter > 0 && (
+                                <div
+                                    aria-hidden
+                                    style={{ width: gutter }}
+                                    className="shrink-0 border-b-[0.5px] border-(--table-edge)"
+                                />
+                            )}
                         </div>
-                        {gutter > 0 && (
-                            <div
-                                aria-hidden
-                                style={{ width: gutter }}
-                                className="h-9 shrink-0 border-b-[0.5px] border-(--table-edge) bg-[color-mix(in_srgb,var(--foreground)_3%,var(--background))]"
-                            />
-                        )}
+                    )}
+                    <div
+                        ref={bodyScrollRef}
+                        onScroll={() => {
+                            markScrolled();
+                            syncBody();
+                            placeGuide();
+                        }}
+                        // The scroll padding keeps focused and scrolled-to rows out from under the header.
+                        style={head ? { paddingTop: headHeight, scrollPaddingTop: headHeight } : undefined}
+                        className={cx('min-h-0 w-full min-w-0 flex-1 overflow-auto', head ? scrollbarBelowHead : null)}
+                    >
+                        <table ref={bodyTableRef} style={{ minWidth: tableMin }} className={tableClass}>
+                            {head && (
+                                <colgroup>
+                                    {columnSizes.map((w, i) => (
+                                        <col key={i} style={{ width: w }} />
+                                    ))}
+                                </colgroup>
+                            )}
+                            <tbody>{children}</tbody>
+                        </table>
                     </div>
-                )}
-                <div
-                    ref={bodyScrollRef}
-                    onScroll={() => {
-                        syncBody();
-                        placeGuide();
-                    }}
-                    className="min-h-0 w-full min-w-0 flex-1 overflow-auto"
-                >
-                    <table ref={bodyTableRef} style={{ minWidth: tableMin }} className={tableClass}>
-                        {head && (
-                            <colgroup>
-                                {columnSizes.map((w, i) => (
-                                    <col key={i} style={{ width: w }} />
-                                ))}
-                            </colgroup>
-                        )}
-                        <tbody>{children}</tbody>
-                    </table>
                 </div>
             </ColumnsContext.Provider>
             {guided !== null && (
@@ -516,7 +596,7 @@ export function Th({
             aria-sort={sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : undefined}
             style={effective ? { width: effective, minWidth: effectiveMinWidth } : { minWidth: effectiveMinWidth }}
             className={cx(
-                'group/th relative h-9 border-r-[0.5px] border-b-[0.5px] border-(--table-edge) border-r-(--table-edge-cell) bg-[color-mix(in_srgb,var(--foreground)_3%,var(--background))] pr-4 align-middle text-xs/4 font-medium whitespace-nowrap text-muted-foreground select-none last:border-r-0 last:pr-5',
+                'group/th relative h-9 border-r-[0.5px] border-b-[0.5px] border-(--table-edge) border-r-(--table-edge-cell) pr-4 align-middle text-xs/4 font-medium whitespace-nowrap text-muted-foreground select-none last:border-r-0 last:pr-5',
                 first ? 'pl-5' : 'pl-3',
                 align === 'right' && 'text-right',
                 className,
@@ -576,16 +656,20 @@ export function Tr({
     onContextMenu,
     selected,
     testId,
+    row,
 }: {
     children: ReactNode;
     onClick?: () => void;
     onContextMenu?: ComponentProps<'tr'>['onContextMenu'];
     selected?: boolean;
     testId?: string;
+    /** Its place in the whole list, when only the rows in view are mounted. */
+    row?: number;
 }) {
     return (
         <tr
             data-testid={testId}
+            data-row={row}
             aria-selected={selected}
             onClick={onClick}
             onContextMenu={onContextMenu}
@@ -854,33 +938,16 @@ export function CellIcon({ children }: { children: ReactNode }) {
     );
 }
 
-const BADGE_TONES = {
-    success: 'border-success-border bg-success-bg text-success',
-    danger: 'border-danger-border bg-danger-bg text-danger',
-    warning: 'border-warning-border bg-warning-bg text-warning',
-    info: 'border-info-border bg-info-bg text-info',
-    neutral: 'border-neutral-border bg-neutral-bg text-neutral',
-};
-
-export function StatusBadge({ tone, children }: { tone: keyof typeof BADGE_TONES; children: ReactNode }) {
-    return (
-        <span
-            className={cx(
-                'inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-px text-[11.5px]/4 font-medium',
-                BADGE_TONES[tone],
-            )}
-        >
-            <span aria-hidden className="size-1.5 rounded-full bg-current" />
-            {children}
-        </span>
-    );
-}
-
 export function TestBadge({ status }: { status: string | undefined }) {
-    if (status === 'success') return <StatusBadge tone="success">Connected</StatusBadge>;
-    if (status === 'failed') return <StatusBadge tone="danger">Failed</StatusBadge>;
-    if (status === 'testing') return <StatusBadge tone="warning">Testing…</StatusBadge>;
-    return <StatusBadge tone="neutral">Not tested</StatusBadge>;
+    if (status === 'success') return <DotLabel tone="success">Connected</DotLabel>;
+    if (status === 'failed') return <DotLabel tone="danger">Failed</DotLabel>;
+    if (status === 'testing')
+        return (
+            <DotLabel tone="warning" pulse>
+                Testing…
+            </DotLabel>
+        );
+    return <DotLabel tone="muted">Not tested</DotLabel>;
 }
 
 /** Neutral label for a kind or category. */

@@ -1,4 +1,7 @@
-use crate::docker::{DockerOutput, DockerResult, client::DockerCli, core::ArgBuilder};
+use crate::docker::macros::docker_cmd;
+use crate::docker::{
+    DockerError, DockerOutput, DockerResult, api::parse_duration_ns, client::DockerCli, core::ArgBuilder,
+};
 
 pub struct SwarmCaBuilder<'a> {
     cli: &'a DockerCli,
@@ -13,68 +16,76 @@ impl<'a> SwarmCaBuilder<'a> {
         }
     }
 
-    pub fn rotate(mut self) -> Self {
-        self.args.flag("--rotate");
-        self
-    }
-    pub fn detach(mut self) -> Self {
-        self.args.flag("--detach");
-        self
-    }
-    pub fn cert_expiry(mut self, duration: impl AsRef<str>) -> Self {
-        self.args.pair("--cert-expiry", duration);
-        self
-    }
-    pub fn external_ca(mut self, ca: impl AsRef<str>) -> Self {
-        self.args.pair("--external-ca", ca);
-        self
-    }
-    pub fn ca_cert(mut self, cert: impl AsRef<str>) -> Self {
-        self.args.pair("--ca-cert", cert);
-        self
-    }
-    pub fn ca_key(mut self, key: impl AsRef<str>) -> Self {
-        self.args.pair("--ca-key", key);
-        self
-    }
-
     pub async fn run(self) -> DockerResult<DockerOutput> {
         if self.args.api {
-            let swarm = self.cli.api_get_json("/swarm").await?;
-            let version = swarm["Version"]["Index"].as_u64().unwrap_or(0);
-            let mut spec = swarm["Spec"].clone();
-            let built = self.args.clone().build();
-            if built.iter().any(|arg| arg == "--rotate") {
-                let force = spec["CAConfig"]["ForceRotate"].as_u64().unwrap_or(0);
-                spec["CAConfig"]["ForceRotate"] = serde_json::json!(force + 1);
-            }
-            for pair in built.windows(2) {
-                match pair[0].as_str() {
-                    "--external-ca" => {
-                        if !spec["CAConfig"]["ExternalCAs"].is_array() {
-                            spec["CAConfig"]["ExternalCAs"] = serde_json::json!([]);
-                        }
-                        spec["CAConfig"]["ExternalCAs"]
-                            .as_array_mut()
-                            .unwrap()
-                            .push(serde_json::json!({"Protocol": "cfssl", "URL": pair[1]}));
-                    }
-                    "--ca-cert" => {
-                        spec["CAConfig"]["SigningCACert"] =
-                            serde_json::json!(tokio::fs::read_to_string(&pair[1]).await?)
-                    }
-                    "--ca-key" => {
-                        spec["CAConfig"]["SigningCAKey"] = serde_json::json!(tokio::fs::read_to_string(&pair[1]).await?)
-                    }
-                    _ => {}
-                }
-            }
-            return self
-                .cli
-                .api_json_request(&format!("/swarm/update?version={version}"), spec)
-                .await;
+            return self.run_api().await;
         }
         self.cli.execute(&self.args).await
     }
+
+    async fn run_api(self) -> DockerResult<DockerOutput> {
+        let built = self.args.clone().build();
+        let rotate = built.iter().any(|arg| arg == "--rotate");
+        let swarm = self.cli.api_get_json("/swarm").await?;
+        // Without flags the CLI only prints the current root certificate.
+        if built.len() == 2 {
+            return Ok(DockerOutput {
+                status: crate::exec::ExecExitStatus::Api(200),
+                stdout: super::required_text(&swarm["TLSInfo"]["TrustRoot"], "root certificate")?,
+                stderr: String::new(),
+            });
+        }
+        if rotate && !built.iter().any(|arg| arg == "--detach") {
+            return Err(DockerError::Docker(
+                "Docker Engine API mode does not wait for a CA rotation; add .detach()".into(),
+            ));
+        }
+        let version = super::swarm_version(&swarm)?;
+        let mut spec = swarm["Spec"].clone();
+        let mut flags = built.iter().skip(2);
+        while let Some(flag) = flags.next() {
+            let mut value = || {
+                flags
+                    .next()
+                    .ok_or_else(|| DockerError::Docker(format!("flag {flag} needs a value")))
+            };
+            match flag.as_str() {
+                "--rotate" => {
+                    let force = spec["CAConfig"]["ForceRotate"].as_u64().unwrap_or(0);
+                    spec["CAConfig"]["ForceRotate"] = serde_json::json!(force + 1);
+                }
+                "--detach" => {}
+                "--cert-expiry" => spec["CAConfig"]["NodeCertExpiry"] = serde_json::json!(parse_duration_ns(value()?)?),
+                "--external-ca" => {
+                    let url = value()?
+                        .split(',')
+                        .find_map(|part| part.strip_prefix("url="))
+                        .ok_or_else(|| DockerError::Docker("--external-ca needs url=".into()))?;
+                    spec["CAConfig"]["ExternalCAs"] = serde_json::json!([{"Protocol": "cfssl", "URL": url}]);
+                }
+                "--ca-cert" => {
+                    spec["CAConfig"]["SigningCACert"] = serde_json::json!(tokio::fs::read_to_string(value()?).await?)
+                }
+                "--ca-key" => {
+                    spec["CAConfig"]["SigningCAKey"] = serde_json::json!(tokio::fs::read_to_string(value()?).await?)
+                }
+                other => return Err(DockerError::Docker(format!("unmapped swarm ca flag {other}"))),
+            }
+        }
+        self.cli
+            .api_json_request(&format!("/swarm/update?version={version}"), spec)
+            .await
+    }
 }
 crate::impl_builder_opts!(SwarmCaBuilder);
+
+docker_cmd! {
+    impl SwarmCaBuilder {
+        flag rotate = "--rotate";
+        flag detach = "--detach";
+        value cert_expiry = "--cert-expiry";
+        value external_ca = "--external-ca";
+        value ca_cert = "--ca-cert";
+        value ca_key = "--ca-key";
+    }
+}

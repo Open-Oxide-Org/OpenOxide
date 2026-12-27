@@ -1,7 +1,7 @@
 use host_runner::db_studio::{SchemaPage, SchemaRequest, StudioQueryRequest};
 use serde::Serialize;
 
-use crate::services::studio_objects::{ObjectKind, ObjectRef, StudioObject};
+use crate::services::studio::objects::{ObjectKind, ObjectRef, StudioObject};
 
 #[laravel::input]
 #[validate(authenticated)]

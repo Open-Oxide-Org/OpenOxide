@@ -24,6 +24,7 @@ import {
 } from '../ListKit';
 import { ListEmpty } from './SettingsSheet';
 import { Button } from '../ui/button';
+import { DotLabel } from '../ui/dot-label';
 import { DataTable, TableFooter, Td, Th, Tr, usePagination } from '../ui/table';
 import { DeploymentLogsSheet } from './DeploymentLogsSheet';
 import { CancelDeploymentButton } from './CancelDeploymentButton';
@@ -233,7 +234,7 @@ export function DeploymentsTab({
                 />
             ) : (
                 <DataTable
-                    storageKey="service-deployments"
+                    storageKey="service-deployment-columns"
                     head={
                         <>
                             <Th first width={56} minWidth={56}>
@@ -245,6 +246,8 @@ export function DeploymentsTab({
                             </Th>
                             <Th width={150}>Deployment</Th>
                             <Th width={130}>Status</Th>
+                            <Th width={110}>Release</Th>
+                            <Th width={110}>Rollback</Th>
                             <Th width={110}>Commit</Th>
                             <Th width={110}>Duration</Th>
                             <Th width={150} align="right">
@@ -292,22 +295,27 @@ export function DeploymentsTab({
                                     >
                                         Deployment #{d.id}
                                     </button>
-                                    {d.rollback_of_id && (
-                                        <span className="ml-1.5 text-[11px] text-muted-foreground">
-                                            rollback to #{d.rollback_of_id}
-                                        </span>
-                                    )}
                                 </Td>
                                 <Td>
                                     <span
                                         aria-hidden
                                         className={cn(
-                                            'size-2 shrink-0 rounded-full',
+                                            'size-1.5 shrink-0 rounded-full',
                                             tone.dot,
                                             tone.pulse && 'animate-pulse',
                                         )}
                                     />
                                     <span className="truncate">{tone.label}</span>
+                                </Td>
+                                <Td muted>{d.id === currentId ? <DotLabel tone="success">Current</DotLabel> : '—'}</Td>
+                                <Td muted>
+                                    {d.rollback_of_id ? (
+                                        <span title={`Rolled back to deployment #${d.rollback_of_id}`}>
+                                            to #{d.rollback_of_id}
+                                        </span>
+                                    ) : (
+                                        '—'
+                                    )}
                                 </Td>
                                 <Td mono muted>
                                     {d.commit_sha ? d.commit_sha.slice(0, 7) : '—'}
@@ -342,9 +350,6 @@ export function DeploymentsTab({
                                             </DropdownMenuItem>
                                         )}
                                     </RowMenu>
-                                    {d.id === currentId && (
-                                        <span className="ml-2 text-[11px] text-muted-foreground">Current</span>
-                                    )}
                                 </Td>
                             </Tr>
                         );

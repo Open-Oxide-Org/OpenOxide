@@ -12,5 +12,5 @@ fn auth_password_quoted() {
         .no_auth_warning()
         .ping()
         .build_str();
-    assert_eq!(cmd, "redis-cli '-a' 's'\\''ecr et' '--no-auth-warning' 'PING'");
+    assert_eq!(cmd, r#"redis-cli '-a' "s'ecr et" '--no-auth-warning' 'PING'"#);
 }

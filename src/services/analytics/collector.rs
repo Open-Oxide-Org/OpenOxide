@@ -20,7 +20,7 @@ use crate::services::agent::types::{TRAEFIK_ACCESS_LOG, TRAEFIK_IMAGE};
 use crate::services::analytics::access_log::{self, Entry};
 use crate::services::analytics::geo::Geo;
 use crate::services::analytics::geoip_database;
-use crate::services::server_executor::{Route, ServerExecutor};
+use crate::services::server::executor::{Route, ServerExecutor};
 
 /// Below the 256 KiB an agent mailbox keeps of a command's output.
 pub const CHUNK_BYTES: u64 = 192 * 1024;

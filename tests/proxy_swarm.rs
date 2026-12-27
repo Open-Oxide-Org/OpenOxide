@@ -76,7 +76,13 @@ async fn host<T>(
         }
     };
     let commands = AgentCommand::query().order_by(AgentCommand::id.asc()).get().await?;
-    Ok((result, commands.into_iter().map(|command| command.payload).collect()))
+    Ok((
+        result,
+        commands
+            .into_iter()
+            .map(|command| command.payload.into_inner())
+            .collect(),
+    ))
 }
 
 fn position(commands: &[String], needles: &[&str]) -> usize {
@@ -237,7 +243,7 @@ fn a_bridge_named_like_the_overlay(payload: &str) -> &'static str {
 #[laravel::test]
 async fn both_overlays_are_created_with_the_right_options(_app: Application) -> laravel::Result<()> {
     let server = manager_server().await?;
-    let docker = app::services::server_executor::ServerExecutor::new(&server)
+    let docker = app::services::server::executor::ServerExecutor::new(&server)
         .unwrap()
         .docker(std::time::Duration::from_secs(10));
 
@@ -265,7 +271,7 @@ async fn both_overlays_are_created_with_the_right_options(_app: Application) -> 
 #[laravel::test]
 async fn existing_overlays_are_left_alone(_app: Application) -> laravel::Result<()> {
     let server = manager_server().await?;
-    let docker = app::services::server_executor::ServerExecutor::new(&server)
+    let docker = app::services::server::executor::ServerExecutor::new(&server)
         .unwrap()
         .docker(std::time::Duration::from_secs(10));
 
@@ -284,7 +290,7 @@ async fn a_network_of_the_same_name_that_is_not_an_overlay_is_reported_never_rep
     _app: Application,
 ) -> laravel::Result<()> {
     let server = manager_server().await?;
-    let docker = app::services::server_executor::ServerExecutor::new(&server)
+    let docker = app::services::server::executor::ServerExecutor::new(&server)
         .unwrap()
         .docker(std::time::Duration::from_secs(10));
 

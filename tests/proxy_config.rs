@@ -4,7 +4,7 @@
 use app::services::agent::types::{
     SWARM_INTERNAL_NETWORK, SWARM_NETWORK, render_legacy_traefik_config, render_traefik_config,
 };
-use app::services::swarm_stacks::{PanelStack, assert_host_ports, render_traefik_stack, stack_file};
+use app::services::swarm::stacks::{PanelStack, assert_host_ports, render_traefik_stack, stack_file};
 use serde_json::{Value, json};
 
 const HTTP_ONLY: &str = r#"api:

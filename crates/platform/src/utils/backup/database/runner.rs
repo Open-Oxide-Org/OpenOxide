@@ -3,8 +3,6 @@ use crate::os::OsCli;
 use crate::utils::backup::retention::{self, bounded};
 use crate::utils::docker::query::filter::{ContainerFilter, ContainerStatus};
 use crate::utils::docker::{DockerCli, DockerError};
-use crate::utils::exec::script::IntoCommand;
-use crate::utils::exec::script::sh;
 use crate::utils::exec::{CommandExecutor, ExecError, ExecOutput, ExecResult, ScriptPipeline};
 use crate::utils::rclone::{RcloneBuilder, RcloneCommand, RcloneTarget};
 use tokio_util::sync::CancellationToken;
@@ -116,10 +114,9 @@ impl<'a> BackupRunner<'a> {
         Ok(())
     }
 
-    /// `docker exec -i <id> sh -c '<inner>' | rclone rcat <target>` written as
-    /// a shell pipeline with `sh!`: the exec step and the rclone step are both
-    /// typed builders rendered with full per-token quoting (Gates G2/G3), and
-    /// `pipefail` makes any stage failure abort the whole stream.
+    /// `docker exec -i <id> sh -c '<inner>' | rclone rcat <target>`: the exec step
+    /// and the rclone step are both typed builders rendered with full per-token
+    /// quoting (Gates G2/G3), and a failure of either one fails the whole stream.
     /// A failed dump can still leave a truncated object behind, which retention would count as a backup,
     /// so whatever reached the bucket under `object_key` is deleted again.
     pub async fn run(&self, object_key: &str, cancel: &CancellationToken) -> ExecResult<ExecOutput> {
@@ -155,11 +152,8 @@ impl<'a> BackupRunner<'a> {
             exec = exec.env(key, value);
         }
 
-        let script = sh!(pipe![exec, rclone];);
-
         ScriptPipeline::new()
-            .pipefail(true)
-            .cmd(script)
+            .piped(exec, rclone)
             .execute_cancelled(self.executor, cancel)
             .await
     }
@@ -189,11 +183,8 @@ impl<'a> BackupRunner<'a> {
             exec = exec.env(key, value);
         }
 
-        let script = sh!(pipe![rclone, exec];);
-
         ScriptPipeline::new()
-            .pipefail(true)
-            .cmd(script)
+            .piped(rclone, exec)
             .execute_cancelled(self.executor, cancel)
             .await
     }

@@ -307,7 +307,8 @@ export function useViewMode<T extends ArchitectureViewMode = ViewMode>(
     const storageKey = `openoxide.view.${key}`;
     const [view, setViewState] = useState<T>(defaultValue);
 
-    useEffect(() => {
+    // Before paint, so a saved view does not flash the default one first.
+    useLayoutEffect(() => {
         try {
             const stored = window.localStorage.getItem(storageKey);
             if (stored && (allowed as readonly string[]).includes(stored)) setViewState(stored as T);
@@ -346,11 +347,21 @@ export function SlidingGroup({
     const ref = useRef<HTMLDivElement>(null);
     const [box, setBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
     const [animate, setAnimate] = useState(false);
+    const hidden = useRef(false);
 
     useLayoutEffect(() => {
         const root = ref.current;
         if (!root) return;
         const measure = () => {
+            // In a hidden tab everything measures 0, and the pill would grow back from the corner on return.
+            if (root.offsetWidth === 0) {
+                hidden.current = true;
+                return;
+            }
+            if (hidden.current) {
+                hidden.current = false;
+                setAnimate(false);
+            }
             const active = root.querySelector<HTMLElement>('[data-active="true"]');
             if (!active) return setBox(null);
             setBox({
@@ -691,16 +702,17 @@ export function RightSheet({
     );
 }
 
+/** Fade and slight zoom of a centred dialog; its `open` prop must change while it is mounted. */
+export const DIALOG_BACKDROP_MOTION =
+    'transition-opacity duration-200 ease-out data-[ending-style]:opacity-0 data-[ending-style]:duration-150 data-[starting-style]:opacity-0 motion-reduce:transition-none';
+export const DIALOG_POPUP_MOTION =
+    'transition-[scale,opacity] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] data-[ending-style]:scale-[0.97] data-[ending-style]:opacity-0 data-[ending-style]:duration-150 data-[starting-style]:scale-[0.97] data-[starting-style]:opacity-0 motion-reduce:transition-none';
+
 export function ConfirmDialog({
     open,
     onClose,
     onConfirm,
-    title,
-    description,
-    confirmLabel = 'Delete',
-    typeToConfirm,
-    tone = 'destructive',
-    children,
+    ...content
 }: {
     open: boolean;
     onClose: () => void;
@@ -713,16 +725,29 @@ export function ConfirmDialog({
     typeToConfirm?: string;
     tone?: 'destructive' | 'default';
 }) {
+    // Callers clear what they asked about to close the dialog, so it fades out with the last words it showed.
+    const lastOpen = useRef(content);
+    if (open) lastOpen.current = content;
+    const {
+        title,
+        description,
+        confirmLabel = 'Delete',
+        typeToConfirm,
+        tone = 'destructive',
+        children,
+    } = lastOpen.current;
+
     const [typed, setTyped] = useState('');
     // A ref, so a second click in the same tick is refused before React re-renders.
     const confirmed = useRef(false);
     useEffect(() => {
-        if (!open) setTyped('');
-        else confirmed.current = false;
+        if (!open) return;
+        setTyped('');
+        confirmed.current = false;
     }, [open]);
     const blocked = typeToConfirm !== undefined && typed.trim().toLowerCase() !== typeToConfirm.trim().toLowerCase();
     const confirm = () => {
-        if (confirmed.current) return;
+        if (!open || confirmed.current) return;
         confirmed.current = true;
         onConfirm();
         onClose();
@@ -731,8 +756,15 @@ export function ConfirmDialog({
     return (
         <DialogPrimitive.Root open={open} onOpenChange={(next) => !next && onClose()}>
             <DialogPrimitive.Portal>
-                <DialogPrimitive.Backdrop className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[1px]" />
-                <DialogPrimitive.Popup className="fixed top-1/2 left-1/2 z-50 w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-xl border border-border bg-card p-6 shadow-2xl">
+                <DialogPrimitive.Backdrop
+                    className={cn('fixed inset-0 z-50 bg-black/60 backdrop-blur-[1px]', DIALOG_BACKDROP_MOTION)}
+                />
+                <DialogPrimitive.Popup
+                    className={cn(
+                        'fixed top-1/2 left-1/2 z-50 w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-xl border border-border bg-card p-6 shadow-2xl',
+                        DIALOG_POPUP_MOTION,
+                    )}
+                >
                     <DialogPrimitive.Title className="text-base font-semibold text-foreground">
                         {title}
                     </DialogPrimitive.Title>

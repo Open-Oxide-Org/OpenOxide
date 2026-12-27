@@ -36,6 +36,7 @@ import { type DomainValidation, failedCheck, validateDomain as requestValidation
 import { cn } from '../../lib/utils';
 import { ListEmpty } from './SettingsSheet';
 import { Button } from '../ui/button';
+import { DotLabel } from '../ui/dot-label';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -101,23 +102,8 @@ function ValidationBadge({ validation }: { validation: DomainValidation }) {
         : validation.message;
     const detail = failed ? `${failed.message} ${summary}` : summary;
     return (
-        <span
-            role="status"
-            title={detail}
-            className={cn(
-                'inline-flex max-w-full shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium',
-                healthy
-                    ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                    : 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
-            )}
-        >
-            {validationLabel(validation)}
-            {!validation.valid && validation.resolved_ips.length > 0 && (
-                <span className="truncate font-mono">
-                    {validation.resolved_ips[0]}
-                    {validation.expected_ip ? ` ≠ ${validation.expected_ip}` : ''}
-                </span>
-            )}
+        <span role="status" title={detail} className="inline-flex min-w-0">
+            <DotLabel tone={healthy ? 'success' : 'warning'}>{validationLabel(validation)}</DotLabel>
         </span>
     );
 }
@@ -419,7 +405,7 @@ export function DomainsTab({
                     </div>
                 ) : (
                     <DataTable
-                        storageKey="service-domains"
+                        storageKey="service-domain-columns"
                         head={
                             <>
                                 <Th first>Domain</Th>
@@ -428,6 +414,7 @@ export function DomainsTab({
                                     Port
                                 </Th>
                                 <Th>Routing</Th>
+                                <Th width={150}>DNS</Th>
                                 <Th align="right" width={64}>
                                     Actions
                                 </Th>
@@ -466,8 +453,14 @@ export function DomainsTab({
                                 <Td>
                                     <div className="flex items-center gap-1.5 overflow-hidden">
                                         <DomainChips domain={d} />
-                                        {validations[d.id] && <ValidationBadge validation={validations[d.id]} />}
                                     </div>
+                                </Td>
+                                <Td muted>
+                                    {validations[d.id] ? (
+                                        <ValidationBadge validation={validations[d.id]} />
+                                    ) : (
+                                        'Not checked'
+                                    )}
                                 </Td>
                                 <Td align="right">
                                     <RowMenu

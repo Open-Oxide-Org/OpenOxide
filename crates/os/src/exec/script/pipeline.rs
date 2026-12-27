@@ -14,6 +14,8 @@ pub enum PipelineStep {
     Or(String),
     /// Pipes stdout of the previous command to stdin of this command (|).
     Pipe(String),
+    /// `from | into` that fails when either side fails, without needing `set -o pipefail`.
+    Piped { from: String, into: String },
     /// A conditional if-else block.
     IfElse {
         condition: String,
@@ -70,7 +72,7 @@ impl ScriptPipeline {
         self
     }
 
-    /// Adds `set -o pipefail` so a failure anywhere in a `|` chain aborts the script.
+    /// Adds `set -o pipefail`, which dash before 0.5.13 rejects. Prefer [`Self::piped`].
     pub fn pipefail(mut self, enabled: bool) -> Self {
         self.pipefail = enabled;
         self
@@ -105,6 +107,15 @@ impl ScriptPipeline {
     /// Pipes stdout of the previous command to stdin of this command (|).
     pub fn pipe(mut self, cmd: impl IntoCommand) -> Self {
         self.steps.push(PipelineStep::Pipe(cmd.build_str()));
+        self
+    }
+
+    /// Pipes `from` into `into` and aborts the script if either fails. Works in any POSIX `sh`.
+    pub fn piped(mut self, from: impl IntoCommand, into: impl IntoCommand) -> Self {
+        self.steps.push(PipelineStep::Piped {
+            from: from.build_str(),
+            into: into.build_str(),
+        });
         self
     }
 
@@ -167,7 +178,7 @@ impl ScriptPipeline {
     }
 
     /// Compatibility alias to add an `RcloneBuilder`.
-    pub fn rclone(self, builder: RcloneBuilder) -> Self {
+    pub fn rclone<S: crate::rclone::rclone_builder::IsComplete>(self, builder: RcloneBuilder<S>) -> Self {
         self.cmd(builder)
     }
 
@@ -268,6 +279,18 @@ impl ScriptPipeline {
                 PipelineStep::Pipe(cmd) => {
                     script.push_str(" | ");
                     script.push_str(cmd);
+                }
+                PipelineStep::Piped { from, into } => {
+                    if i > 0 {
+                        script.push('\n');
+                    }
+                    // Braced so a shell reading the script from stdin parses the status check
+                    // before a stage can consume it.
+                    script.push_str(&format!(
+                        "{{\nexec 3>&1\n\
+                         failed=$({{ {{ {from} || echo $? >&4; }} | {{ {into} || echo $? >&4; }} >&3; }} 4>&1)\n\
+                         [ -z \"$failed\" ] || exit 1\n}}"
+                    ));
                 }
                 PipelineStep::IfElse {
                     condition,

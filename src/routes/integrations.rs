@@ -1,3 +1,4 @@
+use laravel::http::middleware::{LimitBody, LimitUploads, Throttle, Timeout};
 use laravel::prelude::*;
 use laravel::routing::resource;
 
@@ -8,7 +9,45 @@ use crate::http::handlers::{
 };
 use crate::routes::{connection_test_limit, git_listing_limit};
 
+/// The same limits as the server file manager.
+fn destination_file_routes(route: &mut Router) {
+    use destinations::{file_contents, file_directories, file_downloads, file_renames, file_uploads, files};
+
+    let changes = || Throttle::per_minute(120).bucket("destination-files");
+    let transfer = || Timeout::after(5.minutes());
+
+    route.get("/destinations/{destination}/files", files::index);
+    route
+        .post("/destinations/{destination}/files", files::store)
+        .middleware(changes());
+    route
+        .delete("/destinations/{destination}/files", files::destroy)
+        .middleware(changes())
+        .middleware(transfer());
+    route.get("/destinations/{destination}/files/content", file_contents::show);
+    route
+        .put("/destinations/{destination}/files/content", file_contents::update)
+        .middleware(changes())
+        .middleware(LimitBody::megabytes(4));
+    route
+        .post("/destinations/{destination}/files/directories", file_directories::store)
+        .middleware(changes());
+    route
+        .post("/destinations/{destination}/files/renames", file_renames::store)
+        .middleware(changes())
+        .middleware(transfer());
+    route
+        .get("/destinations/{destination}/files/download", file_downloads::show)
+        .middleware(transfer());
+    route
+        .post("/destinations/{destination}/files/uploads", file_uploads::store)
+        .middleware(changes())
+        .middleware(LimitUploads::megabytes(27))
+        .middleware(transfer());
+}
+
 pub fn routes(route: &mut Router) {
+    destination_file_routes(route);
     resource!(destinations);
     route
         .post("/destinations/test", destinations::test_raw)

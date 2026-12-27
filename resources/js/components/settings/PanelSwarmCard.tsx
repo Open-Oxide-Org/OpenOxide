@@ -1,6 +1,6 @@
 import { useHttp } from '@inertiajs/react';
 import { useEffect, useState } from 'react';
-import { StatusBadge } from '../ui/table';
+import { DotLabel } from '../ui/dot-label';
 
 interface PanelSwarmStatus {
     service: string;
@@ -57,9 +57,12 @@ export function PanelSwarmCard({ enabled }: { enabled: boolean }) {
             <div className="flex items-center gap-2">
                 <h3 className="text-sm font-medium text-foreground">Panel on Swarm</h3>
                 {status && (
-                    <StatusBadge tone={status.replicas_running >= status.replicas_desired ? 'success' : 'warning'}>
+                    <DotLabel
+                        className="text-xs"
+                        tone={status.replicas_running >= status.replicas_desired ? 'success' : 'warning'}
+                    >
                         {status.replicas_running}/{status.replicas_desired} running
-                    </StatusBadge>
+                    </DotLabel>
                 )}
             </div>
             {response?.error ? (
@@ -74,9 +77,9 @@ export function PanelSwarmCard({ enabled }: { enabled: boolean }) {
                     <Row label="Digest">{status.image_digest ? status.image_digest.slice(0, 19) : '—'}</Row>
                     <Row label="Update">
                         {status.update_state ? (
-                            <StatusBadge tone={UPDATE_TONE[status.update_state] ?? 'neutral'}>
+                            <DotLabel className="text-xs" tone={UPDATE_TONE[status.update_state] ?? 'muted'}>
                                 {status.update_state.replaceAll('_', ' ')}
-                            </StatusBadge>
+                            </DotLabel>
                         ) : (
                             'none yet'
                         )}

@@ -584,7 +584,6 @@ function Explorer({
                     active={selected === null ? null : { name: selected }}
                     loading={refreshing}
                     version={version}
-                    locked={false}
                     onPick={(item) => onPick(item.name)}
                     onOpen={(item) => onBrowse(item.name)}
                     onRefresh={onRefresh}
@@ -1074,19 +1073,14 @@ function QueryPane({
                                     ))}
                                 </DropdownMenuContent>
                             </DropdownMenu>
-                            <Button
-                                size="sm"
-                                className="h-7"
-                                title="Run (Ctrl/⌘ + Enter)"
+                            <ToolButton
+                                label="Run (Ctrl/⌘ + Enter)"
+                                aria-label="Run query"
                                 disabled={running || !sql.trim()}
                                 onClick={() => void execute()}
                             >
                                 {running ? <Loader2 className="animate-spin" /> : <Play />}
-                                Run
-                                <kbd className="font-sans text-[10px] font-normal opacity-60 @max-4xl/bar:hidden">
-                                    Ctrl/⌘ ↵
-                                </kbd>
-                            </Button>
+                            </ToolButton>
                         </>
                     }
                 />

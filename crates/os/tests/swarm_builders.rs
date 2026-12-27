@@ -112,7 +112,7 @@ fn service_rollback_and_ps_flags() {
             .no_trunc()
             .format("{{.ID}}|{{.Node}}")
             .build_str(),
-        "docker service ps --no-trunc --format {{.ID}}|{{.Node}} svc_app"
+        "docker service ps --no-trunc --format '{{.ID}}|{{.Node}}' svc_app"
     );
 }
 

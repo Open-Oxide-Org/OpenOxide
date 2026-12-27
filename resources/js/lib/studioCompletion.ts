@@ -7,6 +7,7 @@ import {
     snippetCompletion,
 } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
+import type { SourcedCompletion } from './completionPopup';
 import {
     DIALECT_KEYWORDS,
     MONGO_COLLECTION_KEYS,
@@ -209,23 +210,32 @@ async function sqlCompletions(
 
     const columnOptions = async (tables: TableRef[], boost: number): Promise<Completion[]> => {
         const loaded = await Promise.all(tables.map((table) => cache.load(table, catalog)));
-        return loaded.flatMap((columns, index) =>
-            columns.map((column) => ({
-                label: column.name,
-                apply: insert(column.name),
-                type: 'property',
-                detail: column.type ? `column · ${column.type}` : 'column',
-                info: tables[index].name,
-                boost,
-            })),
-        );
+        const options = new Map<string, SourcedCompletion>();
+        loaded.forEach((columns, index) => {
+            const origin = tables.length > 1 ? tables[index].name : undefined;
+            for (const { name, type } of columns) {
+                const key = JSON.stringify([name, type]);
+                const shared = options.get(key);
+                if (shared) shared.origin = `${shared.origin}, ${origin}`;
+                else
+                    options.set(key, {
+                        label: name,
+                        apply: insert(name),
+                        type: 'property',
+                        detail: type || 'column',
+                        origin,
+                        boost,
+                    });
+            }
+        });
+        return [...options.values()];
     };
-    const tableOption = (name: string, label: string, apply: string, item?: StudioItem): Completion => ({
+    const tableOption = (label: string, apply: string, item?: StudioItem, origin?: string): SourcedCompletion => ({
         label,
         apply,
-        type: 'class',
+        type: item?.type === 'view' ? 'view' : 'class',
         detail: item?.type === 'view' ? 'view' : 'table',
-        info: name === label ? undefined : name,
+        origin,
         boost: 2,
     });
 
@@ -236,9 +246,9 @@ async function sqlCompletions(
             const schema = schemas.find((schema) => same(schema, first));
             if (schema) {
                 const listed = catalog.items.filter((item) => item.schema && same(item.schema, schema));
-                const options = listed.map((item) => tableOption(item.name, item.name, insert(item.name), item));
+                const options = listed.map((item) => tableOption(item.name, insert(item.name), item));
                 const builtin = Object.entries(system).find(([key]) => same(key, schema))?.[1] ?? [];
-                options.push(...builtin.map((name) => tableOption(name, name, name)));
+                options.push(...builtin.map((name) => tableOption(name, name)));
                 return { from, options, validFor: /^[\w$]*$/ };
             }
         }
@@ -256,10 +266,10 @@ async function sqlCompletions(
     const options: Completion[] = catalog.items.map((item) => {
         const qualified = !isDefault(item.schema);
         return tableOption(
-            qualified ? `${item.schema}.${item.name}` : item.name,
             item.name,
             qualified && !quoted ? `${insert(item.schema ?? '')}.${insert(item.name)}` : insert(item.name),
             item,
+            qualified ? (item.schema ?? undefined) : undefined,
         );
     });
     options.push(...schemas.map((label) => ({ label, type: 'namespace', detail: 'schema', boost: 1 })));
@@ -289,7 +299,7 @@ async function sqlCompletions(
                 snippetCompletion(`${cased(name)}(\${})`, {
                     label: cased(name),
                     type: 'function',
-                    detail: 'function',
+                    detail: 'fn',
                     boost: -1,
                 }),
             ),

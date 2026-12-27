@@ -12,6 +12,11 @@ impl<'a> NetworkQuery<'a> {
             args: ArgBuilder::cmd(&["network", "ls", "--format", "{{json .}}"]),
         }
     }
+    /// Full network IDs.
+    pub fn no_trunc(mut self) -> Self {
+        self.args.flag("--no-trunc");
+        self
+    }
     pub fn filter(mut self, f: NetworkFilter) -> Self {
         self.args.filter(f);
         self

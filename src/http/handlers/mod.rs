@@ -2,6 +2,7 @@ pub mod account_sessions;
 pub mod active_workspaces;
 pub mod agent_binaries;
 pub mod agent_enrollments;
+pub mod api;
 pub mod api_tokens;
 pub mod auth;
 pub mod certificate_installations;

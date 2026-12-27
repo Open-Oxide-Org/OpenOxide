@@ -72,9 +72,6 @@ export function InstallPackageSheet({
                         </SheetField>
                     </div>
                     <SheetFooter>
-                        <Button type="button" variant="outline" onClick={onClose}>
-                            Cancel
-                        </Button>
                         <Button type="submit" disabled={runs.starting || !name.trim()}>
                             {runs.starting && <Loader2 className="animate-spin" />}
                             Install

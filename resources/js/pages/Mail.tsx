@@ -36,6 +36,7 @@ import {
 import { WizardField } from '../components/shared/StepTimeline';
 import { FormErrors } from '../components/shared/FormErrors';
 import { Button } from '../components/ui/button';
+import { DotLabel } from '../components/ui/dot-label';
 import { Checkbox } from '../components/ui/checkbox';
 import { DropdownMenuItem } from '../components/ui/dropdown';
 import { type Brand, BrandIcon } from '../components/shared/BrandIcon';
@@ -333,7 +334,7 @@ export default function Mail({ providers }: { providers: MailProviderItem[] }) {
                         </div>
                     ) : view === 'list' ? (
                         <DataTable
-                            storageKey="mail-providers"
+                            storageKey="mail-provider-columns"
                             head={
                                 <>
                                     <Th first>Name</Th>
@@ -342,6 +343,9 @@ export default function Mail({ providers }: { providers: MailProviderItem[] }) {
                                     </Th>
                                     <Th className="max-lg:hidden">Server</Th>
                                     <Th className="max-lg:hidden">From</Th>
+                                    <Th width={110} className="max-md:hidden">
+                                        Default
+                                    </Th>
                                     <Th width={130}>Status</Th>
                                     <Th align="right" width={64}>
                                         Actions
@@ -362,7 +366,6 @@ export default function Mail({ providers }: { providers: MailProviderItem[] }) {
                                                     </CellIcon>
                                                 }
                                                 title={item.name}
-                                                badge={item.is_default && <Chip>Default</Chip>}
                                             />
                                         </Td>
                                         <Td className="max-md:hidden">
@@ -373,6 +376,9 @@ export default function Mail({ providers }: { providers: MailProviderItem[] }) {
                                         </Td>
                                         <Td muted className="max-lg:hidden">
                                             {item.from_address}
+                                        </Td>
+                                        <Td muted className="max-md:hidden">
+                                            {item.is_default ? <DotLabel tone="success">Default</DotLabel> : '—'}
                                         </Td>
                                         <Td>
                                             <TestBadge status={status} />

@@ -16,7 +16,7 @@ pub const RESTART_POLICIES: [&str; 4] = ["unless-stopped", "always", "on-failure
 pub const LOG_DRIVERS: [&str; 5] = ["json-file", "local", "journald", "syslog", "none"];
 
 /// `docker run` settings beyond what every container gets.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RuntimeOptions {
     pub ports: Vec<Port>,
     pub mounts: Vec<Mount>,
@@ -33,7 +33,7 @@ pub struct RuntimeOptions {
     pub networks: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Healthcheck {
     pub command: String,
     pub interval: u32,
@@ -88,13 +88,8 @@ fn positive(value: i32, fallback: u32) -> u32 {
 
 fn runtime_options(service: &Service) -> Result<RuntimeOptions, String> {
     Ok(RuntimeOptions {
-        restart: non_blank(&service.restart_policy).map(|policy| match policy {
-            "always" => RestartPolicy::Always,
-            // Docker's own spelling of "no retry limit".
-            "on-failure" => RestartPolicy::OnFailure(0),
-            "no" => RestartPolicy::No,
-            _ => RestartPolicy::UnlessStopped,
-        }),
+        restart: non_blank(&service.restart_policy)
+            .map(|policy| policy.parse().unwrap_or(RestartPolicy::UnlessStopped)),
         stop_timeout: service.stop_grace_period.and_then(|s| u32::try_from(s).ok()),
         log_driver: non_blank(&service.log_driver).map(str::to_string),
         labels: parse_labels(service.container_labels.as_deref().unwrap_or_default())?,
@@ -130,8 +125,14 @@ fn attach_mounts(container: &mut ContainerPlan, mounts: &[ServiceMount]) {
         container.options.stateful |= row.mount_type != "file";
         let mount = match row.mount_type.as_str() {
             "file" => {
-                let path = format!("/opt/openoxide/mounts/{}/{}", container.service_id, row.id);
                 let content = row.content.clone().unwrap_or_default();
+                // Named by content, so a release that fails never rewrites the live container's file.
+                let path = format!(
+                    "/opt/openoxide/mounts/{}/{}-{}",
+                    container.service_id,
+                    row.id,
+                    content_hash(&content)
+                );
                 container.options.files.push((path.clone(), content));
                 match row.read_only {
                     true => Mount::bind_ro(path, target),
@@ -145,6 +146,12 @@ fn attach_mounts(container: &mut ContainerPlan, mounts: &[ServiceMount]) {
         };
         container.options.mounts.push(mount);
     }
+}
+
+fn content_hash(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(content.as_bytes());
+    hash.iter().take(6).map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn ns(seconds: i32) -> Option<u64> {
@@ -334,7 +341,6 @@ pub fn fill_swarm_defaults(
 
 /// Swarm mounts: file mounts become Docker configs so they exist on every node.
 fn swarm_mounts(swarm: &mut SwarmPlan, container: &ContainerPlan, rows: &[ServiceMount]) {
-    use sha2::{Digest, Sha256};
     if let Some((source, target)) = &container.mount {
         swarm.mounts.push(SwarmMount::Bind {
             source: source.clone(),
@@ -346,9 +352,7 @@ fn swarm_mounts(swarm: &mut SwarmPlan, container: &ContainerPlan, rows: &[Servic
         match row.mount_type.as_str() {
             "file" => {
                 let content = row.content.clone().unwrap_or_default();
-                let hash = Sha256::digest(content.as_bytes());
-                let short: String = hash.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
-                let name = format!("{}-file-{}-{short}", swarm.stack, row.id);
+                let name = format!("{}-file-{}-{}", swarm.stack, row.id, content_hash(&content));
                 swarm.configs.push((name.clone(), content));
                 swarm.mounts.push(SwarmMount::Config {
                     docker_name: name,

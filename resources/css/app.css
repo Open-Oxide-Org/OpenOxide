@@ -384,6 +384,21 @@ html.dark:not([data-palette]) {
     }
 }
 
+/* A loading state shows only when the wait is long enough to notice, so quick answers do not flash one. */
+@keyframes appear-late {
+    from {
+        opacity: 0;
+    }
+}
+.appear-late {
+    animation: appear-late 150ms ease-out 200ms backwards;
+}
+@media (prefers-reduced-motion: reduce) {
+    .appear-late {
+        animation-duration: 1ms;
+    }
+}
+
 /* Mount-driven variant for hand-rolled popups (context menus); `data-closed` plays the exit. */
 @keyframes popup-pop-in {
     from {

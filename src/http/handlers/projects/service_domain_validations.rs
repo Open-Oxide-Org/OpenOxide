@@ -10,9 +10,10 @@ use crate::actions;
 use crate::http::dto::services::ValidateServiceDomain;
 use crate::models::{DnsProvider, DnsRecord, DnsZone, Server, ServerPolicy, Service, ServicePolicy, User};
 use crate::services::dns::Dns;
-use crate::services::domain_diagnostics::{self, DomainCheck, Target};
-use crate::services::domain_dns::{self, Assessment, ZoneOption};
-use crate::services::public_ip;
+use crate::services::domains;
+use crate::services::domains::diagnostics::{DomainCheck, Target};
+use crate::services::domains::dns::{Assessment, ZoneOption};
+use crate::services::server;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const RECORD_MAX_AGE_SECONDS: i64 = 60;
@@ -56,17 +57,17 @@ pub async fn store(
         }
         None => None,
     };
-    let expected = server.as_ref().and_then(public_ip::server_public_ip);
+    let expected = server.as_ref().and_then(server::public_ip::server_public_ip);
     let resolved = resolve(&form.host).await;
     let Some(project) = service.project.try_loaded() else {
         return Err(laravel::abort(404));
     };
-    let providers = domain_dns::providers(&user, project).await?;
+    let providers = domains::dns::providers(&user, project).await?;
     let proxied = proxied_records(&providers, &form.host).await?;
 
     let mut validation = assess(&form.host, &resolved, expected, &proxied);
     if form.https {
-        validation.checks = domain_diagnostics::diagnose(Target {
+        validation.checks = domains::diagnostics::diagnose(Target {
             host: &form.host,
             certificate_type: form.certificate_type,
             custom_entrypoint: form.custom_entrypoint.as_deref().is_some_and(|name| !name.is_empty()),
@@ -78,7 +79,7 @@ pub async fn store(
         })
         .await;
     } else if let Some(server) = server.as_ref() {
-        validation.checks = vec![domain_diagnostics::server_proxy_check(server).await];
+        validation.checks = vec![domains::diagnostics::server_proxy_check(server).await];
     }
     match zone_records(&providers, &gateway, &form.host, form.dns_zone_id, expected).await? {
         Some(Ok(dns)) => validation.dns = Some(dns),
@@ -98,8 +99,8 @@ async fn zone_records(
     picked: Option<u64>,
     expected: Option<Ipv4Addr>,
 ) -> laravel::Result<Option<Result<DomainDns, String>>> {
-    let zones = domain_dns::zones(providers).await?;
-    let covering = domain_dns::longest_zones(&zones, host);
+    let zones = domains::dns::zones(providers).await?;
+    let covering = domains::dns::longest_zones(&zones, host);
     let option = match picked {
         Some(id) => covering.into_iter().find(|zone| zone.id == id),
         None if covering.len() == 1 => covering.first().copied(),
@@ -129,7 +130,7 @@ async fn zone_records(
         .await?;
 
     Ok(Some(Ok(DomainDns {
-        assessment: domain_dns::assess(&records, &zone.name, host, expected),
+        assessment: domains::dns::assess(&records, &zone.name, host, expected),
         zone: option,
     })))
 }
@@ -137,7 +138,7 @@ async fn zone_records(
 /// The workspace's synced records that put `host` behind Cloudflare's proxy. A CNAME is followed
 /// once, to the address records it names.
 async fn proxied_records(providers: &[DnsProvider], host: &str) -> laravel::Result<Vec<DnsRecord>> {
-    let host = domain_dns::normalize(host);
+    let host = domains::dns::normalize(host);
     let providers: Vec<u64> = providers.iter().map(|provider| provider.id).collect();
     let zones: Vec<u64> = DnsZone::query()
         .filter(DnsZone::dns_provider_id.is_in(&providers))

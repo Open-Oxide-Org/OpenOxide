@@ -11,6 +11,7 @@ use platform::utils::mtls::{self, PanelPki};
 use super::releases;
 use crate::config::agent::Agent;
 use crate::models::Server;
+use crate::services::urls;
 
 /// Where the host keeps its certificates.
 pub const REMOTE_DIR: &str = "/etc/openoxide/certs";
@@ -55,7 +56,7 @@ fn panel_sans() -> Vec<String> {
                 .to_string(),
         );
     }
-    if let Some(host) = releases::host_of(&releases::public_url()) {
+    if let Some(host) = urls::host_of(&releases::public_url()) {
         sans.push(host.to_string());
     }
     sans

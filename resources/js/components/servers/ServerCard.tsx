@@ -28,16 +28,10 @@ export interface ServerCardData {
     updated_at?: string;
 }
 
-export const STATUS_STYLE: Record<ServerCardData['status'], string> = {
-    online: 'border-success-border bg-success-bg text-success',
-    offline: 'border-danger-border bg-danger-bg text-danger',
-    pending: 'border-neutral-border bg-neutral-bg text-neutral',
-};
-
 const STATUS_DOT: Record<ServerCardData['status'], string> = {
     online: 'bg-emerald-500',
     offline: 'bg-rose-500',
-    pending: 'bg-muted-foreground/40',
+    pending: 'bg-amber-500',
 };
 
 const STATUS_LABEL: Record<ServerCardData['status'], string> = {

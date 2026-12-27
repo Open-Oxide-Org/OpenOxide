@@ -16,7 +16,8 @@ use crate::http::dto::db_studio::{
     StudioDefinition, StudioDefinitionQuery, StudioObjectForm, StudioObjects, StudioObjectsQuery,
 };
 use crate::models::User;
-use crate::services::studio_objects::{self, ObjectKind, ObjectRef, StudioObject};
+use crate::services::studio;
+use crate::services::studio::objects::{ObjectKind, ObjectRef, StudioObject};
 
 const MAX_PER_PAGE: u64 = 500;
 const MAX_QUERY_ROWS: usize = 1000;
@@ -385,12 +386,12 @@ pub async fn objects(
     let table = query.table.as_deref().map(|table| (table, None));
     let kinds = match table {
         Some(_) => &[ObjectKind::Column][..],
-        None => studio_objects::tree_kinds(ENGINE),
+        None => studio::objects::tree_kinds(ENGINE),
     };
     let mut objects = Vec::new();
     for &kind in kinds {
-        if let Some(statement) = studio_objects::listing(ENGINE, kind, None, table) {
-            objects.extend(studio_objects::objects(kind, &run(statement).await?));
+        if let Some(statement) = studio::objects::listing(ENGINE, kind, None, table) {
+            objects.extend(studio::objects::objects(kind, &run(statement).await?));
         }
     }
     Ok(Json(StudioObjects {
@@ -403,8 +404,8 @@ pub async fn objects(
 async fn lookup(wanted: Option<ObjectRef>) -> laravel::Result<StudioObject> {
     let wanted = wanted.ok_or_else(|| laravel::abort(422))?;
     let statement =
-        studio_objects::listing(ENGINE, wanted.kind, Some(&wanted.name), None).ok_or_else(|| laravel::abort(422))?;
-    studio_objects::find(studio_objects::objects(wanted.kind, &run(statement).await?), &wanted)
+        studio::objects::listing(ENGINE, wanted.kind, Some(&wanted.name), None).ok_or_else(|| laravel::abort(422))?;
+    studio::objects::find(studio::objects::objects(wanted.kind, &run(statement).await?), &wanted)
         .ok_or_else(|| laravel::abort(404))
 }
 
@@ -413,7 +414,7 @@ pub async fn definition(
     Query(query): Query<StudioDefinitionQuery>,
 ) -> laravel::Result<Json<StudioDefinition>> {
     let object = lookup(query.object()).await?;
-    let lookup = studio_objects::definition(ENGINE, &object).ok_or_else(|| laravel::abort(422))?;
+    let lookup = studio::objects::definition(ENGINE, &object).ok_or_else(|| laravel::abort(422))?;
     let definition = run(lookup.statement)
         .await?
         .first()
@@ -429,7 +430,7 @@ pub async fn destroy(
     Valid(form): Valid<StudioObjectForm>,
 ) -> laravel::Result<Json<Value>> {
     let object = lookup(form.object()).await?;
-    act(studio_objects::drop_statement(ENGINE, &object)).await
+    act(studio::objects::drop_statement(ENGINE, &object)).await
 }
 
 pub async fn truncate(
@@ -437,7 +438,7 @@ pub async fn truncate(
     Valid(form): Valid<StudioObjectForm>,
 ) -> laravel::Result<Json<Value>> {
     let object = lookup(form.object()).await?;
-    act(studio_objects::truncate_statement(ENGINE, &object)).await
+    act(studio::objects::truncate_statement(ENGINE, &object)).await
 }
 
 /// A refused statement, such as a foreign key violation, is reported rather than failing the request.

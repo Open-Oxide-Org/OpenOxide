@@ -1,17 +1,17 @@
 import { RowMenu } from '../components/ListKit';
 import { Head, router, useForm } from '@inertiajs/react';
 import { Cloud, Globe, Layers, Loader2, Lock, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useState } from 'react';
 import {
     ConfirmDialog,
     ListRegion,
-    SectionHeader,
     Toolbar,
     ToolbarSearch,
     FilterMenu,
     ClearFilters,
     ToolbarButton,
 } from '../components/ListKit';
+import { DrillTitle } from '../components/DrillTitle';
 import { INPUT_CLS, TEXTAREA_CLS } from '../components/services/types';
 import { CopyValue, type DnsProvider, DnsType, dnsTypeOptions, type DnsZone } from '../components/shared/dns';
 import {
@@ -36,7 +36,6 @@ import { SearchSelect } from '../components/ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../components/ui/sheet';
 import { Switch } from '../components/ui/switch';
 import { Chip, DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../components/ui/table';
-import { setPageContext } from '../lib/pageContextNav';
 import { cn } from '../lib/utils';
 import { allOption, iconOption } from '../components/shared/OptionIcons';
 
@@ -196,17 +195,6 @@ export default function DnsRecords({
         });
     };
 
-    useEffect(() => {
-        setPageContext({
-            breadcrumbs: [
-                { label: 'DNS Providers', href: '/dns-providers' },
-                { label: provider.name, href: `/dns-providers/${provider.id}` },
-                { label: zone.name },
-            ],
-        });
-        return () => setPageContext(null);
-    }, [provider.id, provider.name, zone.name]);
-
     const open = (record: DnsRecord | null) => {
         setEditing(record);
         form.clearErrors();
@@ -258,9 +246,14 @@ export default function DnsRecords({
     return (
         <>
             <Head title={zone.name} />
-            <SectionHeader
-                title={zone.name}
-                description={`Changes are applied at the provider immediately. ${records.length} records${
+            <DrillTitle
+                parents={[
+                    { label: 'DNS', href: '/dns-providers' },
+                    { label: provider.name, href: `/dns-providers/${provider.id}` },
+                ]}
+                name={zone.name}
+                copy={zone.name}
+                detail={`Changes are applied at the provider immediately. ${records.length} records${
                     cloudflare ? `, ${proxiedCount} proxied, ${records.length - proxiedCount} DNS only` : ''
                 }.`}
                 action={

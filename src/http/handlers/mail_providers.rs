@@ -9,7 +9,8 @@ use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::mail_providers::{StoreMailProvider, TestMailProviderInput, UpdateMailProvider};
 use crate::models::{AuditChange, MailProvider, MailProviderPolicy, NotificationChannel, User, Workspace};
-use crate::services::mail::{self, MailProbe};
+use crate::services::notifications;
+use crate::services::notifications::mail::MailProbe;
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let workspace = Workspace::active(&user).await?;
@@ -123,7 +124,7 @@ pub async fn test_raw(
     Authenticated(_user): Authenticated<User>,
     Valid(form): Valid<TestMailProviderInput>,
 ) -> laravel::Result<Json<ConnectionTest>> {
-    let outcome = mail::probe_mail_provider(MailProbe {
+    let outcome = notifications::mail::probe_mail_provider(MailProbe {
         kind: &form.kind,
         smtp_host: form.smtp_host.as_deref(),
         smtp_port: form.smtp_port,
@@ -147,7 +148,7 @@ pub async fn test_saved(
     let password = provider.password_encrypted.as_ref().map(|e| e.to_string());
     let api_key = provider.api_key_encrypted.as_ref().map(|e| e.to_string());
 
-    let outcome = mail::probe_mail_provider(MailProbe {
+    let outcome = notifications::mail::probe_mail_provider(MailProbe {
         kind: &provider.kind,
         smtp_host: provider.smtp_host.as_deref(),
         smtp_port: provider.smtp_port,

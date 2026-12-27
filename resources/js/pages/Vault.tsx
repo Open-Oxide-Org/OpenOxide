@@ -440,9 +440,9 @@ export default function Vault({
 
     return (
         <>
-            <Head title="Vault Providers" />
+            <Head title="Vault" />
             <SectionHeader
-                title="Vault Providers"
+                title="Vault"
                 description="Connect an external secret store and reference its values as environment variables."
                 action={
                     <Button onClick={openCreate} className="h-9 gap-1.5">

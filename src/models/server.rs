@@ -221,22 +221,6 @@ impl Server {
             .next()
             .ok_or_else(|| swarm::no_manager_message(self, total))
     }
-
-    /// Rejects a `server_id` input that doesn't name one of the user's servers.
-    pub async fn ensure_owned(user_id: u64, server_id: Option<u64>) -> laravel::Result<()> {
-        let Some(id) = server_id else {
-            return Ok(());
-        };
-        let owned = Server::query()
-            .filter(Server::id.eq(id) & Server::user_id.eq(user_id))
-            .exists()
-            .await?;
-        if !owned {
-            laravel::validation::invalid!(server_id => "Selected server was not found.");
-        }
-
-        Ok(())
-    }
 }
 
 pub struct ServerPolicy;

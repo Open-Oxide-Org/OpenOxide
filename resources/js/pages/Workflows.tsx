@@ -366,18 +366,19 @@ export default function Workflows({
                     </ViewGrid>
                 ) : (
                     <DataTable
-                        storageKey="workflows"
+                        storageKey="workflows-columns"
                         head={
                             <>
                                 <Th first>Name</Th>
-                                <Th width={200} className="max-md:hidden">
+                                <Th width={170} className="max-md:hidden">
                                     Trigger
                                 </Th>
                                 <Th align="right" width={80} className="max-lg:hidden">
                                     Steps
                                 </Th>
                                 <Th width={110}>State</Th>
-                                <Th width={190}>Last run</Th>
+                                <Th width={120}>Result</Th>
+                                <Th width={130}>Last run</Th>
                                 <Th width={170} className="max-lg:hidden">
                                     Next run
                                 </Th>
@@ -413,20 +414,21 @@ export default function Workflows({
                                 </Td>
                                 <Td muted>
                                     {workflow.last_status ? (
-                                        <span className="flex items-center gap-2">
-                                            <DotLabel
-                                                tone={RUN_TONE[workflow.last_status]}
-                                                className="text-xs capitalize"
-                                            >
-                                                {workflow.last_status}
-                                            </DotLabel>
-                                            <span title={fullDate(workflow.last_run_at)}>
-                                                {formatWhen(workflow.last_run_at)}
-                                            </span>
-                                        </span>
+                                        <DotLabel
+                                            tone={RUN_TONE[workflow.last_status]}
+                                            pulse={workflow.last_status === 'running'}
+                                            className="text-xs capitalize"
+                                        >
+                                            {workflow.last_status}
+                                        </DotLabel>
                                     ) : (
                                         'Never run'
                                     )}
+                                </Td>
+                                <Td muted>
+                                    <span title={fullDate(workflow.last_run_at)}>
+                                        {formatWhen(workflow.last_run_at)}
+                                    </span>
                                 </Td>
                                 <Td muted className="max-lg:hidden">
                                     <span title={fullDate(workflow.next_run_at)}>

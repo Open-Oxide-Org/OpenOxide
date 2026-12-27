@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{
     DockerCli, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent,
     core::{ArgBuilder, Cpu, Memory, Mount, Platform, Port},
@@ -22,27 +23,6 @@ impl<'a> ContainerCreate<'a> {
         }
     }
 
-    pub fn name(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--name", v.into());
-        self
-    }
-    pub fn hostname(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--hostname", v.into());
-        self
-    }
-    pub fn workdir(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--workdir", v.into());
-        self
-    }
-    pub fn user(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--user", v.into());
-        self
-    }
-    pub fn network(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--network", v.into());
-        self
-    }
-
     pub fn env(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
         self.args.env_var(k, v);
         self
@@ -65,11 +45,6 @@ impl<'a> ContainerCreate<'a> {
         self
     }
 
-    pub fn publish(mut self, port: Port) -> Self {
-        self.args.pair("--publish", port.to_string());
-        self
-    }
-
     pub fn mount(mut self, m: Mount) -> Self {
         self.args.pair(m.flag_name(), m.to_string());
         self
@@ -82,51 +57,12 @@ impl<'a> ContainerCreate<'a> {
         self
     }
 
-    pub fn memory(mut self, m: Memory) -> Self {
-        self.args.pair("--memory", m.to_string());
-        self
-    }
-    pub fn cpus(mut self, c: Cpu) -> Self {
-        self.args.pair("--cpus", c.to_string());
-        self
-    }
-    pub fn restart(mut self, p: RestartPolicy) -> Self {
-        self.args.pair("--restart", p.to_string());
-        self
-    }
-    /// The soft limit Docker reclaims towards when the host runs low.
-    pub fn memory_reservation(mut self, m: Memory) -> Self {
-        self.args.pair("--memory-reservation", m.to_string());
-        self
-    }
-    /// Seconds `docker stop` waits before killing the container.
-    pub fn stop_timeout(mut self, seconds: u32) -> Self {
-        self.args.pair("--stop-timeout", seconds.to_string());
-        self
-    }
-    pub fn log_driver(mut self, driver: impl AsRef<str>) -> Self {
-        self.args.pair("--log-driver", driver);
-        self
-    }
-    /// Docker itself runs this with the container's shell.
-    pub fn health_cmd(mut self, command: impl AsRef<str>) -> Self {
-        self.args.pair("--health-cmd", command);
-        self
-    }
     pub fn health_interval(mut self, seconds: u32) -> Self {
         self.args.pair("--health-interval", format!("{seconds}s"));
         self
     }
     pub fn health_timeout(mut self, seconds: u32) -> Self {
         self.args.pair("--health-timeout", format!("{seconds}s"));
-        self
-    }
-    pub fn health_retries(mut self, retries: u32) -> Self {
-        self.args.pair("--health-retries", retries.to_string());
-        self
-    }
-    pub fn platform(mut self, p: Platform) -> Self {
-        self.args.pair("--platform", p.to_string());
         self
     }
 
@@ -139,70 +75,6 @@ impl<'a> ContainerCreate<'a> {
     }
     pub fn command(mut self, cmd: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.command = cmd.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Allocate a pseudo-TTY. Pass `std::io::IsTerminal::is_terminal(&std::io::stdin())`.
-    pub fn tty(mut self, enabled: bool) -> Self {
-        self.args.flag_if("--tty", enabled);
-        self
-    }
-    pub fn interactive(mut self) -> Self {
-        self.args.flag("--interactive");
-        self
-    }
-    pub fn detach(mut self) -> Self {
-        self.args.flag("--detach");
-        self
-    }
-    pub fn rm(mut self) -> Self {
-        self.args.flag("--rm");
-        self
-    }
-    pub fn privileged(mut self) -> Self {
-        self.args.flag("--privileged");
-        self
-    }
-    pub fn cap_add(mut self, cap: impl Into<String>) -> Self {
-        self.args.pair("--cap-add", cap.into());
-        self
-    }
-    pub fn cap_drop(mut self, cap: impl Into<String>) -> Self {
-        self.args.pair("--cap-drop", cap.into());
-        self
-    }
-    pub fn add_host(mut self, host_ip: impl Into<String>) -> Self {
-        self.args.pair("--add-host", host_ip.into());
-        self
-    }
-    pub fn dns(mut self, dns: impl Into<String>) -> Self {
-        self.args.pair("--dns", dns.into());
-        self
-    }
-    pub fn shm_size(mut self, size: impl Into<String>) -> Self {
-        self.args.pair("--shm-size", size.into());
-        self
-    }
-    pub fn security_opt(mut self, opt: impl Into<String>) -> Self {
-        self.args.pair("--security-opt", opt.into());
-        self
-    }
-    pub fn init(mut self) -> Self {
-        self.args.flag("--init");
-        self
-    }
-    pub fn device(mut self, dev: impl Into<String>) -> Self {
-        self.args.pair("--device", dev.into());
-        self
-    }
-    pub fn network_alias(mut self, alias: impl Into<String>) -> Self {
-        self.args.pair("--network-alias", alias.into());
-        self
-    }
-    /// Join the host PID namespace (`--pid=host`), used by the Agent's
-    /// host-shell helper to reach PID 1 for `nsenter`.
-    pub fn pid(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--pid", v.into());
         self
     }
 
@@ -254,6 +126,47 @@ impl<'a> ContainerCreate<'a> {
     }
 }
 crate::impl_builder_opts!(ContainerCreate);
+
+docker_cmd! {
+    impl ContainerCreate {
+        text name = "--name";
+        text hostname = "--hostname";
+        text workdir = "--workdir";
+        text user = "--user";
+        text network = "--network";
+        display publish(Port) = "--publish";
+        display memory(Memory) = "--memory";
+        display cpus(Cpu) = "--cpus";
+        display restart(RestartPolicy) = "--restart";
+        /// The soft limit Docker reclaims towards when the host runs low.
+        display memory_reservation(Memory) = "--memory-reservation";
+        /// Seconds `docker stop` waits before killing the container.
+        display stop_timeout(u32) = "--stop-timeout";
+        value log_driver = "--log-driver";
+        /// Docker itself runs this with the container's shell.
+        value health_cmd = "--health-cmd";
+        display health_retries(u32) = "--health-retries";
+        display platform(Platform) = "--platform";
+        /// Allocate a pseudo-TTY. Pass `std::io::IsTerminal::is_terminal(&std::io::stdin())`.
+        switch tty = "--tty";
+        flag interactive = "--interactive";
+        flag detach = "--detach";
+        flag rm = "--rm";
+        flag privileged = "--privileged";
+        flag init = "--init";
+        text cap_add = "--cap-add";
+        text cap_drop = "--cap-drop";
+        text add_host = "--add-host";
+        text dns = "--dns";
+        text shm_size = "--shm-size";
+        text security_opt = "--security-opt";
+        text device = "--device";
+        text network_alias = "--network-alias";
+        /// Join the host PID namespace (`--pid=host`), used by the Agent's
+        /// host-shell helper to reach PID 1 for `nsenter`.
+        text pid = "--pid";
+    }
+}
 
 impl crate::exec::script::IntoCommand for ContainerCreate<'_> {
     /// Renders `docker container run <flags> <image> <command…>` with every

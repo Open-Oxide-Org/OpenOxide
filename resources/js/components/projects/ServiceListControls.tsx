@@ -255,7 +255,7 @@ export function StatusFilter({ value, onChange }: { value: string; onChange: (va
                     icon: <Activity className="size-3.5 text-muted-foreground" />,
                 },
                 dotOption('running', 'Running', 'success'),
-                dotOption('stopped', 'Stopped', 'muted'),
+                dotOption('stopped', 'Stopped', 'danger'),
             ]}
         />
     );

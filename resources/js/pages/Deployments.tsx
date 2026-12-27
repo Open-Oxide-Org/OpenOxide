@@ -52,7 +52,7 @@ function Status({ id, status }: { id: number; status: string }) {
         <>
             <span
                 aria-hidden
-                className={`size-2 shrink-0 rounded-full ${tone.dot} ${tone.pulse ? 'animate-pulse' : ''}`}
+                className={`size-1.5 shrink-0 rounded-full ${tone.dot} ${tone.pulse ? 'animate-pulse' : ''}`}
             />
             <span className="truncate">{tone.label}</span>
         </>

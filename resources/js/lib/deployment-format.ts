@@ -1,27 +1,23 @@
 export type DeploymentTone = 'success' | 'running' | 'queued' | 'failed' | 'cancelled';
 
-export const TONE_STYLE: Record<DeploymentTone, { pill: string; dot: string; label: string; pulse: boolean }> = {
+export const TONE_STYLE: Record<DeploymentTone, { dot: string; label: string; pulse: boolean }> = {
     success: {
-        pill: 'border-success-border bg-success-bg text-success',
         dot: 'bg-success-solid',
         label: 'Success',
         pulse: false,
     },
-    running: { pill: 'border-info-border bg-info-bg text-info', dot: 'bg-info-solid', label: 'Running', pulse: true },
+    running: { dot: 'bg-info-solid', label: 'Running', pulse: true },
     queued: {
-        pill: 'border-warning-border bg-warning-bg text-warning',
         dot: 'bg-warning-solid',
         label: 'Queued',
         pulse: true,
     },
     failed: {
-        pill: 'border-danger-border bg-danger-bg text-danger',
         dot: 'bg-danger-solid',
         label: 'Failed',
         pulse: false,
     },
     cancelled: {
-        pill: 'border-neutral-border bg-neutral-bg text-neutral',
         dot: 'bg-neutral-solid',
         label: 'Cancelled',
         pulse: false,

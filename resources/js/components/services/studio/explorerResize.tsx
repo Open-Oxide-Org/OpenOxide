@@ -7,26 +7,25 @@ const WIDE_WIDTH = 420;
 const MIN_WIDTH = 220;
 const MAX_WIDTH = 560;
 const KEY_STEP = 16;
-const STORAGE_KEY = 'studio-explorer-width';
 
 const clamp = (width: number) => Math.round(Math.min(Math.max(width, MIN_WIDTH), MAX_WIDTH));
 
-function storedWidth() {
+function storedWidth(storageKey: string) {
     try {
-        const saved = Number(window.localStorage.getItem(STORAGE_KEY));
+        const saved = Number(window.localStorage.getItem(storageKey));
         return saved > 0 ? clamp(saved) : DEFAULT_WIDTH;
     } catch {
         return DEFAULT_WIDTH;
     }
 }
 
-export function useExplorerWidth() {
-    const [width, setWidth] = useState(storedWidth);
+export function useExplorerWidth(storageKey = 'studio-explorer-width') {
+    const [width, setWidth] = useState(() => storedWidth(storageKey));
     const resize = (next: number) => {
         const clamped = clamp(next);
         setWidth(clamped);
         try {
-            window.localStorage.setItem(STORAGE_KEY, String(clamped));
+            window.localStorage.setItem(storageKey, String(clamped));
         } catch {
             // Storage is blocked or full; the width still holds for this visit.
         }
@@ -55,7 +54,12 @@ export function ExplorerWidthToggle({ width, resize, reset }: ExplorerWidth) {
 }
 
 /** Straddles the explorer's right border; stacked layouts have no width to drag. */
-export function ExplorerResizeHandle({ width, resize, reset }: ExplorerWidth) {
+export function ExplorerResizeHandle({
+    width,
+    resize,
+    reset,
+    className = 'hidden lg:block',
+}: ExplorerWidth & { className?: string }) {
     const origin = useRef({ x: 0, width: 0 });
     /** Where the drag has got to. It goes straight to the DOM, and into React only once, on release. */
     const drag = useRef<{ next: number | null; frame: number }>({ next: null, frame: 0 });
@@ -106,7 +110,7 @@ export function ExplorerResizeHandle({ width, resize, reset }: ExplorerWidth) {
     };
 
     return (
-        <div className="relative z-10 hidden w-0 shrink-0 lg:block">
+        <div className={cn('relative z-10 w-0 shrink-0', className)}>
             <div
                 role="separator"
                 aria-orientation="vertical"

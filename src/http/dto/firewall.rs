@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::http::dto::errors::ApiError;
-use crate::services::server_inspection::PortProtocol;
+use crate::services::server::inspection::PortProtocol;
 
 /// What a new rule can do; `reject` and `limit` are only ever read from a host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
@@ -92,8 +92,8 @@ pub struct RemoveFirewallRule {
 }
 
 /// The status and error code each refusal answers with.
-pub fn refusal_code(refused: &crate::services::firewall_control::Refused) -> (StatusCode, &'static str) {
-    use crate::services::firewall_control::Refused;
+pub fn refusal_code(refused: &crate::services::firewall::control::Refused) -> (StatusCode, &'static str) {
+    use crate::services::firewall::control::Refused;
 
     let code = match refused {
         Refused::Busy => "server_busy",

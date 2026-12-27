@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::storage;
@@ -8,14 +9,18 @@ use os::docker::core::Mount;
 use os::exec::{CommandExecutor, ExecError};
 use os::file::FileMode;
 use os::git::types::GitAuth;
+use secrecy::ExposeSecret;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::{self, ArchiveKind, MAX_ARCHIVE_BYTES};
-use super::compose_restore::{self, wait_until_up};
+use super::compose_restore::{self, Access, ComposeUndo, Previous, wait_until_up};
 use super::detect;
+use super::engine::with_postgres_data;
+use super::error::{DeployError, is_transient};
 use super::plan::{ComposePlan, ComposeSource, ContainerPlan, DeployPlan, DropSource, Released, stack_build};
 use super::registry::RegistryLogin;
-use super::rollout::{STARTUP_LOG_LINES, Swap, roll_out, sync_repository};
+use super::retry;
+use super::rollout::{STARTUP_LOG_LINES, Swap, checkout_commit, roll_out, sync_repository};
 use super::source::RepositoryAuth;
 use super::stack::{self, is_stale_network_error};
 use super::stream::{follow, follow_plan};
@@ -23,7 +28,7 @@ use super::swarm::execute::SwarmDeploy;
 use crate::jobs::deploy_log::DeployLog;
 use crate::services::agent::types::TRAEFIK_IMAGE;
 use crate::services::proxy::ensure_network;
-use crate::services::server_executor::{Route, ServerExecutor};
+use crate::services::server::executor::{Route, ServerExecutor};
 use crate::services::swarm::{ClusterRoute, PlacementTarget};
 
 const KEY_DIR: &str = "/opt/openoxide/keys";
@@ -59,46 +64,81 @@ pub(super) async fn write_remote_file(cli: &OsCli<'_>, path: &str, content: &str
     Ok(())
 }
 
+/// The variables hold secrets: owner-only, and never readable half written.
+pub(super) async fn write_env_file(cli: &OsCli<'_>, path: &str, content: &str) -> Result<(), String> {
+    cli.file_api()
+        .file(path)
+        .write_stdin()
+        .mode(FileMode::OwnerReadWrite)
+        .atomic()
+        .execute(content)
+        .await
+        .map_err(|e| format!("write {path} failed: {e}"))
+}
+
 async fn write_mount_files(cli: &OsCli<'_>, container: &ContainerPlan) -> Result<(), String> {
     for (path, content) in &container.options.files {
         if let Some((dir, _)) = path.rsplit_once('/') {
             ensure_dir(cli, dir).await?;
         }
-        write_remote_file(cli, path, content).await?;
+        // World-readable, as the container may not run as root.
+        cli.file_api()
+            .file(path.as_str())
+            .write_stdin()
+            .mode(FileMode::OwnerReadWriteGroupReadWorldRead)
+            .atomic()
+            .execute(content)
+            .await
+            .map_err(|e| format!("write {path} failed: {e}"))?;
     }
     Ok(())
 }
 
-/// A failed pull is not fatal: `docker run` can still use a cached image, and reports a missing one.
-pub(super) async fn pull_image(docker: &DockerCli, image: &str, log: &mut DeployLog) {
+/// A failed pull fails the deployment, as an older image on the host may not be what was asked for.
+pub(super) async fn pull_image(docker: &DockerCli, image: &str, log: &mut DeployLog) -> Result<(), String> {
     log.step(format!("Pulling image {image}")).await;
-    let cancel = CancellationToken::new();
     let images = docker.images();
-    let pull = images.pull(image).cancel_with(cancel);
-    match follow(log, |sender| pull.stream(sender)).await {
-        Ok(()) => {}
-        Err(error) => log.output(&format!("Pull failed, trying the image already on the host: {error}")),
+    let mut delays = retry::delays();
+    loop {
+        let pull = images.pull(image).cancel_with(CancellationToken::new());
+        match follow(log, |sender| pull.stream(sender)).await {
+            Ok(()) => return Ok(()),
+            Err(error) => match delays.next().filter(|_| is_transient(&error)) {
+                Some(delay) => {
+                    log.step("Pull was interrupted; trying again").await;
+                    tokio::time::sleep(delay).await;
+                }
+                None => return Err(DeployError::Pull(error).into()),
+            },
+        }
     }
 }
 
 /// Puts the provider's SSH key, if that is how it authenticates, on the host and returns what git
-/// needs to use it.
-async fn git_auth(cli: &OsCli<'_>, auth: Option<&RepositoryAuth>) -> Result<Option<GitAuth>, String> {
+/// needs to use it. The key has a name of its own, and `swap` removes it when the deployment ends.
+pub(super) async fn git_auth(
+    cli: &OsCli<'_>,
+    executor: &CommandExecutor,
+    auth: Option<&RepositoryAuth>,
+    swap: &Swap,
+) -> Result<Option<GitAuth>, String> {
     Ok(match auth {
         None => None,
-        Some(RepositoryAuth::Token { token, .. }) => Some(GitAuth::Token(token.clone())),
+        Some(RepositoryAuth::Token { token, .. }) => Some(GitAuth::Token(token.expose_secret().to_string())),
         Some(RepositoryAuth::SshKey { provider_id: id, key })
         | Some(RepositoryAuth::ServiceKey { key_id: id, key }) => {
             ensure_dir(cli, KEY_DIR).await?;
-            let path = match auth {
-                Some(RepositoryAuth::ServiceKey { .. }) => format!("{KEY_DIR}/git-key-{id}"),
-                _ => format!("{KEY_DIR}/git-{id}"),
+            let kind = match auth {
+                Some(RepositoryAuth::ServiceKey { .. }) => "git-key",
+                _ => "git",
             };
+            let path = format!("{KEY_DIR}/{kind}-{id}-{}", uuid::Uuid::new_v4().simple());
+            swap.keep_key(executor, &path);
             cli.file_api()
                 .file(path.as_str())
                 .write_stdin()
                 .mode(FileMode::OwnerReadWrite)
-                .execute(format!("{}\n", key.trim_end()))
+                .execute(format!("{}\n", key.expose_secret().trim_end()))
                 .await
                 .map_err(|e| format!("writing the deploy key failed: {e}"))?;
             Some(GitAuth::SshKey(path))
@@ -115,7 +155,7 @@ fn repository_url<'a>(configured: &'a str, auth: Option<&'a RepositoryAuth>) -> 
 }
 
 /// Replaces `dir` with the contents of the uploaded archive. The archive is checked again here and
-/// sent to the host over the server's own link (gRPC upload, or SSH), and the copy sent is removed
+/// repacked, that clean copy is sent to the host over the server's own link (gRPC upload, or SSH), and the copy sent is removed
 /// whether or not it unpacked.
 async fn unpack_drop(
     cli: &OsCli<'_>,
@@ -127,7 +167,9 @@ async fn unpack_drop(
     let bytes = storage::get_with_limit(&source.archive, MAX_ARCHIVE_BYTES as u64)
         .await
         .map_err(|e| format!("The uploaded archive could not be read. Upload it again. ({e})"))?;
-    archive::inspect(&bytes)?;
+    let bytes = tokio::task::spawn_blocking(move || archive::repack(&bytes))
+        .await
+        .map_err(|e| format!("Checking the archive failed: {e}"))??;
 
     log.step(format!("Unpacking the uploaded archive into {dir}")).await;
     cli.dir_api()
@@ -138,37 +180,20 @@ async fn unpack_drop(
         .map_err(|e| format!("Clearing {dir} failed: {e}"))?;
     ensure_dir(cli, dir).await?;
 
-    let remote = format!("{dir}.upload.{}", source.kind.extension());
+    let remote = format!("{dir}.upload.{}", ArchiveKind::TarGz.extension());
     let unpacked = async {
         uploader
-            .upload(&remote, bytes.to_vec())
+            .upload(&remote, bytes)
             .await
             .map_err(|e| format!("Uploading the archive failed: {e}"))?;
-        let archive = cli.archive(remote.as_str());
-        match source.kind {
-            ArchiveKind::Zip => archive
-                .zip()
-                .extract_to(dir)
-                .overwrite()
-                .quiet()
-                .run()
-                .await
-                .map(drop)
-                .map_err(|e| e.to_string()),
-            kind => archive
-                .tar()
-                .compression(if kind == ArchiveKind::TarGz {
-                    TarCompression::Gzip
-                } else {
-                    TarCompression::None
-                })
-                .extract_to(dir)
-                .run()
-                .await
-                .map(drop)
-                .map_err(|e| e.to_string()),
-        }
-        .map_err(|e| format!("Unpacking the archive failed: {e}"))
+        cli.archive(remote.as_str())
+            .tar()
+            .compression(TarCompression::Gzip)
+            .extract_to(dir)
+            .run()
+            .await
+            .map(drop)
+            .map_err(|e| format!("Unpacking the archive failed: {e}"))
     }
     .await;
     // Nothing more can be done about a leftover copy, and the result that matters is the unpacking.
@@ -320,16 +345,17 @@ pub(crate) async fn registry_sign_in(
 pub(crate) async fn docker_login(registry: &RegistryLogin, executor: &CommandExecutor) -> Result<(), String> {
     let cli = OsCli::new(executor);
     let docker = cli.docker();
-    let mut login = docker
-        .system()
-        .login()
-        .username(&registry.username)
-        .password(&registry.password);
-    // Docker Hub is the CLI's default and rejects its own host name here.
-    if registry.host != "docker.io" {
-        login = login.registry(&registry.host);
-    }
-    login.run().await.map_err(|e| format!("docker login failed: {e}"))?;
+    let system = docker.system();
+    retry::transient(|| {
+        // Docker Hub is the CLI's default and rejects its own host name here.
+        let mut login = system.login().username(&registry.username).password(&registry.password);
+        if registry.host != "docker.io" {
+            login = login.registry(&registry.host);
+        }
+        login.run()
+    })
+    .await
+    .map_err(DeployError::Login)?;
     Ok(())
 }
 
@@ -341,6 +367,7 @@ pub(super) async fn fetch_and_build(
     executor: &CommandExecutor,
     auth: Option<&RepositoryAuth>,
     uploader: &ServerExecutor,
+    swap: &Swap,
     log: &mut DeployLog,
 ) -> Result<(), String> {
     let DeployPlan::App {
@@ -362,10 +389,9 @@ pub(super) async fn fetch_and_build(
         unpack_drop(cli, uploader, dir, source, log).await?;
     } else {
         log.step(format!("Fetching branch {branch} into {dir}")).await;
-        ensure_dir(cli, dir).await?;
-        let git_auth = git_auth(cli, auth).await?;
+        let git_auth = git_auth(cli, executor, auth, swap).await?;
         let url = repository_url(repo_url, auth);
-        sync_repository(cli, dir, url, branch, *submodules, git_auth.as_ref(), log).await?;
+        sync_repository(cli, dir, url, branch, *submodules, git_auth.as_ref(), false, log).await?;
     }
 
     log.step(format!("Building image {} with {builder}", container.image))
@@ -383,11 +409,12 @@ pub(super) async fn fetch_and_build(
 async fn prepare_compose(
     compose: &ComposePlan,
     cli: &OsCli<'_>,
-    auth: Option<&RepositoryAuth>,
+    access: &Access<'_>,
     log: &mut DeployLog,
 ) -> Result<(), String> {
+    let auth = access.auth;
     ensure_dir(cli, &compose.dir).await?;
-    write_remote_file(cli, &compose.env_path, &compose.env_file).await?;
+    write_env_file(cli, &compose.env_path, &compose.env_file).await?;
     match &compose.source {
         ComposeSource::Raw { yaml } => {
             log.step(format!("Writing docker-compose.yml and .env to {}", compose.dir))
@@ -401,21 +428,12 @@ async fn prepare_compose(
             submodules,
         } => {
             log.step(format!("Fetching branch {branch} into {checkout}")).await;
-            ensure_dir(cli, checkout).await?;
-            let git_auth = git_auth(cli, auth).await?;
+            let git_auth = git_auth(cli, access.executor, auth, access.swap).await?;
             let url = repository_url(repo_url, auth);
-            sync_repository(cli, checkout, url, branch, *submodules, git_auth.as_ref(), log).await?;
+            sync_repository(cli, checkout, url, branch, *submodules, git_auth.as_ref(), true, log).await?;
             if let Some(revision) = &compose.revision {
                 log.step(format!("Checking out commit {revision}")).await;
-                Clone::clone(&cli.git())
-                    .with_repository(checkout.as_str())
-                    .checkout()
-                    .force()
-                    .create_or_reset(branch)
-                    .start_point(revision)
-                    .run()
-                    .await
-                    .map_err(|e| format!("git checkout failed: {e}"))?;
+                checkout_commit(cli, checkout, branch, revision, *submodules, git_auth.as_ref(), log).await?;
             }
             write_adjacent_env(cli, compose).await?;
         }
@@ -443,7 +461,7 @@ async fn stack_yaml(compose: &ComposePlan, cli: &OsCli<'_>, uploader: &ServerExe
                 .rsplit_once('/')
                 .map_or(compose.dir.as_str(), |(dir, _)| dir);
             read_remote_file(uploader, cli, dir, &compose.file)
-                .await
+                .await?
                 .ok_or_else(|| format!("{} could not be read.", compose.file))
         }
     }
@@ -451,6 +469,14 @@ async fn stack_yaml(compose: &ComposePlan, cli: &OsCli<'_>, uploader: &ServerExe
 
 /// `docker stack deploy` ignores `build:`, so those images are built (and pushed, when the service
 /// has a registry) first. Returns the compose file that names them.
+async fn push_image(docker: &DockerCli, image: &str) -> Result<String, String> {
+    let images = docker.images();
+    let out = retry::transient(|| images.push(image).run())
+        .await
+        .map_err(DeployError::Push)?;
+    Ok(out.stdout)
+}
+
 async fn build_stack_images(
     compose: &ComposePlan,
     yaml: &str,
@@ -493,13 +519,7 @@ async fn build_stack_images(
     if compose.push_repo.is_some() {
         for (_, image) in &build.images {
             log.step(format!("Pushing {image} so every node can pull it")).await;
-            let out = docker
-                .images()
-                .push(image)
-                .run()
-                .await
-                .map_err(|e| format!("docker push failed: {e}"))?;
-            log.output(&out.stdout);
+            log.output(&push_image(docker, image).await?);
         }
     }
     Ok(Some(path))
@@ -538,7 +558,7 @@ pub(crate) async fn execute(
 
     match plan {
         DeployPlan::App { container, .. } => {
-            fetch_and_build(plan, &cli, executor, auth, uploader, log).await?;
+            fetch_and_build(plan, &cli, executor, auth, uploader, swap, log).await?;
             ensure_network(&docker).await?;
             write_mount_files(&cli, container).await?;
             roll_out(&docker, container, swap, log).await?;
@@ -549,12 +569,29 @@ pub(crate) async fn execute(
             if let Some(cluster) = cluster {
                 stack::preflight(&docker, cluster, log).await?;
             }
+            let access = Access { executor, auth, swap };
             // Read before anything is overwritten.
-            let previous = compose_restore::snapshot(&cli, &docker, uploader, compose).await;
-            if let Err(error) = prepare_compose(compose, &cli, auth, log).await {
-                if let Some(previous) = &previous {
-                    previous.write_back(&cli, compose).await?;
+            let previous = match compose_restore::snapshot(&cli, &docker, uploader, compose).await {
+                Ok(previous) => previous,
+                Err(error) => {
+                    log.step(format!("Warning: {error} This deployment cannot be rolled back."))
+                        .await;
+                    Previous::Unknown
                 }
+            };
+            let previous = Arc::new(previous);
+            let undo = |started| {
+                (!compose.stack).then(|| ComposeUndo {
+                    previous: previous.clone(),
+                    started,
+                })
+            };
+            swap.set_compose(undo(false));
+            if let Err(error) = prepare_compose(compose, &cli, &access, log).await {
+                if let Previous::Healthy(previous) = &*previous {
+                    previous.write_back(&cli, compose, &access, log).await?;
+                }
+                swap.set_compose(None);
                 return Err(error);
             }
 
@@ -570,38 +607,52 @@ pub(crate) async fn execute(
                 let overrides: Vec<String> = built.into_iter().chain(placement).collect();
                 stack::deploy(&docker, compose, &overrides, log).await?;
             } else {
+                swap.set_compose(undo(true));
                 stack::remove_previous(&docker, &compose.project, log).await?;
                 if let Err(error) = compose_up(&docker, compose, compose.pull, log).await {
-                    return Err(compose_restore::restore(previous, &cli, &docker, compose, error, log).await);
+                    let message =
+                        compose_restore::restore(&previous, &cli, &docker, compose, &access, error, log).await;
+                    swap.set_compose(None);
+                    return Err(message);
                 }
+                swap.set_compose(None);
             }
         }
         DeployPlan::Image { container } => {
             ensure_network(&docker).await?;
             // Pulled before the rollout so the old container keeps serving during the download.
-            pull_image(&docker, &container.image, log).await;
+            pull_image(&docker, &container.image, log).await?;
             write_mount_files(&cli, container).await?;
             roll_out(&docker, container, swap, log).await?;
             log.step(ready_summary(container)).await;
         }
         DeployPlan::Release { container } => {
             log.step(format!("Rolling back to image {}", container.image)).await;
-            docker
-                .image(&container.image)
-                .inspect()
+            retry::transient(|| async { docker.image(&container.image).inspect().await })
                 .await
-                .map_err(|e| format!("The image is no longer on this server: {e}"))?;
+                .map_err(DeployError::ImageGone)?;
             ensure_network(&docker).await?;
             write_mount_files(&cli, container).await?;
             roll_out(&docker, container, swap, log).await?;
             log.step(ready_summary(container)).await;
         }
-        DeployPlan::Database { data_dir, container } => {
+        DeployPlan::Database {
+            data_dir,
+            postgres,
+            container,
+        } => {
             log.step(format!("Preparing data directory {data_dir}")).await;
             ensure_dir(&cli, data_dir).await?;
             ensure_network(&docker).await?;
             // Pulled before the rollout so the old container keeps serving during the download.
-            pull_image(&docker, &container.image, log).await;
+            pull_image(&docker, &container.image, log).await?;
+            let located;
+            let container = if *postgres {
+                located = with_postgres_data(&docker, container).await?;
+                &located
+            } else {
+                container
+            };
             write_mount_files(&cli, container).await?;
             roll_out(&docker, container, swap, log).await?;
             log.step(ready_summary(container)).await;
@@ -628,17 +679,22 @@ pub(super) async fn detect_runtime_in(server: &ServerExecutor, cli: &OsCli<'_>, 
 }
 
 async fn read_manifest(server: &ServerExecutor, cli: &OsCli<'_>, dir: &str, name: &str) -> Option<String> {
-    read_remote_file(server, cli, dir, &format!("{dir}/{name}")).await
+    read_remote_file(server, cli, dir, &format!("{dir}/{name}"))
+        .await
+        .ok()
+        .flatten()
 }
 
-/// `None` when the file is missing or unreadable. `dir` must contain `path`.
+/// `None` when the file is missing or unreadable, an error when it is too large to read whole, as a
+/// cut copy must never be used. `dir` must contain `path`.
 pub(super) async fn read_remote_file(
     server: &ServerExecutor,
     cli: &OsCli<'_>,
     dir: &str,
     path: &str,
-) -> Option<String> {
-    let read = cli.file_api().file(path).read().max_bytes(MANIFEST_BYTES);
+) -> Result<Option<String>, String> {
+    // One byte more than allowed tells a file at the limit from one that was cut.
+    let read = cli.file_api().file(path).read().max_bytes(MANIFEST_BYTES + 1);
     let out = match server.route() {
         Route::Ssh => read.execute().await,
         // The gRPC host only runs allow-listed programs, so the file is read in a throwaway container.
@@ -656,7 +712,14 @@ pub(super) async fn read_remote_file(
                 .await
         }
     };
-    out.ok().filter(|out| out.status.success()).map(|out| out.stdout)
+    let content = out.ok().filter(|out| out.status.success()).map(|out| out.stdout);
+    if content
+        .as_ref()
+        .is_some_and(|content| content.len() as u64 > MANIFEST_BYTES)
+    {
+        return Err(format!("{path} is larger than {} KiB.", MANIFEST_BYTES / 1024));
+    }
+    Ok(content)
 }
 
 /// Deploys a plan that carries a [`SwarmPlan`] and returns what it released; the Swarm sibling of

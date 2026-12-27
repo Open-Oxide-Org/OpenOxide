@@ -1443,12 +1443,12 @@ function InfraPage({
                     : 'flex h-full min-h-0 flex-col gap-4'
             }
         >
-            <Head title="Traefik Configuration" />
+            <Head title="Proxy" />
 
             {!isExpanded && (
                 <SectionHeader
-                    title="Traefik File System"
-                    description={`Manage all the files and directories in '${hostDir}'.`}
+                    title="Proxy"
+                    description={`Manage the Traefik files and directories in '${hostDir}'.`}
                 />
             )}
 
@@ -1463,7 +1463,7 @@ function InfraPage({
                         href="/servers"
                         className="mt-4 inline-flex h-8 items-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
                     >
-                        Go to Remote Servers
+                        Go to Servers
                     </Link>
                 </div>
             ) : (

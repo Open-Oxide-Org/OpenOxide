@@ -82,7 +82,7 @@ async fn run_step(
         .get()
         .await?
         .into_iter()
-        .map(|command| command.payload)
+        .map(|command| command.payload.into_inner())
         .collect();
 
     Ok((running, output, commands))

@@ -1,9 +1,5 @@
 use super::specs::{MountTarget, PayloadMount, PayloadName, PublishedPort, ServiceMount, SpreadPreference};
-use crate::docker::{
-    DockerOutput, DockerResult,
-    client::DockerCli,
-    core::{ArgBuilder, Protocol},
-};
+use crate::docker::{core::Protocol, macros::docker_cmd};
 
 /// `--update-order` / `--rollback-order`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,98 +35,43 @@ impl FailureAction {
     }
 }
 
-// Update
-pub struct ServiceUpdateBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
-    name: String,
+docker_cmd! {
+    pub struct ServiceUpdateBuilder(name) = ["service", "update"], api, [run, argv, into_command] {
+        value image = "--image";
+        display replicas(u32) = "--replicas";
+        flag force = "--force";
+        kv label_add = "--label-add";
+        value label_rm = "--label-rm";
+        kv env_add = "--env-add";
+        value env_rm = "--env-rm";
+        value limit_memory = "--limit-memory";
+        display update_parallelism(u32) = "--update-parallelism";
+        value update_delay = "--update-delay";
+        as_str update_order(UpdateOrder) = "--update-order";
+        as_str update_failure_action(FailureAction) = "--update-failure-action";
+        as_str rollback_order(UpdateOrder) = "--rollback-order";
+        display rollback_parallelism(u32) = "--rollback-parallelism";
+        value rollback_delay = "--rollback-delay";
+        value network_add = "--network-add";
+        value network_rm = "--network-rm";
+        value constraint_add = "--constraint-add";
+        value constraint_rm = "--constraint-rm";
+        value limit_cpu = "--limit-cpu";
+        value reserve_cpu = "--reserve-cpu";
+        value reserve_memory = "--reserve-memory";
+        value health_cmd = "--health-cmd";
+        value health_interval = "--health-interval";
+        value health_timeout = "--health-timeout";
+        display health_retries(u32) = "--health-retries";
+        value health_start_period = "--health-start-period";
+        /// Forward the control node's registry credentials so workers can pull the image.
+        flag with_registry_auth = "--with-registry-auth";
+        /// Return once the update is accepted instead of waiting for convergence.
+        flag detach = "--detach";
+    }
 }
 
-impl<'a> ServiceUpdateBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, name: impl Into<String>) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["service", "update"]),
-            name: name.into(),
-        }
-    }
-
-    pub fn image(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--image", v);
-        self
-    }
-    pub fn replicas(mut self, n: u32) -> Self {
-        self.args.pair("--replicas", n.to_string());
-        self
-    }
-    pub fn force(mut self) -> Self {
-        self.args.flag("--force");
-        self
-    }
-    pub fn label_add(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
-        self.args.pair("--label-add", format!("{}={}", k.as_ref(), v.as_ref()));
-        self
-    }
-    pub fn label_rm(mut self, k: impl AsRef<str>) -> Self {
-        self.args.pair("--label-rm", k);
-        self
-    }
-    pub fn env_add(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
-        self.args.pair("--env-add", format!("{}={}", k.as_ref(), v.as_ref()));
-        self
-    }
-    pub fn env_rm(mut self, k: impl AsRef<str>) -> Self {
-        self.args.pair("--env-rm", k);
-        self
-    }
-    pub fn limit_memory(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--limit-memory", v);
-        self
-    }
-    pub fn update_parallelism(mut self, n: u32) -> Self {
-        self.args.pair("--update-parallelism", n.to_string());
-        self
-    }
-    pub fn update_delay(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--update-delay", v);
-        self
-    }
-    pub fn update_order(mut self, order: UpdateOrder) -> Self {
-        self.args.pair("--update-order", order.as_str());
-        self
-    }
-    pub fn update_failure_action(mut self, action: FailureAction) -> Self {
-        self.args.pair("--update-failure-action", action.as_str());
-        self
-    }
-    pub fn rollback_order(mut self, order: UpdateOrder) -> Self {
-        self.args.pair("--rollback-order", order.as_str());
-        self
-    }
-    pub fn rollback_parallelism(mut self, n: u32) -> Self {
-        self.args.pair("--rollback-parallelism", n.to_string());
-        self
-    }
-    pub fn rollback_delay(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--rollback-delay", v);
-        self
-    }
-    pub fn network_add(mut self, network: impl AsRef<str>) -> Self {
-        self.args.pair("--network-add", network);
-        self
-    }
-    pub fn network_rm(mut self, network: impl AsRef<str>) -> Self {
-        self.args.pair("--network-rm", network);
-        self
-    }
-    pub fn constraint_add(mut self, constraint: impl AsRef<str>) -> Self {
-        self.args.pair("--constraint-add", constraint);
-        self
-    }
-    pub fn constraint_rm(mut self, constraint: impl AsRef<str>) -> Self {
-        self.args.pair("--constraint-rm", constraint);
-        self
-    }
+impl ServiceUpdateBuilder<'_> {
     pub fn publish_add(mut self, port: PublishedPort) -> Self {
         self.args.pair("--publish-add", port.value());
         self
@@ -172,140 +113,27 @@ impl<'a> ServiceUpdateBuilder<'a> {
         self.args.pair("--placement-pref-rm", preference.value());
         self
     }
-    pub fn limit_cpu(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--limit-cpu", v);
-        self
-    }
-    pub fn reserve_cpu(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--reserve-cpu", v);
-        self
-    }
-    pub fn reserve_memory(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--reserve-memory", v);
-        self
-    }
-    pub fn health_cmd(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--health-cmd", v);
-        self
-    }
-    pub fn health_interval(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--health-interval", v);
-        self
-    }
-    pub fn health_timeout(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--health-timeout", v);
-        self
-    }
-    pub fn health_retries(mut self, n: u32) -> Self {
-        self.args.pair("--health-retries", n.to_string());
-        self
-    }
-    pub fn health_start_period(mut self, v: impl AsRef<str>) -> Self {
-        self.args.pair("--health-start-period", v);
-        self
-    }
-    /// Forward the control node's registry credentials so workers can pull the image.
-    pub fn with_registry_auth(mut self) -> Self {
-        self.args.flag("--with-registry-auth");
-        self
-    }
-    /// Return once the update is accepted instead of waiting for convergence.
-    pub fn detach(mut self) -> Self {
-        self.args.flag("--detach");
-        self
-    }
-    /// The arguments exactly as `docker` receives them, one element per argument.
-    pub fn argv(&self) -> Vec<String> {
-        let mut args = self.args.clone();
-        args.push(&self.name);
-        args.build()
-    }
-    pub async fn run(mut self) -> DockerResult<DockerOutput> {
-        self.args.push(&self.name);
-        self.cli.execute(&self.args).await
-    }
 }
-crate::impl_builder_opts!(ServiceUpdateBuilder);
 
 // Scale
-pub struct ServiceScaleBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
+docker_cmd! {
+    pub struct ServiceScaleBuilder() = ["service", "scale"], api, [run, into_command] {
+        /// Returns once the new replica count is accepted instead of waiting for convergence.
+        flag detach = "--detach";
+    }
 }
 
-impl<'a> ServiceScaleBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["service", "scale"]),
-        }
-    }
-
-    /// Returns once the new replica count is accepted instead of waiting for convergence.
-    pub fn detach(mut self) -> Self {
-        self.args.flag("--detach");
-        self
-    }
-
+impl ServiceScaleBuilder<'_> {
     pub fn service(mut self, name: impl AsRef<str>, replicas: u32) -> Self {
         self.args.push(format!("{}={}", name.as_ref(), replicas));
         self
     }
-
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        self.cli.execute(&self.args).await
-    }
 }
-crate::impl_builder_opts!(ServiceScaleBuilder);
 
 // Rollback
-pub struct ServiceRollbackBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
-    name: String,
-}
-
-impl<'a> ServiceRollbackBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, name: impl Into<String>) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["service", "rollback"]),
-            name: name.into(),
-        }
-    }
-
-    /// Return once the rollback is accepted instead of waiting for convergence.
-    pub fn detach(mut self) -> Self {
-        self.args.flag("--detach");
-        self
-    }
-
-    pub async fn run(mut self) -> DockerResult<DockerOutput> {
-        self.args.push(&self.name);
-        self.cli.execute(&self.args).await
-    }
-}
-crate::impl_builder_opts!(ServiceRollbackBuilder);
-
-// IntoCommand Impls
-impl crate::exec::script::IntoCommand for ServiceUpdateBuilder<'_> {
-    fn build_str(&self) -> String {
-        let mut a = self.args.clone();
-        a.push(&self.name);
-        a.preview()
-    }
-}
-
-impl crate::exec::script::IntoCommand for ServiceScaleBuilder<'_> {
-    fn build_str(&self) -> String {
-        self.args.preview()
-    }
-}
-
-impl crate::exec::script::IntoCommand for ServiceRollbackBuilder<'_> {
-    fn build_str(&self) -> String {
-        let mut a = self.args.clone();
-        a.push(&self.name);
-        a.preview()
+docker_cmd! {
+    pub struct ServiceRollbackBuilder(name) = ["service", "rollback"], api, [run, into_command] {
+        /// Return once the rollback is accepted instead of waiting for convergence.
+        flag detach = "--detach";
     }
 }

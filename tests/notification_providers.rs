@@ -1,5 +1,5 @@
 use app::models::{NotificationChannel, User};
-use app::services::notification_providers::{RequestBody, build_request, validate};
+use app::services::notifications::providers::{RequestBody, build_request, host_of, validate};
 use app::services::notifications::{
     Alert, CustomHeader, NotificationChannelConfig, NotificationEvent, NotificationEvents, dispatch_alert,
     probe_channel, send_alert,
@@ -716,4 +716,18 @@ async fn only_one_channel_stays_the_default(app: Application) -> laravel::Result
     assert_eq!(defaults.len(), 1);
     assert_eq!(defaults[0].name, "second");
     Ok(())
+}
+
+#[test]
+fn a_shown_webhook_host_never_carries_credentials_or_secrets() {
+    for (url, shown) in [
+        ("https://user:pass@hooks.test/T/secret", "hooks.test"),
+        ("https://token@hooks.test:8443?key=secret", "hooks.test:8443"),
+        ("user:pa@ss@hooks.test/x", "hooks.test"),
+        ("http://[::1]:8080/x#secret", "[::1]:8080"),
+        ("hooks.test:9000/x", "hooks.test:9000"),
+        ("https://user:pa/ss@hooks.test", ""),
+    ] {
+        assert_eq!(host_of(url), shown, "{url}");
+    }
 }

@@ -3,7 +3,6 @@ import { router } from '@inertiajs/react';
 import { Ban, Calendar, CircleDot, History, Pause, Play, Plus, Power, RefreshCw, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { describeCron } from '../../lib/cron';
-import { cn } from '../../lib/utils';
 import {
     RowTile,
     SectionHeader,
@@ -22,56 +21,16 @@ import {
 } from '../ListKit';
 import { cancelSchedule, isScheduleActive, ScheduleHistorySheet } from '../shared/ScheduleHistorySheet';
 import { deleteSchedule, runSchedule, ScheduleSheet } from './ScheduleSheet';
+import { EnabledLabel, LastRunLabel } from './JobStatus';
 import { ListEmpty } from './SettingsSheet';
 import { Button } from '../ui/button';
 import { DropdownMenuItem } from '../ui/dropdown';
 import { type ScheduleItem, type ServiceDetail } from './types';
-import { DataTable, PaginationFooter, Th, Tr, Td, usePagination, CellTitle, CellIcon, StatusBadge } from '../ui/table';
+import { DataTable, PaginationFooter, Th, Tr, Td, usePagination, CellTitle, CellIcon } from '../ui/table';
 import { allOption, dotOption } from '../shared/OptionIcons';
-
-function StatusChip({ enabled }: { enabled: boolean }) {
-    return (
-        <span className="flex shrink-0 items-center gap-1.5">
-            <span
-                aria-hidden
-                className={cn('size-1.5 rounded-full', enabled ? 'bg-emerald-500' : 'bg-muted-foreground/40')}
-            />
-            <span className="font-medium text-foreground">{enabled ? 'Active' : 'Paused'}</span>
-        </span>
-    );
-}
 
 const cronTitle = (job: ScheduleItem) => `Cron: ${job.cron_expression} (${job.timezone ?? 'UTC'})`;
 const cronText = (job: ScheduleItem) => describeCron(job.cron_expression, job.timezone ?? 'UTC');
-
-function CardStatus({ enabled, status, output }: { enabled: boolean; status: string | null; output?: string | null }) {
-    if (!enabled || !status) {
-        return <StatusChip enabled={enabled} />;
-    }
-
-    return (
-        <span title={output ?? undefined} className="flex min-w-0 shrink-0 items-center gap-1.5">
-            <span
-                aria-hidden
-                className={cn(
-                    'size-1.5 rounded-full',
-                    status === 'succeeded'
-                        ? 'bg-emerald-500'
-                        : status === 'failed'
-                          ? 'bg-red-500'
-                          : 'bg-muted-foreground/40',
-                )}
-            />
-            <span>{status === 'succeeded' ? 'Last run ok' : `Last run ${status}`}</span>
-        </span>
-    );
-}
-
-function LastRun({ status }: { status: string | null }) {
-    if (!status) return null;
-    const tone = status === 'succeeded' ? 'success' : status === 'failed' ? 'danger' : 'neutral';
-    return <StatusBadge tone={tone}>{status === 'succeeded' ? 'Last run ok' : `Last run ${status}`}</StatusBadge>;
-}
 
 function JobTile() {
     return (
@@ -235,7 +194,8 @@ export function SchedulesTab({ service, schedules }: { service: ServiceDetail; s
                                 </span>
                             </CardBody>
                             <CardFooter at={job.updated_at ?? job.created_at}>
-                                <CardStatus enabled={job.enabled} status={job.last_status} output={job.last_output} />
+                                <EnabledLabel enabled={job.enabled} className="font-medium text-foreground" />
+                                {job.last_status && <LastRunLabel status={job.last_status} output={job.last_output} />}
                                 <span title="Runs in" className="min-w-0 truncate">
                                     {job.service_name ?? 'server host'}
                                 </span>
@@ -245,7 +205,7 @@ export function SchedulesTab({ service, schedules }: { service: ServiceDetail; s
                 </ViewGrid>
             ) : (
                 <DataTable
-                    storageKey="service-schedules"
+                    storageKey="service-schedules-columns"
                     head={
                         <>
                             <Th first>Name</Th>
@@ -253,6 +213,7 @@ export function SchedulesTab({ service, schedules }: { service: ServiceDetail; s
                                 Schedule
                             </Th>
                             <Th width={110}>State</Th>
+                            <Th width={130}>Last run</Th>
                             <Th align="right" width={64}>
                                 Actions
                             </Th>
@@ -278,10 +239,14 @@ export function SchedulesTab({ service, schedules }: { service: ServiceDetail; s
                                 <span title={cronTitle(job)}>{cronText(job) ?? job.cron_expression}</span>
                             </Td>
                             <Td>
-                                <StatusBadge tone={job.enabled ? 'success' : 'neutral'}>
-                                    {job.enabled ? 'Active' : 'Paused'}
-                                </StatusBadge>
-                                <LastRun status={job.last_status} />
+                                <EnabledLabel enabled={job.enabled} />
+                            </Td>
+                            <Td muted>
+                                {job.last_status ? (
+                                    <LastRunLabel status={job.last_status} output={job.last_output} />
+                                ) : (
+                                    'Never run'
+                                )}
                             </Td>
                             <Td align="right">
                                 <RowMenu

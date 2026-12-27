@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request as WsRequest, Response as WsResponse};
 
 use crate::models::Server;
-use crate::services::server_executor::{ServerExecutor, Shell};
+use crate::services::server::executor::{ServerExecutor, Shell};
 
 /// How long the browser has to attach before the ticket and its shell are dropped.
 pub const TICKET_TTL: Duration = Duration::from_secs(60);

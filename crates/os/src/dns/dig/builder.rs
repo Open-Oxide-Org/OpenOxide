@@ -5,184 +5,87 @@ use crate::exec::{CommandExecutor, ExecResult};
 use super::DigResponse;
 use crate::dns::types::{
     DigAddressFamily, DigEdnsBufferSize, DigEdnsVersion, DigPort, DigQueryClass, DigRecordType, DigSection, DigTimeout,
-    DigTransport, DigTries, DnsName, command_error,
+    DigTransport, DigTries, DnsName,
 };
 
-pub struct DigBuilder<'a> {
+enum DigTarget {
+    Name(DnsName),
+    Reverse(IpAddr),
+}
+
+/// Every option of one `dig` run; callers fill it through [`DigBuilder`].
+#[derive(bon::Builder)]
+#[builder(
+    builder_type(name = DigBuilder, vis = "pub"),
+    start_fn(name = builder, vis = ""),
+    finish_fn(name = build, vis = "")
+)]
+struct DigQuery<'a> {
+    #[builder(start_fn)]
     executor: &'a CommandExecutor,
-    name: Option<DnsName>,
-    reverse: Option<IpAddr>,
+    #[builder(start_fn)]
+    target: DigTarget,
+    #[builder(field)]
+    sections: BTreeMap<DigSection, bool>,
     server: Option<IpAddr>,
+    #[builder(default)]
     port: DigPort,
+    #[builder(default)]
     record_type: DigRecordType,
+    #[builder(default)]
     query_class: DigQueryClass,
+    #[builder(default)]
     transport: DigTransport,
+    #[builder(default, name = address_family)]
     family: DigAddressFamily,
+    #[builder(default)]
     dnssec: bool,
+    #[builder(default = true)]
     recurse: bool,
+    #[builder(default)]
     trace: bool,
+    #[builder(default)]
     short: bool,
+    #[builder(default)]
     search: bool,
+    #[builder(default)]
     show_search: bool,
+    #[builder(default)]
     fail_on_servfail: bool,
+    #[builder(default)]
     ignore_truncation: bool,
+    #[builder(default)]
     multiline: bool,
+    #[builder(default)]
     identify: bool,
+    #[builder(default = true)]
     show_command: bool,
+    #[builder(default = true)]
     ttl: bool,
+    #[builder(default)]
     ttl_units: bool,
     cookie: Option<bool>,
+    #[builder(default)]
     nsid: bool,
     edns_version: Option<DigEdnsVersion>,
     edns_buffer_size: Option<DigEdnsBufferSize>,
+    #[builder(default)]
     timeout: DigTimeout,
+    #[builder(default)]
     tries: DigTries,
-    sections: BTreeMap<DigSection, bool>,
 }
 
 impl<'a> DigBuilder<'a> {
     pub(crate) fn new(executor: &'a CommandExecutor, name: DnsName) -> Self {
-        Self::base(executor, Some(name), None)
+        DigQuery::builder(executor, DigTarget::Name(name))
     }
 
     pub(crate) fn reverse(executor: &'a CommandExecutor, address: IpAddr) -> Self {
-        Self::base(executor, None, Some(address))
+        DigQuery::builder(executor, DigTarget::Reverse(address))
     }
+}
 
-    fn base(executor: &'a CommandExecutor, name: Option<DnsName>, reverse: Option<IpAddr>) -> Self {
-        Self {
-            executor,
-            name,
-            reverse,
-            server: None,
-            port: DigPort::default(),
-            record_type: DigRecordType::default(),
-            query_class: DigQueryClass::default(),
-            transport: DigTransport::default(),
-            family: DigAddressFamily::default(),
-            dnssec: false,
-            recurse: true,
-            trace: false,
-            short: false,
-            search: false,
-            show_search: false,
-            fail_on_servfail: false,
-            ignore_truncation: false,
-            multiline: false,
-            identify: false,
-            show_command: true,
-            ttl: true,
-            ttl_units: false,
-            cookie: None,
-            nsid: false,
-            edns_version: None,
-            edns_buffer_size: None,
-            timeout: DigTimeout::default(),
-            tries: DigTries::default(),
-            sections: BTreeMap::new(),
-        }
-    }
-
-    pub fn server(mut self, server: IpAddr) -> Self {
-        self.server = Some(server);
-        self
-    }
-    pub fn port(mut self, port: DigPort) -> Self {
-        self.port = port;
-        self
-    }
-    pub fn record_type(mut self, value: DigRecordType) -> Self {
-        self.record_type = value;
-        self
-    }
-    pub fn query_class(mut self, value: DigQueryClass) -> Self {
-        self.query_class = value;
-        self
-    }
-    pub fn transport(mut self, value: DigTransport) -> Self {
-        self.transport = value;
-        self
-    }
-    pub fn address_family(mut self, value: DigAddressFamily) -> Self {
-        self.family = value;
-        self
-    }
-    pub fn dnssec(mut self, enabled: bool) -> Self {
-        self.dnssec = enabled;
-        self
-    }
-    pub fn recurse(mut self, enabled: bool) -> Self {
-        self.recurse = enabled;
-        self
-    }
-    pub fn trace(mut self, enabled: bool) -> Self {
-        self.trace = enabled;
-        self
-    }
-    pub fn short(mut self, enabled: bool) -> Self {
-        self.short = enabled;
-        self
-    }
-    pub fn search(mut self, enabled: bool) -> Self {
-        self.search = enabled;
-        self
-    }
-    pub fn show_search(mut self, enabled: bool) -> Self {
-        self.show_search = enabled;
-        self
-    }
-    pub fn fail_on_servfail(mut self, enabled: bool) -> Self {
-        self.fail_on_servfail = enabled;
-        self
-    }
-    pub fn ignore_truncation(mut self, enabled: bool) -> Self {
-        self.ignore_truncation = enabled;
-        self
-    }
-    pub fn multiline(mut self, enabled: bool) -> Self {
-        self.multiline = enabled;
-        self
-    }
-    pub fn identify(mut self, enabled: bool) -> Self {
-        self.identify = enabled;
-        self
-    }
-    pub fn show_command(mut self, enabled: bool) -> Self {
-        self.show_command = enabled;
-        self
-    }
-    pub fn ttl(mut self, enabled: bool) -> Self {
-        self.ttl = enabled;
-        self
-    }
-    pub fn ttl_units(mut self, enabled: bool) -> Self {
-        self.ttl_units = enabled;
-        self
-    }
-    pub fn cookie(mut self, enabled: bool) -> Self {
-        self.cookie = Some(enabled);
-        self
-    }
-    pub fn nsid(mut self, enabled: bool) -> Self {
-        self.nsid = enabled;
-        self
-    }
-    pub fn edns_version(mut self, value: DigEdnsVersion) -> Self {
-        self.edns_version = Some(value);
-        self
-    }
-    pub fn edns_buffer_size(mut self, value: DigEdnsBufferSize) -> Self {
-        self.edns_buffer_size = Some(value);
-        self
-    }
-    pub fn timeout(mut self, value: DigTimeout) -> Self {
-        self.timeout = value;
-        self
-    }
-    pub fn tries(mut self, value: DigTries) -> Self {
-        self.tries = value;
-        self
-    }
+impl<S: dig_builder::State> DigBuilder<'_, S> {
     pub fn section(mut self, section: DigSection, enabled: bool) -> Self {
         self.sections.insert(section, enabled);
         self
@@ -193,13 +96,21 @@ impl<'a> DigBuilder<'a> {
     pub fn exclude(self, section: DigSection) -> Self {
         self.section(section, false)
     }
+}
 
+impl<S: dig_builder::IsComplete> DigBuilder<'_, S> {
     pub async fn execute(self) -> ExecResult<DigResponse> {
-        let output = self.executor.run("dig", self.arguments()?).await?;
+        self.build().execute().await
+    }
+}
+
+impl DigQuery<'_> {
+    async fn execute(self) -> ExecResult<DigResponse> {
+        let output = self.executor.run("dig", self.arguments()).await?;
         Ok(DigResponse::parse(output.stdout))
     }
 
-    fn arguments(&self) -> ExecResult<Vec<String>> {
+    fn arguments(&self) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(server) = self.server {
             args.push(format!("@{server}"));
@@ -241,18 +152,15 @@ impl<'a> DigBuilder<'a> {
         for (section, value) in &self.sections {
             toggle(&mut args, section.as_str(), *value);
         }
-        if let Some(address) = self.reverse {
-            args.extend(["-x".into(), address.to_string()]);
-        } else if let Some(name) = &self.name {
-            args.extend([
+        match &self.target {
+            DigTarget::Reverse(address) => args.extend(["-x".into(), address.to_string()]),
+            DigTarget::Name(name) => args.extend([
                 name.as_str().into(),
                 self.record_type.as_str().into(),
                 self.query_class.as_str().into(),
-            ]);
-        } else {
-            return Err(command_error("dig query requires a name or reverse address"));
+            ]),
         }
-        Ok(args)
+        args
     }
 }
 

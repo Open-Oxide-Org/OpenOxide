@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{
     BuildProgress, DockerCli, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent,
     core::{ArgBuilder, Platform},
@@ -23,50 +24,6 @@ impl<'a> BuildBuilder<'a> {
         self.args.pair("--file", v.as_ref().to_string_lossy());
         self
     }
-    pub fn tag(mut self, t: impl Into<String>) -> Self {
-        self.args.pair("--tag", t.into());
-        self
-    }
-    pub fn target(mut self, t: impl Into<String>) -> Self {
-        self.args.pair("--target", t.into());
-        self
-    }
-    pub fn build_arg(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
-        self.args.pair("--build-arg", format!("{}={}", k.as_ref(), v.as_ref()));
-        self
-    }
-    pub fn cache_from(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--cache-from", v.into());
-        self
-    }
-    pub fn cache_to(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--cache-to", v.into());
-        self
-    }
-    pub fn secret(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--secret", v.into());
-        self
-    }
-    pub fn ssh(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--secret", v.into());
-        self
-    }
-    pub fn no_cache(mut self) -> Self {
-        self.args.flag("--no-cache");
-        self
-    }
-    pub fn pull(mut self) -> Self {
-        self.args.flag("--pull");
-        self
-    }
-    pub fn platform(mut self, p: Platform) -> Self {
-        self.args.pair("--platform", p.to_string());
-        self
-    }
-    pub fn label(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
-        self.args.label(k, v);
-        self
-    }
     pub fn progress(mut self, v: impl Into<BuildProgress>) -> Self {
         let p: BuildProgress = v.into();
         self.args.pair("--progress", p.as_str());
@@ -82,6 +39,7 @@ impl<'a> BuildBuilder<'a> {
 
     pub async fn build(self) -> DockerResult<DockerOutput> {
         let mut a = ArgBuilder::cmd(&["image", "build"]);
+        a.inherit_meta(&self.args);
         a.push_all(self.args.build());
         a.push(&self.context);
         self.cli.execute(&a).await
@@ -89,12 +47,29 @@ impl<'a> BuildBuilder<'a> {
 
     pub async fn stream(self, sender: mpsc::Sender<DockerStreamEvent>) -> DockerResult<DockerExitStatus> {
         let mut a = ArgBuilder::cmd(&["image", "build"]);
+        a.inherit_meta(&self.args);
         a.push_all(self.args.build());
         a.push(&self.context);
         self.cli.execute_stream(&a, sender).await
     }
 }
 crate::impl_builder_opts!(BuildBuilder);
+
+docker_cmd! {
+    impl BuildBuilder {
+        text tag = "--tag";
+        text target = "--target";
+        kv build_arg = "--build-arg";
+        text cache_from = "--cache-from";
+        text cache_to = "--cache-to";
+        text secret = "--secret";
+        text ssh = "--ssh";
+        flag no_cache = "--no-cache";
+        flag pull = "--pull";
+        display platform(Platform) = "--platform";
+        label label;
+    }
+}
 
 impl crate::exec::script::IntoCommand for BuildBuilder<'_> {
     fn build_str(&self) -> String {

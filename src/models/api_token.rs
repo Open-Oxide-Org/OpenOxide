@@ -7,18 +7,28 @@ use sha2::{Digest, Sha256};
 
 use crate::models::User;
 
-/// What an MCP token may do. A token without scopes is a REST API token.
+/// What a scoped token may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
-pub enum McpScope {
+pub enum TokenScope {
     Read,
     Logs,
     Deploy,
     Write,
     Dangerous,
+    Secrets,
 }
 
-impl McpScope {
+impl TokenScope {
+    pub const ALL: [Self; 6] = [
+        Self::Read,
+        Self::Logs,
+        Self::Deploy,
+        Self::Write,
+        Self::Dangerous,
+        Self::Secrets,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Read => "read",
@@ -26,8 +36,18 @@ impl McpScope {
             Self::Deploy => "deploy",
             Self::Write => "write",
             Self::Dangerous => "dangerous",
+            Self::Secrets => "secrets",
         }
     }
+}
+
+/// Which surface a token opens: `/api/v1` or `/mcp`, never both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    #[default]
+    Api,
+    Mcp,
 }
 
 #[model]
@@ -40,7 +60,11 @@ pub struct ApiToken {
     pub prefix: String,
     #[serde(skip)]
     pub token_hash: String,
-    pub scopes: Option<Json<Vec<McpScope>>>,
+    #[default]
+    pub kind: TokenKind,
+    /// Absent on an API token with full access.
+    pub scopes: Option<Json<Vec<TokenScope>>>,
+    pub expires_at: Option<Timestamp>,
     pub last_used_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -52,5 +76,16 @@ pub struct ApiToken {
 impl ApiToken {
     pub fn hash(token: &str) -> String {
         format!("{:x}", Sha256::digest(token.as_bytes()))
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|at| at <= laravel::now().into())
+    }
+
+    /// The scopes this token holds; an unscoped API token holds every one.
+    pub fn granted_scopes(&self) -> Vec<TokenScope> {
+        self.scopes
+            .as_ref()
+            .map_or_else(|| TokenScope::ALL.to_vec(), |scopes| scopes.0.clone())
     }
 }

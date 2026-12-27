@@ -5,7 +5,7 @@ use laravel::time::Timestamp;
 
 use crate::jobs::InstallCertificate;
 use crate::models::{Certificate, CertificateRenewal, InAppNotification, NotificationLevel};
-use crate::services::certificates::{expiry, self_signed};
+use crate::services::domains::certificates::{expiry, self_signed};
 use crate::services::notifications::{self, NotificationEvent};
 
 /// How long before expiry an `auto_renew` certificate is renewed.

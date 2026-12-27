@@ -86,3 +86,26 @@ impl fmt::Display for RestartPolicy {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not a Docker restart policy")]
+pub struct RestartPolicyError;
+
+impl std::str::FromStr for RestartPolicy {
+    type Err = RestartPolicyError;
+
+    fn from_str(policy: &str) -> Result<Self, Self::Err> {
+        Ok(match policy {
+            "no" => Self::No,
+            "always" => Self::Always,
+            "unless-stopped" => Self::UnlessStopped,
+            // Docker's own spelling of "no retry limit".
+            "on-failure" => Self::OnFailure(0),
+            _ => policy
+                .strip_prefix("on-failure:")
+                .and_then(|retries| retries.parse().ok())
+                .map(Self::OnFailure)
+                .ok_or(RestartPolicyError)?,
+        })
+    }
+}

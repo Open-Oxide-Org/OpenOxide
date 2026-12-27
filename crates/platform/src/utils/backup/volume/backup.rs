@@ -5,8 +5,6 @@ use crate::utils::docker::core::Mount;
 use crate::utils::docker::query::ServiceFilter;
 use crate::utils::docker::query::filter::{ContainerFilter, ContainerStatus};
 use crate::utils::docker::{DockerCli, DockerError};
-use crate::utils::exec::script::IntoCommand;
-use crate::utils::exec::script::sh;
 use crate::utils::exec::{CommandExecutor, ExecError, ExecOutput, ExecResult, ScriptPipeline};
 use crate::utils::rclone::{RcloneBuilder, RcloneCommand, RcloneTarget};
 use tokio_util::sync::CancellationToken;
@@ -266,11 +264,8 @@ impl<'a> VolumeBackupRunner<'a> {
             .mount(self.backup.source.mount())
             .command(["tar", "cf", "-", "-C", "/volume_data", "."]);
 
-        let script = sh!(pipe![tar_run, rclone];);
-
         ScriptPipeline::new()
-            .pipefail(true)
-            .cmd(script)
+            .piped(tar_run, rclone)
             .execute_cancelled(self.executor, cancel)
             .await
     }
@@ -349,11 +344,8 @@ impl<'a> VolumeBackupRunner<'a> {
             "/volume_data",
         ]);
 
-        let script = sh!(pipe![rclone, tar_run];);
-
         ScriptPipeline::new()
-            .pipefail(true)
-            .cmd(script)
+            .piped(rclone, tar_run)
             .execute_cancelled(self.executor, cancel)
             .await
     }

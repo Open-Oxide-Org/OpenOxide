@@ -642,9 +642,9 @@ export default function SshKeys({ keys }: { keys: SshKey[] }) {
 
     return (
         <>
-            <Head title="SSH Keys" />
+            <Head title="SSH keys" />
             <SectionHeader
-                title="SSH Keys"
+                title="SSH keys"
                 description="Encrypted RSA and Ed25519 keys used to authenticate with your remote servers."
                 action={
                     <Button onClick={() => setCreateOpen(true)} className="h-9 gap-1.5">

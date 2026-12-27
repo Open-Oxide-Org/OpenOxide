@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{DockerCli, DockerResult, NetworkDriver, NetworkScope, core::ArgBuilder};
 
 pub struct NetworkCreate<'a> {
@@ -14,42 +15,6 @@ impl<'a> NetworkCreate<'a> {
             args: ArgBuilder::default(),
         }
     }
-    pub fn driver(mut self, d: NetworkDriver) -> Self {
-        self.args.pair("--driver", d.as_str());
-        self
-    }
-    pub fn subnet(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--subnet", v.into());
-        self
-    }
-    pub fn gateway(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--gateway", v.into());
-        self
-    }
-    pub fn label(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
-        self.args.label(k, v);
-        self
-    }
-    pub fn opt(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
-        self.args.pair("--opt", format!("{}={}", k.as_ref(), v.as_ref()));
-        self
-    }
-    pub fn attachable(mut self) -> Self {
-        self.args.flag("--attachable");
-        self
-    }
-    pub fn internal(mut self) -> Self {
-        self.args.flag("--internal");
-        self
-    }
-    pub fn ipv6(mut self) -> Self {
-        self.args.flag("--ipv6");
-        self
-    }
-    pub fn scope(mut self, s: NetworkScope) -> Self {
-        self.args.pair("--scope", s.to_string());
-        self
-    }
     pub fn print(&self) -> String {
         let mut a = ArgBuilder::cmd(&["network", "create"]);
         a.push_all(self.args.clone().build());
@@ -58,12 +23,27 @@ impl<'a> NetworkCreate<'a> {
     }
     pub async fn run(self) -> DockerResult<String> {
         let mut a = ArgBuilder::cmd(&["network", "create"]);
+        a.inherit_meta(&self.args);
         a.push_all(self.args.build());
         a.push(&self.name);
         Ok(self.cli.execute(&a).await?.stdout.trim().to_string())
     }
 }
 crate::impl_builder_opts!(NetworkCreate);
+
+docker_cmd! {
+    impl NetworkCreate {
+        as_str driver(NetworkDriver) = "--driver";
+        text subnet = "--subnet";
+        text gateway = "--gateway";
+        label label;
+        kv opt = "--opt";
+        flag attachable = "--attachable";
+        flag internal = "--internal";
+        flag ipv6 = "--ipv6";
+        display scope(NetworkScope) = "--scope";
+    }
+}
 
 impl crate::exec::script::IntoCommand for NetworkCreate<'_> {
     fn build_str(&self) -> String {

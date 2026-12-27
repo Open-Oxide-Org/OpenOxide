@@ -44,65 +44,62 @@ impl<'a> ServiceQuery<'a> {
 
 // ── ServiceUpdate ─────────────────────────────────────────────────────────────
 
-/// Fluent builder for `docker service update`.
-///
-/// Terminal method: [`.run()`].
-pub struct ServiceUpdate<'a> {
+#[derive(bon::Builder)]
+#[builder(
+    builder_type(name = ServiceUpdate, vis = "pub", doc {
+        /// Fluent builder for `docker service update`.
+        ///
+        /// Terminal method: [`.run()`].
+    }),
+    start_fn(name = builder, vis = ""),
+    finish_fn(name = finish, vis = "")
+)]
+struct ServiceUpdateSpec<'a> {
+    #[builder(start_fn)]
     cli: &'a DockerCli,
+    #[builder(start_fn)]
     name: String,
-    image: Option<String>,
-    replicas: Option<u32>,
+    #[builder(field)]
     label_add: Vec<(String, String)>,
+    #[builder(field)]
     label_rm: Vec<String>,
+    #[builder(field)]
     env_add: Vec<(String, String)>,
+    #[builder(field)]
     env_rm: Vec<String>,
+    #[builder(field)]
     constraint_add: Vec<String>,
+    #[builder(field)]
     constraint_rm: Vec<String>,
-    limit_memory: Option<String>,
-    limit_cpu: Option<String>,
-    reserve_memory: Option<String>,
-    reserve_cpu: Option<String>,
-    update_parallelism: Option<u32>,
-    update_delay: Option<String>,
+    #[builder(field)]
     rollback: bool,
+    #[builder(field)]
     force: bool,
+    #[builder(field)]
     extra: Vec<String>,
+    #[builder(into)]
+    image: Option<String>,
+    #[builder(into)]
+    limit_memory: Option<String>,
+    #[builder(into)]
+    limit_cpu: Option<String>,
+    #[builder(into)]
+    reserve_memory: Option<String>,
+    #[builder(into)]
+    reserve_cpu: Option<String>,
+    #[builder(into)]
+    update_delay: Option<String>,
+    replicas: Option<u32>,
+    update_parallelism: Option<u32>,
 }
 
 impl<'a> ServiceUpdate<'a> {
     pub(super) fn new(cli: &'a DockerCli, name: impl Into<String>) -> Self {
-        Self {
-            cli,
-            name: name.into(),
-            image: None,
-            replicas: None,
-            label_add: vec![],
-            label_rm: vec![],
-            env_add: vec![],
-            env_rm: vec![],
-            constraint_add: vec![],
-            constraint_rm: vec![],
-            limit_memory: None,
-            limit_cpu: None,
-            reserve_memory: None,
-            reserve_cpu: None,
-            update_parallelism: None,
-            update_delay: None,
-            rollback: false,
-            force: false,
-            extra: vec![],
-        }
+        ServiceUpdateSpec::builder(cli, name.into())
     }
+}
 
-    pub fn image(mut self, v: impl Into<String>) -> Self {
-        self.image = Some(v.into());
-        self
-    }
-    pub fn replicas(mut self, n: u32) -> Self {
-        self.replicas = Some(n);
-        self
-    }
-
+impl<'a, S: service_update::State> ServiceUpdate<'a, S> {
     pub fn label_add(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
         self.label_add.push((k.into(), v.into()));
         self
@@ -130,32 +127,6 @@ impl<'a> ServiceUpdate<'a> {
         self
     }
 
-    pub fn limit_memory(mut self, v: impl Into<String>) -> Self {
-        self.limit_memory = Some(v.into());
-        self
-    }
-    pub fn limit_cpu(mut self, v: impl Into<String>) -> Self {
-        self.limit_cpu = Some(v.into());
-        self
-    }
-    pub fn reserve_memory(mut self, v: impl Into<String>) -> Self {
-        self.reserve_memory = Some(v.into());
-        self
-    }
-    pub fn reserve_cpu(mut self, v: impl Into<String>) -> Self {
-        self.reserve_cpu = Some(v.into());
-        self
-    }
-
-    pub fn update_parallelism(mut self, n: u32) -> Self {
-        self.update_parallelism = Some(n);
-        self
-    }
-    pub fn update_delay(mut self, v: impl Into<String>) -> Self {
-        self.update_delay = Some(v.into());
-        self
-    }
-
     /// Apply `--rollback` to revert the service to the previous spec.
     pub fn rollback(mut self) -> Self {
         self.rollback = true;
@@ -166,6 +137,24 @@ impl<'a> ServiceUpdate<'a> {
         self.force = true;
         self
     }
+}
+
+impl<'a, S: service_update::IsComplete> ServiceUpdate<'a, S> {
+    #[cfg(test)]
+    fn build_args(self) -> Vec<String> {
+        self.finish().build_args()
+    }
+
+    pub fn print(self) -> String {
+        self.finish().build_args().join(" ")
+    }
+
+    pub async fn run(self) -> DockerResult<DockerOutput> {
+        self.finish().run().await
+    }
+}
+
+impl ServiceUpdateSpec<'_> {
     fn build_args(&self) -> Vec<String> {
         let mut a = vec!["service".to_string(), "update".to_string()];
 
@@ -225,10 +214,6 @@ impl<'a> ServiceUpdate<'a> {
         a.extend(self.extra.clone());
         a.push(self.name.clone());
         a
-    }
-    pub fn print(self) -> String {
-        let args = self.build_args();
-        args.join(" ")
     }
     pub async fn run(self) -> DockerResult<DockerOutput> {
         let args = self.build_args();

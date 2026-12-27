@@ -1,7 +1,8 @@
 //! Which SSH-routed servers this process publishes container usage for.
 
 use app::models::{Server, ServerTransport, User};
-use app::services::containers::{self, SshPublishers};
+use app::services::server;
+use app::services::server::containers::SshPublishers;
 use laravel::cache;
 use laravel::http::client;
 use laravel::model::create;
@@ -25,7 +26,7 @@ fn channels(names: &[&str]) -> Value {
 }
 
 async fn published() -> laravel::Result<Vec<u64>> {
-    containers::publish_over_ssh().await?;
+    server::containers::publish_over_ssh().await?;
     Ok(laravel::resolve::<SshPublishers>().await?.servers().await)
 }
 

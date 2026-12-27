@@ -208,6 +208,7 @@ async fn leaving_a_workspace_keeps_the_member_signed_in(app: Application) -> lar
 #[laravel::test(app = database_sessions_app)]
 async fn deleting_a_workspace_signs_nobody_out(app: Application) -> laravel::Result<()> {
     let owner = user("owner@example.com").await?;
+    Workspace::open(&owner, "Home", true).await?;
     let member = user("member@example.com").await?;
     Workspace::open(&member, "Own", true).await?;
     let team = team(&owner).await?;
@@ -264,6 +265,7 @@ async fn a_stale_active_workspace_is_never_shared(app: Application) -> laravel::
 #[laravel::test]
 async fn deleting_a_workspace_moves_its_members_elsewhere(app: Application) -> laravel::Result<()> {
     let owner = user("owner@example.com").await?;
+    Workspace::open(&owner, "Home", true).await?;
     let member = user("member@example.com").await?;
     let own = Workspace::open(&member, "Own", true).await?;
     let team = team(&owner).await?;

@@ -8,7 +8,7 @@ use app::models::{
 };
 use app::services::deploy::{restart_stack, stack_build};
 use app::services::log_files::{self, LogKind};
-use app::services::server_executor::ServerExecutor;
+use app::services::server::executor::ServerExecutor;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -35,6 +35,8 @@ enum Outcome {
     /// `web` is a one-off job that exits successfully.
     Completes,
     Drained,
+    /// The services cannot be inspected before the deploy.
+    Unreadable,
 }
 
 struct Fixture {
@@ -74,6 +76,9 @@ fn reply(outcome: Outcome, deployed: bool, payload: &str) -> (i32, String) {
     }
     let web = payload.contains("7_web");
     if has(&["service", "inspect"]) {
+        if outcome == Outcome::Unreadable {
+            return (1, "permission denied".into());
+        }
         let condition = if web && outcome == Outcome::Completes {
             "none"
         } else {
@@ -248,7 +253,7 @@ async fn sent_to(server: &Server) -> laravel::Result<Vec<String>> {
         .get()
         .await?
         .into_iter()
-        .map(|command| command.payload)
+        .map(|command| command.payload.into_inner())
         .collect())
 }
 
@@ -315,6 +320,24 @@ async fn a_stack_whose_tasks_do_not_start_is_reported_failed(_app: Application) 
         assert!(done.log.contains("7_web: "), "{}", done.log);
         assert!(done.log.contains(reason), "expected `{reason}`: {}", done.log);
     }
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_stack_whose_current_state_cannot_be_read_is_not_deployed(_app: Application) -> laravel::Result<()> {
+    let f = fixture().await?;
+    let done = deploy(&f, Outcome::Unreadable).await?;
+    assert_eq!(done.record.status, DeploymentStatus::Failed, "{}", done.log);
+    assert!(
+        done.log.contains("Could not read the stack's current state"),
+        "{}",
+        done.log
+    );
+    assert!(
+        !used(&done.control, &[r#""stack""#, r#""deploy""#]),
+        "{:#?}",
+        done.control
+    );
     Ok(())
 }
 

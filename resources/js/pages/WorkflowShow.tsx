@@ -1,18 +1,9 @@
 import { Head, router } from '@inertiajs/react';
-import {
-    Ban,
-    Check,
-    Copy,
-    Download,
-    History,
-    Pause,
-    Play,
-    Power,
-    RefreshCw,
-    Workflow as WorkflowIcon,
-} from 'lucide-react';
+import { Ban, Check, Copy, Download, Pause, Play, Power, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ConfirmDialog, SectionHeader } from '../components/ListKit';
+import { ConfirmDialog } from '../components/ListKit';
+import { Segments } from '../components/servers/show/FirewallControls';
+import { DrillTitle } from '../components/DrillTitle';
 import { Button } from '../components/ui/button';
 import { WorkflowEditor } from '../components/workflows/WorkflowEditor';
 import { cancelRun, WorkflowRuns } from '../components/workflows/WorkflowRuns';
@@ -31,9 +22,14 @@ import {
 import { useWorkflowRuns } from '../hooks/useWorkflowRuns';
 import { describeCron } from '../lib/cron';
 import { toast } from '../lib/toast';
-import { setPageContext } from '../lib/pageContextNav';
 
 type Tab = 'editor' | 'runs';
+
+/** The `?tab=runs` in the address, so a reload stays on the runs. */
+const tabParam = (): Tab =>
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('tab') === 'runs'
+        ? 'runs'
+        : 'editor';
 
 function IconAction({
     label,
@@ -95,13 +91,21 @@ export default function WorkflowShow({
     certificates: PickerOption[];
     dns_zones: PickerOption[];
 }) {
-    const [tab, setTab] = useState<Tab>('editor');
+    const [tab, setTab] = useState<Tab>(tabParam);
+    const showTab = (next: Tab) => {
+        const url = new URL(window.location.href);
+        if (next === 'editor') url.searchParams.delete('tab');
+        else url.searchParams.set('tab', next);
+        window.history.replaceState(window.history.state, '', url);
+        setTab(next);
+    };
     const { runs, realtime } = useWorkflowRuns(workflow.id, workflow.user_id, initialRuns);
     const [graph, setGraph] = useState<WorkflowGraph>(workflow.graph);
     const [trigger, setTrigger] = useState<WorkflowTrigger>(workflow.trigger);
     const [saving, setSaving] = useState(false);
     const [copied, setCopied] = useState(false);
     const [rotating, setRotating] = useState(false);
+    const [addStepSlot, setAddStepSlot] = useState<HTMLDivElement | null>(null);
     const saved = useRef({ graph: workflow.graph, trigger: workflow.trigger });
 
     // What the server holds changes only when this page saves, so a reload keeps the open edits.
@@ -126,20 +130,6 @@ export default function WorkflowShow({
             ),
         [graph.nodes],
     );
-
-    useEffect(() => {
-        setPageContext({
-            label: 'Workflows',
-            backHref: '/workflows',
-            items: [
-                { id: 'editor', label: 'Editor', icon: WorkflowIcon },
-                { id: 'runs', label: 'Runs', icon: History },
-            ],
-            active: tab,
-            onSelect: (id) => setTab(id as Tab),
-        });
-        return () => setPageContext(null);
-    }, [tab]);
 
     const exportJson = async () => {
         const response = await fetch(`/workflows/${workflow.id}/export`, {
@@ -185,9 +175,10 @@ export default function WorkflowShow({
         <>
             <Head title={`${workflow.name} · Workflows`} />
             {realtime}
-            <SectionHeader
-                title={workflow.name}
-                description={
+            <DrillTitle
+                parents={[{ label: 'Workflows', href: '/workflows' }]}
+                name={workflow.name}
+                detail={
                     workflow.description
                         ? `${workflow.description} · ${triggerSummary(workflow.trigger)}`
                         : triggerSummary(workflow.trigger)
@@ -259,10 +250,25 @@ export default function WorkflowShow({
                 }
             />
             <div className="flex min-h-0 flex-1 flex-col gap-3">
+                <div className="flex h-8 shrink-0 items-center justify-between gap-3">
+                    <Segments<Tab>
+                        label="View"
+                        value={tab}
+                        onChange={showTab}
+                        className="h-8 shrink-0"
+                        buttonClassName="px-3"
+                        options={[
+                            { value: 'editor', label: 'Editor' },
+                            { value: 'runs', label: 'Runs' },
+                        ]}
+                    />
+                    <div ref={setAddStepSlot} />
+                </div>
                 {tab === 'editor' ? (
                     <div className="h-[640px] overflow-hidden rounded-xl border border-border">
                         <WorkflowEditor
                             key={workflow.id}
+                            addStepSlot={addStepSlot}
                             graph={graph}
                             servers={servers}
                             services={services}

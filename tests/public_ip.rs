@@ -1,5 +1,5 @@
 use app::models::{Project, Server, Service, User};
-use app::services::public_ip::{detect, public_ipv4, resolve_panel_ip, server_public_ip};
+use app::services::server::public_ip::{detect, public_ipv4, resolve_panel_ip, server_public_ip};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use serde_json::json;

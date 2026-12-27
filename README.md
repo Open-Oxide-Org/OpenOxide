@@ -64,6 +64,14 @@ Prebuilt releases are `x86_64` only for now. See the [installation guide](https:
 
 To upgrade, click **Update** in the sidebar or run the installer again. Your data and settings are kept.
 
+### Uninstall
+
+```sh
+curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/uninstall.sh | bash -s -- --yes
+```
+
+Removes the panel and the server agent from this machine. Your apps, databases, their volumes and Traefik keep running, and the panel's data is kept. Add `--purge-data` to delete that data too, `--agent-only` to remove just the agent, or use `--dry-run` instead of `--yes` to preview.
+
 ## Features
 
 Items marked † are on `master` and ship after `v0.1.23`.
@@ -123,7 +131,7 @@ Reference secrets instead of pasting them in. OpenOxide connects to HashiCorp Va
 
 - **Schedules:** cron jobs in a service, on a server or on the panel, with run history.
 - **Workflows:** chain commands, deploys, backups, HTTP requests, conditions and notifications in a visual editor. Start them by hand, on a schedule, or from a webhook, a Git push or an event such as a failed backup.
-- **MCP server:** 12 tools that let Claude Code and other AI clients check status, read logs, deploy, roll back, restart or stop services. Each token only gets the scopes you pick.
+- **MCP server:** 25 tools that let Claude Code and other AI clients check status, read logs, deploy, roll back, restart or stop services. Each token only gets the scopes you pick.
 - **REST API:** trigger and follow deployments and schedules with an API token.
 
 ### Teams and alerts
@@ -165,18 +173,33 @@ systemctl status openoxide-host     # server agent
 
 ## Command line
 
-The installer adds an `openoxide` command that works with every install type:
+### On the panel host
+
+The installer adds an `openoxide-panel` command that works with every install type:
 
 ```sh
-openoxide status                                 # panel version and health
-openoxide version                                # installed release
-openoxide logs -f                                # follow the panel logs
-openoxide server:list                            # servers and their agents
-openoxide user:list                              # accounts
-openoxide user:reset-password you@example.com    # locked out? set a new password
+openoxide-panel status                                 # panel version and health
+openoxide-panel version                                # installed release
+openoxide-panel logs -f                                # follow the panel logs
+openoxide-panel server:list                            # servers and their agents
+openoxide-panel user:list                              # accounts
+openoxide-panel reset-password you@example.com         # locked out? set a new password
 ```
 
-This command is on `master` and ships after `v0.1.23`. Run `openoxide list` to see every command.
+Run `openoxide-panel list` to see every command. The old `openoxide` name keeps working for now, with a deprecation note.
+
+### From anywhere
+
+`openoxide` is the remote CLI (`crates/cli`). It talks to the panel's `/api/v1` with an API token from Settings → API tokens:
+
+```sh
+cargo install --path crates/cli
+openoxide login --url https://panel.example.com        # asks for the token
+openoxide deploy my-project/production/web --wait
+openoxide logs my-project/production/web -f
+```
+
+In CI set `OPENOXIDE_URL` and `OPENOXIDE_TOKEN`. `--json` prints only JSON on stdout. Exit codes: `0` success, `1` API error, `2` usage, `3` auth or scope, `4` not found, `5` conflict, `6` deployment failed, `7` timeout.
 
 <a id="run-it-locally"></a>
 

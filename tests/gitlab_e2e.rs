@@ -15,6 +15,7 @@ use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use os::git::GitCli;
 use os::git::types::GitAuth;
+use secrecy::ExposeSecret;
 use testcontainers::core::{ExecCommand, Host, IntoContainerPort};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
@@ -115,7 +116,7 @@ async fn a_real_gitlab_serves_private_projects_and_delivers_pushes(app: Applicat
     let destination = checkout.path().join("vault");
     GitCli::new_local()
         .clone(url)
-        .auth(GitAuth::Token(token))
+        .auth(GitAuth::Token(token.expose_secret().to_string()))
         .destination(destination.to_string_lossy())
         .run()
         .await

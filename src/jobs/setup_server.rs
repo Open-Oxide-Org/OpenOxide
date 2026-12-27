@@ -10,7 +10,7 @@ use crate::config::timeouts::Timeouts;
 use crate::events::AuditRecorded;
 use crate::models::{ProxyStatus, Server, ServerSetup, ServerSetupStatus, ServerStatus, SshKey, User};
 use crate::services::log_files::{self, LogKind};
-use crate::services::{agent, proxy, public_ip, ssh, swarm};
+use crate::services::{agent, proxy, server, ssh, swarm};
 
 const AGENT_CONNECT_WAIT: Duration = Duration::from_secs(25);
 /// Counted into `Timeouts::setup_job`.
@@ -129,7 +129,7 @@ impl SetupServer {
         })
         .await?;
 
-        public_ip::ensure_stored(&mut server).await;
+        server::public_ip::ensure_stored(&mut server).await;
 
         let connected = match probe.agent_version {
             Some(_) => {

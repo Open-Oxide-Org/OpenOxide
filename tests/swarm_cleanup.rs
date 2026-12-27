@@ -309,7 +309,7 @@ async fn sent_to(server: &Server) -> laravel::Result<Vec<String>> {
         .get()
         .await?
         .into_iter()
-        .map(|command| command.payload)
+        .map(|command| command.payload.into_inner())
         .collect())
 }
 

@@ -12,7 +12,7 @@ use app::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerT
 use app::services::agent::AgentRegistry;
 use app::services::agent::commands::CommandKind;
 use app::services::agent::grpc;
-use app::services::server_executor::{Route, ServerExecutor, route};
+use app::services::server::executor::{Route, ServerExecutor, route};
 use host_runner::service::HostConfig;
 use host_runner::tunnel::{PanelEndpoint, TunnelConfig};
 use laravel::context::Context;

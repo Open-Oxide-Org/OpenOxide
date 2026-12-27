@@ -19,7 +19,7 @@ use crate::models::{
 };
 use crate::services::deploy::swarm::task_location::runs_tasks;
 use crate::services::log_files::{self, LogKind};
-use crate::services::server_executor::REATTACH_GRACE;
+use crate::services::server::executor::REATTACH_GRACE;
 
 /// Renewed on every heartbeat, so only a dead owner lets it lapse.
 const COMMAND_LEASE_SECONDS: i64 = 90;
@@ -224,14 +224,13 @@ impl Session {
     }
 
     /// Commands a lost link left running on this host.
-    pub(super) async fn detached_commands(&self) -> Vec<AgentCommand> {
+    pub(super) async fn detached_commands(&self) -> laravel::Result<Vec<AgentCommand>> {
         AgentCommand::query()
             .filter(AgentCommand::server_id.eq(self.server.id))
             .filter(AgentCommand::owner.is_null())
             .filter(AgentCommand::status.is_in(AgentCommandStatus::IN_FLIGHT))
             .get()
             .await
-            .unwrap_or_default()
     }
 
     /// Takes over a detached command; `None` when someone else got there first. Otherwise the
@@ -312,13 +311,19 @@ impl Session {
         if self.running.is_empty() {
             return;
         }
-        let cancelled = AgentCommand::query()
+        let cancelled = match AgentCommand::query()
             .filter(AgentCommand::server_id.eq(self.server.id))
             .filter(AgentCommand::owner.eq(self.owner.as_str()))
             .filter(AgentCommand::status.eq(AgentCommandStatus::Cancelling))
             .get()
             .await
-            .unwrap_or_default();
+        {
+            Ok(cancelled) => cancelled,
+            Err(error) => {
+                tracing::warn!(server_id = self.server.id, %error, "Could not read cancelled commands");
+                return;
+            }
+        };
 
         for command in cancelled {
             if let Some(running) = self.running.get(&command.id) {
@@ -571,7 +576,7 @@ async fn cluster_usage(
 /// The panel service a container belongs to.
 pub(crate) fn service_id_of(name: &str, compose_project: Option<&str>) -> Option<u64> {
     name.strip_prefix("openoxide-svc-")
-        .and_then(|_| crate::services::containers::panel_service_id(name))
+        .and_then(|_| crate::services::server::containers::panel_service_id(name))
         .or_else(|| compose_project?.parse().ok())
         .or_else(|| stack_task_service_id(name))
 }
@@ -681,9 +686,23 @@ async fn store_output(id: u64, output: &str) -> std::io::Result<String> {
     Ok(path)
 }
 
+/// Starts a stored output whose head was cut off, followed by the number of bytes lost and `]`.
+const TRUNCATED_PREFIX: &str = "[openoxide: output truncated, earlier bytes dropped: ";
+
+/// The number of bytes cut from the start of a stored output, and the text that was kept.
+pub fn split_truncated(output: &str) -> (u64, &str) {
+    output
+        .strip_prefix(TRUNCATED_PREFIX)
+        .and_then(|rest| rest.split_once("]\n"))
+        .and_then(|(dropped, kept)| Some((dropped.parse().ok()?, kept)))
+        .unwrap_or((0, output))
+}
+
+/// Appends to a stored output, keeping its last `MAX_OUTPUT_BYTES` and saying so when it had to cut.
 pub fn append_output(existing: Option<&str>, chunk: &str) -> String {
-    let mut output = String::with_capacity(existing.map_or(0, str::len) + chunk.len());
-    output.push_str(existing.unwrap_or_default());
+    let (mut dropped, existing) = split_truncated(existing.unwrap_or_default());
+    let mut output = String::with_capacity(existing.len() + chunk.len());
+    output.push_str(existing);
     output.push_str(chunk);
 
     if output.len() > MAX_OUTPUT_BYTES {
@@ -692,6 +711,10 @@ pub fn append_output(existing: Option<&str>, chunk: &str) -> String {
             cut += 1;
         }
         output.drain(..cut);
+        dropped += cut as u64;
+    }
+    if dropped > 0 {
+        output.insert_str(0, &format!("{TRUNCATED_PREFIX}{dropped}]\n"));
     }
     output
 }

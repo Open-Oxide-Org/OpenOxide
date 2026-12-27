@@ -153,7 +153,7 @@ fn queries_are_read_only_commands() {
     );
     assert_eq!(
         packages.list_security(PackageManager::Dnf).build_str(),
-        "dnf '-q' 'repoquery' '--upgrades' '--security' '--qf' '%{name}\\n'"
+        r#"dnf '-q' 'repoquery' '--upgrades' '--security' '--qf' "%{name}\\n""#
     );
     assert!(
         packages

@@ -27,7 +27,9 @@ export interface ServerTarget {
 }
 
 export interface ContainerTarget {
-    id: number;
+    /** `docker`: any container on the server, by its Docker ID. Otherwise a service, by its panel ID. */
+    source?: 'service' | 'docker';
+    id: number | string;
     name: string;
     containerName: string;
     /** The services of a compose stack; empty for anything else. */
@@ -340,7 +342,11 @@ function TerminalSession({
 
         void (async () => {
             try {
-                const endpoint = container ? `/services/${container.id}/terminal` : `/servers/${server.id}/terminal`;
+                const endpoint = !container
+                    ? `/servers/${server.id}/terminal`
+                    : container.source === 'docker'
+                      ? `/servers/${server.id}/docker/containers/${encodeURIComponent(container.id)}/terminal`
+                      : `/services/${container.id}/terminal`;
                 const res = await fetch(endpoint, {
                     method: 'POST',
                     headers: {

@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{
     DockerOutput, DockerResult,
     client::DockerCli,
@@ -31,12 +32,6 @@ impl<'a> SecretCreateBuilder<'a> {
     }
     pub fn from_bytes(mut self, data: impl Into<Vec<u8>>) -> Self {
         self.data_source = Some(DataSource::from_bytes(data));
-        self
-    }
-
-    pub fn label(mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Self {
-        self.args
-            .pair("--label", format!("{}={}", key.as_ref(), value.as_ref()));
         self
     }
 
@@ -84,3 +79,9 @@ impl<'a> SecretCreateBuilder<'a> {
     }
 }
 crate::impl_builder_opts!(SecretCreateBuilder);
+
+docker_cmd! {
+    impl SecretCreateBuilder {
+        kv label = "--label";
+    }
+}

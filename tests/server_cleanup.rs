@@ -1,8 +1,8 @@
 use app::console::queue_due_server_cleanups;
 use app::jobs::RunServerCleanup;
-use app::models::server_cleanup::{CleanupTarget, upsert_settings};
-use app::models::{Server, ServerTransport, User};
-use laravel::model::create;
+use app::models::server_cleanup::{CleanupTarget, ServerCleanupRun, upsert_settings};
+use app::models::{AuditLog, Server, ServerTransport, User, Workspace, WorkspaceRole};
+use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use serde_json::json;
 
@@ -34,6 +34,96 @@ async fn cleanup_is_refused_to_another_user(app: Application) -> laravel::Result
         .json(json!({ "targets": ["images"] }))
         .await
         .assert_forbidden();
+
+    Ok(())
+}
+
+async fn teammate(workspace: &Workspace, role: WorkspaceRole) -> laravel::Result<User> {
+    let mut user = User::factory().create().await?;
+    workspace.join(&user, role).await?;
+    update!(user {
+        active_workspace_id: Some(workspace.id),
+    })
+    .await?;
+    Ok(user)
+}
+
+async fn cleanup_audits() -> laravel::Result<Vec<AuditLog>> {
+    Ok(AuditLog::query()
+        .filter(AuditLog::action.eq("server.cleanup_run"))
+        .order_by(AuditLog::id.asc())
+        .get()
+        .await?)
+}
+
+#[laravel::test]
+async fn only_owners_and_admins_change_or_run_a_workspace_cleanup(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let workspace = Workspace::open(&owner, "Ops", false).await?;
+    let admin = teammate(&workspace, WorkspaceRole::Admin).await?;
+    let member = teammate(&workspace, WorkspaceRole::Member).await?;
+    let mut server = server_over(&owner, ServerTransport::Agent).await?;
+    update!(server {
+        workspace_id: Some(workspace.id),
+        swarm_state: Some("active"),
+        swarm_role: Some("manager"),
+        swarm_cluster_id: Some("c1"),
+    })
+    .await?;
+    let base = format!("/servers/{}/cleanup", server.id);
+    let settings = json!({ "enabled": true, "schedule": "0 3 * * *", "targets": ["images"] });
+    let targets = json!({ "targets": ["images"] });
+
+    app.put(format!("{base}/settings"))
+        .acting_as(&member)
+        .json(settings.clone())
+        .await
+        .assert_forbidden();
+    for action in ["run", "cluster"] {
+        app.post(format!("{base}/{action}"))
+            .acting_as(&member)
+            .json(targets.clone())
+            .await
+            .assert_forbidden();
+    }
+    assert!(ServerCleanupRun::query().get().await?.is_empty());
+    assert!(cleanup_audits().await?.is_empty());
+
+    for user in [&owner, &admin] {
+        app.put(format!("{base}/settings"))
+            .acting_as(user)
+            .json(settings.clone())
+            .await
+            .assert_ok();
+        for action in ["run", "cluster"] {
+            app.post(format!("{base}/{action}"))
+                .acting_as(user)
+                .json(targets.clone())
+                .await
+                .assert_ok();
+        }
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn manual_runs_are_audited_even_when_they_fail(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let server = server_over(&owner, ServerTransport::Agent).await?;
+
+    app.post(format!("/servers/{}/cleanup/run", server.id))
+        .acting_as(&owner)
+        .json(json!({ "targets": ["images"] }))
+        .await
+        .assert_ok();
+
+    let audits = cleanup_audits().await?;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].category, "infrastructure");
+    assert_eq!(audits[0].resource_type, "server");
+    let detail = audits[0].metadata.as_deref().unwrap_or_default();
+    assert!(detail.contains("images (failed: "), "{detail}");
 
     Ok(())
 }

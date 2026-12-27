@@ -1,5 +1,8 @@
 use crate::docker::{
-    DockerCli, DockerOutput, DockerResult, core::ArgBuilder, macros::impl_prune_builder, query::filter::NetworkFilter,
+    DockerCli,
+    core::ArgBuilder,
+    macros::{docker_cmd, impl_prune_builder},
+    query::filter::NetworkFilter,
 };
 
 pub struct DockerNetworkPruneBuilder<'a> {
@@ -23,83 +26,14 @@ impl<'a> DockerNetworkPruneBuilder<'a> {
 }
 impl_prune_builder!(DockerNetworkPruneBuilder, until);
 
-pub struct NetworkRmBuilder<'a> {
-    pub(crate) cli: &'a DockerCli,
-    pub(crate) name: String,
-    pub(crate) args: ArgBuilder,
+docker_cmd! {
+    pub struct NetworkRmBuilder(name) = ["network", "rm"], api, [run] {}
 }
 
-impl<'a> NetworkRmBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, name: impl Into<String>) -> Self {
-        Self {
-            cli,
-            name: name.into(),
-            args: ArgBuilder::cmd(&["network", "rm"]),
-        }
-    }
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        let mut a = self.args;
-        a.push(&self.name);
-        self.cli.execute(&a).await
-    }
-}
-crate::impl_builder_opts!(NetworkRmBuilder);
-
-pub struct NetworkConnectBuilder<'a> {
-    pub(crate) cli: &'a DockerCli,
-    pub(crate) network: String,
-    pub(crate) container: String,
-    pub(crate) args: ArgBuilder,
+docker_cmd! {
+    pub struct NetworkConnectBuilder(network, container) = ["network", "connect"], api, [run, into_command] {}
 }
 
-impl<'a> NetworkConnectBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, network: impl Into<String>, container: impl Into<String>) -> Self {
-        Self {
-            cli,
-            network: network.into(),
-            container: container.into(),
-            args: ArgBuilder::cmd(&["network", "connect"]),
-        }
-    }
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        let mut a = self.args;
-        a.push(&self.network);
-        a.push(&self.container);
-        self.cli.execute(&a).await
-    }
+docker_cmd! {
+    pub struct NetworkDisconnectBuilder(network, container) = ["network", "disconnect"], api, [run] {}
 }
-crate::impl_builder_opts!(NetworkConnectBuilder);
-
-impl crate::exec::script::IntoCommand for NetworkConnectBuilder<'_> {
-    fn build_str(&self) -> String {
-        let mut a = self.args.clone();
-        a.push(&self.network);
-        a.push(&self.container);
-        a.preview()
-    }
-}
-
-pub struct NetworkDisconnectBuilder<'a> {
-    pub(crate) cli: &'a DockerCli,
-    pub(crate) network: String,
-    pub(crate) container: String,
-    pub(crate) args: ArgBuilder,
-}
-
-impl<'a> NetworkDisconnectBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, network: impl Into<String>, container: impl Into<String>) -> Self {
-        Self {
-            cli,
-            network: network.into(),
-            container: container.into(),
-            args: ArgBuilder::cmd(&["network", "disconnect"]),
-        }
-    }
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        let mut a = self.args;
-        a.push(&self.network);
-        a.push(&self.container);
-        self.cli.execute(&a).await
-    }
-}
-crate::impl_builder_opts!(NetworkDisconnectBuilder);

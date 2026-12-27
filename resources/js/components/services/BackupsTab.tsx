@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { describeCron } from '../../lib/cron';
-import { cn } from '../../lib/utils';
 import {
     CardMenu,
     RowTile,
@@ -35,6 +34,7 @@ import { BackupHistorySheet } from './BackupHistorySheet';
 import { BackupLogSheet } from './BackupLogSheet';
 import { BackupSheet, deleteBackup, runBackup } from './BackupSheet';
 import { RestoreSheet, type RestoreTarget } from './RestoreSheet';
+import { EnabledLabel, LastRunLabel } from './JobStatus';
 import { ListEmpty } from './SettingsSheet';
 import { Button } from '../ui/button';
 import {
@@ -44,7 +44,7 @@ import {
     type ServiceDetail,
     type ServiceMountItem,
 } from './types';
-import { DataTable, PaginationFooter, Th, Tr, Td, usePagination, CellTitle, CellIcon, StatusBadge } from '../ui/table';
+import { DataTable, PaginationFooter, Th, Tr, Td, usePagination, CellTitle, CellIcon } from '../ui/table';
 
 const sourceLabel = (b: ServiceBackupItem) =>
     b.compose_service ? `${b.compose_service} (${b.db_type})` : b.volume_name;
@@ -59,56 +59,6 @@ const destinationLabel = (b: ServiceBackupItem, destinations: DestinationItem[])
 };
 
 const backupPath = (b: ServiceBackupItem) => `${sourceLabel(b)} → ${prefixLabel(b)}`;
-
-function StatusChip({ enabled }: { enabled: boolean }) {
-    return (
-        <span className="flex shrink-0 items-center gap-1.5">
-            <span
-                aria-hidden
-                className={cn('size-1.5 rounded-full', enabled ? 'bg-emerald-500' : 'bg-muted-foreground/40')}
-            />
-            <span className="font-medium text-foreground">{enabled ? 'Active' : 'Paused'}</span>
-        </span>
-    );
-}
-
-function CardStatus({ enabled, status, output }: { enabled: boolean; status: string | null; output?: string | null }) {
-    if (!enabled || !status) {
-        return <StatusChip enabled={enabled} />;
-    }
-
-    return (
-        <span title={output ?? undefined} className="flex min-w-0 shrink-0 items-center gap-1.5">
-            <span
-                aria-hidden
-                className={cn(
-                    'size-1.5 rounded-full',
-                    status === 'succeeded'
-                        ? 'bg-emerald-500'
-                        : status === 'failed'
-                          ? 'bg-red-500'
-                          : 'bg-muted-foreground/40',
-                )}
-            />
-            <span>{status === 'succeeded' ? 'Last run ok' : `Last run ${status}`}</span>
-        </span>
-    );
-}
-
-function LastRun({ backup }: { backup: ServiceBackupItem }) {
-    if (!backup.last_status) {
-        return null;
-    }
-    const tone = backup.last_status === 'succeeded' ? 'success' : 'neutral';
-
-    return (
-        <span title={backup.last_output ?? undefined}>
-            <StatusBadge tone={tone}>
-                {backup.last_status === 'succeeded' ? 'Last run ok' : `Last run ${backup.last_status}`}
-            </StatusBadge>
-        </span>
-    );
-}
 
 function BackupTile() {
     return (
@@ -277,14 +227,15 @@ export function BackupsTab({
                                 </div>
                             </CardBody>
                             <CardFooter at={b.updated_at ?? b.created_at}>
-                                <CardStatus enabled={b.enabled} status={b.last_status} output={b.last_output} />
+                                <EnabledLabel enabled={b.enabled} className="font-medium text-foreground" />
+                                {b.last_status && <LastRunLabel status={b.last_status} output={b.last_output} />}
                             </CardFooter>
                         </ViewCard>
                     ))}
                 </ViewGrid>
             ) : (
                 <DataTable
-                    storageKey="service-backups"
+                    storageKey="service-backups-columns"
                     head={
                         <>
                             <Th first>Name</Th>
@@ -293,6 +244,7 @@ export function BackupsTab({
                                 Schedule
                             </Th>
                             <Th width={110}>State</Th>
+                            <Th width={130}>Last run</Th>
                             <Th align="right" width={64}>
                                 Actions
                             </Th>
@@ -321,10 +273,14 @@ export function BackupsTab({
                                 </span>
                             </Td>
                             <Td>
-                                <StatusBadge tone={b.enabled ? 'success' : 'neutral'}>
-                                    {b.enabled ? 'Active' : 'Paused'}
-                                </StatusBadge>
-                                <LastRun backup={b} />
+                                <EnabledLabel enabled={b.enabled} />
+                            </Td>
+                            <Td muted>
+                                {b.last_status ? (
+                                    <LastRunLabel status={b.last_status} output={b.last_output} />
+                                ) : (
+                                    'Never run'
+                                )}
                             </Td>
                             <Td align="right">
                                 <RowMenu label={b.name} onEdit={() => openEdit(b)} onDelete={() => deleteBackup(b.id)}>

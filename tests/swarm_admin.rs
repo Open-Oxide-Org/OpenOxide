@@ -1,10 +1,9 @@
-use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
 use app::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerStatus, User};
 use app::services::log_files::{self, LogKind};
-use app::services::swarm_admin::{
-    AddressPool, CertExpiry, RecoveryConfirmation, RecoveryError, Subnet, UnlockKey, check_lost_majority,
+use app::services::swarm::admin::{
+    AddressPool, CertExpiry, Ipv4Net, RecoveryConfirmation, RecoveryError, UnlockKey, check_lost_majority,
     force_new_cluster, is_quorum_loss, rotate_ca, set_autolock,
 };
 use laravel::model::{create, update};
@@ -58,14 +57,16 @@ fn swarm_init_sends_every_address_pool() {
 
 #[test]
 fn an_address_pool_is_checked_and_added_to_init() {
-    let subnet = |network: [u8; 4], prefix| Subnet {
-        network: Ipv4Addr::from(network),
-        prefix,
-    };
+    let subnet = |network: [u8; 4], prefix| Ipv4Net::new(network.into(), prefix).unwrap();
     assert!(AddressPool::new(vec![], 24).is_err());
     assert!(AddressPool::new(vec![subnet([10, 20, 0, 0], 16)], 30).is_err());
     assert!(AddressPool::new(vec![subnet([10, 20, 0, 0], 26)], 24).is_err());
     assert!(AddressPool::new(vec![subnet([10, 20, 0, 1], 16)], 24).is_err());
+    assert_eq!(
+        AddressPool::new(vec![subnet([10, 0, 0, 0], 8), subnet([10, 20, 0, 0], 16)], 24)
+            .map_err(|error| error.to_string()),
+        Err("10.20.0.0/16 overlaps 10.0.0.0/8.".to_string())
+    );
 
     let pool = AddressPool::new(vec![subnet([10, 20, 0, 0], 16)], 24).unwrap();
     let cli = DockerCli::new_local();
@@ -143,7 +144,7 @@ async fn host<T>(
                 .get()
                 .await?;
             for mut command in pending {
-                let sent = command.payload.clone();
+                let sent = command.payload.clone().into_inner();
                 let (code, output) = reply(&sent);
                 seen.lock().unwrap().push(sent);
                 let log_path = LogKind::AgentCommand.path(command.id);
@@ -251,5 +252,28 @@ async fn autolock_returns_the_key_and_ca_rotation_does_not_wait(_app: Applicatio
     let (rotated, sent) = host(rotate_ca(&server, Some(CertExpiry::hours(720).unwrap())), reply).await?;
     assert_eq!(rotated, Ok(()));
     assert!(sent[0].contains("--rotate") && sent[0].contains("--detach") && sent[0].contains("720h"));
+    Ok(())
+}
+
+fn refuses_removal_of_a_node_already_gone(command: &str) -> (i32, &'static str) {
+    if command.contains(r#""rm""#) {
+        (1, "node ghost is not down and can't be removed")
+    } else {
+        (0, "")
+    }
+}
+
+#[laravel::test]
+async fn a_left_node_that_is_no_longer_listed_is_not_retried(_app: Application) -> laravel::Result<()> {
+    let server = manager(&owner().await?, "m1").await?;
+    let docker = app::services::swarm::docker(&server).unwrap();
+
+    let ((), seen) = host(
+        app::services::swarm::forget_left_node(&docker, "ghost"),
+        refuses_removal_of_a_node_already_gone,
+    )
+    .await?;
+
+    assert_eq!(seen.iter().filter(|command| command.contains(r#""rm""#)).count(), 1);
     Ok(())
 }

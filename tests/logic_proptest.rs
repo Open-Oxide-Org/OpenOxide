@@ -6,8 +6,8 @@ use std::net::Ipv4Addr;
 
 use app::console::is_due;
 use app::models::{DeploymentStatus, Service, ServiceDomain, ServiceKind, User};
-use app::services::public_ip::public_ipv4;
 use app::services::routing::{self, valid_host};
+use app::services::server::public_ip::public_ipv4;
 use app::services::templates::{ResolveOptions, resolve_template_toml_with};
 use laravel::model::create;
 use laravel::testing::prelude::*;

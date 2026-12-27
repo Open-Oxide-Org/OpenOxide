@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use laravel::model::update;
 use laravel::time::{Dates, Timestamp, ToSpan};
+use subtle::ConstantTimeEq;
 
 use crate::config::agent::Agent;
 use crate::models::{AgentRelease, AgentStatus, Server};
@@ -130,7 +131,7 @@ pub async fn authenticate_token(presented: &str) -> Option<Server> {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.ct_eq(b).into()
 }
 
 /// The latest published version, spelled as the host reports it when that is the build it runs.

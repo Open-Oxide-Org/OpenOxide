@@ -12,6 +12,7 @@ export type ServiceTabId =
     | 'Volume Backups'
     | 'Backups'
     | 'Logs'
+    | 'Files'
     | 'Monitoring'
     | 'Analytics'
     | 'Schedules'
@@ -87,6 +88,10 @@ export function databaseEngine(service: Pick<ServiceDetail, 'db_kind' | 'image'>
 export const isStack = (service: Pick<ServiceDetail, 'kind' | 'compose_type'>) =>
     service.kind === 'compose' && service.compose_type?.toUpperCase() === 'STACK';
 
+/** Whether the containers are Swarm tasks, which may run on any node. */
+export const runsSwarmTasks = (service: ServiceDetail) =>
+    service.kind === 'compose' ? isStack(service) : service.deploy_mode === 'swarm' && !isLibsql(service);
+
 /** The host collects no metrics or queries for MySQL and MariaDB. */
 export const hasInsights = (engine: DatabaseEngine) => engine !== 'mysql' && engine !== 'mariadb';
 
@@ -95,6 +100,7 @@ export function tabsForService(
     service: ServiceDetail,
     hasDatabase = false,
     hasInsightsDatabase = false,
+    canBrowseFiles = false,
 ): readonly ServiceTabId[] {
     let tabs = service.kind === 'compose' ? COMPOSE_TABS : service.kind === 'database' ? DATABASE_TABS : APP_TABS;
     if (hasDatabase && service.kind !== 'database') tabs = [tabs[0], 'Studio', ...tabs.slice(1)];
@@ -102,9 +108,11 @@ export function tabsForService(
         const at = tabs.indexOf('Monitoring') + 1;
         tabs = [...tabs.slice(0, at), 'DB Metrics', 'Queries', ...tabs.slice(at)];
     }
-    const swarmTasks =
-        service.kind === 'compose' ? isStack(service) : service.deploy_mode === 'swarm' && !isLibsql(service);
-    if (!swarmTasks) return tabs;
+    if (canBrowseFiles) {
+        const at = tabs.indexOf('Logs') + 1;
+        tabs = [...tabs.slice(0, at), 'Files', ...tabs.slice(at)];
+    }
+    if (!runsSwarmTasks(service)) return tabs;
     const at = tabs.indexOf('Deployments') + 1;
     return [...tabs.slice(0, at), 'Swarm Tasks', ...tabs.slice(at)];
 }

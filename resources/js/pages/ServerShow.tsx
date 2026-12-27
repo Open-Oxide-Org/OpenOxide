@@ -5,26 +5,30 @@ import {
     Boxes,
     BrushCleaning,
     Download,
+    FolderOpen,
     LayoutDashboard,
     MoreVertical,
     Package,
     RefreshCw,
+    ShieldBan,
     ShieldCheck,
     Terminal,
     Trash2,
     Wrench,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ServerTerminalModal } from '../components/lazy';
 import { ConfirmDialog, ToolbarButton } from '../components/ListKit';
 import { OsLogo } from '../components/OsLogo';
 import { ForceRemoveDialog } from '../components/servers/ForceRemoveDialog';
-//X from '../components/OsLogo';
 import { type MetricSample, percentOf } from '../components/servers/ServerMonitoring';
 import { type ServerApplication, StateDot } from '../components/servers/ServerSections';
 import { AppsSection } from '../components/servers/show/AppsSection';
 import { CleanupSection } from '../components/servers/show/CleanupSection';
-import { ContainersSection } from '../components/servers/show/ContainersSection';
+import { DockerSection } from '../components/servers/show/docker/DockerSection';
+import { DOCKER_VIEWS, type DockerView } from '../components/servers/show/docker/types';
+import { Fail2BanSection } from '../components/servers/show/Fail2BanSection';
+import { FileTreeSection } from '../components/servers/show/FileTreeSection';
 import { FirewallSection } from '../components/servers/show/FirewallSection';
 import { type MonitoringRange, MonitoringSection, RangeSwitcher } from '../components/servers/show/MonitoringSection';
 import { OverviewSection } from '../components/servers/show/OverviewSection';
@@ -73,24 +77,48 @@ interface ServerRecord {
 const SECTIONS = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard, description: null },
     { id: 'services', label: 'Services', icon: Package, description: 'Services deployed on this server.' },
-    { id: 'containers', label: 'Containers', icon: Boxes, description: 'Docker containers running on this server.' },
+    { id: 'docker', label: 'Docker', icon: Boxes, description: 'Docker resources on this server.' },
+    {
+        id: 'files',
+        label: 'Files',
+        icon: FolderOpen,
+        description: 'Browse and edit files on this server.',
+        admin: true,
+    },
     { id: 'monitoring', label: 'Monitoring', icon: Activity, description: 'Resource usage and host metrics.' },
     { id: 'firewall', label: 'Firewall', icon: ShieldCheck, description: 'Firewall rules and listening ports.' },
+    { id: 'fail2ban', label: 'Fail2Ban', icon: ShieldBan, description: 'Banned addresses and jails.', admin: true },
     { id: 'updates', label: 'Updates', icon: Download, description: 'System packages.' },
 ] as const;
 
 type SectionId = (typeof SECTIONS)[number]['id'];
 
-const isSection = (value: string): value is SectionId => SECTIONS.some((section) => section.id === value);
+const sectionsFor = (canAdminister: boolean) => SECTIONS.filter((section) => canAdminister || !('admin' in section));
+
+// Opened sections stay mounted while hidden, and live readings re-render the page every few seconds.
+const Firewall = memo(FirewallSection);
+const Fail2Ban = memo(Fail2BanSection);
+const Files = memo(FileTreeSection);
+const Docker = memo(DockerSection);
+const Updates = memo(UpdatesSection);
 
 const CLEANUP_HASH = '#cleanup';
+
+/** `#docker/images` names a section and its segment; `#containers` is the Docker tab's old address. */
+function parseHash(hash: string): { section: string; view: DockerView | null } {
+    if (hash === 'containers') return { section: 'docker', view: 'containers' };
+    const [section, segment] = hash.split('/');
+    return { section, view: DOCKER_VIEWS.find((view) => view === segment) ?? null };
+}
+
+const sectionHash = (section: string, view: DockerView) => (section === 'docker' ? `#docker/${view}` : `#${section}`);
 
 const replaceHash = (hash: string) => window.history.replaceState(window.history.state, '', hash);
 
 const SERVER_STATE = {
     online: 'running',
     offline: 'failed',
-    pending: 'idle',
+    pending: 'building',
 } as const;
 /** An hour of pushed samples. */
 const PUSHED_POINTS = 720;
@@ -114,10 +142,18 @@ function ServerShowPage({
     range: MonitoringRange | null;
     canAdminister: boolean;
 }) {
+    const sections = useMemo(() => sectionsFor(canAdminister), [canAdminister]);
+    const isSection = useCallback(
+        (value: string): value is SectionId => sections.some(({ id }) => id === value),
+        [sections],
+    );
     const [section, setSection] = useState<SectionId>(() => {
-        const hash = window.location.hash.slice(1);
-        return isSection(hash) ? hash : 'overview';
+        const { section } = parseHash(window.location.hash.slice(1));
+        return isSection(section) ? section : 'overview';
     });
+    const [dockerView, setDockerView] = useState<DockerView>(
+        () => parseHash(window.location.hash.slice(1)).view ?? 'containers',
+    );
     const [terminal, setTerminal] = useState(false);
     const [cleanup, setCleanup] = useState(() => window.location.hash === CLEANUP_HASH);
     const [confirmDelete, setConfirmDelete] = useState(false);
@@ -125,6 +161,8 @@ function ServerShowPage({
     const [testing, setTesting] = useState(false);
     // A section that owns its page action renders it into the header.
     const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null);
+    // A section that drills into one of its items replaces the title with where that is.
+    const [titleSlot, setTitleSlot] = useState<HTMLDivElement | null>(null);
 
     const { metricsFor, feeds: metricFeeds } = useLiveServerMetrics([server.id]);
     const { serverContainers, feeds: containerFeeds } = useLiveContainers([server.id]);
@@ -215,27 +253,41 @@ function ServerShowPage({
     const { label, description } = SECTIONS.find(({ id }) => id === section) ?? SECTIONS[0];
     const title = section === 'overview' ? server.name : label;
 
-    const selectSection = useCallback((id: string) => {
-        if (!isSection(id)) return;
-        setSection(id);
-        replaceHash(`#${id}`);
+    const selectSection = useCallback(
+        (target: string) => {
+            const { section: id, view } = parseHash(target);
+            if (!isSection(id)) return;
+            setSection(id);
+            if (view) setDockerView(view);
+            replaceHash(sectionHash(id, view ?? dockerView));
+        },
+        [isSection, dockerView],
+    );
+
+    const selectDockerView = useCallback((view: DockerView) => {
+        setDockerView(view);
+        replaceHash(sectionHash('docker', view));
     }, []);
 
-    const toggleCleanup = (open: boolean) => {
-        setCleanup(open);
-        replaceHash(open ? CLEANUP_HASH : `#${section}`);
-    };
+    const toggleCleanup = useCallback(
+        (open: boolean) => {
+            setCleanup(open);
+            replaceHash(open ? CLEANUP_HASH : sectionHash(section, dockerView));
+        },
+        [section, dockerView],
+    );
+    const openCleanup = useCallback(() => toggleCleanup(true), [toggleCleanup]);
 
     useEffect(() => {
         setPageContext({
             label: 'Server',
             backHref: '/servers',
-            items: SECTIONS.map(({ id, label, icon }) => ({ id, label, icon })),
+            items: sections.map(({ id, label, icon }) => ({ id, label, icon })),
             active: section,
             breadcrumbs: [{ label: 'Servers', href: '/servers' }, { label: server.name }],
             onSelect: selectSection,
         });
-    }, [section, server.name, selectSection]);
+    }, [section, sections, server.name, selectSection]);
     useEffect(() => () => setPageContext(null), []);
 
     const testConnection = () =>
@@ -269,7 +321,8 @@ function ServerShowPage({
                                 <OsLogo osInfo={server.os_info} />
                             </div>
                         )}
-                        <div className="min-w-0">
+                        <div ref={setTitleSlot} className="peer min-w-0 empty:hidden" />
+                        <div className="min-w-0 peer-[:not(:empty)]:hidden">
                             <h2 className="truncate text-xl/7 font-semibold tracking-[-0.02em] text-foreground">
                                 {title}
                             </h2>
@@ -292,7 +345,10 @@ function ServerShowPage({
                             )}
                         </div>
                     </div>
-                    {(section === 'firewall' || section === 'updates') && (
+                    {(section === 'firewall' ||
+                        section === 'fail2ban' ||
+                        section === 'updates' ||
+                        (section === 'docker' && canAdminister)) && (
                         <div ref={setHeaderSlot} className="flex shrink-0 items-center gap-2" />
                     )}
                     {section === 'monitoring' && (
@@ -327,17 +383,19 @@ function ServerShowPage({
                             >
                                 <TestConnectionIcon testing={testing} className="size-4" />
                             </Button>
-                            <Button
-                                type="button"
-                                variant="outline"
-                                size="icon"
-                                className="size-8"
-                                aria-label="Terminal"
-                                title="Terminal"
-                                onClick={() => setTerminal(true)}
-                            >
-                                <Terminal />
-                            </Button>
+                            {canAdminister && (
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon"
+                                    className="size-8"
+                                    aria-label="Terminal"
+                                    title="Terminal"
+                                    onClick={() => setTerminal(true)}
+                                >
+                                    <Terminal />
+                                </Button>
+                            )}
                             <Button
                                 type="button"
                                 variant="outline"
@@ -410,7 +468,6 @@ function ServerShowPage({
                     />
                 )}
                 {section === 'services' && <AppsSection applications={applications} />}
-                {section === 'containers' && <ContainersSection containers={containers} applications={applications} />}
                 {section === 'monitoring' && (
                     <MonitoringSection
                         samples={samples}
@@ -425,8 +482,22 @@ function ServerShowPage({
                     />
                 )}
                 {/* Mounted once opened so the SSH lookups run only when someone asks for them. */}
+                <Lazy active={section === 'docker'}>
+                    <Docker
+                        server={server}
+                        active={section === 'docker'}
+                        canAdminister={canAdminister}
+                        view={dockerView}
+                        onViewChange={selectDockerView}
+                        headerSlot={section === 'docker' ? headerSlot : null}
+                        titleSlot={section === 'docker' ? titleSlot : null}
+                        onCleanup={openCleanup}
+                        containers={containers}
+                        applications={applications}
+                    />
+                </Lazy>
                 <Lazy active={section === 'firewall'}>
-                    <FirewallSection
+                    <Firewall
                         serverId={server.id}
                         serverName={server.name}
                         sshPort={server.port}
@@ -435,8 +506,20 @@ function ServerShowPage({
                         active={section === 'firewall'}
                     />
                 </Lazy>
+                <Lazy active={section === 'fail2ban'}>
+                    <Fail2Ban
+                        active={section === 'fail2ban'}
+                        serverId={server.id}
+                        serverName={server.name}
+                        canAdminister={canAdminister}
+                        headerSlot={section === 'fail2ban' ? headerSlot : null}
+                    />
+                </Lazy>
+                <Lazy active={section === 'files'}>
+                    <Files serverId={server.id} canAdminister={canAdminister} active={section === 'files'} />
+                </Lazy>
                 <Lazy active={section === 'updates'}>
-                    <UpdatesSection
+                    <Updates
                         server={server}
                         canAdminister={canAdminister}
                         headerSlot={section === 'updates' ? headerSlot : null}
@@ -455,7 +538,7 @@ function ServerShowPage({
                         <SheetDescription>Reclaim unused Docker disk space.</SheetDescription>
                     </SheetHeader>
                     <div className="flex min-h-0 flex-1 flex-col px-6 py-5">
-                        <CleanupSection serverId={server.id} active={cleanup} />
+                        <CleanupSection serverId={server.id} active={cleanup} canAdminister={canAdminister} />
                     </div>
                 </SheetContent>
             </Sheet>
@@ -474,11 +557,9 @@ function ServerShowPage({
 
 function Lazy({ active, children }: { active: boolean; children: React.ReactNode }) {
     const [opened, setOpened] = useState(active);
-    useEffect(() => {
-        if (active) setOpened(true);
-    }, [active]);
+    if (active && !opened) setOpened(true);
 
-    return opened || active ? (
+    return opened ? (
         <div hidden={!active} className="flex min-h-0 flex-1 flex-col">
             {children}
         </div>

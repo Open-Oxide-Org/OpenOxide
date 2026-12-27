@@ -11,8 +11,8 @@ use crate::jobs::RunSchedule;
 use crate::models::{
     AuditChange, Project, Schedule, ScheduleRunRecord, ScheduleScope, ScheduleStatus, Server, Service, User,
 };
-use crate::services::local_server;
 use crate::services::log_files::{self, LogKind};
+use crate::services::server;
 
 /// The server a schedule runs on: its service's server, its own server, or the panel host, always
 /// owned by the schedule's owner.
@@ -51,7 +51,7 @@ pub async fn target_server(schedule: &Schedule) -> laravel::Result<Option<Server
 
 /// The user's own panel host, which panel schedules run on.
 pub async fn panel_server(user: &User) -> laravel::Result<Server> {
-    local_server::ensure(user).await?;
+    server::local::ensure(user).await?;
 
     Server::query()
         .filter(Server::user_id.eq(user.id) & Server::is_local.eq(Some(true)))

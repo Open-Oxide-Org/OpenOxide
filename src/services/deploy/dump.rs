@@ -1,3 +1,7 @@
+use os::OsCli;
+use os::docker::DockerCli;
+use os::docker::query::filter::{ContainerFilter, ContainerStatus};
+use os::exec::CommandExecutor;
 use platform::utils::backup::database::Scratch;
 use platform::utils::backup::database::{BackupRunner, ContainerTarget, DatabaseDumper, DbCredentials, S3Destination};
 
@@ -17,10 +21,6 @@ pub struct DatabaseDump {
 impl DatabaseDump {
     pub fn of(service: &Service) -> Result<Self, String> {
         let engine = Engine::of(service.db_kind.as_deref(), service.image.as_deref())?;
-        let image = service
-            .image
-            .clone()
-            .unwrap_or_else(|| engine.default_image().to_string());
         let password = service
             .db_password_encrypted
             .as_ref()
@@ -74,7 +74,7 @@ impl DatabaseDump {
             dumper,
             scratch: Some(Scratch {
                 host_dir: data_dir(service.id),
-                container_dir: engine.data_path(&image).trim_end_matches('/').to_string(),
+                container_dir: engine.data_path().to_string(),
             }),
             compose: None,
         })
@@ -175,11 +175,40 @@ impl DatabaseDump {
         }
     }
 
-    pub fn runner<'a>(
-        &'a self,
-        executor: &'a os::exec::CommandExecutor,
-        destination: &'a S3Destination,
-    ) -> BackupRunner<'a> {
+    /// Where a dump is staged. A Postgres image decides where its data is mounted, so that is read
+    /// from the running container; only the gRPC host, which cannot pipe, needs it.
+    pub async fn located_scratch(&self, executor: &CommandExecutor) -> Option<Scratch> {
+        let mut scratch = self.scratch.clone()?;
+        let stages = matches!(executor, CommandExecutor::Agent(_));
+        if stages && matches!(self.dumper, DatabaseDumper::Postgres { .. }) {
+            let docker = OsCli::new(executor).docker();
+            if let Some(mounted) = self.data_mount(&docker, &scratch.host_dir).await {
+                scratch.container_dir = mounted;
+            }
+        }
+        Some(scratch)
+    }
+
+    async fn data_mount(&self, docker: &DockerCli, host_dir: &str) -> Option<String> {
+        for filter in self.dumper.container_filters() {
+            let running = docker
+                .containers()
+                .ps()
+                .filter(ContainerFilter::Status(ContainerStatus::Running))
+                .filter(filter)
+                .list()
+                .await
+                .ok()?;
+            if let Some(container) = running.first() {
+                let inspected = docker.containers().inspect(&container.id).await.ok()?;
+                let mount = inspected.mounts.into_iter().find(|mount| mount.source == host_dir)?;
+                return Some(mount.destination.trim_end_matches('/').to_string());
+            }
+        }
+        None
+    }
+
+    pub fn runner<'a>(&'a self, executor: &'a CommandExecutor, destination: &'a S3Destination) -> BackupRunner<'a> {
         let mut runner = BackupRunner::new(executor, &self.dumper, destination);
         if let Some(scratch) = &self.scratch {
             runner = runner.staged_through(scratch.clone());

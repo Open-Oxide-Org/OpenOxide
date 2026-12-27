@@ -15,8 +15,8 @@ use crate::http::dto::certificates::{
 use crate::http::dto::pagination::{PageQuery, ResultList};
 use crate::jobs::RemoveCertificate;
 use crate::models::{AuditChange, Certificate, CertificatePolicy, CertificateRenewal, Server, User, Workspace};
-use crate::services::certificates::{Pair, PairError, check_pair, expiry, parse_domains, self_signed};
-use crate::services::local_server;
+use crate::services::domains::certificates::{Pair, PairError, check_pair, expiry, parse_domains, self_signed};
+use crate::services::server;
 
 fn slugify_path(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -60,7 +60,7 @@ fn to_view(cert: Certificate) -> CertificateView {
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
-    local_server::ensure(&user).await?;
+    server::local::ensure(&user).await?;
 
     let (certificates, servers) = tokio::try_join!(
         Certificate::query()
@@ -132,7 +132,7 @@ pub async fn store(
         invalid!(certificate_path => "A certificate with this directory already exists.");
     }
 
-    Server::ensure_owned(user.id, form.server_id).await?;
+    actions::servers::ensure_usable(&user, Some(workspace.id()), form.server_id).await?;
 
     let certificate = create!(Certificate {
         user_id: user.id,
@@ -206,7 +206,10 @@ pub async fn update(
 
     let server_id = match form.server_id.present() {
         Some(&sent) => {
-            Server::ensure_owned(user.id, sent).await?;
+            // An unchanged choice is not checked again, so an older record stays editable.
+            if sent != certificate.server_id {
+                actions::servers::ensure_usable(&user, certificate.workspace_id, sent).await?;
+            }
             sent
         }
         None => certificate.server_id,

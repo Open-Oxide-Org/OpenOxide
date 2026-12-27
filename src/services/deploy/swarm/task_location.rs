@@ -3,13 +3,14 @@
 
 use std::time::Duration;
 
-use os::docker::DockerCli;
+use os::docker::error::{DockerObject, message_is_missing};
+use os::docker::{DockerCli, TaskState};
 
 use super::rollout::{Task, tasks};
 use super::stack_name;
 use crate::models::{Server, Service, ServiceKind};
 use crate::services::deploy::stack::{stack_containers, stack_services};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm::{self, SwarmNode};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,7 +41,7 @@ pub fn member_of<'a>(stack: &str, task_name: &'a str) -> Option<&'a str> {
 }
 
 pub fn is_running(task: &Task) -> bool {
-    task.desired_state.eq_ignore_ascii_case("running") && task.current_state.starts_with("Running")
+    task.desired_state.eq_ignore_ascii_case("running") && TaskState::parse(&task.current_state) == TaskState::Running
 }
 
 /// Every task of the service, or of one member of its stack. A stack that was removed has none.
@@ -60,7 +61,7 @@ pub async fn service_tasks(
     for name in names {
         match tasks(docker, &name).await {
             Ok(listed) => found.extend(listed),
-            Err(error) if error.contains("no such service") => {}
+            Err(error) if message_is_missing(&error, DockerObject::Service, &name) => {}
             Err(error) => return Err(error),
         }
     }

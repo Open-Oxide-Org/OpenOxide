@@ -4,7 +4,7 @@ use laravel::http::client;
 
 use crate::models::Server;
 use crate::services::deploy::{RegistryLogin, docker_login};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,7 +61,7 @@ pub async fn sign_in_from(server: &Server, registry: &RegistryLogin) -> Result<S
     match tokio::time::timeout(LOGIN_TIMEOUT, attempt).await {
         Ok(Ok(())) => Ok(format!("docker login succeeded on {name}.")),
         Ok(Err(error)) => {
-            Err(format!("Could not sign in from {name}: {error}").replace(&registry.password, "********"))
+            Err(format!("Could not sign in from {name}: {error}").replace(registry.password.expose(), "********"))
         }
         Err(_) => Err(format!(
             "docker login on {name} timed out after {}s.",

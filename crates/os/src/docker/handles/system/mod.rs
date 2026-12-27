@@ -1,7 +1,7 @@
 use crate::docker::{DockerCli, DockerResult, DockerVersion};
 
 pub use build_cache_prune::DockerBuildCachePruneBuilder;
-pub use df::DockerSystemDfBuilder;
+pub use df::{DockerSystemDfBuilder, DockerSystemDfVerboseBuilder};
 pub use events::SystemEventsBuilder;
 pub use info::SystemInfoBuilder;
 pub use login::SystemLoginBuilder;

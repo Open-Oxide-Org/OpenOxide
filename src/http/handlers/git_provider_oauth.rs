@@ -6,7 +6,7 @@ use laravel::url;
 use crate::http::dto::git_providers::OauthCallbackQuery;
 use crate::http::handlers::git_providers;
 use crate::models::{GitProvider, GitProviderPolicy, User};
-use crate::services::{git, git_oauth};
+use crate::services::git;
 
 const PENDING: &str = "git_oauth";
 pub const CALLBACK_PATH: &str = "/git-providers/oauth/callback";
@@ -38,7 +38,7 @@ pub async fn create(
         state: uuid::Uuid::new_v4().simple().to_string(),
         redirect_uri: url::to(CALLBACK_PATH),
     };
-    let target = match git_oauth::authorization_url(&git_provider, &pending.redirect_uri, &pending.state) {
+    let target = match git::oauth::authorization_url(&git_provider, &pending.redirect_uri, &pending.state) {
         Ok(target) => target,
         Err(message) => return Ok(back(message)),
     };
@@ -68,7 +68,7 @@ pub async fn store(
     }
 
     Ok(
-        match git_oauth::exchange_code(&mut git_provider, code, &pending.redirect_uri).await {
+        match git::oauth::exchange_code(&mut git_provider, code, &pending.redirect_uri).await {
             Ok(()) => back("Git provider authorized."),
             Err(message) => back(message),
         },
@@ -84,7 +84,7 @@ pub async fn update(
         return Ok(back(git::BITBUCKET_DISABLED));
     }
 
-    Ok(match git_oauth::refresh(&mut git_provider).await {
+    Ok(match git::oauth::refresh(&mut git_provider).await {
         Ok(()) => back("Access token refreshed."),
         Err(message) => back(message),
     })

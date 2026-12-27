@@ -2,7 +2,8 @@ use laravel::queue::{Queueable, job};
 
 use crate::models::Server;
 use crate::models::server_cleanup::{CleanupTrigger, ServerCleanupSettings};
-use crate::services::server_cleanup::{self, CleanupError};
+use crate::services::server;
+use crate::services::server::cleanup::CleanupError;
 
 #[derive(Queueable)]
 pub struct RunServerCleanup {
@@ -27,7 +28,7 @@ impl RunServerCleanup {
             return Ok(());
         };
 
-        match server_cleanup::run_cleanup(&server, &settings.targets.0, CleanupTrigger::Schedule).await {
+        match server::cleanup::run_cleanup(&server, &settings.targets.0, CleanupTrigger::Schedule).await {
             Ok(_) => Ok(()),
             Err(CleanupError::Failed(error)) => Err(error),
             Err(skipped) => {

@@ -122,11 +122,14 @@ function IconButton({
 
 export function FirewallSection({ active, ...server }: ServerFacts & { active: boolean }) {
     const { serverId } = server;
-    const { result, loading, reload } = useInspection<FirewallReport>(`/servers/${serverId}/firewall`, active);
+    const { result, loading, reload } = useInspection<FirewallReport>(`/servers/${serverId}/firewall`, active, {
+        cached: true,
+    });
 
     if (result === null) {
         return (
             <TableEmpty
+                className="appear-late flex-1"
                 icon={<Loader2 className="size-8 animate-spin" strokeWidth={1.5} />}
                 title="Asking the server…"
                 hint="This can take a few seconds."

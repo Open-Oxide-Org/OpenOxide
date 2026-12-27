@@ -3,18 +3,31 @@
 //! streamed so `docker logs -f` style endpoints work under the invocation deadline.
 
 use super::exec::Policy;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper::header::{self, HeaderName, HeaderValue};
+use hyper::http::uri::PathAndQuery;
+use hyper::rt::ReadBufCursor;
 use serde::Deserialize;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 pub const MAX_BODY_BYTES: usize = 1 << 20;
 const MAX_HEAD_BYTES: usize = 32 * 1024;
+const MAX_RESPONSE_HEADERS: usize = 1024;
 /// Cancellation is checked between reads. A quiet connection is woken less and less often, up to
 /// `IDLE_SLICE`, which bounds how late a cancellation is noticed.
 const FIRST_SLICE: Duration = Duration::from_millis(100);
@@ -78,20 +91,18 @@ enum Conn {
 }
 
 impl Conn {
-    fn set_read_timeout(&self, d: Duration) {
-        let d = Some(d.max(Duration::from_millis(1)));
-        let _ = match self {
-            Conn::Unix(s) => s.set_read_timeout(d),
-            Conn::Tcp(s) => s.set_read_timeout(d),
-        };
+    fn set_nonblocking(&self) -> std::io::Result<()> {
+        match self {
+            Conn::Unix(s) => s.set_nonblocking(true),
+            Conn::Tcp(s) => s.set_nonblocking(true),
+        }
     }
 
-    fn set_write_timeout(&self, d: Duration) {
-        let d = Some(d.max(Duration::from_millis(1)));
-        let _ = match self {
-            Conn::Unix(s) => s.set_write_timeout(d),
-            Conn::Tcp(s) => s.set_write_timeout(d),
-        };
+    fn fd(&self) -> RawFd {
+        match self {
+            Conn::Unix(s) => s.as_raw_fd(),
+            Conn::Tcp(s) => s.as_raw_fd(),
+        }
     }
 }
 impl Read for Conn {
@@ -111,6 +122,89 @@ impl Write for Conn {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// What the socket last did, seen from outside the connection that owns it.
+#[derive(Default)]
+struct SocketState {
+    read_blocked: Cell<bool>,
+    write_blocked: Cell<bool>,
+    closed: Cell<bool>,
+    failed: RefCell<Option<(&'static str, std::io::Error)>>,
+}
+
+/// A non-blocking socket as `hyper` sees it; [`Driver`] waits for readiness instead of a reactor.
+struct Socket {
+    conn: Conn,
+    state: Rc<SocketState>,
+}
+
+impl Socket {
+    fn attempt<T>(
+        &mut self,
+        context: &'static str,
+        blocked: fn(&SocketState) -> &Cell<bool>,
+        mut operation: impl FnMut(&mut Conn) -> std::io::Result<T>,
+    ) -> Poll<std::io::Result<T>> {
+        loop {
+            match operation(&mut self.conn) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    blocked(&self.state).set(true);
+                    return Poll::Pending;
+                }
+                Err(e) => {
+                    let kind = e.kind();
+                    self.state.failed.replace(Some((context, e)));
+                    return Poll::Ready(Err(kind.into()));
+                }
+                Ok(done) => return Poll::Ready(Ok(done)),
+            }
+        }
+    }
+}
+
+impl hyper::rt::Read for Socket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        mut into: ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut buf = [0u8; 16 * 1024];
+        let room = into.remaining().min(buf.len());
+        match self.attempt("read", |s| &s.read_blocked, |conn| conn.read(&mut buf[..room])) {
+            Poll::Ready(Ok(n)) => {
+                self.state.closed.set(n == 0 && room > 0);
+                into.put_slice(&buf[..n]);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl hyper::rt::Write for Socket {
+    fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        self.attempt("write", |s| &s.write_blocked, |conn| conn.write(buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -228,184 +322,198 @@ pub fn request(
     let left = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
     let wanted = req.timeout_ms.map(Duration::from_millis).unwrap_or(left(deadline));
     let deadline = deadline.min(Instant::now() + wanted);
-    let (mut conn, host) = connect(policy, req, deadline, cancelled)?;
-    conn.set_write_timeout(left(deadline));
+    let (conn, host) = connect(policy, req, deadline, cancelled)?;
+    let message = message(req, &method, &host)?;
+    conn.set_nonblocking().map_err(io_error("connect"))?;
 
-    let body = req.body.as_deref().unwrap_or("");
-    let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n",
-        req.path
-    );
-    for (k, v) in &req.headers {
-        let lower = k.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host" | "connection" | "content-length" | "transfer-encoding"
-        ) || k.contains(['\r', '\n', ':'])
-            || v.contains(['\r', '\n'])
-        {
-            continue;
-        }
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if !body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    head.push_str("\r\n");
-    conn.write_all(head.as_bytes())
-        .and_then(|_| conn.write_all(body.as_bytes()))
-        .map_err(io_error("write"))?;
-
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
-    let body_start = loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if raw.len() > MAX_HEAD_BYTES {
-            return Err(HttpError::Malformed("response head too large"));
-        }
-        let n = read_some(&mut conn, &mut buf, deadline, cancelled)?;
-        if n == 0 {
-            return Err(HttpError::Truncated("before the response head"));
-        }
-        raw.extend_from_slice(&buf[..n]);
+    let state = Rc::new(SocketState::default());
+    let socket = Socket {
+        conn,
+        state: state.clone(),
     };
-    let text = String::from_utf8_lossy(&raw[..body_start]).into_owned();
-    let mut lines = text.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or(HttpError::Malformed("malformed status line"))?;
-    let headers: BTreeMap<String, String> = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-        .collect();
-    let chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let leftover = raw[body_start..].to_vec();
+    let mut driver = Driver {
+        fd: socket.conn.fd(),
+        state,
+        woken: Arc::default(),
+        deadline,
+        cancelled,
+    };
+    let mut handshake = std::pin::pin!(
+        http1::Builder::new()
+            .title_case_headers(true)
+            .max_buf_size(MAX_HEAD_BYTES)
+            .max_headers(MAX_RESPONSE_HEADERS)
+            .handshake(socket)
+    );
+    let (mut sender, connection) = driver
+        .run(&mut None::<Pin<&mut std::future::Ready<()>>>, handshake.as_mut())?
+        .map_err(|e| driver.failure(e, "before the response head"))?;
+    let connection = std::pin::pin!(connection);
+    // Emptied once it finishes, so it is never polled again.
+    let mut connection = Some(connection);
 
-    if method != "HEAD" && status != 204 && status != 304 {
-        let mut source = Source {
-            conn: &mut conn,
-            pending: leftover,
-            deadline,
-            cancelled,
+    let response = std::pin::pin!(sender.send_request(message));
+    let response = driver
+        .run(&mut connection, response)?
+        .map_err(|e| driver.failure(e, "before the response head"))?;
+    let status = response.status().as_u16();
+    let headers: BTreeMap<String, String> = response
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            let value = String::from_utf8_lossy(v.as_bytes()).trim().to_string();
+            (k.as_str().to_string(), value)
+        })
+        .collect();
+
+    let mut body = response.into_body();
+    loop {
+        let next = std::pin::pin!(body.frame());
+        let Some(frame) = driver.run(&mut connection, next)? else {
+            break;
         };
-        if chunked {
-            decode_chunked(&mut source, on_body)?;
-        } else {
-            let length = headers.get("content-length").and_then(|v| v.parse::<u64>().ok());
-            source.pump(length, on_body)?;
+        let frame = frame.map_err(|e| driver.failure(e, "before the whole body arrived"))?;
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+            && !on_body(&data)
+        {
+            break;
         }
     }
     Ok(Head { status, headers })
 }
 
-fn read_some(
-    conn: &mut Conn,
-    buf: &mut [u8],
-    deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<usize, HttpError> {
-    let mut slice = FIRST_SLICE;
-    loop {
-        if cancelled() {
-            return Err(HttpError::Cancelled);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(HttpError::Timeout);
-        }
-        conn.set_read_timeout(left.min(slice));
-        match conn.read(buf) {
-            Ok(n) => return Ok(n),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                slice = (slice * 2).min(IDLE_SLICE);
-            }
-            Err(e) => return Err(io_error("read")(e)),
+/// The request as it goes out. Framing and `Host` headers are ours; a caller's are dropped, as is
+/// any header that is not valid on the wire.
+fn message(req: &HttpRequest, method: &str, host: &str) -> Result<hyper::Request<Full<Bytes>>, HttpError> {
+    let refused = |what: &str| HttpError::Refused(format!("{what} is not valid in a request"));
+    let target = PathAndQuery::try_from(req.path.as_str()).map_err(|_| refused("path"))?;
+    let body = req.body.clone().unwrap_or_default();
+    let length = body.len();
+    let mut message = hyper::Request::new(Full::new(Bytes::from(body)));
+    *message.method_mut() = method.parse().map_err(|_| refused("method"))?;
+    *message.uri_mut() = target.into();
+    let headers = message.headers_mut();
+    headers.insert(header::HOST, HeaderValue::from_str(host).map_err(|_| refused("host"))?);
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    for (k, v) in &req.headers {
+        let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_bytes(v.as_bytes()),
+        ) else {
+            continue;
+        };
+        if ![
+            header::HOST,
+            header::CONNECTION,
+            header::CONTENT_LENGTH,
+            header::TRANSFER_ENCODING,
+        ]
+        .contains(&name)
+        {
+            headers.append(name, value);
         }
     }
+    if length > 0 || matches!(method, "POST" | "PUT" | "PATCH") {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    }
+    Ok(message)
 }
 
-struct Source<'a> {
-    conn: &'a mut Conn,
-    pending: Vec<u8>,
+/// Polls one exchange on the calling thread, so callers need no runtime and may be inside one.
+struct Driver<'a> {
+    fd: RawFd,
+    state: Rc<SocketState>,
+    woken: Arc<Woken>,
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
 }
 
-impl Source<'_> {
-    fn fill(&mut self) -> Result<bool, HttpError> {
-        let mut buf = [0u8; 16 * 1024];
-        let n = read_some(self.conn, &mut buf, self.deadline, self.cancelled)?;
-        self.pending.extend_from_slice(&buf[..n]);
-        Ok(n > 0)
-    }
-
-    /// Forwards the body until EOF, or until `length` bytes when the reply declared one.
-    fn pump(&mut self, length: Option<u64>, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), HttpError> {
-        let mut left = length.unwrap_or(u64::MAX);
+impl Driver<'_> {
+    /// Runs `future` to completion while `connection` moves its bytes.
+    fn run<C: Future, F: Future>(
+        &mut self,
+        connection: &mut Option<Pin<&mut C>>,
+        mut future: Pin<&mut F>,
+    ) -> Result<F::Output, HttpError> {
+        let waker = Waker::from(self.woken.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut slice = FIRST_SLICE;
         loop {
-            let mut data = std::mem::take(&mut self.pending);
-            data.truncate(data.len().min(usize::try_from(left).unwrap_or(usize::MAX)));
-            left -= data.len() as u64;
-            if !data.is_empty() && !on_body(&data) {
-                return Ok(());
+            if (self.cancelled)() {
+                return Err(HttpError::Cancelled);
             }
-            if left == 0 {
-                return Ok(());
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(HttpError::Timeout);
             }
-            if !self.fill()? {
-                return match length {
-                    Some(_) => Err(HttpError::Truncated("before the whole body arrived")),
-                    None => Ok(()),
-                };
+            self.state.read_blocked.set(false);
+            self.state.write_blocked.set(false);
+            // A connection's error reaches `future` too.
+            if let Some(running) = connection
+                && running.as_mut().poll(&mut context).is_ready()
+            {
+                *connection = None;
+            }
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return Ok(output);
+            }
+            if self.woken.0.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            if self.wait(left.min(slice))? {
+                slice = FIRST_SLICE;
+            } else {
+                slice = (slice * 2).min(IDLE_SLICE);
             }
         }
     }
 
-    fn take_line(&mut self) -> Result<String, HttpError> {
-        loop {
-            if let Some(pos) = self.pending.windows(2).position(|w| w == b"\r\n") {
-                let line = String::from_utf8_lossy(&self.pending[..pos]).into_owned();
-                self.pending.drain(..pos + 2);
-                return Ok(line);
+    /// Whether the socket became ready within `limit`.
+    fn wait(&self, limit: Duration) -> Result<bool, HttpError> {
+        let mut events = 0;
+        if self.state.read_blocked.get() {
+            events |= libc::POLLIN;
+        }
+        if self.state.write_blocked.get() {
+            events |= libc::POLLOUT;
+        }
+        let mut socket = libc::pollfd {
+            fd: self.fd,
+            events,
+            revents: 0,
+        };
+        let millis = limit.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: one `pollfd`, alive for the call; the connection that owns `fd` outlives the driver's use.
+        match unsafe { libc::poll(&mut socket, 1, millis) } {
+            -1 => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    Ok(false)
+                } else {
+                    Err(io_error("poll")(error))
+                }
             }
-            if self.pending.len() > 1024 {
-                return Err(HttpError::Malformed("chunk line too long"));
-            }
-            if !self.fill()? {
-                return Err(HttpError::Truncated("before the last chunk"));
-            }
+            ready => Ok(ready > 0),
         }
     }
-}
 
-fn decode_chunked(src: &mut Source<'_>, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), HttpError> {
-    loop {
-        let line = src.take_line()?;
-        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| HttpError::Malformed("bad chunk size"))?;
-        if size == 0 {
-            return Ok(());
+    /// `hyper`'s error in this module's terms.
+    fn failure(&self, error: hyper::Error, stage: &'static str) -> HttpError {
+        if let Some((context, source)) = self.state.failed.take() {
+            return io_error(context)(source);
         }
-        let mut remaining = size;
-        while remaining > 0 {
-            if src.pending.is_empty() && !src.fill()? {
-                return Err(HttpError::Truncated("mid-chunk"));
-            }
-            let take = remaining.min(src.pending.len());
-            let piece: Vec<u8> = src.pending.drain(..take).collect();
-            remaining -= take;
-            if !on_body(&piece) {
-                return Ok(());
-            }
+        if error.is_parse_too_large() {
+            HttpError::Malformed("response head too large")
+        } else if error.is_parse_status() {
+            HttpError::Malformed("malformed status line")
+        } else if error.is_parse() {
+            HttpError::Malformed("malformed response")
+        } else if self.state.closed.get() || error.is_incomplete_message() {
+            HttpError::Truncated(stage)
+        } else {
+            HttpError::Malformed("malformed response")
         }
-        // Trailing CRLF after the chunk data.
-        src.take_line()?;
     }
 }
 
@@ -436,7 +544,3 @@ pub(super) fn request_body_within(
     })?;
     Ok((head, body, truncated))
 }
-
-#[cfg(test)]
-#[path = "http_test.rs"]
-mod tests;

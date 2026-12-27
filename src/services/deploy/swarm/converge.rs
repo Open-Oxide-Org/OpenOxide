@@ -1,7 +1,10 @@
 //! Pure port of Dokploy's `swarm-update.ts`: how long to wait for a rolling update and how to
 //! read `docker service inspect` snapshots. No I/O or clock — callers feed snapshots and elapsed time.
 
+use os::docker::TaskState;
 use serde_json::Value;
+
+pub use os::docker::core::types::UpdateState;
 
 use super::settings::UpdateConfig;
 
@@ -30,58 +33,6 @@ pub fn update_timeout_ms(update: Option<&UpdateConfig>, rollback: Option<&Update
     let calculated =
         phase_timeout_ms(update, replicas) + phase_timeout_ms(rollback, replicas) + UPDATE_TIMEOUT_BUFFER_MS;
     calculated.max(MIN_UPDATE_TIMEOUT_MS)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateState {
-    Completed,
-    Updating,
-    RollbackStarted,
-    Paused,
-    RollbackPaused,
-    RollbackCompleted,
-    Other(String),
-}
-
-impl UpdateState {
-    pub fn parse(state: &str) -> Self {
-        match state {
-            "completed" => Self::Completed,
-            "updating" => Self::Updating,
-            "rollback_started" => Self::RollbackStarted,
-            "paused" => Self::Paused,
-            "rollback_paused" => Self::RollbackPaused,
-            "rollback_completed" => Self::RollbackCompleted,
-            other => Self::Other(other.to_owned()),
-        }
-    }
-
-    pub fn is_success(&self) -> bool {
-        *self == Self::Completed
-    }
-
-    pub fn is_in_progress(&self) -> bool {
-        matches!(self, Self::Updating | Self::RollbackStarted)
-    }
-
-    pub fn is_failure(&self) -> bool {
-        matches!(self, Self::Paused | Self::RollbackPaused | Self::RollbackCompleted)
-    }
-
-    pub fn is_rollback(&self) -> bool {
-        matches!(
-            self,
-            Self::RollbackStarted | Self::RollbackPaused | Self::RollbackCompleted
-        )
-    }
-
-    fn summary(&self) -> &'static str {
-        match self {
-            Self::RollbackCompleted => "Swarm service update rolled back",
-            Self::RollbackPaused => "Swarm service rollback paused",
-            _ => "Swarm service update paused",
-        }
-    }
 }
 
 /// The parts of `docker service inspect` the convergence loop reads.
@@ -114,7 +65,7 @@ impl ServiceSnapshot {
 pub struct TaskInfo {
     pub version_index: u64,
     pub force_update: Option<u64>,
-    pub state: String,
+    pub state: TaskState,
     pub err: Option<String>,
     pub message: Option<String>,
     pub exit_code: Option<i64>,
@@ -126,7 +77,7 @@ impl TaskInfo {
         Self {
             version_index: task.pointer("/Version/Index").and_then(Value::as_u64).unwrap_or(0),
             force_update: task.pointer("/Spec/ForceUpdate").and_then(Value::as_u64),
-            state: text("/Status/State").unwrap_or_default(),
+            state: TaskState::parse(&text("/Status/State").unwrap_or_default()),
             err: text("/Status/Err"),
             message: text("/Status/Message"),
             exit_code: task.pointer("/Status/ContainerStatus/ExitCode").and_then(Value::as_i64),
@@ -134,11 +85,18 @@ impl TaskInfo {
     }
 
     pub fn is_running(&self) -> bool {
-        self.state == "running"
+        self.state == TaskState::Running
     }
 
     pub fn is_complete(&self) -> bool {
-        self.state == "complete"
+        self.state == TaskState::Complete
+    }
+
+    pub fn has_failed(&self) -> bool {
+        matches!(
+            self.state,
+            TaskState::Failed | TaskState::Rejected | TaskState::Orphaned
+        )
     }
 }
 
@@ -158,10 +116,7 @@ pub enum JobProgress {
 /// current run. `completions` is `None` for a global job, where every task has to complete. Jobs
 /// restart nothing, so one failed task means the run cannot finish.
 pub fn job_progress(tasks: &[TaskInfo], completions: Option<u64>) -> JobProgress {
-    if tasks
-        .iter()
-        .any(|task| matches!(task.state.as_str(), "failed" | "rejected" | "orphaned"))
-    {
+    if tasks.iter().any(TaskInfo::has_failed) {
         return JobProgress::Failed;
     }
     let completed = tasks.iter().filter(|task| task.is_complete()).count();
@@ -183,10 +138,7 @@ pub fn no_rollout_reported(previous_version: u64, snapshot: &ServiceSnapshot) ->
 pub fn latest_task_failure(tasks: &[TaskInfo], expected_force_update: u64) -> Option<String> {
     let task = tasks
         .iter()
-        .filter(|task| {
-            task.force_update == Some(expected_force_update)
-                && matches!(task.state.as_str(), "failed" | "rejected" | "orphaned")
-        })
+        .filter(|task| task.force_update == Some(expected_force_update) && task.has_failed())
         .max_by_key(|task| task.version_index)?;
     let detail = [task.err.as_deref(), task.message.as_deref()]
         .into_iter()
@@ -197,9 +149,17 @@ pub fn latest_task_failure(tasks: &[TaskInfo], expected_force_update: u64) -> Op
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
+fn summary(state: &UpdateState) -> &'static str {
+    match state {
+        UpdateState::RollbackCompleted => "Swarm service update rolled back",
+        UpdateState::RollbackPaused => "Swarm service rollback paused",
+        _ => "Swarm service update paused",
+    }
+}
+
 /// `"<summary>[: <message>][. Latest task failure: <failure>]"`.
 pub fn failure_message(state: &UpdateState, message: Option<&str>, task_failure: Option<&str>) -> String {
-    let mut out = state.summary().to_owned();
+    let mut out = summary(state).to_owned();
     if let Some(message) = message.filter(|m| !m.is_empty()) {
         out.push_str(&format!(": {message}"));
     }

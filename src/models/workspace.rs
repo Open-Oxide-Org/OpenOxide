@@ -1,3 +1,4 @@
+use laravel::db;
 use laravel::model::{BelongsTo, create, model, update};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
@@ -49,7 +50,7 @@ pub struct WorkspaceMember {
     pub workspace_id: u64,
     pub user_id: u64,
     pub role: WorkspaceRole,
-    /// Pinned to the top of this member's workspace list.
+    /// Pinned to the top of this member's workspace list; at most one per user.
     #[default]
     pub starred: bool,
     pub created_at: Timestamp,
@@ -168,6 +169,30 @@ impl WorkspaceMember {
             .filter(WorkspaceMember::workspace_id.eq(workspace_id) & WorkspaceMember::role.eq(WorkspaceRole::Owner))
             .count()
             .await
+    }
+
+    /// Stars or unstars this membership. Starring takes the star off the user's other workspaces.
+    pub async fn star(mut self, starred: bool) -> laravel::Result<()> {
+        db::transaction(async |_| {
+            if starred {
+                // Locked, so two tabs starring at once cannot both keep their star.
+                User::query()
+                    .filter(User::id.eq(self.user_id))
+                    .lock_for_update()
+                    .first()
+                    .await?;
+                update!(WorkspaceMember::query().filter(
+                    WorkspaceMember::user_id.eq(self.user_id)
+                        & WorkspaceMember::id.ne(self.id)
+                        & WorkspaceMember::starred.eq(true)
+                ) { starred: false })
+                .await?;
+            }
+            update!(self { starred: starred }).await?;
+
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -383,6 +408,16 @@ impl Workspace {
         }
 
         Ok(candidate)
+    }
+
+    /// Whether `user_id` belongs to no other workspace.
+    pub async fn is_only_one_of(&self, user_id: u64) -> laravel::Result<bool> {
+        let others = WorkspaceMember::query()
+            .filter(WorkspaceMember::user_id.eq(user_id) & WorkspaceMember::workspace_id.ne(self.id))
+            .exists()
+            .await?;
+
+        Ok(!others)
     }
 
     /// A workspace that still holds servers or projects cannot be deleted, so nothing is lost with it.

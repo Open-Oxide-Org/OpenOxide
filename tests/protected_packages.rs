@@ -1,4 +1,4 @@
-use app::services::protected_packages::{ProtectedGroup, protection};
+use app::services::server::protected_packages::{ProtectedGroup, protection};
 
 #[test]
 fn every_group_protects_its_packages() {

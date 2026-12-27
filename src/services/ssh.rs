@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use laravel::model::update;
 use os::OsCli;
 use os::exec::script::IntoCommand;
 use os::exec::script::dsl::OutputTarget;
@@ -31,19 +32,76 @@ pub fn build_auth(key: &SshKey) -> SshAuth {
     }
 }
 
+/// The pinned host key of a saved server. The first one seen is stored before it is trusted, and a
+/// stored one is never replaced: a different key is rejected when connecting.
+pub async fn trusted_host_key(server: &Server) -> Result<String, String> {
+    if let Some(pinned) = pinned_fingerprint(server.host_fingerprint.as_deref()) {
+        return Ok(pinned);
+    }
+    // The caller's copy may predate a pin saved by another connection.
+    if let Some(pinned) = saved_fingerprint(server).await? {
+        return Ok(pinned);
+    }
+    let port = u16::try_from(server.port).map_err(|_| "Invalid SSH port".to_string())?;
+    let captured = capture_fingerprint(&server.host, port, Duration::from_secs(15)).await?;
+    pin_host_key(server, captured).await
+}
+
+/// Saves `captured` unless a key is already pinned, and returns whichever one is now trusted.
+pub async fn pin_host_key(server: &Server, captured: String) -> Result<String, String> {
+    if captured.is_empty() {
+        return Err("Host key capture failed: empty fingerprint".to_string());
+    }
+    // Matching the address keeps a key read from an old host off an edited server.
+    update!(Server::query().filter(
+        Server::id.eq(server.id)
+            & Server::host.eq(server.host.as_str())
+            & Server::port.eq(server.port)
+            & (Server::host_fingerprint.is_null() | Server::host_fingerprint.eq(""))
+    ) {
+        host_fingerprint: Some(captured.as_str()),
+    })
+    .await
+    .map_err(|e| format!("Could not save the host key: {e}"))?;
+
+    Ok(saved_fingerprint(server).await?.unwrap_or(captured))
+}
+
+async fn saved_fingerprint(server: &Server) -> Result<Option<String>, String> {
+    let saved = Server::find(server.id)
+        .await
+        .map_err(|e| format!("Could not read the saved host key: {e}"))?;
+    Ok(saved
+        .filter(|saved| saved.host == server.host && saved.port == server.port)
+        .and_then(|saved| pinned_fingerprint(saved.host_fingerprint.as_deref())))
+}
+
+fn pinned_fingerprint(stored: Option<&str>) -> Option<String> {
+    stored.filter(|fingerprint| !fingerprint.is_empty()).map(str::to_string)
+}
+
+async fn capture_fingerprint(host: &str, port: u16, timeout: Duration) -> Result<String, String> {
+    capture_host_key(host, port, timeout)
+        .await
+        .map(|key| key.fingerprint)
+        .map_err(|e| format!("Host key capture failed: {e}"))
+}
+
+pub(super) fn connect_error(error: impl std::fmt::Display) -> String {
+    let error = error.to_string();
+    // russh's wording for a key that does not match the pin.
+    if error.contains("Unknown server key") {
+        format!(
+            "SSH connection failed: the server's host key does not match the saved fingerprint. This may be a man-in-the-middle attack; if the server was reinstalled, verify its new key before trusting it. ({error})"
+        )
+    } else {
+        format!("SSH connection failed: {error}")
+    }
+}
+
 pub async fn remote_executor_for(server: &Server, key: &SshKey) -> Result<CommandExecutor, String> {
     let port = u16::try_from(server.port).map_err(|_| "Invalid SSH port".to_string())?;
-    let timeout = Duration::from_secs(15);
-
-    let fingerprint = match &server.host_fingerprint {
-        Some(fp) if !fp.is_empty() => fp.clone(),
-        _ => {
-            capture_host_key(&server.host, port, timeout)
-                .await
-                .map_err(|e| format!("Host key capture failed: {e}"))?
-                .fingerprint
-        }
-    };
+    let fingerprint = trusted_host_key(server).await?;
 
     let auth = build_auth(key);
     let host_key = SshHostKey::PinnedSha256(fingerprint);
@@ -64,10 +122,8 @@ pub async fn bootstrap_ssh_key(
     let port = u16::try_from(port).map_err(|_| "Invalid SSH port".to_string())?;
     let timeout = Duration::from_secs(10);
 
-    let fingerprint = capture_host_key(host, port, timeout)
-        .await
-        .map_err(|e| format!("Host key capture failed: {e}"))?
-        .fingerprint;
+    // No server is saved yet; the caller stores the returned key with it.
+    let fingerprint = capture_fingerprint(host, port, timeout).await?;
 
     let auth = SshAuth::Password(password.to_string());
     let host_key = SshHostKey::PinnedSha256(fingerprint.clone());
@@ -140,21 +196,16 @@ pub async fn probe_raw_ssh(
     let port = u16::try_from(port).map_err(|_| "Invalid SSH port".to_string())?;
     let timeout = Duration::from_secs(10);
 
-    let fingerprint = match host_fingerprint {
-        Some(fp) if !fp.is_empty() => fp.to_string(),
-        _ => {
-            capture_host_key(host, port, timeout)
-                .await
-                .map_err(|e| format!("Host key capture failed: {e}"))?
-                .fingerprint
-        }
+    let fingerprint = match pinned_fingerprint(host_fingerprint) {
+        Some(pinned) => pinned,
+        None => capture_fingerprint(host, port, timeout).await?,
     };
 
     let auth = build_auth(key);
     let host_key = SshHostKey::PinnedSha256(fingerprint.clone());
     let session = connect_russh(host, port, username, &auth, &host_key, timeout)
         .await
-        .map_err(|e| format!("SSH connection failed: {e}"))?;
+        .map_err(connect_error)?;
 
     let dummy_exec = CommandExecutor::Local(LocalExecutor::new());
     let cli = OsCli::new(&dummy_exec);
@@ -207,14 +258,8 @@ fn parse_probe(output: &str) -> (String, Option<String>) {
 }
 
 async fn probe_via_ssh(server: &Server, key: &SshKey) -> Result<ServerProbe, String> {
-    probe_raw_ssh(
-        &server.host,
-        server.port,
-        &server.username,
-        key,
-        server.host_fingerprint.as_deref(),
-    )
-    .await
+    let fingerprint = trusted_host_key(server).await?;
+    probe_raw_ssh(&server.host, server.port, &server.username, key, Some(&fingerprint)).await
 }
 
 pub async fn setup_server_stream(
@@ -231,21 +276,13 @@ pub async fn setup_server_stream(
     )
     .await;
 
-    let fingerprint = match &server.host_fingerprint {
-        Some(fp) if !fp.is_empty() => fp.clone(),
-        _ => {
-            capture_host_key(&server.host, port, timeout)
-                .await
-                .map_err(|e| format!("Host key capture failed: {e}"))?
-                .fingerprint
-        }
-    };
+    let fingerprint = trusted_host_key(server).await?;
 
     let auth = build_auth(key);
     let host_key = SshHostKey::PinnedSha256(fingerprint.clone());
     let session = connect_russh(&server.host, port, &server.username, &auth, &host_key, timeout)
         .await
-        .map_err(|e| format!("SSH connection failed: {e}"))?;
+        .map_err(connect_error)?;
 
     let dummy_exec = CommandExecutor::Local(LocalExecutor::new());
     let cli = OsCli::new(&dummy_exec);

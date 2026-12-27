@@ -18,8 +18,8 @@ use crate::services::deploy::swarm::task_location::{LocationError, runs_tasks, t
 use crate::services::deploy::{
     container_address, studio_container, studio_swarm_service, studio_target, swarm_task_address,
 };
-use crate::services::server_executor::ServerExecutor;
-use crate::services::studio_targets::{
+use crate::services::server::executor::ServerExecutor;
+use crate::services::studio::targets::{
     LinkedDatabase, StudioTarget, compose_target, compose_targets, container_target, image_engine, linked_databases,
     pasted_compose,
 };

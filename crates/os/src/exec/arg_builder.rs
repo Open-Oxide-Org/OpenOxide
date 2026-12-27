@@ -119,10 +119,12 @@ impl ArgBuilder {
         self.args
     }
 
-    /// Render as a human-readable `docker <args...>` string for dry-run / debugging.
+    /// The `docker <args...>` command line, safe to hand to `sh`: every argument the shell would
+    /// read specially is quoted. A whole argument of the form `$name` is a script variable (see
+    /// `sh!`) and stays expandable, as one word.
     pub fn preview(&self) -> String {
-        std::iter::once("docker")
-            .chain(self.args.iter().map(String::as_str))
+        std::iter::once("docker".to_owned())
+            .chain(self.args.iter().map(|arg| shell_word(arg)))
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -130,6 +132,24 @@ impl ArgBuilder {
     /// Render arguments joined by space without any command prefix.
     pub fn build_string(&self) -> String {
         self.args.join(" ")
+    }
+}
+
+fn shell_word(arg: &str) -> String {
+    let is_plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_=.,:/+@".contains(c));
+    let is_variable = arg.strip_prefix('$').is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    if is_plain {
+        arg.to_owned()
+    } else if is_variable {
+        format!("\"{arg}\"")
+    } else {
+        crate::exec::script::shell_single_quote(arg)
     }
 }
 

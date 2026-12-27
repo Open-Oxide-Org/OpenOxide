@@ -1,5 +1,4 @@
 import { Link, router } from '@inertiajs/react';
-import { Box } from 'lucide-react';
 import { formatWhen, fullDate } from '../../lib/deployment-format';
 import { DotLabel, type DotTone } from '../servers/swarmShared';
 import type { StatusTone } from '../services/serviceStatus';
@@ -11,7 +10,13 @@ import { CellTitle, DataTable, PaginationFooter, Td, Th, Tr, usePagination } fro
 import type { ServiceCardItem, ServiceCardServer } from './ServiceCard';
 import { summarizeService } from './serviceSummary';
 
-const DOT_TONES: Record<StatusTone, DotTone> = { ok: 'success', busy: 'warning', off: 'muted', bad: 'danger' };
+const DOT_TONES: Record<StatusTone, DotTone> = {
+    ok: 'success',
+    busy: 'warning',
+    off: 'muted',
+    down: 'danger',
+    bad: 'danger',
+};
 
 export function ServiceTable<T extends ServiceCardItem>({
     services,
@@ -36,7 +41,7 @@ export function ServiceTable<T extends ServiceCardItem>({
 
     return (
         <DataTable
-            storageKey="project-services"
+            storageKey="project-services-columns"
             minWidth={0}
             footer={<PaginationFooter pagination={pagination} noun="service" />}
             head={
@@ -50,9 +55,10 @@ export function ServiceTable<T extends ServiceCardItem>({
                         />
                     </Th>
                     <Th>Service</Th>
-                    <Th className="max-md:hidden" icon={<Box aria-hidden className="size-3.5 shrink-0" />}>
-                        Type / Image
+                    <Th width={140} className="max-md:hidden">
+                        Type
                     </Th>
+                    <Th className="max-lg:hidden">Image</Th>
                     <Th width={180} className="max-lg:hidden">
                         Server
                     </Th>
@@ -93,12 +99,13 @@ export function ServiceTable<T extends ServiceCardItem>({
                                 }
                             />
                         </Td>
-                        <Td className="max-md:hidden">
-                            <CellTitle
-                                title={<span className="capitalize">{summary.typeLabel}</span>}
-                                subtitle={summary.source || undefined}
-                                mono
-                            />
+                        <Td muted className="max-md:hidden">
+                            <span className="truncate capitalize">{summary.typeLabel}</span>
+                        </Td>
+                        <Td mono muted className="max-lg:hidden">
+                            <span className="truncate" title={summary.source || undefined}>
+                                {summary.source || '—'}
+                            </span>
                         </Td>
                         <Td muted className="max-lg:hidden">
                             <ServerRef server={servers.find((s) => s.id === service.server_id)} fallback="Unassigned">
@@ -106,7 +113,11 @@ export function ServiceTable<T extends ServiceCardItem>({
                             </ServerRef>
                         </Td>
                         <Td>
-                            <DotLabel tone={DOT_TONES[summary.tone]} className="capitalize">
+                            <DotLabel
+                                tone={DOT_TONES[summary.tone]}
+                                pulse={summary.tone === 'busy'}
+                                className="capitalize"
+                            >
                                 {summary.status}
                             </DotLabel>
                         </Td>

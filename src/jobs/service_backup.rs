@@ -9,7 +9,7 @@ use os::OsCli;
 use os::docker::DockerCli;
 use os::docker::query::filter::{ContainerFilter, ContainerStatus, VolumeFilter};
 use os::exec::CommandExecutor;
-use platform::utils::backup::database::{DatabaseDumper, ENCRYPTED_SUFFIX, S3Destination};
+use platform::utils::backup::database::{BackupRunner, DatabaseDumper, ENCRYPTED_SUFFIX, S3Destination};
 use platform::utils::backup::retention::{self, StoredObject};
 use platform::utils::backup::volume::{VolumeBackup, VolumeBackupRunner, VolumeServiceTarget, VolumeSource};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use crate::services::deploy::swarm::distribute::spreads_across_nodes;
 use crate::services::deploy::swarm::task_location::{Cluster, is_running, service_tasks, stack_of};
 use crate::services::log_files::{self, LogKind};
 use crate::services::notifications::{self, NotificationEvent};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
 
 const MAX_OUTPUT_CHARS: usize = 4000;
@@ -557,6 +557,18 @@ pub async fn back_up<'a>(
     )
 }
 
+async fn staged_runner<'a>(
+    executor: &'a CommandExecutor,
+    dump: &'a DatabaseDump,
+    destination: &'a S3Destination,
+) -> BackupRunner<'a> {
+    let runner = dump.runner(executor, destination);
+    match dump.located_scratch(executor).await {
+        Some(scratch) => runner.staged_through(scratch),
+        None => runner,
+    }
+}
+
 /// Streams a live logical dump of the database to S3, then applies retention like any other backup.
 pub async fn dump_database(
     executor: &CommandExecutor,
@@ -567,10 +579,12 @@ pub async fn dump_database(
 ) -> Result<Option<String>, String> {
     let cancel = CancellationToken::new();
     // A failed dump has already removed its partial object.
-    match tokio::time::timeout(
-        TRANSFER_LIMIT,
-        dump.runner(executor, destination).run(object_key, &cancel),
-    )
+    match tokio::time::timeout(TRANSFER_LIMIT, async {
+        staged_runner(executor, dump, destination)
+            .await
+            .run(object_key, &cancel)
+            .await
+    })
     .await
     {
         Ok(done) => done.map(drop).map_err(|e| format!("Backup failed: {e}"))?,
@@ -598,10 +612,12 @@ pub async fn restore_database(
     object_key: &str,
 ) -> Result<(), String> {
     let cancel = CancellationToken::new();
-    match tokio::time::timeout(
-        TRANSFER_LIMIT,
-        dump.runner(executor, destination).run_restore(object_key, &cancel),
-    )
+    match tokio::time::timeout(TRANSFER_LIMIT, async {
+        staged_runner(executor, dump, destination)
+            .await
+            .run_restore(object_key, &cancel)
+            .await
+    })
     .await
     {
         Ok(done) => done.map(drop).map_err(|e| format!("Restore failed: {e}")),

@@ -1,4 +1,4 @@
-use crate::docker::{DockerOutput, DockerResult, client::DockerCli, core::ArgBuilder};
+use crate::docker::{DockerResult, client::DockerCli, macros::docker_cmd};
 
 pub use create::ServiceCreateBuilder;
 pub use list::ServiceListBuilder;
@@ -7,6 +7,7 @@ pub use ps::ServicePsBuilder;
 pub use remove::ServiceRemoveBuilder;
 pub use specs::{MountTarget, PayloadMount, PayloadName, PublishMode, PublishedPort, ServiceMount, SpreadPreference};
 pub use update::{FailureAction, ServiceRollbackBuilder, ServiceScaleBuilder, ServiceUpdateBuilder, UpdateOrder};
+pub use version::ServiceVersion;
 
 // ── ServicesHandle ──────────────────────────────────────────────────────────
 
@@ -57,46 +58,19 @@ impl<'a> ServicesHandle<'a> {
 
     pub async fn inspect(&self, name: impl AsRef<str>) -> DockerResult<crate::docker::ServiceInspect> {
         let out = self.cli.run(["service", "inspect", name.as_ref()]).await?;
-        let mut json: Vec<crate::docker::ServiceInspect> = serde_json::from_str(&out.stdout)?;
+        let mut json: Vec<crate::docker::ServiceInspect> = crate::docker::decode(&out.stdout)?;
         Ok(json.pop().unwrap_or_default())
     }
 
     pub async fn inspect_raw(&self, name: impl AsRef<str>) -> DockerResult<serde_json::Value> {
         let out = self.cli.run(["service", "inspect", name.as_ref()]).await?;
-        let mut json: Vec<serde_json::Value> = serde_json::from_str(&out.stdout)?;
+        let mut json: Vec<serde_json::Value> = crate::docker::decode(&out.stdout)?;
         Ok(json.pop().unwrap_or_default())
     }
 }
 
-pub struct ServiceInspectBuilder<'a> {
-    cli: &'a DockerCli,
-    name: String,
-    args: ArgBuilder,
-}
-
-impl<'a> ServiceInspectBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, name: impl Into<String>) -> Self {
-        Self {
-            cli,
-            name: name.into(),
-            args: ArgBuilder::cmd(&["service", "inspect"]),
-        }
-    }
-
-    pub async fn run(mut self) -> DockerResult<DockerOutput> {
-        self.args.push(&self.name);
-        self.cli.execute(&self.args).await
-    }
-}
-
-crate::impl_builder_opts!(ServiceInspectBuilder);
-
-impl crate::exec::script::IntoCommand for ServiceInspectBuilder<'_> {
-    fn build_str(&self) -> String {
-        let mut args = self.args.clone();
-        args.push(&self.name);
-        args.preview()
-    }
+docker_cmd! {
+    pub struct ServiceInspectBuilder(name) = ["service", "inspect"], api, [run, into_command] {}
 }
 
 pub mod create;
@@ -106,3 +80,4 @@ pub mod ps;
 pub mod remove;
 pub mod specs;
 pub mod update;
+pub mod version;

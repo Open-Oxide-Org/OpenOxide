@@ -80,13 +80,13 @@ export function NotificationInbox() {
             <PopoverTrigger
                 aria-label={unread ? `Notifications, ${unread} unread` : 'Notifications'}
                 title="Notifications"
-                className="relative flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
+                className="relative flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground aria-expanded:bg-accent aria-expanded:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
             >
-                <Bell className="size-4" />
+                <Bell className="size-4" strokeWidth={1.6} />
                 {unread > 0 && (
                     <span
                         data-testid="unread-badge"
-                        className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-semibold text-white tabular-nums"
+                        className="absolute top-0 left-[17px] flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-red-600 px-1 text-[9px] font-semibold text-white tabular-nums ring-2 ring-background"
                     >
                         {unread > 99 ? '99+' : unread}
                     </span>

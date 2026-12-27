@@ -1,59 +1,81 @@
+use super::args::ApiArgs;
+use super::stream::{check_error_lines, request_checked};
 use super::{DockerApi, encode_query_public};
-use crate::docker::{DockerError, DockerExitStatus, DockerResult, DockerStreamEvent};
+use crate::docker::{DockerError, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent};
+use std::path::Path;
 use tokio::sync::mpsc;
+
+pub async fn execute(api: &DockerApi, args: &[String], auth: Option<&str>) -> DockerResult<DockerOutput> {
+    let (path, archive) = request_parts(args).await?;
+    let payload = api
+        .request_with_type_and_auth("POST", &path, Some(archive.into()), "application/x-tar", auth)
+        .await?;
+    check_error_lines(&payload)?;
+    Ok(DockerOutput {
+        status: crate::exec::ExecExitStatus::Api(200),
+        stdout: String::from_utf8_lossy(&payload).into_owned(),
+        stderr: String::new(),
+    })
+}
 
 pub async fn execute_stream(
     api: &DockerApi,
     args: &[String],
+    auth: Option<&str>,
     sender: mpsc::Sender<DockerStreamEvent>,
 ) -> DockerResult<DockerExitStatus> {
-    let context = args.last().ok_or_else(|| error("image build requires context"))?;
-    let (path, archive) = request_parts(args, context).await?;
-    let status = api
-        .request_stream_with_type("POST", &path, Some(archive.into()), "application/x-tar", sender)
-        .await?;
+    let (path, archive) = request_parts(args).await?;
+    let status = request_checked(api, &path, Some(archive.into()), "application/x-tar", auth, sender).await?;
     Ok(crate::exec::ExecExitStatus::Api(status))
 }
 
-async fn request_parts(args: &[String], context: &str) -> DockerResult<(String, Vec<u8>)> {
+async fn request_parts(args: &[String]) -> DockerResult<(String, Vec<u8>)> {
+    let parsed = ApiArgs::parse(args)?;
+    let context = parsed.positional(0)?;
+    refuse_dockerignore(context, parsed.value("--file"))?;
     let mut query = Vec::new();
     let mut build_args = serde_json::Map::new();
     let mut labels = serde_json::Map::new();
-    for pair in args.windows(2) {
-        match pair[0].as_str() {
-            "--tag" | "-t" => query.push(format!("t={}", encode_query_public(&pair[1]))),
-            "--file" | "-f" => query.push(format!("dockerfile={}", encode_query_public(&pair[1]))),
-            "--target" => query.push(format!("target={}", encode_query_public(&pair[1]))),
-            "--platform" => query.push(format!("platform={}", encode_query_public(&pair[1]))),
-            "--cache-from" => query.push(format!(
-                "cachefrom={}",
-                encode_query_public(&serde_json::json!([pair[1]]).to_string())
-            )),
+    let mut cache_from = Vec::new();
+    for (flag, value) in parsed.flags() {
+        let (key, pair) = value.split_once('=').unwrap_or((value, ""));
+        match flag {
+            "--tag" => query.push(format!("t={}", encode_query_public(value))),
+            "--file" => query.push(format!("dockerfile={}", encode_query_public(value))),
+            "--target" => query.push(format!("target={}", encode_query_public(value))),
+            "--platform" => query.push(format!("platform={}", encode_query_public(value))),
+            "--cache-from" => cache_from.push(value),
             "--build-arg" => {
-                let (key, value) = pair[1].split_once('=').unwrap_or((&pair[1], ""));
-                build_args.insert(key.into(), serde_json::json!(value));
+                build_args.insert(key.into(), serde_json::json!(pair));
             }
             "--label" => {
-                let (key, value) = pair[1].split_once('=').unwrap_or((&pair[1], ""));
-                labels.insert(key.into(), serde_json::json!(value));
+                labels.insert(key.into(), serde_json::json!(pair));
             }
-            _ => {}
+            // Only changes how the CLI draws the output.
+            "--progress" | "--no-cache" | "--pull" => {}
+            other => return Err(error(format!("unmapped build flag {other}"))),
         }
     }
-    if !build_args.is_empty() {
-        query.push(format!(
-            "buildargs={}",
-            encode_query_public(&serde_json::Value::Object(build_args).to_string())
-        ));
+    for (name, value) in [
+        (
+            "cachefrom",
+            (!cache_from.is_empty()).then(|| serde_json::json!(cache_from)),
+        ),
+        (
+            "buildargs",
+            (!build_args.is_empty()).then_some(serde_json::Value::Object(build_args)),
+        ),
+        (
+            "labels",
+            (!labels.is_empty()).then_some(serde_json::Value::Object(labels)),
+        ),
+    ] {
+        if let Some(value) = value {
+            query.push(format!("{name}={}", encode_query_public(&value.to_string())));
+        }
     }
-    if !labels.is_empty() {
-        query.push(format!(
-            "labels={}",
-            encode_query_public(&serde_json::Value::Object(labels).to_string())
-        ));
-    }
-    query.push(format!("nocache={}", args.iter().any(|arg| arg == "--no-cache")));
-    query.push(format!("pull={}", args.iter().any(|arg| arg == "--pull")));
+    query.push(format!("nocache={}", parsed.has("--no-cache")));
+    query.push(format!("pull={}", parsed.has("--pull")));
     query.push("forcerm=true".into());
     let archive = tokio::process::Command::new("tar")
         .args(["-C", context, "-cf", "-", "."])
@@ -66,6 +88,18 @@ async fn request_parts(args: &[String], context: &str) -> DockerResult<(String, 
         )));
     }
     Ok((format!("/build?{}", query.join("&")), archive.stdout))
+}
+
+/// The whole context is sent, so ignored files (often secrets) would end up in the image.
+fn refuse_dockerignore(context: &str, dockerfile: Option<&str>) -> DockerResult<()> {
+    let context = Path::new(context);
+    let specific = dockerfile.map(|file| context.join(format!("{file}.dockerignore")));
+    if context.join(".dockerignore").exists() || specific.is_some_and(|path| path.exists()) {
+        return Err(error(
+            "Docker Engine API mode does not apply .dockerignore; build without `.api()`",
+        ));
+    }
+    Ok(())
 }
 
 fn error(message: impl Into<String>) -> DockerError {

@@ -1,3 +1,7 @@
+#[path = "support/api_token.rs"]
+mod api_token;
+
+use api_token::bearer;
 use std::sync::{Arc, Mutex};
 
 use app::jobs::RunSchedule;
@@ -54,7 +58,7 @@ async fn user_can_manage_and_run_schedules(app: Application) -> laravel::Result<
     assert!(ran.last_output.as_deref().unwrap_or("").contains("SSH"));
 
     app.post(format!("/api/v1/schedules/{}/run", schedule.id))
-        .acting_as(&user)
+        .header("authorization", bearer(&user).await?)
         .await
         .assert_status(202)
         .assert_json_path("status", "failed")
@@ -332,22 +336,25 @@ async fn a_pending_run_is_pollable_and_not_queued_twice(app: Application) -> lar
     let url = format!("/api/v1/schedules/{}", schedule.id);
 
     app.post(format!("{url}/run"))
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_status(202)
         .assert_json_path("status", "queued")
         .assert_json_path("done", false);
     app.post(format!("{url}/run"))
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_status(409)
         .assert_json_path("code", "schedule_run_in_progress");
     app.get(&url)
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_ok()
         .assert_json_path("status", "queued");
-    app.get(&url).acting_as(&other).await.assert_not_found();
+    app.get(&url)
+        .header("authorization", bearer(&other).await?)
+        .await
+        .assert_not_found();
 
     queue.assert_pushed_times::<RunSchedule>(1);
 
@@ -366,7 +373,7 @@ async fn a_schedule_without_a_server_never_runs(app: Application) -> laravel::Re
     .await?;
 
     app.post(format!("/api/v1/schedules/{}/run", schedule.id))
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_status(422)
         .assert_json_path("code", "schedule_server_missing");

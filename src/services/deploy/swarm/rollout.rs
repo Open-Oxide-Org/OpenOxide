@@ -3,8 +3,9 @@
 
 use std::time::Duration;
 
-use os::docker::DockerCli;
-use os::docker::TaskSummary;
+/// What the service looked like before the rollout touched it.
+pub use os::docker::handles::services::ServiceVersion as Previous;
+use os::docker::{DockerCli, TaskState, TaskSummary};
 use os::exec::ExecError;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -25,42 +26,36 @@ const UNSCHEDULABLE_POLLS: u32 = 8;
 /// A read that takes this long means the manager is gone, long before the transport gives up.
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// What the service looked like before the rollout touched it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Previous {
-    pub version: u64,
-    pub force_update: u64,
-}
-
-impl Previous {
-    pub fn is_new(&self) -> bool {
-        self.version == 0
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Converged {
     pub version: u64,
     pub state: String,
 }
 
-pub async fn previous(docker: &DockerCli, service: &str) -> Previous {
-    match docker.services().inspect(service).await {
-        Ok(inspect) => Previous {
-            version: inspect.version.index,
-            force_update: inspect.force_update(),
-        },
-        Err(_) => Previous::default(),
+/// Only Docker saying the service does not exist makes it new: [`abandon`] removes the stack of a new
+/// service, so any other failure must stop the deploy while nothing has been changed.
+pub async fn previous(docker: &DockerCli, service: &str) -> Result<Previous, String> {
+    let services = docker.services();
+    let read = services.version_state(service);
+    let state = tokio::time::timeout(READ_TIMEOUT, read)
+        .await
+        .unwrap_or(Err(ExecError::Timeout {
+            seconds: READ_TIMEOUT.as_secs(),
+        }));
+    match state {
+        Ok(None) => Ok(Previous::default()),
+        Ok(Some(previous)) if !previous.is_new() => Ok(previous),
+        Ok(Some(_)) => Err(format!(
+            "Docker described no version of {service}, so it is unknown whether it exists. Nothing was deployed."
+        )),
+        Err(error) => Err(format!(
+            "Could not check whether {service} already runs, so nothing was deployed: {error}"
+        )),
     }
 }
 
 fn poll_interval() -> Duration {
     Duration::from_millis(DEFAULT_POLL_INTERVAL_MS)
-}
-
-/// The state word of `docker service ps` (`Running 3 seconds ago` -> `running`).
-fn state_word(current: &str) -> String {
-    current.split_whitespace().next().unwrap_or_default().to_lowercase()
 }
 
 pub fn task_info(row: &TaskSummary, expected_force_update: u64) -> TaskInfo {
@@ -69,19 +64,21 @@ pub fn task_info(row: &TaskSummary, expected_force_update: u64) -> TaskInfo {
         version_index: 0,
         // `service ps` cannot say which update created a task; failures shown belong to this one.
         force_update: Some(expected_force_update),
-        state: state_word(&row.current_state),
+        state: row.state(),
         err: (!error.is_empty()).then(|| error.to_owned()),
         message: None,
         exit_code: None,
     }
 }
 
-async fn task_rows(docker: &DockerCli, service: &str) -> Vec<TaskSummary> {
+/// A failed read is an error, never an empty list: no tasks reads as converged at zero replicas.
+async fn task_rows(docker: &DockerCli, service: &str) -> Result<Vec<TaskSummary>, String> {
     let services = docker.services();
     let read = services.ps(service).no_trunc().run_json();
+    let failed = |reason: String| format!("docker service ps failed: {reason}");
     match tokio::time::timeout(READ_TIMEOUT, read).await {
-        Ok(rows) => rows.unwrap_or_default(),
-        Err(_) => Vec::new(),
+        Ok(rows) => rows.map_err(|error| failed(error.to_string())),
+        Err(_) => Err(failed(format!("no answer in {}s", READ_TIMEOUT.as_secs()))),
     }
 }
 
@@ -169,7 +166,35 @@ pub async fn wait(
         };
         lost = false;
         let snapshot = ServiceSnapshot::from_inspect(&raw);
-        let rows = task_rows(docker, service).await;
+        let rows = match task_rows(docker, service).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(service, %error, "swarm tasks could not be read");
+                // Swarm's own verdict on an update stands without the task list.
+                match tracker.observe(&snapshot).map_err(str::to_owned)? {
+                    Observation::Completed => {
+                        return Ok(Converged {
+                            version: snapshot.version_index,
+                            state: "completed".into(),
+                        });
+                    }
+                    Observation::Failed { state, message } => {
+                        return Err(failure_message(&state, message.as_deref(), None));
+                    }
+                    Observation::Waiting => {}
+                }
+                if tracker.expired(started.elapsed().as_millis() as u64) {
+                    return Err(tracker.timeout_message_with(Some(&error)));
+                }
+                if reported != error {
+                    log.step(error.clone()).await;
+                    reported = error;
+                }
+                settled = 0;
+                tokio::time::sleep(poll_interval()).await;
+                continue;
+            }
+        };
         let live = if kind.is_job() { job_tasks(&rows) } else { wanted(&rows) };
         let infos: Vec<TaskInfo> = live.iter().map(|row| task_info(row, before.force_update)).collect();
 
@@ -350,16 +375,19 @@ pub async fn tasks(docker: &DockerCli, service: &str) -> Result<Vec<Task>, Strin
 pub async fn wait_replicas(docker: &DockerCli, service: &str, replicas: u64, budget: Duration) -> Result<bool, String> {
     let started = Instant::now();
     loop {
-        let rows = task_rows(docker, service).await;
-        let running = wanted(&rows)
-            .into_iter()
-            .filter(|row| state_word(&row.current_state) == "running")
-            .count() as u64;
-        if running == replicas && wanted(&rows).len() as u64 == replicas {
-            return Ok(true);
+        let read = task_rows(docker, service).await;
+        if let Ok(rows) = &read {
+            let live = wanted(rows);
+            let running = live.iter().filter(|row| row.state() == TaskState::Running).count() as u64;
+            if running == replicas && live.len() as u64 == replicas {
+                return Ok(true);
+            }
+        }
+        if let Err(error) = &read {
+            tracing::warn!(service, %error, "swarm tasks could not be read");
         }
         if started.elapsed() >= budget {
-            return Ok(false);
+            return read.map(|_| false);
         }
         tokio::time::sleep(poll_interval()).await;
     }

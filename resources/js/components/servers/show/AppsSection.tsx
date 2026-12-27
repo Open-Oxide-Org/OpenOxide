@@ -38,7 +38,7 @@ const STATUS_FILTERS = [
     { ...dotOption('running', 'Running', 'success'), value: 'running' as const },
     { ...dotOption('building', 'Building', 'warning'), value: 'building' as const },
     { ...dotOption('failed', 'Failed', 'danger'), value: 'failed' as const },
-    { ...dotOption('stopped', 'Stopped', 'muted'), value: 'stopped' as const },
+    { ...dotOption('stopped', 'Stopped', 'danger'), value: 'stopped' as const },
     { ...dotOption('idle', 'Idle', 'muted'), value: 'idle' as const },
 ];
 

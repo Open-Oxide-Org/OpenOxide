@@ -2,8 +2,9 @@ import { RowMenu } from '../components/ListKit';
 import { DropdownMenuItem } from '../components/ui/dropdown';
 import { Head, router } from '@inertiajs/react';
 import { Copy, Globe, RefreshCw, TriangleAlert } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { ListRegion, SectionHeader, Toolbar, ToolbarSearch } from '../components/ListKit';
+import { useState } from 'react';
+import { DrillTitle } from '../components/DrillTitle';
+import { ListRegion, Toolbar, ToolbarSearch } from '../components/ListKit';
 import { type DnsProvider, type DnsZone, providerLabel } from '../components/shared/dns';
 import { FormErrors } from '../components/shared/FormErrors';
 import { Button } from '../components/ui/button';
@@ -18,7 +19,6 @@ import {
     Tr,
     usePagination,
 } from '../components/ui/table';
-import { setPageContext } from '../lib/pageContextNav';
 import { copyText } from '../lib/clipboard';
 
 export default function DnsZones({
@@ -36,13 +36,6 @@ export default function DnsZones({
     const filtered = zones.filter((z) => `${z.name} ${z.zone_id}`.toLowerCase().includes(query));
     const pagination = usePagination(filtered, 'dns-zones');
 
-    useEffect(() => {
-        setPageContext({
-            breadcrumbs: [{ label: 'DNS Providers', href: '/dns-providers' }, { label: provider.name }],
-        });
-        return () => setPageContext(null);
-    }, [provider.name]);
-
     const sync = () =>
         router.post(
             `/dns-providers/${provider.id}/sync`,
@@ -57,9 +50,10 @@ export default function DnsZones({
     return (
         <>
             <Head title={`${provider.name} zones`} />
-            <SectionHeader
-                title={provider.name}
-                description={`Zones in this ${providerLabel(provider.provider_type)} account.`}
+            <DrillTitle
+                parents={[{ label: 'DNS', href: '/dns-providers' }]}
+                name={provider.name}
+                detail={`Zones in this ${providerLabel(provider.provider_type)} account.`}
                 action={
                     <Button onClick={sync} disabled={syncing} className="h-9 gap-1.5">
                         <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} />

@@ -167,8 +167,8 @@ pub async fn update(
     Ok(Redirect::back().with("status", "Workspace updated."))
 }
 
-/// Only the owner may delete a workspace, never a personal one, and only once it holds no
-/// servers or projects, so deleting never takes anyone's infrastructure with it.
+/// Only the owner may delete a workspace, never a personal one or their only one, and only once it
+/// holds no servers or projects, so deleting never takes anyone's infrastructure with it.
 pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Params<u64>) -> laravel::Result<Redirect> {
     let (workspace, role) = managed(&user, id).await?;
     if role != WorkspaceRole::Owner {
@@ -176,6 +176,9 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
     }
     if workspace.is_personal {
         invalid!(name => "A personal workspace cannot be deleted.");
+    }
+    if workspace.is_only_one_of(user.id).await? {
+        invalid!(name => "This is your only workspace. Create another one before deleting it.");
     }
     if !workspace.is_empty().await? {
         invalid!(name => "Move or delete this workspace's servers and projects first.");

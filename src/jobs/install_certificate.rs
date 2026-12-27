@@ -2,7 +2,7 @@ use laravel::model::update;
 use laravel::queue::{Queueable, job};
 
 use crate::models::{Certificate, InAppNotification, NotificationLevel, Server};
-use crate::services::certificates::{install, remove};
+use crate::services::domains::certificates::{install, remove};
 
 /// Brings the server in line with a certificate's chosen server.
 #[derive(Queueable)]
@@ -40,7 +40,7 @@ impl InstallCertificate {
             return Ok(());
         };
 
-        let result = match owned_server(server_id, certificate.user_id).await? {
+        let result = match target_server(server_id, &certificate).await? {
             Some(server) => install(&server, &certificate).await,
             None => Err("The target server no longer exists.".to_string()),
         };
@@ -90,11 +90,13 @@ async fn fail(mut certificate: Certificate, error: &str) -> laravel::Result<()> 
     Ok(())
 }
 
-async fn owned_server(server_id: u64, user_id: u64) -> laravel::Result<Option<Server>> {
-    Server::query()
-        .filter(Server::id.eq(server_id) & Server::user_id.eq(user_id))
-        .first()
-        .await
+/// The chosen server, while it is still the certificate owner's or in its workspace.
+async fn target_server(server_id: u64, certificate: &Certificate) -> laravel::Result<Option<Server>> {
+    let shared = |server: &Server| {
+        server.user_id == certificate.user_id
+            || (certificate.workspace_id.is_some() && server.workspace_id == certificate.workspace_id)
+    };
+    Ok(Server::find(server_id).await?.filter(shared))
 }
 
 /// Takes a deleted or moved certificate's files off a server.

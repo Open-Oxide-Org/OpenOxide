@@ -47,7 +47,8 @@ import {
 } from '../components/ui/dropdown';
 import { SearchSelect } from '../components/ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../components/ui/sheet';
-import { PaginationFooter, CellTitle, CellIcon, RowActions, Chip, StatusBadge } from '../components/ui/table';
+import { DotLabel, type DotTone } from '../components/ui/dot-label';
+import { PaginationFooter, CellTitle, CellIcon, RowActions, Chip } from '../components/ui/table';
 import { allOption, dotOption, iconOption } from '../components/shared/OptionIcons';
 
 interface CertificateItem {
@@ -102,39 +103,26 @@ function certificateChainCount(pem: string): number {
     return (pem.match(/-----BEGIN CERTIFICATE-----/g) || []).length;
 }
 
+const INSTALL_STATUS = {
+    installed: { tone: 'success', label: 'Installed' },
+    pending: { tone: 'warning', label: 'Installing…' },
+    failed: { tone: 'danger', label: 'Install failed' },
+} as const;
+
 function InstallState({ item }: { item: CertificateItem }) {
-    const expiry = item.expires_at && new Date(item.expires_at).toLocaleDateString();
+    const status = item.install_status && INSTALL_STATUS[item.install_status];
     return (
-        <>
-            {item.install_status === 'installed' && <StatusBadge tone="success">Installed</StatusBadge>}
-            {item.install_status === 'pending' && <StatusBadge tone="warning">Installing…</StatusBadge>}
-            {item.install_status === 'failed' && (
-                <span title={item.install_error ?? undefined}>
-                    <StatusBadge tone="danger">Install failed</StatusBadge>
-                </span>
-            )}
-            {!item.install_status && <StatusBadge tone="neutral">Not installed</StatusBadge>}
-            {expiry && <Chip>Expires {expiry}</Chip>}
-        </>
+        <DotLabel
+            tone={status ? status.tone : 'muted'}
+            pulse={item.install_status === 'pending'}
+            title={item.install_error ?? undefined}
+        >
+            {status ? status.label : 'Not installed'}
+        </DotLabel>
     );
 }
 
-function InstallDot({ item }: { item: CertificateItem }) {
-    const [dot, label] =
-        item.install_status === 'installed'
-            ? ['bg-emerald-500', 'Installed']
-            : item.install_status === 'pending'
-              ? ['bg-amber-500', 'Installing…']
-              : item.install_status === 'failed'
-                ? ['bg-red-500', 'Install failed']
-                : ['bg-muted-foreground/40', 'Not installed'];
-    return (
-        <span className="flex shrink-0 items-center gap-1.5" title={item.install_error ?? undefined}>
-            <span aria-hidden className={`size-1.5 rounded-full ${dot}`} />
-            {label}
-        </span>
-    );
-}
+const RENEWAL_TONE: Record<string, DotTone> = { succeeded: 'success', failed: 'danger' };
 
 function serverLabel(serverId: number | null, servers: ServerOption[]): string {
     if (!serverId) return 'No server (stored only)';
@@ -527,7 +515,7 @@ export default function Certificates({
                                     </CardBody>
 
                                     <CardFooter at={item.updated_at ?? item.created_at}>
-                                        <InstallDot item={item} />
+                                        <InstallState item={item} />
                                         <span aria-hidden>·</span>
                                         <span className="truncate">
                                             {item.server_id
@@ -542,11 +530,20 @@ export default function Certificates({
                     </ViewGrid>
                 ) : (
                     <DataTable
-                        storageKey="certificates"
+                        storageKey="certificates-columns"
                         head={
                             <>
                                 <Th first>Certificate</Th>
-                                <Th className="max-md:hidden">Type</Th>
+                                <Th width={130} className="max-md:hidden">
+                                    Type
+                                </Th>
+                                <Th width={140}>Status</Th>
+                                <Th width={120} className="max-md:hidden">
+                                    Expires
+                                </Th>
+                                <Th width={130} className="max-lg:hidden">
+                                    Auto-renew
+                                </Th>
                                 <Th width={160} className="max-lg:hidden">
                                     Server
                                 </Th>
@@ -584,8 +581,17 @@ export default function Certificates({
                                                   ? `${count} cert chain`
                                                   : 'PEM'}
                                         </Chip>
+                                    </Td>
+                                    <Td>
                                         <InstallState item={item} />
-                                        {item.auto_renew && <Chip>Auto-renew</Chip>}
+                                    </Td>
+                                    <Td muted className="max-md:hidden">
+                                        {item.expires_at ? new Date(item.expires_at).toLocaleDateString() : '—'}
+                                    </Td>
+                                    <Td muted className="max-lg:hidden">
+                                        <DotLabel tone={item.auto_renew ? 'success' : 'muted'}>
+                                            {item.auto_renew ? 'On' : 'Off'}
+                                        </DotLabel>
                                     </Td>
                                     <Td muted className="max-lg:hidden">
                                         <CertificateServer item={item} servers={servers} />
@@ -831,12 +837,15 @@ export default function Certificates({
                                 <p className="py-2 text-xs text-muted-foreground">No renewals recorded yet.</p>
                             ) : (
                                 <DataTable
-                                    storageKey="certificate-runs"
+                                    storageKey="certificate-runs-columns"
                                     className="min-h-[320px]"
                                     head={
                                         <>
-                                            <Th first>Status</Th>
-                                            <Th>Started</Th>
+                                            <Th first width={130}>
+                                                Status
+                                            </Th>
+                                            <Th width={190}>Started</Th>
+                                            <Th>Error</Th>
                                         </>
                                     }
                                     footer={
@@ -854,25 +863,25 @@ export default function Certificates({
                                     {renewalsPagination.paged.map((r) => (
                                         <Tr key={r.id}>
                                             <Td first height={40}>
-                                                <div>
-                                                    <span
-                                                        className={`font-semibold ${
-                                                            r.status === 'succeeded'
-                                                                ? 'text-emerald-700 dark:text-emerald-400'
-                                                                : r.status === 'failed'
-                                                                  ? 'text-destructive'
-                                                                  : 'text-amber-700 dark:text-amber-400'
-                                                        }`}
-                                                    >
-                                                        {r.status}
-                                                    </span>
-                                                    {r.error && (
-                                                        <p className="mt-0.5 text-[11px] text-destructive">{r.error}</p>
-                                                    )}
-                                                </div>
+                                                <DotLabel
+                                                    tone={RENEWAL_TONE[r.status] ?? 'warning'}
+                                                    pulse={!RENEWAL_TONE[r.status]}
+                                                    className="capitalize"
+                                                >
+                                                    {r.status}
+                                                </DotLabel>
                                             </Td>
                                             <Td mono muted>
                                                 {new Date(r.started_at).toLocaleString()}
+                                            </Td>
+                                            <Td muted>
+                                                {r.error ? (
+                                                    <span className="truncate text-destructive" title={r.error}>
+                                                        {r.error}
+                                                    </span>
+                                                ) : (
+                                                    '—'
+                                                )}
                                             </Td>
                                         </Tr>
                                     ))}

@@ -13,7 +13,6 @@ use crate::http::dto::notifications::{
 use crate::models::{
     AuditChange, MailProvider, MailProviderKind, NotificationChannel, NotificationChannelPolicy, User, Workspace,
 };
-use crate::services::notification_providers;
 use crate::services::notifications::{self, NotificationChannelConfig};
 
 /// Keeps blank secrets from `existing` (when its provider is unchanged), then rejects an incomplete config.
@@ -26,7 +25,7 @@ fn prepare_config(
         Some(channel) if channel.kind == kind => incoming.keeping_secrets_of(&channel.config_encrypted),
         _ => incoming,
     };
-    if let Err((field, message)) = notification_providers::validate(kind, &config) {
+    if let Err((field, message)) = notifications::providers::validate(kind, &config) {
         laravel::validation::invalid!(format!("config.{field}") => message);
     }
 
@@ -74,7 +73,7 @@ async fn settings(
         events: incoming.events,
         ..Default::default()
     };
-    if let Err((field, message)) = notification_providers::validate_recipients(&config) {
+    if let Err((field, message)) = notifications::providers::validate_recipients(&config) {
         laravel::validation::invalid!(format!("config.{field}") => message);
     }
 

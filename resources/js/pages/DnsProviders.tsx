@@ -152,9 +152,9 @@ export default function DnsProviders({
 
     return (
         <>
-            <Head title="DNS Providers" />
+            <Head title="DNS" />
             <SectionHeader
-                title="DNS Providers"
+                title="DNS"
                 description="Connect a DNS account to manage its zones and records from here."
                 action={
                     <Button onClick={() => open(null)} className="h-9 gap-1.5">

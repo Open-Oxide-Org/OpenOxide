@@ -114,11 +114,14 @@ interface SectionProps {
 }
 
 export function UpdatesSection({ active, ...props }: SectionProps & { active: boolean }) {
-    const { result, loading, reload } = useInspection<UpdatesReport>(`/servers/${props.server.id}/updates`, active);
+    const { result, loading, reload } = useInspection<UpdatesReport>(`/servers/${props.server.id}/updates`, active, {
+        cached: true,
+    });
 
     if (result === null) {
         return (
             <TableEmpty
+                className="appear-late flex-1"
                 icon={<Loader2 className="size-8 animate-spin" strokeWidth={1.5} />}
                 title="Checking for updates…"
                 hint="This can take a few seconds."

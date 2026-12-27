@@ -116,6 +116,23 @@ async fn a_wrong_signature_is_refused(app: Application) -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn a_signature_that_is_not_hex_is_refused(app: Application) -> laravel::Result<()> {
+    tracked_service(true).await?;
+    let queue = laravel::queue::fake();
+    let body = push("main");
+    let signed = sign(SECRET, &body);
+
+    for signature in ["sha256=", "sha256=zz", "sha256=+1", &signed[..signed.len() - 1]] {
+        deliver(&app, "/api/webhooks/github", "push", &body, signature)
+            .await
+            .assert_status(401);
+    }
+
+    queue.assert_nothing_pushed();
+    Ok(())
+}
+
+#[laravel::test]
 async fn other_branches_and_pings_are_acknowledged_without_deploying(app: Application) -> laravel::Result<()> {
     tracked_service(true).await?;
     let queue = laravel::queue::fake();

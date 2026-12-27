@@ -1,4 +1,5 @@
 use super::{ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent, SshAuth, SshHostKey};
+use crate::exec::script::shell_single_quote;
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -431,7 +432,7 @@ impl RemoteExecutor {
             base_command
         };
 
-        let full_command = format!("sh -c {}", quote(&command_to_run));
+        let full_command = format!("sh -c {}", shell_single_quote(&command_to_run));
         let _timing = CommandTiming::start(&full_command);
         // Stay under sshd's per-session channel cap when many commands overlap.
         let _slot = self
@@ -535,12 +536,6 @@ where
         .map(|v| v.as_ref().to_string_lossy().into_owned())
         .collect()
 }
-fn quote(value: &str) -> String {
-    if value.is_empty() {
-        return "''".into();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
 fn remote_command(program: &str, args: &[String], sudo: bool, has_password: bool) -> String {
     let prefix = if sudo {
         if has_password {
@@ -561,7 +556,7 @@ fn remote_command(program: &str, args: &[String], sudo: bool, has_password: bool
     prefix
         .into_iter()
         .chain(args.iter().cloned())
-        .map(|v| quote(&v))
+        .map(|v| shell_single_quote(&v))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -576,8 +571,8 @@ wait "$child"
 status="$?"
 rm -f {pid_file}
 exit "$status""#,
-        pid_file = quote(pid_file),
-        command = quote(command),
+        pid_file = shell_single_quote(pid_file),
+        command = shell_single_quote(command),
     );
     remote_command("sh", &["-c".into(), script], false, false)
 }
@@ -591,7 +586,7 @@ if [ -n "$pid" ]; then
   kill -KILL -- "-$pid" 2>/dev/null || true
 fi
 rm -f {pid_file}"#,
-        pid_file = quote(pid_file),
+        pid_file = shell_single_quote(pid_file),
     )
 }
 

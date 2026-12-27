@@ -120,7 +120,7 @@ fn unsafe_values_are_shell_quoted() {
     );
     assert_eq!(
         cli.system().prune().until("$(id)'").print(),
-        r"docker system prune --force --filter 'until=$(id)'\'''"
+        r#"docker system prune --force --filter 'until=$(id)'"'""#
     );
     assert_eq!(cli.system().df().print(), "docker system df --format '{{json .}}'");
 }

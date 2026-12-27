@@ -10,5 +10,5 @@ impl IntoCommand for Fake {
 
 #[test]
 fn every_token_is_single_quoted_and_escape_safe() {
-    assert_eq!(Fake.build_str(), "tool 'a'\\''b' '-x'");
+    assert_eq!(Fake.build_str(), r#"tool "a'b" '-x'"#);
 }

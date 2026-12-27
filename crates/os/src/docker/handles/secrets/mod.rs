@@ -29,13 +29,13 @@ impl<'a> SecretsHandle<'a> {
 
     pub async fn inspect(&self, name: impl AsRef<str>) -> DockerResult<crate::docker::SecretInspect> {
         let out = self.cli.run(["secret", "inspect", name.as_ref()]).await?;
-        let mut json: Vec<crate::docker::SecretInspect> = serde_json::from_str(&out.stdout)?;
+        let mut json: Vec<crate::docker::SecretInspect> = crate::docker::decode(&out.stdout)?;
         Ok(json.pop().unwrap_or_default())
     }
 
     pub async fn inspect_raw(&self, name: impl AsRef<str>) -> DockerResult<serde_json::Value> {
         let out = self.cli.run(["secret", "inspect", name.as_ref()]).await?;
-        let mut json: Vec<serde_json::Value> = serde_json::from_str(&out.stdout)?;
+        let mut json: Vec<serde_json::Value> = crate::docker::decode(&out.stdout)?;
         Ok(json.pop().unwrap_or_default())
     }
 }

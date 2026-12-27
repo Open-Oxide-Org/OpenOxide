@@ -1,7 +1,8 @@
 import { RowMenu } from '../components/ListKit';
-import { Head, router, useForm, useHttp } from '@inertiajs/react';
-import { Eye, Filter, EyeOff, HardDrive, Loader2, MoreVertical, Pencil, Plus, Search } from 'lucide-react';
+import { Head, router, useForm, useHttp, usePage } from '@inertiajs/react';
+import { Eye, Filter, EyeOff, FolderOpen, HardDrive, Loader2, MoreVertical, Pencil, Plus, Search } from 'lucide-react';
 import { type FormEvent, useMemo, useState } from 'react';
+import { DrillTitle } from '../components/DrillTitle';
 import { toast } from '../lib/toast';
 import { cn } from '../lib/utils';
 import {
@@ -47,6 +48,7 @@ import {
     CellIcon,
     Chip,
     TestBadge,
+    RowAction,
 } from '../components/ui/table';
 import { connectionTestFeedback, savedStatusToTestStatus, type TestStatus } from '../lib/connectionTest';
 import {
@@ -55,6 +57,10 @@ import {
     testConnectionLabel,
 } from '../components/shared/TestConnectionButton';
 import { SearchSelect } from '../components/ui/search-select';
+import { FileManager } from '../components/servers/show/FileTreeSection';
+import { bucketFilesApi } from '../components/servers/show/files/api';
+import type { WorkspaceSharedProps } from '../components/workspace/settings-shared';
+import { canManageWorkspace } from '../types/workspace';
 
 interface Destination {
     id: number;
@@ -187,6 +193,29 @@ function KebabMenu({ onTest, onEdit, onDelete }: { onTest: () => void; onEdit: (
     );
 }
 
+/** The `?files=<id>` in the address, so a reload stays in the bucket. */
+const filesParam = () =>
+    typeof window === 'undefined' ? null : Number(new URLSearchParams(window.location.search).get('files')) || null;
+
+function BucketFiles({ destination, onBack }: { destination: Destination; onBack: () => void }) {
+    const api = useMemo(() => bucketFilesApi(destination.id), [destination.id]);
+    return (
+        <>
+            <Head title={`${destination.name} files`} />
+            <DrillTitle
+                parents={[{ label: 'Storage', onBack }]}
+                name={destination.name}
+                detail={
+                    <span className="block truncate font-mono" title={destinationLine(destination)}>
+                        {destinationLine(destination)}
+                    </span>
+                }
+            />
+            <FileManager key={destination.id} api={api} place="bucket" active />
+        </>
+    );
+}
+
 export default function Destinations({ destinations, keyedIds }: { destinations: Destination[]; keyedIds: number[] }) {
     const [search, setSearch] = useState('');
     const [providerFilter, setProviderFilter] = useState<ProviderFilter>('All');
@@ -230,6 +259,17 @@ export default function Destinations({ destinations, keyedIds }: { destinations:
     });
 
     const cardTestHttp = useHttp<Record<string, never>>({});
+
+    const canBrowse = canManageWorkspace(usePage<WorkspaceSharedProps>().props.auth.workspaces.active.role);
+    const [browsingId, setBrowsingId] = useState(filesParam);
+    const browsing = canBrowse ? destinations.find((d) => d.id === browsingId) : undefined;
+    const browse = (id: number | null) => {
+        const url = new URL(window.location.href);
+        if (id === null) url.searchParams.delete('files');
+        else url.searchParams.set('files', String(id));
+        window.history.replaceState(window.history.state, '', url);
+        setBrowsingId(id);
+    };
 
     const filtered = useMemo(() => {
         const q = search.trim().toLowerCase();
@@ -386,12 +426,14 @@ export default function Destinations({ destinations, keyedIds }: { destinations:
         !!data.access_key.trim() &&
         (!!editing || !!data.secret_access_key.trim());
 
+    if (browsing) return <BucketFiles destination={browsing} onBack={() => browse(null)} />;
+
     return (
         <>
-            <Head title="S3 Destinations" />
+            <Head title="Storage" />
             <SectionHeader
-                title="S3 Destinations"
-                description="S3-compatible buckets used for application backups and volume snapshots."
+                title="Storage"
+                description="S3-compatible buckets (AWS S3, R2, MinIO) used for application backups and volume snapshots."
                 action={
                     <Button onClick={openCreate} className="h-9 gap-1.5">
                         <Plus className="size-3.5" />
@@ -502,6 +544,19 @@ export default function Destinations({ destinations, keyedIds }: { destinations:
                                         }
                                     >
                                         <div className="flex shrink-0 items-center gap-1">
+                                            {canBrowse && (
+                                                <Button
+                                                    type="button"
+                                                    variant="ghost"
+                                                    size="icon"
+                                                    className="size-7 shrink-0 rounded-md text-muted-foreground hover:bg-muted/80 hover:text-foreground"
+                                                    aria-label={`Browse files in ${d.name}`}
+                                                    title="Browse files"
+                                                    onClick={() => browse(d.id)}
+                                                >
+                                                    <FolderOpen className="size-4" />
+                                                </Button>
+                                            )}
                                             <KebabMenu
                                                 onTest={() => testSavedDestination(d)}
                                                 onEdit={() => openEdit(d)}
@@ -527,7 +582,7 @@ export default function Destinations({ destinations, keyedIds }: { destinations:
                                     Provider
                                 </Th>
                                 <Th width={140}>Status</Th>
-                                <Th align="right" width={64}>
+                                <Th align="right" width={canBrowse ? 100 : 64}>
                                     Actions
                                 </Th>
                             </>
@@ -557,20 +612,34 @@ export default function Destinations({ destinations, keyedIds }: { destinations:
                                         <TestBadge status={status} />
                                     </Td>
                                     <Td align="right">
-                                        <RowMenu
-                                            label="Destination"
-                                            onEdit={() => openEdit(d)}
-                                            onDelete={() => setDeleteTarget(d)}
+                                        <div
+                                            className="flex items-center justify-end gap-0.5"
+                                            onClick={(event) => event.stopPropagation()}
                                         >
-                                            <DropdownMenuItem
-                                                disabled={status === 'testing'}
-                                                onClick={() => testSavedDestination(d)}
-                                                className="gap-2 text-xs"
+                                            {canBrowse && (
+                                                <RowAction
+                                                    label={`Browse files in ${d.name}`}
+                                                    title="Browse files"
+                                                    onClick={() => browse(d.id)}
+                                                >
+                                                    <FolderOpen className="size-4" />
+                                                </RowAction>
+                                            )}
+                                            <RowMenu
+                                                label="Destination"
+                                                onEdit={() => openEdit(d)}
+                                                onDelete={() => setDeleteTarget(d)}
                                             >
-                                                <TestConnectionIcon testing={status === 'testing'} />{' '}
-                                                {testConnectionLabel(status === 'testing')}
-                                            </DropdownMenuItem>
-                                        </RowMenu>
+                                                <DropdownMenuItem
+                                                    disabled={status === 'testing'}
+                                                    onClick={() => testSavedDestination(d)}
+                                                    className="gap-2 text-xs"
+                                                >
+                                                    <TestConnectionIcon testing={status === 'testing'} />{' '}
+                                                    {testConnectionLabel(status === 'testing')}
+                                                </DropdownMenuItem>
+                                            </RowMenu>
+                                        </div>
                                     </Td>
                                 </Tr>
                             );

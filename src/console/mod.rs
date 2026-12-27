@@ -22,7 +22,7 @@ use crate::models::{
     WorkflowTriggerKind,
 };
 use crate::services::agent::is_live;
-use crate::services::swarm_snapshots;
+use crate::services::swarm::snapshots;
 
 #[schedule::tasks]
 fn schedule(schedule: &mut Schedule) {
@@ -247,7 +247,7 @@ pub async fn queue_access_log_syncs() -> laravel::Result<()> {
 pub async fn queue_swarm_syncs() -> laravel::Result<()> {
     let servers = Server::query().filter(Server::swarm_state.is_not_null()).get().await?;
     for server in servers {
-        swarm_snapshots::request(server.id, false).await?;
+        snapshots::request(server.id, false).await?;
     }
 
     Ok(())

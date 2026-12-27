@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use os::OsCli;
+use os::docker::TaskState;
 use os::docker::query::filter::ContainerFilter;
 
 use super::compose_health::{ComposeState, compose_state};
@@ -10,7 +11,7 @@ use super::plan::{compose_plan, container_name};
 use super::stack::stack_containers;
 use super::swarm::stack_name;
 use crate::models::{Server, Service, ServiceKind};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,7 +45,10 @@ async fn probe(service: &Service) -> Result<bool, String> {
             .run()
             .await
             .map_err(|e| e.to_string())?;
-        return Ok(tasks.stdout.lines().any(|line| line.trim().starts_with("Running")));
+        return Ok(tasks
+            .stdout
+            .lines()
+            .any(|line| TaskState::parse(line) == TaskState::Running));
     }
     if service.kind == ServiceKind::Compose {
         let compose = compose_plan(service, "")?;

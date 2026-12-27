@@ -1,3 +1,7 @@
+#[path = "support/api_token.rs"]
+mod api_token;
+
+use api_token::bearer;
 use app::jobs::DeployService;
 use app::models::{AuditLog, Deployment, DeploymentStatus, Project, Server, Service, User};
 use app::services::log_files::{self, LogKind};
@@ -23,7 +27,7 @@ async fn api_failures_share_one_shape(app: Application) -> laravel::Result<()> {
         .assert_not_found()
         .assert_json_path("code", "not_found");
     app.post(format!("/api/v1/services/{}/deployments", deployment.service_id))
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .json(json!({ "request_id": "x".repeat(65) }))
         .await
         .assert_invalid(&["request_id"])
@@ -40,7 +44,7 @@ async fn users_only_see_their_own_deployments(app: Application) -> laravel::Resu
     deployment_for(&other).await?;
 
     app.get("/api/v1/deployments")
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_ok()
         .assert_json_count_at("results", 1)
@@ -96,14 +100,17 @@ async fn deployments_are_paged_and_filtered(app: Application) -> laravel::Result
     log_files::write(&log_path, "git clone failed: denied").await?;
     update!(Deployment::query().filter(Deployment::id.eq(newer.id)) { log_path: Some(log_path.as_str()) }).await?;
 
-    let first = app.get("/api/v1/deployments?max_page_size=1").acting_as(&owner).await;
+    let first = app
+        .get("/api/v1/deployments?max_page_size=1")
+        .header("authorization", bearer(&owner).await?)
+        .await;
     first.assert_ok().assert_json_path("results.0.id", newer.id);
     let token = first.json()["next_page_token"]
         .as_str()
         .expect("a second page")
         .to_string();
     app.get(format!("/api/v1/deployments?max_page_size=1&page_token={token}"))
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_json_path("results.0.id", older.id)
         .assert_json_path("next_page_token", serde_json::Value::Null);
@@ -112,13 +119,13 @@ async fn deployments_are_paged_and_filtered(app: Application) -> laravel::Result
         "/api/v1/deployments?status=failed&service_id={}",
         older.service_id
     ))
-    .acting_as(&owner)
+    .header("authorization", bearer(&owner).await?)
     .await
     .assert_json_count_at("results", 1)
     .assert_json_path("results.0.id", newer.id);
 
     app.get(format!("/api/v1/deployments/{}", newer.id))
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_ok()
         .assert_json_path("error.code", "deployment_failed")
@@ -139,13 +146,13 @@ async fn other_users_resources_look_missing(app: Application) -> laravel::Result
         "/api/v1/deployments/999999".to_string(),
     ] {
         app.get(url)
-            .acting_as(&owner)
+            .header("authorization", bearer(&owner).await?)
             .await
             .assert_not_found()
             .assert_json_path("code", "not_found");
     }
     app.post(format!("/api/v1/services/{}/deploy", theirs.service_id))
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_not_found();
     queue.assert_nothing_pushed();
@@ -176,20 +183,20 @@ async fn deploys_are_deduplicated(app: Application) -> laravel::Result<()> {
 
     let first = app
         .post(&api)
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .json(json!({ "request_id": "once" }))
         .await;
     first.assert_status(202);
     let id = first.json()["id"].clone();
 
     app.post(&api)
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .json(json!({ "request_id": "once" }))
         .await
         .assert_status(202)
         .assert_json_path("id", id);
     app.post(&api)
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_status(409)
         .assert_json_path("code", "deployment_in_progress");
@@ -215,15 +222,18 @@ async fn cancelled_deployments_are_never_run(app: Application) -> laravel::Resul
     let deployment = deployment_for(&owner).await?;
     let url = format!("/api/v1/deployments/{}/cancel", deployment.id);
 
-    app.post(&url).acting_as(&other).await.assert_not_found();
     app.post(&url)
-        .acting_as(&owner)
+        .header("authorization", bearer(&other).await?)
+        .await
+        .assert_not_found();
+    app.post(&url)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_ok()
         .assert_json_path("status", "cancelled")
         .assert_json_path("done", true);
     app.post(&url)
-        .acting_as(&owner)
+        .header("authorization", bearer(&owner).await?)
         .await
         .assert_status(409)
         .assert_json_path("code", "deployment_finished");

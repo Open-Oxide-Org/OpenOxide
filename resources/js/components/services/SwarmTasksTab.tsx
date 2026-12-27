@@ -33,9 +33,8 @@ import { cn } from '../../lib/utils';
 import { ClearFilters, ConfirmDialog, FilterMenu, SectionHeader, Toolbar, ToolbarSearch } from '../ListKit';
 import { ServerTerminalModal } from '../lazy';
 import { ServerOptionIcon } from '../OsLogo';
-import { DotLabel } from '../servers/swarmShared';
+import { DotLabel, type DotTone } from '../ui/dot-label';
 import { terminalTarget } from '../shared/compose';
-import type { DotTone } from '../shared/OptionIcons';
 import { Button } from '../ui/button';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
 import { loadSwarmTasks, rollbackSwarm, type SwarmTask, taskSlot } from './swarm/api';
@@ -350,9 +349,9 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
                 />
             ) : (
                 <DataTable
-                    storageKey="service-swarm-task-list"
+                    storageKey="service-swarm-task-columns"
                     className="min-h-64"
-                    minWidth={820}
+                    minWidth={980}
                     head={
                         <>
                             <Th first width={150} icon={<Layers className="size-3.5" />}>
@@ -366,6 +365,7 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
                                 Since
                             </Th>
                             <Th icon={<Container className="size-3.5" />}>Image</Th>
+                            <Th>Error</Th>
                             <Th width={110} align="right">
                                 Actions
                             </Th>
@@ -396,16 +396,18 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
                                     </span>
                                 </Td>
                                 <Td mono muted>
-                                    <div className="min-w-0">
-                                        <span className="block truncate" title={task.image}>
-                                            {task.image.split('@')[0]}
+                                    <span className="truncate" title={task.image}>
+                                        {task.image.split('@')[0]}
+                                    </span>
+                                </Td>
+                                <Td muted>
+                                    {task.error ? (
+                                        <span className="truncate text-destructive" title={task.error}>
+                                            {task.error}
                                         </span>
-                                        {task.error && (
-                                            <span className="block truncate text-destructive" title={task.error}>
-                                                {task.error}
-                                            </span>
-                                        )}
-                                    </div>
+                                    ) : (
+                                        '—'
+                                    )}
                                 </Td>
                                 <Td align="right">
                                     <div className="flex justify-end gap-1">

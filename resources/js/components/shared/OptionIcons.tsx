@@ -2,17 +2,8 @@ import { Globe, type LucideIcon } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { Activity } from 'lucide-react';
 import { TONE_STYLE, type DeploymentTone } from '../../lib/deployment-format';
+import { DOT_CLASS, type DotTone } from '../ui/dot-label';
 import type { SearchSelectOption } from '../ui/search-select';
-
-export type DotTone = 'success' | 'danger' | 'warning' | 'info' | 'muted';
-
-const DOT_CLASS: Record<DotTone, string> = {
-    success: 'bg-emerald-500',
-    danger: 'bg-rose-500',
-    warning: 'bg-amber-500',
-    info: 'bg-sky-500',
-    muted: 'bg-muted-foreground/50',
-};
 
 /** A status dot centred in an icon-sized box, so it lines up with Lucide icons in the same list. */
 export function StatusDot({

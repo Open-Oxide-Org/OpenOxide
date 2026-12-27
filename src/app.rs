@@ -1,10 +1,12 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::head::Head;
+use laravel::http::middleware::TrimStrings;
 use laravel::prelude::*;
 use laravel::{Application, inertia, model};
 
 use crate::actions::system_update;
 use crate::http::dto::errors::ApiError;
+use crate::http::dto::files::UNTRIMMED;
 use crate::http::middleware::{
     EncryptHistoryOnHttps, HandleInertiaRequests, StrictTransportSecurity, agent_tunnel, cache_build_assets,
     compress_build_assets, remember_client_ip, reverb_proxy, security_headers, update_hold, vite_proxy,
@@ -12,8 +14,9 @@ use crate::http::middleware::{
 use crate::models::User;
 use crate::routes;
 use crate::services::agent::{self, AgentRegistry};
-use crate::services::containers::{self, SshPublishers};
 use crate::services::dns::Dns;
+use crate::services::server;
+use crate::services::server::containers::SshPublishers;
 use crate::services::update::{self, release};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -40,7 +43,7 @@ pub fn configure() -> ApplicationBuilder {
                 .immediately()
                 .when(|host| host.is_server());
             ticks
-                .every(1.seconds(), containers::publish_over_ssh)
+                .every(1.seconds(), server::containers::publish_over_ssh)
                 .name("container-usage-ssh")
                 .when(|host| host.is_server());
             ticks
@@ -73,6 +76,8 @@ pub fn configure() -> ApplicationBuilder {
         .with_middleware(|middleware, _| {
             // The panel is reached by IP, localhost or any domain, so it can't pin Host to APP_URL.
             middleware.trust_hosts(["*"]);
+            // File names and contents are exact; a trimmed final newline would corrupt a save.
+            middleware.replace(TrimStrings::except(UNTRIMMED));
             // Set where a tunnel or reverse proxy fronts the panel, so redirects keep its https scheme.
             if let Ok(proxies) = std::env::var("OPENOXIDE_TRUST_PROXIES")
                 && let Err(error) = middleware.try_trust_proxies(proxies.split(','))

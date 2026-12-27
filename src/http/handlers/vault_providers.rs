@@ -9,7 +9,7 @@ use crate::events::AuditRecorded;
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::vault::{SaveVaultProvider, TestVaultInput, UpdateVaultProvider};
 use crate::models::{AuditChange, User, VaultProvider, VaultProviderPolicy, Workspace};
-use crate::services::vault;
+use crate::services::vault::{self, VaultKind};
 
 async fn used_by(user: &User, provider: &VaultProvider) -> laravel::Result<Option<String>> {
     let usage = vault::provider_usage(user.id).await?;
@@ -56,9 +56,9 @@ pub async fn store(
     let provider_type = form
         .provider_type
         .as_deref()
-        .unwrap_or("HASHICORP")
+        .unwrap_or(VaultKind::Hashicorp.id())
         .to_ascii_uppercase();
-    if !vault::PROVIDER_TYPES.contains(&provider_type.as_str()) {
+    if VaultKind::parse(&provider_type).is_none() {
         invalid!(provider_type => "Choose a supported provider type.");
     }
     if !vault::is_provider_name(name) {
@@ -197,7 +197,7 @@ pub async fn test_raw(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<TestVaultInput>,
 ) -> laravel::Result<Json<ConnectionTest>> {
-    let provider_type = form.provider_type.as_deref().unwrap_or("HASHICORP");
+    let provider_type = form.provider_type.as_deref().unwrap_or(VaultKind::Hashicorp.id());
     let mut auth_token = form.auth_token.clone().unwrap_or_default();
     // Editing leaves the token blank to keep it, so test with the one already stored.
     if auth_token.trim().is_empty()

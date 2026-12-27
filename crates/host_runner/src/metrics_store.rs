@@ -69,28 +69,57 @@ CREATE TABLE IF NOT EXISTS db_samples (
 ) WITHOUT ROWID;
 ";
 
+// Every statement names its columns, so a table that no longer matches fails instead of shifting values.
+macro_rules! server_columns {
+    () => {
+        "tier, at, cpu, cpu_max, mem_used, mem_used_max, mem_total, disk_used, disk_total, \
+         load1, net_rx, net_tx, net_rx_rate, net_tx_rate, containers_running"
+    };
+}
+macro_rules! container_columns {
+    () => {
+        "tier, at, name, cpu, cpu_max, mem_used, mem_max, mem_limit, \
+         net_rx_rate, net_tx_rate, block_read_rate, block_write_rate"
+    };
+}
+macro_rules! database_columns {
+    () => {
+        "tier, at, name, engine, connections, connections_max, connection_limit, \
+         ops_rate, ops_max, read_rate, write_rate, hit_ratio, size_bytes"
+    };
+}
+
 /// `?1` is the tier (its period), `?2` its source; `(?3, ?4]` covers whole finished intervals.
-const ROLL_UP_SERVER: &str = "
-INSERT OR REPLACE INTO server_samples
+const ROLL_UP_SERVER: &str = concat!(
+    "INSERT OR REPLACE INTO server_samples (",
+    server_columns!(),
+    ")
 SELECT ?1, (at + ?1 - 1) / ?1 * ?1 AS ends_at,
     AVG(cpu), MAX(cpu_max), CAST(AVG(mem_used) AS INTEGER), MAX(mem_used_max), MAX(mem_total),
     CAST(AVG(disk_used) AS INTEGER), MAX(disk_total), AVG(load1), MAX(net_rx), MAX(net_tx),
     AVG(net_rx_rate), AVG(net_tx_rate), CAST(ROUND(AVG(containers_running)) AS INTEGER)
-FROM server_samples WHERE tier = ?2 AND at > ?3 AND at <= ?4 GROUP BY ends_at";
+FROM server_samples WHERE tier = ?2 AND at > ?3 AND at <= ?4 GROUP BY ends_at"
+);
 
-const ROLL_UP_CONTAINERS: &str = "
-INSERT OR REPLACE INTO container_samples
+const ROLL_UP_CONTAINERS: &str = concat!(
+    "INSERT OR REPLACE INTO container_samples (",
+    container_columns!(),
+    ")
 SELECT ?1, (at + ?1 - 1) / ?1 * ?1 AS ends_at, name,
     AVG(cpu), MAX(cpu_max), CAST(AVG(mem_used) AS INTEGER), MAX(mem_max), MAX(mem_limit),
     AVG(net_rx_rate), AVG(net_tx_rate), AVG(block_read_rate), AVG(block_write_rate)
-FROM container_samples WHERE tier = ?2 AND at > ?3 AND at <= ?4 GROUP BY ends_at, name";
+FROM container_samples WHERE tier = ?2 AND at > ?3 AND at <= ?4 GROUP BY ends_at, name"
+);
 
-const ROLL_UP_DATABASES: &str = "
-INSERT OR REPLACE INTO db_samples
+const ROLL_UP_DATABASES: &str = concat!(
+    "INSERT OR REPLACE INTO db_samples (",
+    database_columns!(),
+    ")
 SELECT ?1, (at + ?1 - 1) / ?1 * ?1 AS ends_at, name, MAX(engine),
     AVG(connections), MAX(connections_max), MAX(connection_limit),
     AVG(ops_rate), MAX(ops_max), AVG(read_rate), AVG(write_rate), AVG(hit_ratio), MAX(size_bytes)
-FROM db_samples WHERE tier = ?2 AND at > ?3 AND at <= ?4 GROUP BY ends_at, name";
+FROM db_samples WHERE tier = ?2 AND at > ?3 AND at <= ?4 GROUP BY ends_at, name"
+);
 
 /// One database's sample; `point` is absent while it cannot be read.
 pub struct DatabaseSample {
@@ -245,8 +274,11 @@ impl MetricsStore {
                 (name.clone(), series)
             })
             .collect();
-        let mut query =
-            db.prepare_cached("SELECT * FROM db_samples WHERE tier = ?1 AND at > ?2 AND at <= ?3 ORDER BY name, at")?;
+        let mut query = db.prepare_cached(concat!(
+            "SELECT ",
+            database_columns!(),
+            " FROM db_samples WHERE tier = ?1 AND at > ?2 AND at <= ?3 ORDER BY name, at"
+        ))?;
         let mut rows = query.query(params![tier.period(), now - seconds, now])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get("name")?;
@@ -305,15 +337,21 @@ fn read_history(
     let (tier, seconds) = window(range);
     let span = params![tier.period(), now - seconds, now];
     let server_points = db
-        .prepare_cached("SELECT * FROM server_samples WHERE tier = ?1 AND at > ?2 AND at <= ?3 ORDER BY at")?
+        .prepare_cached(concat!(
+            "SELECT ",
+            server_columns!(),
+            " FROM server_samples WHERE tier = ?1 AND at > ?2 AND at <= ?3 ORDER BY at"
+        ))?
         .query_map(span, server_point)?
         .collect::<Result<_>>()?;
 
     let mut container_series: Vec<ContainerSeries> = Vec::new();
     if include_containers {
-        let mut query = db.prepare_cached(
-            "SELECT * FROM container_samples WHERE tier = ?1 AND at > ?2 AND at <= ?3 ORDER BY name, at",
-        )?;
+        let mut query = db.prepare_cached(concat!(
+            "SELECT ",
+            container_columns!(),
+            " FROM container_samples WHERE tier = ?1 AND at > ?2 AND at <= ?3 ORDER BY name, at"
+        ))?;
         for row in query.query_map(span, container_point)? {
             let (name, point) = row?;
             match container_series.last_mut() {
@@ -397,9 +435,11 @@ fn integer(value: u64) -> i64 {
 }
 
 fn insert_server(db: &Connection, p: &ServerHistoryPoint) -> Result<()> {
-    db.prepare_cached(
-        "INSERT OR REPLACE INTO server_samples VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-    )?
+    db.prepare_cached(concat!(
+        "INSERT OR REPLACE INTO server_samples (",
+        server_columns!(),
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+    ))?
     .execute(params![
         Tier::OneMinute.period(),
         p.timestamp,
@@ -421,9 +461,11 @@ fn insert_server(db: &Connection, p: &ServerHistoryPoint) -> Result<()> {
 }
 
 fn insert_container(db: &Connection, name: &str, p: &ContainerHistoryPoint) -> Result<()> {
-    db.prepare_cached(
-        "INSERT OR REPLACE INTO container_samples VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-    )?
+    db.prepare_cached(concat!(
+        "INSERT OR REPLACE INTO container_samples (",
+        container_columns!(),
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+    ))?
     .execute(params![
         Tier::OneMinute.period(),
         p.timestamp,
@@ -442,9 +484,11 @@ fn insert_container(db: &Connection, name: &str, p: &ContainerHistoryPoint) -> R
 }
 
 fn insert_database(db: &Connection, name: &str, engine: DbStudioEngine, p: &DatabaseHistoryPoint) -> Result<()> {
-    db.prepare_cached(
-        "INSERT OR REPLACE INTO db_samples VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-    )?
+    db.prepare_cached(concat!(
+        "INSERT OR REPLACE INTO db_samples (",
+        database_columns!(),
+        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    ))?
     .execute(params![
         Tier::OneMinute.period(),
         p.timestamp,

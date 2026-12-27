@@ -16,6 +16,11 @@ impl<'a> ImageQuery<'a> {
         self.args.flag("--all");
         self
     }
+    /// Full `sha256:` IDs, as `container inspect` reports them.
+    pub fn no_trunc(mut self) -> Self {
+        self.args.flag("--no-trunc");
+        self
+    }
     pub fn filter(mut self, f: ImageFilter) -> Self {
         self.args.filter(f);
         self

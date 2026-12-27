@@ -20,6 +20,9 @@ pub enum ExecError {
     ChannelOpen(String),
     #[error("docker error: {0}")]
     Docker(String),
+    /// The Engine API answered with a failure status.
+    #[error("docker error: {message}")]
+    DockerApi { status: u16, message: String },
     #[error("agent execution failed: {0}")]
     Agent(String),
     #[error("command stream consumer disconnected")]

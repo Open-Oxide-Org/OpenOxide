@@ -1,7 +1,7 @@
 //! The lockout guard and the parsers that feed it, with no host involved.
 
-use app::services::firewall_guard::{Change, PortPurpose, Refusal, RequiredPort, Verdict, check, ssh_ports};
-use app::services::firewall_model::{
+use app::services::firewall::guard::{Change, PortPurpose, Refusal, RequiredPort, Verdict, check, ssh_ports};
+use app::services::firewall::model::{
     FirewallKind, FirewallModel, IncomingPolicy, ModelRule, Zone, parse_active_zones, parse_ufw_added,
     parse_ufw_default, parse_zone,
 };

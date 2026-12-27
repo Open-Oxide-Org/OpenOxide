@@ -178,7 +178,11 @@ export function WorkflowRuns({ runs, nodeNames }: { runs: WorkflowRun[]; nodeNam
                                         #{run.id}
                                     </Td>
                                     <Td>
-                                        <DotLabel tone={RUN_TONE[run.status]} className="text-xs capitalize">
+                                        <DotLabel
+                                            tone={RUN_TONE[run.status]}
+                                            pulse={run.status === 'running'}
+                                            className="text-xs capitalize"
+                                        >
                                             {run.status}
                                         </DotLabel>
                                     </Td>

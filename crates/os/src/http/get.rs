@@ -1,47 +1,45 @@
 use crate::exec::script::{IntoCommand, shell_single_quote};
 use crate::exec::{CommandExecutor, ExecOutput, ExecResult};
 
-pub struct HttpGetBuilder<'a> {
+#[derive(bon::Builder)]
+#[builder(
+    builder_type(name = HttpGetBuilder, vis = "pub"),
+    start_fn(name = builder, vis = ""),
+    finish_fn(name = finish, vis = ""),
+    derive(Clone)
+)]
+struct HttpGetSpec<'a> {
+    #[builder(start_fn)]
     executor: &'a CommandExecutor,
+    #[builder(start_fn)]
     url: String,
-    timeout_secs: u32,
-    connect_timeout_secs: Option<u32>,
-    silent: bool,
+    #[builder(field)]
     ipv4: bool,
+    #[builder(field)]
     ipv6: bool,
+    #[builder(field)]
     fail_ok: bool,
+    #[builder(default = 5, name = timeout)]
+    timeout_secs: u32,
+    #[builder(name = connect_timeout)]
+    connect_timeout_secs: Option<u32>,
+    #[builder(default = true)]
+    silent: bool,
+    #[builder(default)]
     follow: bool,
+    #[builder(default)]
     fail_on_error: bool,
+    #[builder(name = output, into)]
     output_path: Option<String>,
 }
 
 impl<'a> HttpGetBuilder<'a> {
     pub fn new(executor: &'a CommandExecutor, url: impl IntoCommand) -> Self {
-        Self {
-            executor,
-            url: url.build_str(),
-            timeout_secs: 5,
-            connect_timeout_secs: None,
-            silent: true,
-            ipv4: false,
-            ipv6: false,
-            fail_ok: false,
-            follow: false,
-            fail_on_error: false,
-            output_path: None,
-        }
+        HttpGetSpec::builder(executor, url.build_str())
     }
+}
 
-    pub fn timeout(mut self, secs: u32) -> Self {
-        self.timeout_secs = secs;
-        self
-    }
-
-    pub fn connect_timeout(mut self, secs: u32) -> Self {
-        self.connect_timeout_secs = Some(secs);
-        self
-    }
-
+impl<'a, S: http_get_builder::State> HttpGetBuilder<'a, S> {
     pub fn ipv4(mut self) -> Self {
         self.ipv4 = true;
         self.ipv6 = false;
@@ -54,31 +52,19 @@ impl<'a> HttpGetBuilder<'a> {
         self
     }
 
-    pub fn silent(mut self, silent: bool) -> Self {
-        self.silent = silent;
-        self
-    }
-
     pub fn fail_ok(mut self) -> Self {
         self.fail_ok = true;
         self
     }
+}
 
-    pub fn follow(mut self, follow: bool) -> Self {
-        self.follow = follow;
-        self
+impl<'a, S: http_get_builder::IsComplete> HttpGetBuilder<'a, S> {
+    pub async fn execute(self) -> ExecResult<ExecOutput> {
+        self.finish().execute().await
     }
+}
 
-    pub fn fail_on_error(mut self, fail: bool) -> Self {
-        self.fail_on_error = fail;
-        self
-    }
-
-    pub fn output(mut self, path: impl Into<String>) -> Self {
-        self.output_path = Some(path.into());
-        self
-    }
-
+impl<'a> HttpGetSpec<'a> {
     pub async fn execute(self) -> ExecResult<ExecOutput> {
         if self.fail_ok {
             let command = self.build_str();
@@ -113,7 +99,7 @@ impl<'a> HttpGetBuilder<'a> {
     }
 }
 
-impl IntoCommand for HttpGetBuilder<'_> {
+impl IntoCommand for HttpGetSpec<'_> {
     fn build_str(&self) -> String {
         let safe_url = shell_single_quote(&self.url);
         let mut args = Vec::new();
@@ -151,5 +137,11 @@ impl IntoCommand for HttpGetBuilder<'_> {
         } else {
             command
         }
+    }
+}
+
+impl<'a, S: http_get_builder::IsComplete> IntoCommand for HttpGetBuilder<'a, S> {
+    fn build_str(&self) -> String {
+        self.clone().finish().build_str()
     }
 }

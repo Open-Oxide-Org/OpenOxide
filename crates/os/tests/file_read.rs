@@ -32,8 +32,7 @@ fn hostile_paths_stay_one_quoted_argument() {
         .max_bytes(9)
         .build_str();
 
-    assert!(command.starts_with("dd 'if=/tmp/a'"), "{command}");
-    assert!(command.contains(r#"'\''; rm -rf /'"#), "{command}");
+    assert!(command.starts_with(r#"dd "if=/tmp/a'; rm -rf /" "#), "{command}");
     assert!(command.ends_with("'skip=5' 'count=9'"), "{command}");
 }
 

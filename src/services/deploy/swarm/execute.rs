@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use os::OsCli;
 use os::docker::core::types::{NodeAvailability, ResolveImage};
+use os::docker::error::is_already_exists;
 use os::exec::{CommandExecutor, ExecError};
 use os::file::FileMode;
 use serde_json::Value;
@@ -18,15 +19,18 @@ use super::rollout;
 use super::settings::{Constraint, ConstraintKey, Context, ModeKind, SwarmSettings, TargetNode};
 use crate::jobs::deploy_log::DeployLog;
 use crate::models::{Server, Service};
+use crate::services::deploy::engine::with_postgres_data;
+use crate::services::deploy::error::DeployError;
 use crate::services::deploy::execute::{
     detect_runtime_in, docker_login, ensure_dir, fetch_and_build, head_commit, pull_image,
 };
 use crate::services::deploy::plan::{ContainerPlan, DeployPlan, Released, SwarmPlan, SwarmRecord, container_name};
 use crate::services::deploy::registry::RegistryLogin;
 use crate::services::deploy::remove_stack_objects;
+use crate::services::deploy::retry;
 use crate::services::deploy::rollout::Swap;
 use crate::services::deploy::source::RepositoryAuth;
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm::{self, NodeState, PlacementTarget, SwarmNode, SwarmStatus};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -499,7 +503,7 @@ async fn create_configs(docker: &os::docker::DockerCli, swarm: &SwarmPlan, log: 
         {
             Ok(_) => log.step(format!("Created Docker config {name}")).await,
             // Names carry a hash of the content, so an existing one already holds these bytes.
-            Err(ExecError::CommandFailed { stderr, .. }) if stderr.contains("already exists") => {}
+            Err(error) if is_already_exists(&error) => {}
             Err(error) => return Err(format!("docker config create failed: {error}")),
         }
     }
@@ -528,7 +532,7 @@ async fn create_secrets(
                 ))
                 .await;
             }
-            Err(ExecError::CommandFailed { stderr, .. }) if stderr.contains("already exists") => {}
+            Err(error) if is_already_exists(&error) => {}
             Err(error) => return Err(format!("docker secret create for {} failed: {error}", secret.name)),
         }
     }
@@ -612,11 +616,20 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
     match plan {
         DeployPlan::App { .. } => {
             log.step(format!("Building on {target_name}")).await;
-            fetch_and_build(plan, &target_cli, &target.commands, deploy.auth, &target.link, log).await?;
+            fetch_and_build(
+                plan,
+                &target_cli,
+                &target.commands,
+                deploy.auth,
+                &target.link,
+                swap,
+                log,
+            )
+            .await?;
         }
         DeployPlan::Image { .. } => {
             // Pulled here too so a bad reference shows in the log before the stack is touched.
-            pull_image(&target_docker, &image, log).await;
+            pull_image(&target_docker, &image, log).await?;
         }
         DeployPlan::Database { data_dir, .. } if data_is_here => {
             log.step(format!("Preparing data directory {data_dir} on {target_name}"))
@@ -625,6 +638,15 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
         }
         _ => {}
     }
+    let located;
+    let (container, swarm_plan) = if let DeployPlan::Database { postgres: true, .. } = plan {
+        // Pulled to read where this image keeps its data; every node gets the same image.
+        pull_image(&target_docker, &image, log).await?;
+        located = with_postgres_data(&target_docker, container).await?;
+        (&located, located.swarm.as_ref().unwrap_or(swarm_plan))
+    } else {
+        (container, swarm_plan)
+    };
     if data_is_here {
         prepare_binds(&target_cli, swarm_plan, target_name, log).await;
     }
@@ -668,7 +690,7 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
     create_configs(&docker, swarm_plan, log).await?;
     create_secrets(&docker, swarm_plan, &container.env, log).await?;
 
-    let before = rollout::previous(&docker, &swarm_plan.service).await;
+    let before = rollout::previous(&docker, &swarm_plan.service).await?;
     swap.mark(if before.is_new() {
         Swap::SWARM_FIRST
     } else {
@@ -728,11 +750,9 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
         }
     }
 
-    let inspect = docker
-        .services()
-        .inspect_raw(&swarm_plan.service)
+    let inspect = retry::transient(|| async { docker.services().inspect_raw(&swarm_plan.service).await })
         .await
-        .map_err(|e| format!("docker service inspect failed: {e}"))?;
+        .map_err(DeployError::ServiceInspect)?;
     let running = running_image(&inspect);
     let image_digest = digest.clone().or_else(|| running.as_deref().and_then(digest_of));
 

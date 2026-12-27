@@ -7,6 +7,7 @@ import { LogViewer } from '../components/services/LogViewer';
 import { Button } from '../components/ui/button';
 import { DashboardRealtimeConnected } from '../hooks/useDashboardRealtime';
 import { useDeploymentLogs } from '../hooks/useDeploymentFallbackPolling';
+import { cn } from '../lib/utils';
 import { setPageContext } from '../lib/pageContextNav';
 import { deploymentTone, TONE_STYLE } from '../lib/deployment-format';
 import { ServiceIcon, type ServiceIconSource } from '../components/shared/ServiceIcon';
@@ -25,6 +26,16 @@ interface Deployment {
 
 export default function DeploymentShow({ deployment, done }: { deployment: Deployment; done: boolean }) {
     const deploymentTitle = `Deployment #${deployment.id}`;
+    const tone = TONE_STYLE[deploymentTone(deployment.status)];
+    const status = (
+        <span className="inline-flex items-center gap-1.5">
+            <span
+                aria-hidden
+                className={cn('size-1.5 shrink-0 rounded-full', tone.dot, tone.pulse && 'animate-pulse')}
+            />
+            {tone.label}
+        </span>
+    );
     const connected = useContext(DashboardRealtimeConnected);
     const logs = useDeploymentLogs(deployment, !done, () => router.reload({ only: ['deployment', 'done'] }));
 
@@ -41,16 +52,13 @@ export default function DeploymentShow({ deployment, done }: { deployment: Deplo
                     <span className="flex items-center gap-2.5">
                         <ServiceIcon service={deployment.service ?? { kind: 'app' }} />
                         <span>{deployment.service?.name ?? `Service #${deployment.service_id}`}</span>
-                        {(() => {
-                            const pillClass = `rounded-full border px-2.5 py-0.5 font-mono text-[11px] uppercase ${TONE_STYLE[deploymentTone(deployment.status)].pill}`;
-                            return done ? (
-                                <span className={pillClass}>{deployment.status}</span>
-                            ) : (
-                                <CancelDeploymentButton id={deployment.id} className={pillClass}>
-                                    {deployment.status}
-                                </CancelDeploymentButton>
-                            );
-                        })()}
+                        {done ? (
+                            <span className="text-xs font-normal">{status}</span>
+                        ) : (
+                            <CancelDeploymentButton id={deployment.id} className="px-2 py-0.5 text-xs font-normal">
+                                {status}
+                            </CancelDeploymentButton>
+                        )}
                     </span>
                 }
                 description={`Operation #${deployment.id}${deployment.started_at ? ` · Started ${deployment.started_at}` : ''}${deployment.finished_at ? ` · Finished ${deployment.finished_at}` : ''}`}

@@ -22,6 +22,7 @@ import {
     testOutcome,
 } from '../components/ListKit';
 import { Button } from '../components/ui/button';
+import { DotLabel } from '../components/ui/dot-label';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -118,9 +119,9 @@ export default function Notifications({
 
     return (
         <>
-            <Head title="Notifications" />
+            <Head title="Alerts" />
             <SectionHeader
-                title="Notifications"
+                title="Alerts"
                 description="Send deployment, backup, schedule, certificate and server alerts to Slack, Telegram, Discord, email, and more."
                 action={
                     <Button onClick={openCreate} className="h-9 gap-1.5">
@@ -191,12 +192,15 @@ export default function Notifications({
                     </div>
                 ) : view === 'list' ? (
                     <DataTable
-                        storageKey="notification-channels"
+                        storageKey="notification-channel-columns"
                         head={
                             <>
                                 <Th first>Channel</Th>
                                 <Th width={180} className="max-md:hidden">
                                     Provider
+                                </Th>
+                                <Th width={110} className="max-md:hidden">
+                                    Default
                                 </Th>
                                 <Th width={140}>Status</Th>
                                 <Th align="right" width={64}>
@@ -224,10 +228,10 @@ export default function Notifications({
                                         />
                                     </Td>
                                     <Td className="max-md:hidden">
-                                        <span className="flex items-center gap-1.5">
-                                            <Chip>{meta.label}</Chip>
-                                            {channel.is_default && <Chip>Default</Chip>}
-                                        </span>
+                                        <Chip>{meta.label}</Chip>
+                                    </Td>
+                                    <Td muted className="max-md:hidden">
+                                        {channel.is_default ? <DotLabel tone="success">Default</DotLabel> : '—'}
                                     </Td>
                                     <Td>
                                         <TestBadge status={status} />

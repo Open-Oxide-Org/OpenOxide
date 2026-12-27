@@ -81,7 +81,8 @@ async fn application_settings_reach_the_container_plan(_app: Application) -> lar
     assert_eq!(container.command, ["node", "server.js", "--port", "3000"]);
     let options = container.options;
     assert_eq!(options.ports[0].to_string(), "5353:53/udp");
-    let path = format!("/opt/openoxide/mounts/{}/{}", service.id, file.id);
+    // The name ends in a hash of the content.
+    let path = format!("/opt/openoxide/mounts/{}/{}-cf5593444f7c", service.id, file.id);
     assert_eq!(options.mounts[0].to_string(), format!("{path}:/etc/app.conf:ro"));
     assert_eq!(options.files, [(path, "debug = false".to_string())]);
     assert_eq!(options.stop_timeout, Some(20));

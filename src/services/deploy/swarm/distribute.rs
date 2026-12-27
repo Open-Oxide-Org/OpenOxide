@@ -3,11 +3,14 @@
 //! image, so the service is either pinned to it or refused.
 
 use os::docker::DockerCli;
+pub use os::docker::core::types::digest_for;
 
 use super::settings::{ModeKind, SwarmSettings};
 use crate::jobs::deploy_log::DeployLog;
+use crate::services::deploy::error::DeployError;
 use crate::services::deploy::plan::DeployPlan;
 use crate::services::deploy::registry::RegistryLogin;
+use crate::services::deploy::retry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Distribution {
@@ -70,24 +73,6 @@ pub fn attach_registry(plan: &mut DeployPlan, registry: &RegistryLogin) {
     }
 }
 
-/// `sha256:...` out of `repo@sha256:...` entries of `RepoDigests`, for the repository of `target`.
-pub fn digest_for(repo_digests: &[String], target: &str) -> Option<String> {
-    let repository = repository_of(target);
-    repo_digests.iter().find_map(|entry| {
-        let (repo, digest) = entry.split_once('@')?;
-        (repo == repository && digest.starts_with("sha256:")).then(|| digest.to_owned())
-    })
-}
-
-fn repository_of(image: &str) -> &str {
-    let name = image.split('@').next().unwrap_or(image);
-    let last_slash = name.rfind('/').map_or(0, |index| index + 1);
-    match name[last_slash..].find(':') {
-        Some(colon) => &name[..last_slash + colon],
-        None => name,
-    }
-}
-
 /// Tags the local image for the registry, pushes it and returns the digest the registry assigned.
 pub async fn push(docker: &DockerCli, local: &str, target: &str, log: &mut DeployLog) -> Result<String, String> {
     log.step(format!("Pushing {target} so every node can pull it")).await;
@@ -97,18 +82,14 @@ pub async fn push(docker: &DockerCli, local: &str, target: &str, log: &mut Deplo
         .run()
         .await
         .map_err(|e| format!("docker tag failed: {e}"))?;
-    let out = docker
-        .images()
-        .push(target)
-        .run()
+    let images = docker.images();
+    let out = retry::transient(|| images.push(target).run())
         .await
-        .map_err(|e| format!("docker push failed: {e}"))?;
+        .map_err(DeployError::Push)?;
     log.output(&out.stdout);
-    let inspect = docker
-        .images()
-        .inspect(target)
+    let inspect = retry::transient(|| async { docker.images().inspect(target).await })
         .await
-        .map_err(|e| format!("docker image inspect failed: {e}"))?;
+        .map_err(DeployError::ImageInspect)?;
     digest_for(&inspect.repo_digests, target)
         .ok_or_else(|| format!("The registry did not report a digest for {target}."))
 }

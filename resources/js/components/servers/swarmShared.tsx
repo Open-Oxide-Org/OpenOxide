@@ -1,16 +1,17 @@
 import { useHttp, usePage } from '@inertiajs/react';
-import { Check, Copy, Crown, Loader2, LogOut, Pencil, Trash2 } from 'lucide-react';
+import { Check, Copy, Loader2, LogOut, Pencil, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { errorMessage } from '../../lib/errorMessage';
-import { cn } from '../../lib/utils';
 import { echoEnabled } from '../../lib/reverb';
 import { toast } from '../../lib/toast';
 import { ACTION_LABEL, SwarmRealtime, type SwarmOperationEvent } from '../../hooks/useSwarmOperations';
 import { RowMenu } from '../ListKit';
 import { Field } from '../shared/FormKit';
 import { Button } from '../ui/button';
-import { StatusBadge } from '../ui/table';
+import { DotLabel, type DotTone } from '../ui/dot-label';
+
+export { DotLabel, type DotTone };
 import { DropdownMenuItem } from '../ui/dropdown';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 import type {
@@ -81,62 +82,17 @@ export const PENDING_COPY: Record<
     },
 };
 
-export type DotTone = 'success' | 'danger' | 'warning' | 'info' | 'muted';
-
-const DOT_CLASS: Record<DotTone, string> = {
-    success: 'bg-emerald-500',
-    danger: 'bg-rose-500',
-    warning: 'bg-amber-500',
-    info: 'bg-sky-500',
-    muted: 'bg-muted-foreground/50',
-};
-
-/** A small status dot followed by plain text. */
-export function DotLabel({
-    tone,
-    children,
-    className,
-}: {
-    tone: DotTone;
-    children: React.ReactNode;
-    className?: string;
-}) {
-    return (
-        <span className={cn('inline-flex min-w-0 items-center gap-1.5', className)}>
-            <span aria-hidden className={cn('size-1.5 shrink-0 rounded-full', DOT_CLASS[tone])} />
-            <span className="truncate">{children}</span>
-        </span>
-    );
-}
-
 export const AVAILABILITY_TONE: Record<string, DotTone> = {
     active: 'success',
     pause: 'warning',
     drain: 'info',
 };
 
-const BADGE_TONE = {
-    success: 'success',
-    danger: 'danger',
-    warning: 'warning',
-    info: 'info',
-    muted: 'neutral',
-} as const;
-
-function ToneBadge({ tone, children }: { tone: DotTone; children: React.ReactNode }) {
-    return (
-        <StatusBadge tone={BADGE_TONE[tone]}>
-            <span className="capitalize">{children}</span>
-        </StatusBadge>
-    );
-}
-
 export function NodeRole({ node }: { node: SwarmNode }) {
     return (
-        <ToneBadge tone={node.role === 'manager' ? 'info' : 'muted'}>
-            {node.leader && <Crown className="mr-1 inline size-3 align-[-1px]" />}
+        <DotLabel className="capitalize" tone={node.role === 'manager' ? 'info' : 'muted'}>
             {node.leader ? 'leader' : node.role}
-        </ToneBadge>
+        </DotLabel>
     );
 }
 
@@ -162,17 +118,25 @@ const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1
 
 export function NodeAvailability({ node }: { node: SwarmNode }) {
     const tone = unknownReason(node) ? 'muted' : (AVAILABILITY_TONE[node.availability] ?? 'muted');
-    return <ToneBadge tone={tone}>{node.availability}</ToneBadge>;
+    return (
+        <DotLabel className="capitalize" tone={tone}>
+            {node.availability}
+        </DotLabel>
+    );
 }
 
 export function NodeStatus({ node }: { node: SwarmNode }) {
     const reason = unknownReason(node);
     if (!reason)
-        return <ToneBadge tone={node.status === 'ready' ? 'success' : 'danger'}>{node.status || 'unknown'}</ToneBadge>;
+        return (
+            <DotLabel className="capitalize" tone={node.status === 'ready' ? 'success' : 'danger'}>
+                {node.status || 'unknown'}
+            </DotLabel>
+        );
     return (
-        <span title={capitalize(reason)}>
-            <ToneBadge tone={node.server_status === 'offline' ? 'warning' : 'muted'}>unknown</ToneBadge>
-        </span>
+        <DotLabel title={capitalize(reason)} tone={node.server_status === 'offline' ? 'warning' : 'muted'}>
+            Unknown
+        </DotLabel>
     );
 }
 

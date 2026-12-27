@@ -1,5 +1,5 @@
+use app::services::swarm::workload::{NodeWorkload, conceal, summarise};
 use app::services::swarm::{SwarmNode, SwarmOverview};
-use app::services::swarm_workload::{NodeWorkload, conceal, summarise};
 use os::docker::{NodeInspect, TaskInspect, TaskSummary};
 use serde_json::{Value, json};
 

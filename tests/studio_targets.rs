@@ -1,7 +1,7 @@
 //! Which databases the studio offers a compose stack or an application, and how it signs in to them.
 
 use app::models::{Project, Server, Service, ServiceKind, ServiceStatus, User};
-use app::services::studio_targets::{compose_targets, container_target, image_engine};
+use app::services::studio::targets::{compose_targets, container_target, image_engine};
 use host_runner::db_studio::DbEngine;
 use laravel::http::StatusCode;
 use laravel::model::{create, update};

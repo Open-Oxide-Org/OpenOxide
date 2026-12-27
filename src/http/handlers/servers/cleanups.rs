@@ -8,12 +8,16 @@ use serde::Serialize;
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::server_cleanups::{RunCleanup, SaveCleanupSettings};
+use crate::http::dto::snapshot::Reread;
 use crate::models::server_cleanup::{
     CleanupTrigger, ServerCleanupRun, ServerCleanupSettings, get_or_default_settings, list_runs_for_server,
     upsert_settings,
 };
 use crate::models::{AuditChange, Server, ServerPolicy, User};
-use crate::services::server_cleanup::{self, CleanupError};
+use crate::services::server;
+use crate::services::server::cleanup::CleanupError;
+use crate::services::server::inspection::Inspected;
+use crate::services::server::snapshot::{self, Kind};
 
 const RECENT_RUNS: u64 = 20;
 
@@ -24,6 +28,8 @@ pub struct CleanupReport {
     disk_usage: Option<DockerDiskUsage>,
     settings: ServerCleanupSettings,
     runs: Vec<ServerCleanupRun>,
+    measured_at: i64,
+    stale: bool,
 }
 
 #[derive(Serialize)]
@@ -38,12 +44,23 @@ pub struct CleanupRan {
     run: ServerCleanupRun,
 }
 
-pub async fn show(Authenticated(user): Authenticated<User>, server: Server) -> laravel::Result<Json<CleanupReport>> {
+pub async fn show(
+    Authenticated(user): Authenticated<User>,
+    server: Server,
+    Query(reread): Query<Reread>,
+) -> laravel::Result<Json<CleanupReport>> {
     user.authorize(ServerPolicy::view, &server).await?;
 
-    let (disk_usage, error) = match server_cleanup::inspect_disk_usage(&server).await {
-        Ok(usage) => (Some(usage), None),
-        Err(reason) => (None, Some(reason)),
+    // Only Docker's answer is cached: settings and runs come from the database.
+    let target = server.clone();
+    let usage = snapshot::read(server.id, Kind::Cleanup, reread.forced(), move || {
+        let server = target.clone();
+        async move { server::cleanup::inspect_disk_usage(&server).await }
+    })
+    .await?;
+    let (disk_usage, error) = match usage.inspected {
+        Inspected::Ready { report } => (Some(report), None),
+        Inspected::Unavailable { reason } => (None, Some(reason)),
     };
 
     Ok(Json(CleanupReport {
@@ -52,6 +69,8 @@ pub async fn show(Authenticated(user): Authenticated<User>, server: Server) -> l
         disk_usage,
         settings: get_or_default_settings(server.id).await?,
         runs: list_runs_for_server(server.id, RECENT_RUNS).await?,
+        measured_at: usage.measured_at,
+        stale: usage.stale,
     }))
 }
 
@@ -60,7 +79,7 @@ pub async fn update(
     server: Server,
     Valid(form): Valid<SaveCleanupSettings>,
 ) -> laravel::Result<Json<CleanupSettingsSaved>> {
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
     let before = get_or_default_settings(server.id).await?;
     let settings = upsert_settings(server.id, form.enabled, form.schedule.trim(), form.targets).await?;
 
@@ -83,11 +102,15 @@ pub async fn run(
     server: Server,
     Valid(form): Valid<RunCleanup>,
 ) -> laravel::Result<Json<CleanupRan>> {
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
 
-    // Spawned so leaving the page does not abandon a half-finished run.
-    let pruning =
-        task::spawn(async move { server_cleanup::run_cleanup(&server, &form.targets, CleanupTrigger::Manual).await });
+    // Spawned so leaving the page does not abandon a half-finished run or its audit record.
+    let pruning = task::spawn(async move {
+        let outcome = server::cleanup::run_cleanup(&server, &form.targets, CleanupTrigger::Manual).await;
+        let run = outcome.as_ref().map(|outcome| &outcome.run);
+        server::cleanup::audit_manual_run(&user, &server, run).await;
+        outcome
+    });
     let outcome = pruning.await?.map_err(|error| match error {
         CleanupError::Failed(error) => error,
         busy @ CleanupError::AlreadyRunning => {

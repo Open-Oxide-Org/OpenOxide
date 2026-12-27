@@ -1,8 +1,25 @@
 /** The SQL behind the Data grid: filtering, sorting and saving staged edits. */
 import { type SqlFamily, sqlString, type StudioItem } from '../../../lib/studioCompletion';
-import type { SqlStructure } from '../../../lib/studioStructure';
+import type { ColumnInfo, SqlStructure } from '../../../lib/studioStructure';
+import { columnKind } from './validate';
 
-export const FILTER_OPERATORS = ['=', '!=', 'contains', '>', '<', '>=', '<=', 'IS NULL', 'IS NOT NULL'] as const;
+export const FILTER_OPERATORS = [
+    'contains',
+    '=',
+    '!=',
+    'not contains',
+    'starts with',
+    'ends with',
+    'in',
+    '>',
+    '>=',
+    '<',
+    '<=',
+    'is true',
+    'is false',
+    'IS NULL',
+    'IS NOT NULL',
+] as const;
 export type FilterOperator = (typeof FILTER_OPERATORS)[number];
 
 export interface Filter {
@@ -16,7 +33,51 @@ export interface Sort {
     direction: 'asc' | 'desc';
 }
 
-export const takesValue = (operator: FilterOperator) => operator !== 'IS NULL' && operator !== 'IS NOT NULL';
+const VALUELESS: FilterOperator[] = ['is true', 'is false', 'IS NULL', 'IS NOT NULL'];
+export const takesValue = (operator: FilterOperator) => !VALUELESS.includes(operator);
+
+/** The operators that mean something for a column of this type, the default first. */
+export function operatorsFor(type: string): FilterOperator[] {
+    const absent: FilterOperator[] = ['IS NULL', 'IS NOT NULL'];
+    switch (columnKind(type)) {
+        case 'integer':
+        case 'decimal':
+        case 'date':
+        case 'time':
+        case 'datetime':
+            return ['=', '!=', '>', '>=', '<', '<=', 'in', ...absent];
+        case 'boolean':
+            return ['is true', 'is false', ...absent];
+        case 'uuid':
+            return ['=', '!=', 'contains', 'in', ...absent];
+        case 'json':
+            return ['contains', ...absent];
+        default:
+            return ['contains', '=', '!=', 'not contains', 'starts with', 'ends with', 'in', ...absent];
+    }
+}
+
+/** The values of an `in` condition. */
+export const listValues = (value: string) =>
+    value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+
+/** The condition that keeps, or drops, rows with this cell's value; `null` where none says so. */
+export function filterFor(column: string, type: string, value: unknown, exclude: boolean): Filter | null {
+    if (value === null || value === undefined) {
+        return { column, operator: exclude ? 'IS NOT NULL' : 'IS NULL', value: '' };
+    }
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    const operators = operatorsFor(type);
+    if (operators.includes('is true')) {
+        const truth = /^(t|true|1)$/i.test(text) !== exclude;
+        return { column, operator: truth ? 'is true' : 'is false', value: '' };
+    }
+    if (operators.includes('=')) return { column, operator: exclude ? '!=' : '=', value: text };
+    return exclude ? null : { column, operator: 'contains', value: text };
+}
 
 export interface TableColumn {
     name: string;
@@ -24,6 +85,10 @@ export interface TableColumn {
     nullable: boolean;
     /** `null` when the column can be edited, else why not. */
     locked: string | null;
+    /** What a new row gets when the column is left alone. */
+    blank: 'default' | 'auto' | 'null' | 'required';
+    /** The only values an enum takes. */
+    options?: string[];
 }
 
 export interface TableMeta {
@@ -37,8 +102,24 @@ const BINARY = /blob|binary|bytea|^bit\b/i;
 const NUMERIC = /^(tinyint|smallint|mediumint|int|integer|bigint|serial|bigserial|decimal|numeric|real|double|float)/i;
 const NUMBER = /^-?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/;
 
+const enumOptions = (type: string) =>
+    /^enum\(/i.test(type)
+        ? [...type.matchAll(/'((?:[^']|'')*)'/g)].map((match) => match[1].replaceAll("''", "'"))
+        : undefined;
+
+function blankKind(column: ColumnInfo, engine: SqlFamily, primary: string[]): TableColumn['blank'] {
+    const numbered = column.extra.some((note) => /auto_increment|identity|^generated/i.test(note));
+    // SQLite numbers a lone `INTEGER PRIMARY KEY` itself.
+    const rowid =
+        engine === 'libsql' && primary.length === 1 && primary[0] === column.name && /^integer$/i.test(column.type);
+    if (numbered || rowid || /^nextval\(/i.test(column.default ?? '')) return 'auto';
+    // MariaDB spells an absent default as the text NULL.
+    if (column.default !== null && !(column.nullable && column.default === 'NULL')) return 'default';
+    return column.nullable ? 'null' : 'required';
+}
+
 /** The columns and row identity of a table: its primary key, else a unique index over required columns. */
-export function tableMeta(structure: SqlStructure): TableMeta | null {
+export function tableMeta(structure: SqlStructure, engine: SqlFamily): TableMeta | null {
     const columns = structure.columns.data;
     if (!columns) return null;
     const known = new Map(columns.map((column) => [column.name, column]));
@@ -68,6 +149,8 @@ export function tableMeta(structure: SqlStructure): TableMeta | null {
                 : BINARY.test(column.type)
                   ? 'Binary values cannot be edited here'
                   : null,
+            blank: blankKind(column, engine, marked),
+            options: enumOptions(column.type),
         })),
         identity,
         view: structure.badges.includes('View'),
@@ -94,12 +177,22 @@ export function literal(value: unknown, engine: SqlFamily, type = ''): string {
 
 function condition({ column, operator, value }: Filter, engine: SqlFamily, type: string): string {
     const name = quoteName(column, engine);
+    if (operator === 'is true') return `${name} = TRUE`;
+    if (operator === 'is false') return `${name} = FALSE`;
     if (!takesValue(operator)) return `${name} ${operator}`;
-    if (operator === 'contains') {
+    if (operator === 'in') {
+        const entries = listValues(value).map((entry) => literal(entry, engine, type));
+        return entries.length ? `${name} IN (${entries.join(', ')})` : '1 = 0';
+    }
+    if (['contains', 'not contains', 'starts with', 'ends with'].includes(operator)) {
         // `!` escapes the wildcards, which a backslash cannot do the same way on every engine.
-        const pattern = sqlString(`%${value.replace(/[!%_]/g, '!$&')}%`, engine);
+        const escaped = value.replace(/[!%_]/g, '!$&');
+        const head = operator === 'starts with' ? '' : '%';
+        const tail = operator === 'ends with' ? '' : '%';
+        const pattern = sqlString(`${head}${escaped}${tail}`, engine);
         const cast = `CAST(${name} AS ${engine === 'mysql' ? 'CHAR' : 'TEXT'})`;
-        return `${cast} ${engine === 'postgres' ? 'ILIKE' : 'LIKE'} ${pattern} ESCAPE '!'`;
+        const not = operator === 'not contains' ? 'NOT ' : '';
+        return `${cast} ${not}${engine === 'postgres' ? 'ILIKE' : 'LIKE'} ${pattern} ESCAPE '!'`;
     }
     return `${name} ${operator === '!=' ? '<>' : operator} ${literal(value, engine, type)}`;
 }
@@ -107,17 +200,47 @@ function condition({ column, operator, value }: Filter, engine: SqlFamily, type:
 export function selectQuery(
     item: StudioItem,
     engine: SqlFamily,
-    { filter, sort, meta, limit }: { filter: Filter | null; sort: Sort | null; meta: TableMeta | null; limit: number },
+    {
+        filters,
+        sort,
+        meta,
+        limit,
+        orderBy = [],
+    }: {
+        filters: Filter[];
+        sort: Sort | null;
+        meta: TableMeta | null;
+        limit: number;
+        /** Columns to order by while no sort is asked for. */
+        orderBy?: string[];
+    },
 ): string {
-    const type = meta?.columns.find((column) => column.name === filter?.column)?.type;
+    const typeOf = (name: string) => meta?.columns.find((column) => column.name === name)?.type ?? '';
+    const order = sort
+        ? `${quoteName(sort.column, engine)} ${sort.direction.toUpperCase()}`
+        : orderBy.map((column) => quoteName(column, engine)).join(', ');
     return [
         `SELECT * FROM ${tableName(item, engine)}`,
-        filter && `WHERE ${condition(filter, engine, type ?? '')}`,
-        sort && `ORDER BY ${quoteName(sort.column, engine)} ${sort.direction.toUpperCase()}`,
+        filters.length &&
+            `WHERE ${filters.map((filter) => condition(filter, engine, typeOf(filter.column))).join(' AND ')}`,
+        order && `ORDER BY ${order}`,
         `LIMIT ${limit};`,
     ]
         .filter(Boolean)
         .join(' ');
+}
+
+/** The labels of a PostgreSQL table's enum columns, which its type names do not carry. */
+export function enumQuery(item: StudioItem): string {
+    const schema = item.schema ? sqlString(item.schema, 'postgres') : 'current_schema()';
+    return (
+        'SELECT a.attname, e.enumlabel FROM pg_catalog.pg_class c ' +
+        'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' +
+        'JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid ' +
+        'JOIN pg_catalog.pg_enum e ON e.enumtypid = a.atttypid ' +
+        `WHERE n.nspname = ${schema} AND c.relname = ${sqlString(item.name, 'postgres')} ` +
+        'ORDER BY a.attnum, e.enumsortorder'
+    );
 }
 
 /** What was typed, `null` for SQL NULL; a column left out of a new row takes its default. */
@@ -201,7 +324,13 @@ export interface Statement {
     change: number;
     /** How many changes it covers. */
     covers: number;
+    /** The grid row it writes: an identity key or a draft's id; absent when it covers several. */
+    row?: string;
+    /** The column, when it writes only one. */
+    column?: string;
 }
+
+export const draftRow = (id: number) => `new-${id}`;
 
 /**
  * The statements for the changed rows. Deletes go first, so they free unique values for what follows,
@@ -219,17 +348,25 @@ export function changeStatements(
     const match = (where: Record<string, unknown>) =>
         Object.entries(where).map(([column, entry]) => `${quoteName(column, engine)} = ${value(column, entry)}`);
 
-    const rows = Object.values(changes.rows);
-    const gone = rows.filter((row) => row.deleted);
-    const matches = gone.map((row) => match(row.where).join(' AND '));
+    const entries = Object.entries(changes.rows);
+    const gone = entries.filter(([, row]) => row.deleted);
+    const matches = gone.map(([, row]) => match(row.where).join(' AND '));
     const condition = matches.length === 1 ? matches[0] : matches.map((row) => `(${row})`).join(' OR ');
+    const only = (values: CellEdits) => (Object.keys(values).length === 1 ? Object.keys(values)[0] : undefined);
     const writes = [
         ...(gone.length
-            ? [{ covers: gone.length, sql: expectRows(`DELETE FROM ${table} WHERE ${condition}`, engine, gone.length) }]
+            ? [
+                  {
+                      covers: gone.length,
+                      row: gone.length === 1 ? gone[0][0] : undefined,
+                      column: undefined,
+                      sql: expectRows(`DELETE FROM ${table} WHERE ${condition}`, engine, gone.length),
+                  },
+              ]
             : []),
-        ...rows
-            .filter((row) => !row.deleted)
-            .map((row) => {
+        ...entries
+            .filter(([, row]) => !row.deleted)
+            .map(([key, row]) => {
                 const set = Object.entries(row.values)
                     .map(([column, entry]) => `${quoteName(column, engine)} = ${value(column, entry)}`)
                     .join(', ');
@@ -239,18 +376,25 @@ export function changeStatements(
                     .map(([column, entry]) => unchanged(column, entry, engine, types.get(column) ?? ''))
                     .filter((guard) => guard !== null);
                 const where = [...match(row.where), ...guards].join(' AND ');
-                return { covers: 1, sql: expectRows(`UPDATE ${table} SET ${set} WHERE ${where}`, engine) };
+                return {
+                    covers: 1,
+                    row: key,
+                    column: only(row.values),
+                    sql: expectRows(`UPDATE ${table} SET ${set} WHERE ${where}`, engine),
+                };
             }),
         ...changes.inserts.map((insert) => ({
             covers: 1,
+            row: draftRow(insert.id),
+            column: only(insert.values),
             sql: [insertStatement(table, engine, Object.entries(insert.values), types)],
         })),
     ];
     let change = 1;
-    return writes.flatMap(({ covers, sql }) => {
+    return writes.flatMap(({ covers, sql, row, column }) => {
         const first = change;
         change += covers;
-        return sql.map((text) => ({ sql: text, change: first, covers }));
+        return sql.map((text) => ({ sql: text, change: first, covers, row, column }));
     });
 }
 
@@ -272,21 +416,46 @@ export function transaction(statements: string[], engine: SqlFamily): string {
     return [engine === 'mysql' ? 'SET autocommit = 0;' : 'BEGIN;', ...statements, 'COMMIT;'].join('\n');
 }
 
-/** The studio's script errors count the transaction's own statements and assume nothing undid them. */
-export function saveError(message: string, statements: Statement[]): string {
+export interface SaveFailure {
+    message: string;
+    /** The grid row to blame, as `Statement.row`. */
+    row: string | null;
+    column: string | null;
+}
+
+/**
+ * The studio's script errors count the transaction's own statements and assume nothing undid them.
+ * `name` says which row on screen a key stands for.
+ */
+export function saveError(
+    message: string,
+    statements: Statement[],
+    name: (row: string) => string | null = () => null,
+): SaveFailure {
     const failed = /^Statement (\d+) of \d+ failed: ([\s\S]*?)( The statements before it already ran\.)?$/.exec(
         message,
     );
     // Statement 1 opens the transaction.
     const broken = failed ? statements[Number(failed[1]) - 2] : undefined;
     if (!failed || !broken) {
-        return `${message.replace(' The statements before it already ran.', '')} Refresh the table to check what was saved.`;
+        return {
+            message: `${message.replace(' The statements before it already ran.', '')} Refresh the table to check what was saved.`,
+            row: null,
+            column: null,
+        };
     }
     const reason = /row conflict|integer overflow|Subquery returns more than 1 row/i.test(failed[2])
         ? 'A row was changed or deleted since it was read. Discard, pick the table again and redo the edit.'
         : failed[2];
     const last = statements.at(-1);
     const total = last ? last.change + last.covers - 1 : 0;
-    const which = broken.covers > 1 ? `Deleting ${broken.covers} rows` : `Change ${broken.change} of ${total}`;
-    return `${which} failed: ${reason} Nothing was saved.`;
+    const column = /column "([^"]+)"/.exec(failed[2])?.[1] ?? broken.column ?? null;
+    const row = broken.row ?? null;
+    const named = row === null ? null : name(row);
+    const which = named
+        ? `${named}${column ? `, ${column}` : ''}`
+        : broken.covers > 1
+          ? `Deleting ${broken.covers} rows`
+          : `Change ${broken.change} of ${total}`;
+    return { message: `${which} failed: ${reason.replace(/\.$/, '')}. Nothing was saved.`, row, column };
 }

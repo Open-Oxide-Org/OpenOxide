@@ -6,7 +6,7 @@ use app::models::{
 };
 use app::services::deploy::data_dir;
 use app::services::log_files::{self, LogKind};
-use app::services::swarm_move::{MoveError, MoveOutcome, MovePlan, MoveStep, move_service_data};
+use app::services::swarm::move_data::{MoveError, MoveOutcome, MovePlan, MoveStep, move_service_data};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -198,7 +198,7 @@ async fn moved(f: &Fixture, hosts: Hosts, plan: MovePlan) -> laravel::Result<(Re
         .get()
         .await?
         .into_iter()
-        .map(|command| (command.server_id, command.payload))
+        .map(|command| (command.server_id, command.payload.into_inner()))
         .collect();
 
     Ok((result, Asked(commands)))

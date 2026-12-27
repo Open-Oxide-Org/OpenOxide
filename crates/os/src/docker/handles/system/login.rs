@@ -44,7 +44,7 @@ impl<'a> SystemLoginBuilder<'a> {
             let auth = serde_json::json!({"username": self.username.unwrap_or_default(), "password": self.password.unwrap_or_default(), "serveraddress": self.registry.unwrap_or_default()});
             let output = self.cli.api_json_request("/auth", auth.clone()).await?;
             self.cli.set_registry_auth(
-                base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&auth).unwrap()),
+                base64::engine::general_purpose::URL_SAFE.encode(serde_json::to_vec(&auth).unwrap()),
             );
             return Ok(output);
         }

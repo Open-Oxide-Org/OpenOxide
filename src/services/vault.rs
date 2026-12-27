@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::{Duration, SystemTime};
 
 use aws_credential_types::Credentials;
@@ -15,16 +16,64 @@ pub mod listing;
 
 const PREFIX: &str = "${{vault.";
 
-pub const PROVIDER_TYPES: [&str; 8] = [
-    "HASHICORP",
-    "DOPPLER",
-    "INFISICAL",
-    "AWS",
-    "AWS_PARAMETER_STORE",
-    "AZURE",
-    "SCALEWAY",
-    "PHASE",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultKind {
+    Hashicorp,
+    Doppler,
+    Infisical,
+    Aws,
+    AwsParameterStore,
+    Azure,
+    Scaleway,
+    Phase,
+}
+
+impl VaultKind {
+    pub const ALL: [VaultKind; 8] = [
+        VaultKind::Hashicorp,
+        VaultKind::Doppler,
+        VaultKind::Infisical,
+        VaultKind::Aws,
+        VaultKind::AwsParameterStore,
+        VaultKind::Azure,
+        VaultKind::Scaleway,
+        VaultKind::Phase,
+    ];
+
+    /// The stored identifier.
+    pub fn id(self) -> &'static str {
+        match self {
+            VaultKind::Hashicorp => "HASHICORP",
+            VaultKind::Doppler => "DOPPLER",
+            VaultKind::Infisical => "INFISICAL",
+            VaultKind::Aws => "AWS",
+            VaultKind::AwsParameterStore => "AWS_PARAMETER_STORE",
+            VaultKind::Azure => "AZURE",
+            VaultKind::Scaleway => "SCALEWAY",
+            VaultKind::Phase => "PHASE",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<VaultKind> {
+        VaultKind::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+
+    /// Reads a type as typed into a form or saved by an older release.
+    fn lenient(provider_type: &str) -> Option<VaultKind> {
+        VaultKind::parse(&provider_type.trim().to_ascii_uppercase())
+    }
+
+    /// The `config_json` key that holds this provider's credential.
+    fn secret_key(self) -> &'static str {
+        match self {
+            VaultKind::Doppler => "serviceToken",
+            VaultKind::Infisical | VaultKind::Azure => "clientSecret",
+            VaultKind::Aws | VaultKind::AwsParameterStore => "secretAccessKey",
+            VaultKind::Scaleway => "secretKey",
+            VaultKind::Hashicorp | VaultKind::Phase => "token",
+        }
+    }
+}
 
 pub const PROVIDER_NAME_MESSAGE: &str = "Use only letters, numbers, hyphens and underscores.";
 
@@ -223,8 +272,9 @@ async fn read_reference(
 ) -> Result<String, String> {
     let (provider, secret) =
         split_reference(providers, reference).ok_or_else(|| format!("no vault provider matches \"{reference}\"."))?;
-    let store = stores.entry(provider.id).or_insert_with(|| {
-        Store::new(
+    let store = match stores.entry(provider.id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(Store::new(
             &provider.name,
             &Connection {
                 provider_type: &provider.provider_type,
@@ -233,8 +283,8 @@ async fn read_reference(
                 namespace: provider.namespace.as_deref(),
                 config_json: provider.config_json.as_deref(),
             },
-        )
-    });
+        )?),
+    };
     store.read(secret).await
 }
 
@@ -248,26 +298,23 @@ pub struct Connection<'a> {
 }
 
 pub async fn test_connection(connection: &Connection<'_>) -> Result<String, String> {
-    let mut store = Store::new("The vault endpoint", connection);
+    if VaultKind::lenient(connection.provider_type).is_none() {
+        return Err(format!("Unsupported {}.", described(connection.provider_type)));
+    }
+    let mut store = Store::new("The vault endpoint", connection)?;
     store.test().await?;
-    Ok(format!("Connected to {}.", store.kind))
+    Ok(format!("Connected to {}.", store.kind.id()))
 }
 
-/// The `config_json` key that holds a provider's credential.
-fn secret_key(kind: &str) -> &'static str {
-    match kind {
-        "DOPPLER" => "serviceToken",
-        "INFISICAL" | "AZURE" => "clientSecret",
-        "AWS" | "AWS_PARAMETER_STORE" => "secretAccessKey",
-        "SCALEWAY" => "secretKey",
-        _ => "token",
-    }
+fn described(provider_type: &str) -> String {
+    format!("vault provider type {}", provider_type.trim().to_ascii_uppercase())
 }
 
 /// Splits the credential out of `config_json`: it belongs in the encrypted token column, and the
 /// rest of the configuration is shown back to the browser.
 pub fn take_secret(provider_type: &str, config_json: Option<&str>) -> (Option<String>, Option<String>) {
-    let key = secret_key(&provider_type.trim().to_ascii_uppercase());
+    // A row of an unknown type may still hold a `token`, which must not reach the browser.
+    let key = VaultKind::lenient(provider_type).map_or("token", VaultKind::secret_key);
     let mut config = config_json.and_then(|json| serde_json::from_str::<Value>(json).ok());
     let Some(removed) = config
         .as_mut()
@@ -280,9 +327,21 @@ pub fn take_secret(provider_type: &str, config_json: Option<&str>) -> (Option<St
     (config.map(|config| config.to_string()), secret)
 }
 
+/// A provider's settings; blank means none. The content is never quoted, as it may hold a credential.
+fn parse_config(name: &str, config_json: Option<&str>) -> Result<Value, String> {
+    let Some(json) = config_json.map(str::trim).filter(|json| !json.is_empty()) else {
+        return Ok(Value::Null);
+    };
+    match serde_json::from_str::<Value>(json) {
+        Ok(config @ Value::Object(_)) => Ok(config),
+        Ok(_) => Err(format!("{name}: the provider's config is not a JSON object.")),
+        Err(error) => Err(format!("{name}: the provider's config is not valid JSON ({error}).")),
+    }
+}
+
 struct Store {
     name: String,
-    kind: String,
+    kind: VaultKind,
     token: String,
     api_url: String,
     namespace: String,
@@ -292,18 +351,16 @@ struct Store {
 }
 
 impl Store {
-    fn new(name: &str, connection: &Connection<'_>) -> Self {
-        let kind = connection.provider_type.trim().to_ascii_uppercase();
-        let config: Value = connection
-            .config_json
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default();
+    fn new(name: &str, connection: &Connection<'_>) -> Result<Self, String> {
+        let kind = VaultKind::lenient(connection.provider_type)
+            .ok_or_else(|| format!("unsupported {}.", described(connection.provider_type)))?;
+        let config = parse_config(name, connection.config_json)?;
         let token = match connection.auth_token.trim() {
-            "" => config[secret_key(&kind)].as_str().unwrap_or_default().trim(),
+            "" => config[kind.secret_key()].as_str().unwrap_or_default().trim(),
             token => token,
         }
         .to_string();
-        Self {
+        Ok(Self {
             name: name.to_string(),
             token,
             api_url: connection.api_url.unwrap_or_default().trim().to_string(),
@@ -311,7 +368,7 @@ impl Store {
             kind,
             config,
             cache: HashMap::new(),
-        }
+        })
     }
 
     fn setting(&self, key: &str) -> Option<&str> {
@@ -323,7 +380,7 @@ impl Store {
 
     fn required(&self, key: &str, label: &str) -> Result<&str, String> {
         self.setting(key)
-            .ok_or_else(|| format!("{label} is required for {}.", self.kind))
+            .ok_or_else(|| format!("{label} is required for {}.", self.kind.id()))
     }
 
     fn base_url(&self, key: &str, default: &str) -> String {
@@ -334,7 +391,7 @@ impl Store {
         if self.token.is_empty() {
             return Err(format!(
                 "The credential (token or secret) for {} is missing.",
-                self.kind
+                self.kind.id()
             ));
         }
         Ok(())
@@ -342,19 +399,19 @@ impl Store {
 
     async fn test(&mut self) -> Result<(), String> {
         self.check_token()?;
-        match self.kind.as_str() {
-            "HASHICORP" => {
+        match self.kind {
+            VaultKind::Hashicorp => {
                 let url = format!("{}/v1/auth/token/lookup-self", self.hashicorp_url()?);
                 self.send(self.hashicorp_get(&url), "the token lookup").await?;
             }
-            "DOPPLER" => {
+            VaultKind::Doppler => {
                 self.doppler_secrets().await?;
             }
-            "INFISICAL" => {
+            VaultKind::Infisical => {
                 let path = self.setting("secretPath").unwrap_or("/").to_string();
                 self.infisical_secrets(&path).await?;
             }
-            "AWS" => {
+            VaultKind::Aws => {
                 self.aws(
                     "secretsmanager",
                     "secretsmanager.ListSecrets",
@@ -363,7 +420,7 @@ impl Store {
                 )
                 .await?;
             }
-            "AWS_PARAMETER_STORE" => {
+            VaultKind::AwsParameterStore => {
                 let mut body = json!({"MaxResults": 1});
                 if let Some(path) = self.parameter_path() {
                     body["ParameterFilters"] = json!([{"Key": "Path", "Option": "Recursive", "Values": [path]}]);
@@ -380,12 +437,12 @@ impl Store {
                         }
                     })?;
             }
-            "AZURE" => {
+            VaultKind::Azure => {
                 let url = format!("{}/secrets?api-version=7.4&maxresults=1", self.azure_url()?);
                 let token = self.azure_token().await?;
                 self.send(get(&url).token(token), "the secret list").await?;
             }
-            "SCALEWAY" => {
+            VaultKind::Scaleway => {
                 let request = get(&format!("{}/secrets", self.scaleway_url()?)).query([
                     ("project_id", self.required("projectId", "Project ID")?),
                     ("page_size", "1"),
@@ -393,7 +450,7 @@ impl Store {
                 self.send(request.header("X-Auth-Token", &self.token), "the secret list")
                     .await?;
             }
-            "PHASE" => {
+            VaultKind::Phase => {
                 let app_id = self.required("appId", "App ID")?;
                 let url = format!(
                     "{}/v1/apps/{}/",
@@ -406,7 +463,6 @@ impl Store {
                 }
                 self.phase_secrets().await?;
             }
-            kind => return Err(format!("Unsupported vault provider type {kind}.")),
         }
         Ok(())
     }
@@ -414,24 +470,24 @@ impl Store {
     /// The value of `secret`, the part of a reference after the provider's name.
     async fn read(&mut self, secret: &str) -> Result<String, String> {
         self.check_token()?;
-        match self.kind.as_str() {
-            "HASHICORP" => self.read_hashicorp(secret).await,
-            "DOPPLER" => {
+        match self.kind {
+            VaultKind::Hashicorp => self.read_hashicorp(secret).await,
+            VaultKind::Doppler => {
                 let secrets = self.doppler_secrets().await?;
                 text(&secrets[secret]).ok_or_else(|| format!("{} has no secret \"{secret}\".", self.name))
             }
-            "INFISICAL" => self.read_infisical(secret).await,
-            "AWS" => self.read_aws_secret(secret).await,
-            "AWS_PARAMETER_STORE" => {
+            VaultKind::Infisical => self.read_infisical(secret).await,
+            VaultKind::Aws => self.read_aws_secret(secret).await,
+            VaultKind::AwsParameterStore => {
                 let name = self.parameter_name(secret);
                 let what = format!("parameter \"{name}\"");
                 let body = json!({"Name": name, "WithDecryption": true});
                 let response = self.aws("ssm", "AmazonSSM.GetParameter", body, &what).await?;
                 text(&response["Parameter"]["Value"]).ok_or_else(|| format!("{what} has no value."))
             }
-            "AZURE" => self.read_azure(secret).await,
-            "SCALEWAY" => self.read_scaleway(secret).await,
-            "PHASE" => {
+            VaultKind::Azure => self.read_azure(secret).await,
+            VaultKind::Scaleway => self.read_scaleway(secret).await,
+            VaultKind::Phase => {
                 let secrets = self.phase_secrets().await?;
                 secrets
                     .as_array()
@@ -441,7 +497,6 @@ impl Store {
                     .and_then(|entry| text(&entry["value"]))
                     .ok_or_else(|| format!("{} has no secret \"{secret}\".", self.name))
             }
-            kind => Err(format!("unsupported vault provider type {kind}.")),
         }
     }
 

@@ -39,6 +39,8 @@ import {
 import { type ComponentType, Fragment, type ReactElement, type ReactNode, useEffect, useRef, useState } from 'react';
 import { useActivePill } from '../lib/useActivePill';
 import { CONTEXT_GROUPS, type SidebarContext } from '../lib/pageContextNav';
+import { revealScrollbar } from '../lib/revealScrollbar';
+import { SidebarDonateCard } from './SidebarDonateCard';
 import { Tooltip, TooltipProvider } from './ui/tooltip';
 import { type AppVersion, SidebarVersion } from './update/SidebarVersion';
 import type { WorkspaceSharedProps } from './workspace/settings-shared';
@@ -494,6 +496,33 @@ function ContextItems({
     });
 }
 
+/** Which edges of a scroller still hide content, so only those get a fade. */
+function useScrollEdges(contentKey: string) {
+    const ref = useRef<HTMLElement>(null);
+    const [edges, setEdges] = useState({ top: false, bottom: false });
+    useEffect(() => {
+        const el = ref.current;
+        if (!el) return;
+        const update = () => {
+            const top = el.scrollTop > 0;
+            const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
+            setEdges((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
+        };
+        const observer = new ResizeObserver(update);
+        observer.observe(el);
+        if (el.firstElementChild) observer.observe(el.firstElementChild);
+        el.addEventListener('scroll', update, { passive: true });
+        return () => {
+            observer.disconnect();
+            el.removeEventListener('scroll', update);
+        };
+    }, [contentKey]);
+    return [ref, edges] as const;
+}
+
+const SCROLL_FADE =
+    'pointer-events-none absolute inset-x-0 h-10 from-sidebar via-sidebar/70 to-transparent transition-opacity duration-200 motion-reduce:transition-none';
+
 export function RedesignedSidebarPanel({
     currentPath,
     sidebarContext,
@@ -528,6 +557,8 @@ export function RedesignedSidebarPanel({
     useEffect(() => {
         prevKey.current = contextKey;
     });
+
+    const [navRef, edges] = useScrollEdges(contextKey);
 
     const inputRef = useRef<HTMLInputElement>(null);
     const matches = needle
@@ -692,8 +723,10 @@ export function RedesignedSidebarPanel({
 
             <div className="relative min-h-0 flex-1 overflow-hidden">
                 <nav
+                    ref={navRef}
                     aria-label="Main"
-                    className={`h-full overflow-y-auto overscroll-contain pt-2 pb-6 ${collapsed ? 'no-scrollbar' : ''}`}
+                    onScroll={revealScrollbar}
+                    className={`h-full overflow-y-auto overscroll-contain pt-2 pb-6 ${collapsed ? 'no-scrollbar' : 'scrollbar-while-scrolling'}`}
                 >
                     <div ref={pillBox} key={contextKey} data-direction={direction} className="sidebar-swap relative">
                         <div
@@ -776,7 +809,16 @@ export function RedesignedSidebarPanel({
                         )}
                     </div>
                 </nav>
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-sidebar to-transparent" />
+                <div
+                    aria-hidden="true"
+                    data-scroll-fade="top"
+                    className={`${SCROLL_FADE} top-0 bg-gradient-to-b ${edges.top ? 'opacity-100' : 'opacity-0'}`}
+                />
+                <div
+                    aria-hidden="true"
+                    data-scroll-fade="bottom"
+                    className={`${SCROLL_FADE} bottom-0 bg-gradient-to-t ${edges.bottom ? 'opacity-100' : 'opacity-0'}`}
+                />
             </div>
 
             {showVersion && (
@@ -789,6 +831,8 @@ export function RedesignedSidebarPanel({
                     }}
                 />
             )}
+
+            <SidebarDonateCard collapsed={collapsed} />
         </TooltipProvider>
     );
 }

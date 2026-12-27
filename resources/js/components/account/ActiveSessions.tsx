@@ -17,6 +17,7 @@ import { formatWhen, fullDate } from '../../lib/deployment-format';
 import { ConfirmDialog, ListRegion, SearchInput, SectionHeader, Toolbar, ToolbarButton } from '../ListKit';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
+import { DotLabel } from '../ui/dot-label';
 import { Checkbox } from '../ui/checkbox';
 import { SearchSelect, type SearchSelectOption } from '../ui/search-select';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
@@ -401,7 +402,7 @@ export function ActiveSessions() {
                 )}
                 {matches.length > 0 && (
                     <DataTable
-                        minWidth={508}
+                        minWidth={620}
                         footer={<PaginationFooter pagination={pagination} noun="session" />}
                         head={
                             <>
@@ -418,6 +419,7 @@ export function ActiveSessions() {
                                     />
                                 </Th>
                                 <Th icon={<Monitor className="size-3.5" />}>Device</Th>
+                                <Th width={120}>Status</Th>
                                 <Th
                                     width={150}
                                     className="max-sm:w-34!"
@@ -462,17 +464,16 @@ export function ActiveSessions() {
                                     </Td>
                                     <Td height={48}>
                                         <DeviceIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                                        <div>
-                                            <p title={label} className="truncate font-medium text-foreground">
-                                                {label}
-                                            </p>
-                                            {session.is_current && (
-                                                <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                                                    <span aria-hidden className="size-1.5 rounded-full bg-success" />
-                                                    This device
-                                                </p>
-                                            )}
-                                        </div>
+                                        <span title={label} className="truncate font-medium text-foreground">
+                                            {label}
+                                        </span>
+                                    </Td>
+                                    <Td muted height={48}>
+                                        {session.is_current ? (
+                                            <DotLabel tone="success">This device</DotLabel>
+                                        ) : (
+                                            'Signed in'
+                                        )}
                                     </Td>
                                     <Td mono muted height={48}>
                                         <span title={ip} className="truncate">

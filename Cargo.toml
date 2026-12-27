@@ -10,6 +10,7 @@ members = [
     "crates/host_runner",
     "crates/workflow",
     "crates/wasm_monitor",
+    "crates/cli",
 ]
 # Guests are built for wasm explicitly; plain `cargo build/test` skips them.
 default-members = [
@@ -43,6 +44,14 @@ shlex = "2"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 flate2 = "1"
+# Uploaded Drop archives are read and repacked here, so a host never parses them.
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+hex = "0.4"
+semver = "1"
+subtle = "2"
+# Registry passwords: redacted in `Debug` and wiped on drop.
+secrecy = "0.10.3"
 laravel-rust = { version = "0.4", features = ["database-sqlite", "s3", "reverb"] }
 # Runs the framework's own long-running commands inside one process (`serve:all`).
 laravel_console = { package = "laravel-rust-console", version = "0.4" }
@@ -78,10 +87,15 @@ tokio-stream = "0.1"
 toml = "0.8"
 tokio-util = { version = "0.7", features = ["rt"] }
 urlencoding = "2"
+url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 getrandom = "0.3"
 futures-util = "0.3"
+thiserror = "2"
+ipnet = "2.12"
+backon = { version = "1.7", default-features = false, features = ["tokio-sleep"] }
+strum = { version = "0.28", features = ["derive"] }
 tracing = "0.1"
 maxminddb = "0.33"
 rcgen = "0.14.12"

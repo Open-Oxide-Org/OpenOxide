@@ -35,6 +35,7 @@ fn stats_map_to_services() {
 fn output_keeps_the_tail() {
     let big = "a".repeat(MAX_OUTPUT_BYTES);
     let out = append_output(Some(&big), "tail");
-    assert_eq!(out.len(), MAX_OUTPUT_BYTES);
+    let (dropped, kept) = split_truncated(&out);
+    assert_eq!((dropped, kept.len()), (4, MAX_OUTPUT_BYTES));
     assert!(out.ends_with("tail"));
 }

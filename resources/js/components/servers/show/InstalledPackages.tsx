@@ -1,6 +1,7 @@
 import { useHttp } from '@inertiajs/react';
 import { Loader2, Lock, Package, ServerOff, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useStaleFollowUp } from '../../../hooks/useStaleFollowUp';
 import { errorMessage } from '../../../lib/errorMessage';
 import { toast } from '../../../lib/toast';
 import { ConfirmDialog } from '../../ListKit';
@@ -35,6 +36,7 @@ export function useInstalledPackages(serverId: number, query: string) {
     const [count, setCount] = useState<number>();
     const [loading, setLoading] = useState(true);
     const [revision, setRevision] = useState(0);
+    const forced = useRef(false);
     const search = query.trim();
 
     useEffect(() => {
@@ -48,8 +50,10 @@ export function useInstalledPackages(serverId: number, query: string) {
         const unavailable = () => settle({ state: 'unavailable', reason: 'The panel could not reach this server.' });
         const timer = window.setTimeout(() => {
             setLoading(true);
+            const refresh = forced.current ? '&refresh=1' : '';
+            forced.current = false;
             void list
-                .get(`/servers/${serverId}/packages?query=${encodeURIComponent(search)}`, {
+                .get(`/servers/${serverId}/packages?query=${encodeURIComponent(search)}${refresh}`, {
                     onSuccess: settle,
                     onHttpException: unavailable,
                     onNetworkError: unavailable,
@@ -63,7 +67,15 @@ export function useInstalledPackages(serverId: number, query: string) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [serverId, search, revision]);
 
-    return { result, count, loading, reload: () => setRevision((current) => current + 1) };
+    const again = () => setRevision((current) => current + 1);
+    useStaleFollowUp(result, loading, again);
+
+    const reload = () => {
+        forced.current = true;
+        again();
+    };
+
+    return { result, count, loading, reload };
 }
 
 export function InstalledPackages({

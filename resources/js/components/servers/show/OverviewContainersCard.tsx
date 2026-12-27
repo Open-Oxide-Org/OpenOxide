@@ -215,7 +215,7 @@ export function OverviewContainersCard({
                 )}
                 <button
                     type="button"
-                    onClick={() => onSelectSection('containers')}
+                    onClick={() => onSelectSection('docker/containers')}
                     className={cn(
                         'group mt-auto flex h-10 w-full shrink-0 cursor-pointer items-center justify-center gap-1.5 border-t border-border/70 text-xs text-muted-foreground tabular-nums shadow-none! transition-colors hover:bg-muted/40 hover:text-foreground',
                         FOCUS,

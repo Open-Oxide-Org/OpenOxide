@@ -66,7 +66,7 @@ impl IntoCommand for ArgBuilder {
     }
 }
 
-impl IntoCommand for RcloneBuilder {
+impl<S: crate::rclone::rclone_builder::IsComplete> IntoCommand for RcloneBuilder<S> {
     fn build_str(&self) -> String {
         self.clone().to_command_string()
     }

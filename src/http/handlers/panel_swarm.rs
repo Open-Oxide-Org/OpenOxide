@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::actions::system_update::swarm_install;
 use crate::http::dto::errors::ApiError;
 use crate::models::{Server, User};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
 
 /// The panel's own Swarm service, read from the local Host. Only a panel started by the Swarm stack has one.

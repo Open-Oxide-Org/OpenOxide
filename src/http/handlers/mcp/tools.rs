@@ -1,3 +1,6 @@
+mod changes;
+mod inventory;
+
 use std::pin::Pin;
 
 use laravel::http::StatusCode;
@@ -13,7 +16,8 @@ use crate::http::dto::deployments::DeploymentSummary;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::mcp::{
     DeployServiceInput, DeploymentInput, DeploymentLogsInput, DeploymentView, DomainView, ListDeploymentsInput,
-    ListServicesInput, NoInput, ServerView, ServiceDetailView, ServiceInput, ServiceLogsInput, ServiceView,
+    ListServicesInput, NoInput, ServerInput, ServerView, ServiceDetailView, ServiceInput, ServiceLogsInput,
+    ServiceView,
 };
 use crate::http::dto::pagination::{ResultList, page_size};
 use crate::http::dto::services::ContainerLogsQuery;
@@ -22,8 +26,8 @@ use crate::http::handlers::deployments::owned_by;
 use crate::http::handlers::projects::service_bulk_actions::operate;
 use crate::http::handlers::projects::services::{ContainerOperation, container_logs, load_authorized_service};
 use crate::models::{
-    Deployment, DeploymentStatus, McpScope, Project, Scope, Server, Service, ServiceDomain, ServicePolicy,
-    ServiceStatus, User, Workspace,
+    Deployment, DeploymentStatus, Project, ProjectPolicy, Scope, Server, ServerPolicy, Service, ServiceDomain,
+    ServicePolicy, ServiceStatus, TokenScope, User, Workspace,
 };
 use crate::services::deploy::{mask_container_logs, named_env_values};
 use crate::services::log_files;
@@ -46,6 +50,19 @@ pub enum Tool {
     RollbackDeployment,
     RestartService,
     StopService,
+    ListProjects,
+    GetProject,
+    ListBackups,
+    GetServerStatus,
+    ListContainers,
+    GetSwarmOverview,
+    GetContainerLogs,
+    SetServiceVariables,
+    AddDomain,
+    CreateServiceFromImage,
+    ScaleService,
+    RunBackup,
+    DeleteService,
 }
 
 type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>>;
@@ -132,6 +149,27 @@ impl<'a> Caller<'a> {
         Ok(service)
     }
 
+    async fn project(&self, id: u64) -> laravel::Result<Project> {
+        let project = Project::query()
+            .filter(Project::id.eq(id) & crate::in_workspace!(Project, self.scope))
+            .first()
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        self.user.authorize(ProjectPolicy::view, &project).await?;
+        Ok(project)
+    }
+
+    async fn server(&self, id: u64) -> laravel::Result<Server> {
+        let server = Server::query()
+            .filter(Server::id.eq(id))
+            .filter(crate::workspace_servers!(self.scope))
+            .first()
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        self.user.authorize(ServerPolicy::view, &server).await?;
+        Ok(server)
+    }
+
     async fn deployment(&self, id: u64) -> laravel::Result<Deployment> {
         owned_by(self.user)
             .await?
@@ -143,7 +181,7 @@ impl<'a> Caller<'a> {
 }
 
 impl Tool {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 25] = [
         Self::ListServers,
         Self::ListServices,
         Self::GetService,
@@ -156,6 +194,19 @@ impl Tool {
         Self::RollbackDeployment,
         Self::RestartService,
         Self::StopService,
+        Self::ListProjects,
+        Self::GetProject,
+        Self::ListBackups,
+        Self::GetServerStatus,
+        Self::ListContainers,
+        Self::GetSwarmOverview,
+        Self::GetContainerLogs,
+        Self::SetServiceVariables,
+        Self::AddDomain,
+        Self::CreateServiceFromImage,
+        Self::ScaleService,
+        Self::RunBackup,
+        Self::DeleteService,
     ];
 
     pub fn named(name: &str) -> Option<Self> {
@@ -176,18 +227,45 @@ impl Tool {
             Self::RollbackDeployment => "rollback_deployment",
             Self::RestartService => "restart_service",
             Self::StopService => "stop_service",
+            Self::ListProjects => "list_projects",
+            Self::GetProject => "get_project",
+            Self::ListBackups => "list_backups",
+            Self::GetServerStatus => "get_server_status",
+            Self::ListContainers => "list_containers",
+            Self::GetSwarmOverview => "get_swarm_overview",
+            Self::GetContainerLogs => "get_container_logs",
+            Self::SetServiceVariables => "set_service_variables",
+            Self::AddDomain => "add_domain",
+            Self::CreateServiceFromImage => "create_service_from_image",
+            Self::ScaleService => "scale_service",
+            Self::RunBackup => "run_backup",
+            Self::DeleteService => "delete_service",
         }
     }
 
-    pub fn scope(self) -> McpScope {
+    pub fn scope(self) -> TokenScope {
         match self {
-            Self::ListServers | Self::ListServices | Self::GetService | Self::ListDeployments | Self::GetDeployment => {
-                McpScope::Read
+            Self::ListServers
+            | Self::ListServices
+            | Self::GetService
+            | Self::ListDeployments
+            | Self::GetDeployment
+            | Self::ListProjects
+            | Self::GetProject
+            | Self::ListBackups
+            | Self::GetServerStatus
+            | Self::ListContainers
+            | Self::GetSwarmOverview => TokenScope::Read,
+            Self::GetDeploymentLogs | Self::GetServiceLogs | Self::GetContainerLogs => TokenScope::Logs,
+            Self::DeployService | Self::CancelDeployment | Self::RollbackDeployment | Self::RunBackup => {
+                TokenScope::Deploy
             }
-            Self::GetDeploymentLogs | Self::GetServiceLogs => McpScope::Logs,
-            Self::DeployService | Self::CancelDeployment | Self::RollbackDeployment => McpScope::Deploy,
-            Self::RestartService => McpScope::Write,
-            Self::StopService => McpScope::Dangerous,
+            Self::RestartService
+            | Self::SetServiceVariables
+            | Self::AddDomain
+            | Self::CreateServiceFromImage
+            | Self::ScaleService => TokenScope::Write,
+            Self::StopService | Self::DeleteService => TokenScope::Dangerous,
         }
     }
 
@@ -207,6 +285,29 @@ impl Tool {
             }
             Self::RestartService => "Restart a service's containers.",
             Self::StopService => "Stop a service, taking it offline. On Swarm this removes its stack.",
+            Self::ListProjects => "List the projects of this workspace.",
+            Self::GetProject => "Get one project with its environments and services.",
+            Self::ListBackups => "List backup rules and how their last run went.",
+            Self::GetServerStatus => "Get one server's connection status and latest recorded usage.",
+            Self::ListContainers => "List the containers a server runs for this workspace's services.",
+            Self::GetSwarmOverview => "Get the last read state of the Swarm a server belongs to.",
+            Self::GetContainerLogs => {
+                "Get the last 200 lines of one container from list_containers, with known secrets masked."
+            }
+            Self::SetServiceVariables => {
+                "Set or remove (null) some of a service's environment variables, keeping the rest. Values are \
+                 never returned. Takes effect on the next deployment."
+            }
+            Self::AddDomain => "Route a host name to a service. DNS records are not created.",
+            Self::CreateServiceFromImage => {
+                "Create a service that runs a Docker image. It is not started until deploy_service."
+            }
+            Self::ScaleService => "Change the replica count of a deployed Swarm service.",
+            Self::RunBackup => "Queue a run of a backup rule now.",
+            Self::DeleteService => {
+                "Permanently delete a service and take it off its server; volumes are kept. confirm_name must \
+                 be the service's exact name."
+            }
         }
     }
 
@@ -215,7 +316,70 @@ impl Tool {
         let page_size = json!({ "type": "integer", "minimum": 1, "maximum": 100, "default": 20 });
         let text = json!({ "type": "string" });
         let (properties, required): (Value, &[&str]) = match self {
-            Self::ListServers => (json!({}), &[]),
+            Self::ListServers | Self::ListProjects => (json!({}), &[]),
+            Self::GetProject => (json!({ "project_id": id }), &["project_id"]),
+            Self::ListBackups => (json!({ "service_id": id }), &[]),
+            Self::GetServerStatus | Self::ListContainers | Self::GetSwarmOverview => {
+                (json!({ "server_id": id }), &["server_id"])
+            }
+            Self::GetContainerLogs => (
+                json!({ "server_id": id, "container": { "type": "string", "description": "Container name" } }),
+                &["server_id", "container"],
+            ),
+            Self::SetServiceVariables => (
+                json!({
+                    "service_id": id,
+                    "variables": {
+                        "type": "object",
+                        "additionalProperties": { "type": ["string", "null"] },
+                        "description": "Variable name to new value, or null to remove it",
+                    },
+                }),
+                &["service_id", "variables"],
+            ),
+            Self::AddDomain => (
+                json!({
+                    "service_id": id,
+                    "host": text,
+                    "path": { "type": "string", "default": "/" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 3000 },
+                    "https": { "type": "boolean", "default": false },
+                    "service_name": { "type": "string", "description": "One service of a compose stack" },
+                }),
+                &["service_id", "host"],
+            ),
+            Self::CreateServiceFromImage => (
+                json!({
+                    "project_id": id,
+                    "name": text,
+                    "image": text,
+                    "server_id": id,
+                    "environment_id": id,
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 3000 },
+                    "request_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100,
+                        "description": "Reuse the same value when retrying, so only one service is created",
+                    },
+                }),
+                &["project_id", "name", "image"],
+            ),
+            Self::ScaleService => (
+                json!({
+                    "service_id": id,
+                    "replicas": { "type": "integer", "minimum": 1, "default": 1 },
+                }),
+                &["service_id", "replicas"],
+            ),
+            Self::RunBackup => (json!({ "backup_id": id }), &["backup_id"]),
+            Self::DeleteService => (
+                json!({
+                    "service_id": id,
+                    "confirm_name": { "type": "string", "description": "The exact name of the service" },
+                }),
+                &["service_id", "confirm_name"],
+            ),
             Self::ListServices => (
                 json!({
                     "server_id": id,
@@ -277,13 +441,22 @@ impl Tool {
     }
 
     fn changes(self) -> bool {
-        matches!(self.scope(), McpScope::Deploy | McpScope::Write | McpScope::Dangerous)
+        matches!(
+            self.scope(),
+            TokenScope::Deploy | TokenScope::Write | TokenScope::Dangerous
+        )
     }
 
     pub fn definition(self) -> Value {
         let destructive = matches!(
             self,
-            Self::CancelDeployment | Self::RollbackDeployment | Self::RestartService | Self::StopService
+            Self::CancelDeployment
+                | Self::RollbackDeployment
+                | Self::RestartService
+                | Self::StopService
+                | Self::SetServiceVariables
+                | Self::ScaleService
+                | Self::DeleteService
         );
         let mut annotations = json!({ "readOnlyHint": !self.changes(), "openWorldHint": false });
         if self.changes() {
@@ -300,12 +473,18 @@ impl Tool {
 
     pub async fn run(self, user: &User, access: &McpAccess, arguments: Value) -> Result<Value, Refusal> {
         // Only numbers are taken from the arguments, so nothing a client wrote reaches the audit log.
-        let target = [("service_id", "service"), ("deployment_id", "deployment")]
-            .into_iter()
-            .find_map(|(key, noun)| Some(format!(" {noun} #{}", arguments[key].as_u64()?)));
+        let target = [
+            ("service_id", "service"),
+            ("deployment_id", "deployment"),
+            ("backup_id", "backup"),
+            ("project_id", "project"),
+            ("server_id", "server"),
+        ]
+        .into_iter()
+        .find_map(|(key, noun)| Some(format!(" {noun} #{}", arguments[key].as_u64()?)));
         let outcome = self.execute(user, access, arguments).await;
 
-        if self.scope() == McpScope::Read {
+        if self.scope() == TokenScope::Read {
             tracing::info!(tool = self.name(), token_id = access.token_id, "MCP tool called");
         } else {
             let result = outcome.as_ref().map_or_else(Refusal::code, |_| "ok");
@@ -375,6 +554,39 @@ impl Tool {
                 let (operation, status) = (ContainerOperation::Stop, ServiceStatus::Stopped);
                 operate_service(caller, parse(arguments)?, operation, status).await
             }),
+            Self::ListProjects => Box::pin(async move {
+                let NoInput {} = parse(arguments)?;
+                inventory::list_projects(caller).await
+            }),
+            Self::GetProject => Box::pin(async move { inventory::get_project(caller, parse(arguments)?).await }),
+            Self::ListBackups => Box::pin(async move { inventory::list_backups(caller, parse(arguments)?).await }),
+            Self::GetServerStatus => Box::pin(async move {
+                let input: ServerInput = parse(arguments)?;
+                inventory::get_server_status(caller, input).await
+            }),
+            Self::ListContainers => {
+                Box::pin(async move { inventory::list_containers(caller, parse(arguments)?).await })
+            }
+            Self::GetSwarmOverview => {
+                Box::pin(async move { inventory::get_swarm_overview(caller, parse(arguments)?).await })
+            }
+            Self::GetContainerLogs => {
+                Box::pin(async move { inventory::get_container_logs(caller, parse(arguments)?).await })
+            }
+            // Parse errors quote the value they reject, which here may be a secret.
+            Self::SetServiceVariables => Box::pin(async move {
+                let input = serde_json::from_value(arguments).map_err(|_| {
+                    Refusal::Arguments("Invalid arguments: send service_id and variables of strings or nulls.".into())
+                })?;
+                changes::set_service_variables(caller, input).await
+            }),
+            Self::AddDomain => Box::pin(async move { changes::add_domain(caller, parse(arguments)?).await }),
+            Self::CreateServiceFromImage => {
+                Box::pin(async move { changes::create_service_from_image(caller, parse(arguments)?).await })
+            }
+            Self::ScaleService => Box::pin(async move { changes::scale_service(caller, parse(arguments)?).await }),
+            Self::RunBackup => Box::pin(async move { changes::run_backup(caller, parse(arguments)?).await }),
+            Self::DeleteService => Box::pin(async move { changes::delete_service(caller, parse(arguments)?).await }),
         }
     }
 }

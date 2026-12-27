@@ -86,13 +86,13 @@ impl<'a> ContainerHandle<'a> {
     }
     pub async fn inspect(&self, id: impl AsRef<str>) -> DockerResult<crate::docker::ContainerInspect> {
         let out = self.0.run(["container", "inspect", id.as_ref()]).await?;
-        let mut json: Vec<crate::docker::ContainerInspect> = serde_json::from_str(&out.stdout)?;
+        let mut json: Vec<crate::docker::ContainerInspect> = crate::docker::decode(&out.stdout)?;
         Ok(json.pop().unwrap_or_default())
     }
 
     pub async fn inspect_raw(&self, id: impl AsRef<str>) -> DockerResult<serde_json::Value> {
         let out = self.0.run(["container", "inspect", id.as_ref()]).await?;
-        let mut json: Vec<serde_json::Value> = serde_json::from_str(&out.stdout)?;
+        let mut json: Vec<serde_json::Value> = crate::docker::decode(&out.stdout)?;
         Ok(json.pop().unwrap_or_default())
     }
 }

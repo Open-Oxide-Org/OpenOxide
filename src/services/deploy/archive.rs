@@ -2,9 +2,20 @@
 //! starts inside them. Everything is checked before an archive is kept and again before it is
 //! unpacked on a host.
 
-use std::io::Read;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::io::{self, Cursor, Read};
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use flate2::read::{DeflateDecoder, GzDecoder};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use tar::{Builder, EntryType, Header};
+use zip::ZipArchive;
 
 use super::detect;
 
@@ -16,8 +27,15 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_NAME_BYTES: usize = 4096;
 const TAR_BLOCK: usize = 512;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// What the tar reader may consume between two entries: headers, long names and pax records.
+const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 
 const NOT_AN_ARCHIVE: &str = "Upload a .zip, .tar, .tar.gz or .tgz archive.";
+const DAMAGED: &str = "The archive is truncated or damaged.";
+const TOO_LARGE: &str = "The archive unpacks to more than 2 GB.";
+
+/// The clean copy of an archive that is sent to a host.
+type Repacked = Builder<GzEncoder<Vec<u8>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveKind {
@@ -98,33 +116,66 @@ fn components<'a>(name: &'a str, what: &str) -> Result<Vec<&'a str>, String> {
 }
 
 /// Collects what the entries say about the archive as a whole.
-#[derive(Default)]
 struct Survey {
     entries: usize,
+    /// Bytes actually unpacked, never what the archive declares.
     unpacked: u64,
+    limit: u64,
     first: Option<String>,
     mixed: bool,
     /// Manifest files near the top of the archive, by their full path.
     manifests: Vec<(String, String)>,
+    paths: Vec<String>,
+    /// Symbolic links by path, with their targets.
+    links: HashMap<String, String>,
 }
 
 impl Survey {
-    fn entry(&mut self, name: &str, directory: bool, size: u64) -> Result<(), String> {
+    fn new(limit: u64) -> Self {
+        Self {
+            entries: 0,
+            unpacked: 0,
+            limit,
+            first: None,
+            mixed: false,
+            manifests: Vec::new(),
+            paths: Vec::new(),
+            links: HashMap::new(),
+        }
+    }
+
+    fn count(&mut self) -> Result<(), String> {
         self.entries += 1;
-        self.unpacked = self.unpacked.saturating_add(size);
         if self.entries > MAX_ENTRIES {
             return Err("The archive holds too many files.".to_string());
         }
-        if self.unpacked > MAX_UNPACKED_BYTES {
-            return Err("The archive unpacks to more than 2 GB.".to_string());
+        Ok(())
+    }
+
+    fn remaining(&self) -> u64 {
+        self.limit - self.unpacked
+    }
+
+    fn unpack(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes > self.remaining() {
+            return Err(TOO_LARGE.to_string());
         }
+        self.unpacked += bytes;
+        Ok(())
+    }
+
+    /// Records an entry, returning its normalized path; empty for the archive's own root.
+    fn entry(&mut self, name: &str, directory: bool) -> Result<String, String> {
+        self.count()?;
         let parts = components(name, "Archive entry")?;
         let Some(first) = parts.first() else {
-            return Ok(());
+            return Ok(String::new());
         };
+        let path = parts.join("/");
+        self.paths.push(path.clone());
         // Archivers add these beside the project; they are not part of it.
         if *first == "__MACOSX" || *first == "pax_global_header" || parts.last() == Some(&".DS_Store") {
-            return Ok(());
+            return Ok(path);
         }
         if parts.len() == 1 && !directory {
             self.mixed = true;
@@ -134,28 +185,77 @@ impl Survey {
             Some(_) => {}
             None => self.first = Some((*first).to_string()),
         }
+        Ok(path)
+    }
+
+    /// No entry may be written through a link, and no link may lead out of the archive, directly
+    /// or by way of another link.
+    fn check_links(&self) -> Result<(), String> {
+        if self.links.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        for path in &self.paths {
+            let through_link = path
+                .match_indices('/')
+                .any(|(end, _)| self.links.contains_key(&path[..end]));
+            if through_link || (!seen.insert(path) && self.links.contains_key(path)) {
+                return Err(format!(
+                    "The archive writes through a link (\"{}\").",
+                    path.escape_debug()
+                ));
+            }
+        }
+        for (path, target) in &self.links {
+            if !self.stays_inside(path, target) {
+                return Err(format!(
+                    "The link \"{}\" points outside the archive.",
+                    path.escape_debug()
+                ));
+            }
+        }
         Ok(())
     }
 
-    /// Whether the entry is a small manifest file at the top of the project, whose content is wanted.
-    fn wants(name: &str, size: u64) -> bool {
+    fn stays_inside(&self, path: &str, target: &str) -> bool {
+        if target.starts_with('/') || target.contains(['\\', '\0']) {
+            return false;
+        }
+        let mut at: Vec<&str> = path.split('/').collect();
+        at.pop();
+        let parts = target.split('/').filter(|part| !part.is_empty() && *part != ".");
+        for (index, part) in parts.enumerate() {
+            if index > 0 && self.links.contains_key(&at.join("/")) {
+                return false;
+            }
+            match part {
+                ".." => {
+                    if at.pop().is_none() {
+                        return false;
+                    }
+                }
+                _ => at.push(part),
+            }
+        }
+        true
+    }
+
+    /// Whether the entry is a manifest file at the top of the project, whose content is wanted.
+    fn wants(name: &str) -> bool {
         let parts: Vec<&str> = name
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
             .collect();
-        size <= MAX_MANIFEST_BYTES
-            && (1..=2).contains(&parts.len())
-            && parts.last().is_some_and(|file| detect::MANIFESTS.contains(file))
+        (1..=2).contains(&parts.len()) && parts.last().is_some_and(|file| detect::MANIFESTS.contains(file))
     }
 
-    fn manifest(&mut self, name: &str, content: &[u8]) {
-        self.manifests.push((
-            name.trim_start_matches("./").to_string(),
-            String::from_utf8_lossy(content).into_owned(),
-        ));
+    fn manifest(&mut self, path: &str, content: &[u8]) {
+        self.manifests
+            .push((path.to_string(), String::from_utf8_lossy(content).into_owned()));
     }
 
     fn finish(self, kind: ArchiveKind) -> Result<Inspected, String> {
+        self.check_links()?;
         if self.entries == 0 || self.first.is_none() {
             return Err("The archive is empty.".to_string());
         }
@@ -178,259 +278,258 @@ impl Survey {
     }
 }
 
-/// A symbolic link may point anywhere inside the archive, but not out of it.
-fn check_link(name: &str, target: &str) -> Result<(), String> {
-    let mut depth = components(name, "Archive entry")?.len().saturating_sub(1) as i64;
-    if target.starts_with('/') || target.contains(['\\', '\0']) {
-        return Err(format!(
-            "The link \"{}\" points outside the archive.",
-            name.escape_debug()
-        ));
+pub fn inspect(bytes: &[u8]) -> Result<Inspected, String> {
+    inspect_with_limit(bytes, MAX_UNPACKED_BYTES)
+}
+
+/// [`inspect`] with another cap on the unpacked bytes.
+pub fn inspect_with_limit(bytes: &[u8], limit: u64) -> Result<Inspected, String> {
+    walk(bytes, limit, None)
+}
+
+/// A clean `.tar.gz` holding only the entries that passed the checks, so that a host never parses
+/// what was uploaded.
+pub fn repack(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let failed = |error: io::Error| format!("The archive could not be repacked: {error}");
+    let mut out = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    walk(bytes, MAX_UNPACKED_BYTES, Some(&mut out))?;
+    out.into_inner().and_then(GzEncoder::finish).map_err(failed)
+}
+
+fn walk(bytes: &[u8], limit: u64, out: Option<&mut Repacked>) -> Result<Inspected, String> {
+    let survey = Survey::new(limit);
+    match ArchiveKind::detect(bytes).ok_or(NOT_AN_ARCHIVE)? {
+        ArchiveKind::Zip => walk_zip(bytes, survey, out),
+        ArchiveKind::Tar => walk_tar(bytes, ArchiveKind::Tar, survey, out),
+        ArchiveKind::TarGz => walk_tar(GzDecoder::new(bytes), ArchiveKind::TarGz, survey, out),
     }
-    for part in target.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => depth -= 1,
-            _ => depth += 1,
-        }
-        if depth < 0 {
-            return Err(format!(
-                "The link \"{}\" points outside the archive.",
-                name.escape_debug()
-            ));
-        }
+}
+
+fn header(kind: EntryType, size: u64, mode: u32, mtime: u64) -> Header {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_size(size);
+    header.set_mode(mode & 0o777);
+    header.set_mtime(mtime);
+    header.set_uid(0);
+    header.set_gid(0);
+    header
+}
+
+/// The bytes of a path without its empty and `.` parts.
+fn normalized(raw: &[u8]) -> PathBuf {
+    let parts: Vec<&[u8]> = raw
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty() && *part != b".")
+        .collect();
+    PathBuf::from(OsString::from_vec(parts.join(&b'/')))
+}
+
+/// Writes exactly `size` bytes of `content`, failing when it holds fewer.
+fn append(out: &mut Repacked, mut header: Header, path: &Path, content: impl Read, size: u64) -> Result<(), String> {
+    let mut content = content.take(size);
+    out.append_data(&mut header, path, &mut content).map_err(|_| DAMAGED)?;
+    if content.limit() != 0 {
+        return Err(DAMAGED.to_string());
     }
     Ok(())
 }
 
-pub fn inspect(bytes: &[u8]) -> Result<Inspected, String> {
-    match ArchiveKind::detect(bytes).ok_or(NOT_AN_ARCHIVE)? {
-        ArchiveKind::Zip => inspect_zip(bytes),
-        ArchiveKind::Tar => inspect_tar(bytes, ArchiveKind::Tar),
-        ArchiveKind::TarGz => inspect_tar(GzDecoder::new(bytes), ArchiveKind::TarGz),
+/// Reads an entry to its end, returning how long it really is and, when asked, its content.
+fn measure(reader: &mut impl Read, limit: u64, keep: bool) -> Result<(u64, Option<Vec<u8>>), String> {
+    let mut reader = reader.take(limit.saturating_add(1));
+    let mut content = keep.then(Vec::new);
+    let mut chunk = [0u8; 16 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(DAMAGED.to_string()),
+        };
+        size += read as u64;
+        if size > MAX_MANIFEST_BYTES {
+            content = None;
+        }
+        if let Some(content) = &mut content {
+            content.extend_from_slice(&chunk[..read]);
+        }
     }
-}
-
-fn le16(bytes: &[u8], at: usize) -> Option<usize> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize)
-}
-
-fn le32(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as u64)
-}
-
-fn inspect_zip(bytes: &[u8]) -> Result<Inspected, String> {
-    let broken = || "The zip archive is damaged.".to_string();
-    let end = bytes
-        .windows(4)
-        .rposition(|window| window == b"PK\x05\x06")
-        .filter(|end| bytes.len() - end <= 22 + u16::MAX as usize)
-        .ok_or_else(broken)?;
-    let count = le16(bytes, end + 10).ok_or_else(broken)?;
-    let mut at = le32(bytes, end + 16).ok_or_else(broken)? as usize;
-    if count == 0xFFFF || at == 0xFFFF_FFFF {
-        return Err("Zip64 archives are not supported. Upload a .tar.gz instead.".to_string());
+    if size > limit {
+        return Err(TOO_LARGE.to_string());
     }
+    Ok((size, content))
+}
 
-    let mut survey = Survey::default();
-    for _ in 0..count {
-        if bytes.get(at..at + 4) != Some(b"PK\x01\x02".as_slice()) {
-            return Err(broken());
-        }
-        let host = *bytes.get(at + 5).ok_or_else(broken)?;
-        let flags = le16(bytes, at + 8).ok_or_else(broken)?;
-        let method = le16(bytes, at + 10).ok_or_else(broken)?;
-        let compressed = le32(bytes, at + 20).ok_or_else(broken)? as usize;
-        let size = le32(bytes, at + 24).ok_or_else(broken)?;
-        let name_len = le16(bytes, at + 28).ok_or_else(broken)?;
-        let extra_len = le16(bytes, at + 30).ok_or_else(broken)?;
-        let comment_len = le16(bytes, at + 32).ok_or_else(broken)?;
-        let attributes = le32(bytes, at + 38).ok_or_else(broken)?;
-        let name = bytes.get(at + 46..at + 46 + name_len).ok_or_else(broken)?;
-        let name = String::from_utf8_lossy(name);
+fn walk_zip(bytes: &[u8], mut survey: Survey, mut out: Option<&mut Repacked>) -> Result<Inspected, String> {
+    let broken = |_| "The zip archive is damaged.".to_string();
+    let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(broken)?;
+    if zip.len() > MAX_ENTRIES {
+        return Err("The archive holds too many files.".to_string());
+    }
+    // Zip stores local times without a zone, and some build tools refuse files dated 1970.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
 
-        if flags & 1 != 0 {
-            return Err("Encrypted zip archives are not supported.".to_string());
-        }
-        // A link is a file whose content is its target, which is not read here.
-        if host == 3 && (attributes >> 16) & 0o170000 == 0o120000 {
-            return Err(format!(
-                "The zip holds a symbolic link (\"{}\"). Upload a .tar.gz, or remove the link.",
-                name.escape_debug()
-            ));
-        }
-        survey.entry(&name, name.ends_with('/'), size)?;
-        if !name.ends_with('/') && Survey::wants(&name, size) {
-            let local = le32(bytes, at + 42).ok_or_else(broken)? as usize;
-            if let Some(content) = zip_content(bytes, local, method, compressed, size as usize) {
-                survey.manifest(&name, &content);
+    for index in 0..zip.len() {
+        let (name, directory, mode) = {
+            let entry = zip.by_index_raw(index).map_err(broken)?;
+            // Many Unix tools write UTF-8 names without flagging them as such.
+            let name = match std::str::from_utf8(entry.name_raw()) {
+                Ok(name) => name.to_string(),
+                Err(_) => entry.name().map_err(broken)?.into_owned(),
+            };
+            if entry.encrypted() {
+                return Err("Encrypted zip archives are not supported.".to_string());
             }
+            // A link is a file whose content is its target, which is not read here.
+            if entry.is_symlink() {
+                return Err(format!(
+                    "The zip holds a symbolic link (\"{}\"). Upload a .tar.gz, or remove the link.",
+                    name.escape_debug()
+                ));
+            }
+            let directory = name.ends_with('/');
+            let fallback = if directory { 0o755 } else { 0o644 };
+            let mode = entry.unix_mode().filter(|mode| mode & 0o777 != 0).unwrap_or(fallback);
+            (name, directory, mode)
+        };
+        let path = survey.entry(&name, directory)?;
+        let target = normalized(name.as_bytes());
+        if directory {
+            if let Some(out) = out.as_deref_mut().filter(|_| !path.is_empty()) {
+                append(out, header(EntryType::Directory, 0, mode, now), &target, io::empty(), 0)?;
+            }
+            continue;
         }
-        at += 46 + name_len + extra_len + comment_len;
+
+        let unreadable = |error| format!("The zip entry \"{}\" cannot be read: {error}.", name.escape_debug());
+        let wanted = Survey::wants(&name);
+        let (size, content) = measure(
+            &mut zip.by_index(index).map_err(unreadable)?,
+            survey.remaining(),
+            wanted,
+        )?;
+        survey.unpack(size)?;
+        if let Some(content) = content {
+            survey.manifest(&path, &content);
+        }
+        if let Some(out) = out.as_deref_mut().filter(|_| !path.is_empty()) {
+            let entry = zip.by_index(index).map_err(unreadable)?;
+            append(out, header(EntryType::Regular, size, mode, now), &target, entry, size)?;
+        }
     }
     survey.finish(ArchiveKind::Zip)
 }
 
-/// A small entry's content, when it is stored or deflated.
-fn zip_content(bytes: &[u8], local: usize, method: usize, compressed: usize, size: usize) -> Option<Vec<u8>> {
-    if bytes.get(local..local + 4)? != b"PK\x03\x04" {
-        return None;
-    }
-    let start = local + 30 + le16(bytes, local + 26)? + le16(bytes, local + 28)?;
-    let raw = bytes.get(start..start.checked_add(compressed)?)?;
-    match method {
-        0 => Some(raw.to_vec()),
-        8 => {
-            let mut content = Vec::with_capacity(size);
-            DeflateDecoder::new(raw)
-                .take(MAX_MANIFEST_BYTES)
-                .read_to_end(&mut content)
-                .ok()?;
-            Some(content)
+/// Stops the tar reader once it has consumed its allowance.
+struct Metered<R> {
+    inner: R,
+    allowance: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let allowed = usize::try_from(self.allowance.get()).map_or(buffer.len(), |left| left.min(buffer.len()));
+        if allowed == 0 && !buffer.is_empty() {
+            return Err(io::Error::other("too much archive metadata"));
         }
-        _ => None,
+        let read = self.inner.read(&mut buffer[..allowed])?;
+        self.allowance.set(self.allowance.get() - read as u64);
+        Ok(read)
     }
 }
 
-fn field(block: &[u8], range: std::ops::Range<usize>) -> String {
-    let bytes = &block[range];
-    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
-fn octal(block: &[u8], range: std::ops::Range<usize>) -> Result<u64, String> {
-    let text = field(block, range);
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(0);
+fn walk_tar(
+    mut reader: impl Read,
+    kind: ArchiveKind,
+    mut survey: Survey,
+    mut out: Option<&mut Repacked>,
+) -> Result<Inspected, String> {
+    let mut first = [0u8; TAR_BLOCK];
+    if reader.read_exact(&mut first).is_err() || &first[257..262] != b"ustar" {
+        return Err(NOT_AN_ARCHIVE.to_string());
     }
-    u64::from_str_radix(text, 8).map_err(|_| "The tar archive is damaged.".to_string())
-}
-
-fn skip(reader: &mut impl Read, bytes: u64) -> Result<(), String> {
-    match std::io::copy(&mut reader.take(bytes), &mut std::io::sink()) {
-        Ok(copied) if copied == bytes => Ok(()),
-        _ => Err("The archive is truncated or damaged.".to_string()),
-    }
-}
-
-fn read_data(reader: &mut impl Read, size: u64) -> Result<Vec<u8>, String> {
-    if size > 64 * 1024 {
-        return Err("The tar archive is damaged.".to_string());
-    }
-    let padded = size.div_ceil(TAR_BLOCK as u64) * TAR_BLOCK as u64;
-    let mut data = Vec::new();
-    match reader.take(padded).read_to_end(&mut data) {
-        Ok(read) if read as u64 == padded => {
-            data.truncate(size as usize);
-            Ok(data)
-        }
-        _ => Err("The archive is truncated or damaged.".to_string()),
-    }
-}
-
-/// The `path` and `linkpath` a pax header overrides; any other override that changes how the
-/// entry is read is refused.
-fn pax_records(data: &[u8]) -> Result<(Option<String>, Option<String>), String> {
-    let (mut path, mut link) = (None, None);
-    let mut rest = data;
-    while !rest.is_empty() {
-        let space = rest
-            .iter()
-            .position(|byte| *byte == b' ')
-            .ok_or("The tar archive is damaged.")?;
-        let length: usize = std::str::from_utf8(&rest[..space])
-            .ok()
-            .and_then(|length| length.parse().ok())
-            .filter(|length| (space + 1..=rest.len()).contains(length))
-            .ok_or("The tar archive is damaged.")?;
-        let record = String::from_utf8_lossy(&rest[space + 1..length])
-            .trim_end_matches('\n')
-            .to_string();
-        rest = &rest[length..];
-        match record.split_once('=') {
-            Some(("path", value)) => path = Some(value.to_string()),
-            Some(("linkpath", value)) => link = Some(value.to_string()),
-            Some(("size", _)) => return Err("The tar archive uses an unsupported size field.".to_string()),
-            _ => {}
-        }
-    }
-    Ok((path, link))
-}
-
-fn inspect_tar(mut reader: impl Read, kind: ArchiveKind) -> Result<Inspected, String> {
-    let damaged = || "The archive is truncated or damaged.".to_string();
-    let mut survey = Survey::default();
-    let (mut long_name, mut long_link): (Option<String>, Option<String>) = (None, None);
-    let mut first_block = true;
+    let allowance = Rc::new(Cell::new(0));
+    let mut archive = tar::Archive::new(Metered {
+        inner: Cursor::new(first).chain(reader),
+        allowance: allowance.clone(),
+    });
+    let mut entries = archive.entries().map_err(|_| DAMAGED)?;
 
     loop {
-        let mut block = [0u8; TAR_BLOCK];
-        if reader.read_exact(&mut block).is_err() {
-            // An archive may stop without its zero blocks, but not before it started.
-            if first_block {
-                return Err(NOT_AN_ARCHIVE.to_string());
-            }
+        allowance.set(MAX_METADATA_BYTES);
+        let Some(entry) = entries.next() else {
             break;
-        }
-        if block.iter().all(|byte| *byte == 0) {
-            break;
-        }
-        if first_block && &block[257..262] != b"ustar" {
-            return Err(NOT_AN_ARCHIVE.to_string());
-        }
-        first_block = false;
+        };
+        let mut entry = entry.map_err(|_| DAMAGED)?;
+        allowance.set(u64::MAX);
 
-        let size = octal(&block, 124..136)?;
-        let typeflag = block[156];
-        let padded = size.div_ceil(TAR_BLOCK as u64) * TAR_BLOCK as u64;
-        match typeflag {
-            b'L' | b'K' => {
-                let data = read_data(&mut reader, size)?;
-                let value = field(&data, 0..data.len());
-                if typeflag == b'L' {
-                    long_name = Some(value);
+        let entry_type = entry.header().entry_type();
+        if entry_type == EntryType::XGlobalHeader {
+            survey.count()?;
+            continue;
+        }
+        let raw = entry.path_bytes().into_owned();
+        let name = String::from_utf8_lossy(&raw).into_owned();
+        let size = entry.size();
+        // Some writers leave these fields empty; neither is worth refusing an archive over.
+        let mode = entry.header().mode().unwrap_or(0o644);
+        let mtime = entry.header().mtime().unwrap_or(0);
+        let target = normalized(&raw);
+
+        match entry_type {
+            EntryType::Regular | EntryType::Continuous => {
+                let path = survey.entry(&name, false)?;
+                survey.unpack(size)?;
+                let content = if Survey::wants(&name) && size <= MAX_MANIFEST_BYTES {
+                    let (read, content) = measure(&mut entry, size, true)?;
+                    if read != size {
+                        return Err(DAMAGED.to_string());
+                    }
+                    content
                 } else {
-                    long_link = Some(value);
+                    None
+                };
+                if let Some(content) = &content {
+                    survey.manifest(&path, content);
                 }
-                continue;
-            }
-            b'x' => {
-                let (path, link) = pax_records(&read_data(&mut reader, size)?)?;
-                long_name = path.or(long_name);
-                long_link = link.or(long_link);
-                continue;
-            }
-            b'g' => {
-                skip(&mut reader, padded)?;
-                continue;
-            }
-            _ => {}
-        }
-
-        let mut name = field(&block, 0..100);
-        let prefix = field(&block, 345..500);
-        if !prefix.is_empty() {
-            name = format!("{prefix}/{name}");
-        }
-        let name = long_name.take().unwrap_or(name);
-        let link = long_link.take().unwrap_or_else(|| field(&block, 157..257));
-
-        match typeflag {
-            b'0' | 0 | b'7' => {
-                survey.entry(&name, false, size)?;
-                if Survey::wants(&name, size) {
-                    let content = read_data(&mut reader, size)?;
-                    survey.manifest(&name, &content);
-                    continue;
+                let header = header(EntryType::Regular, size, mode, mtime);
+                match (out.as_deref_mut().filter(|_| !path.is_empty()), content) {
+                    (Some(out), Some(content)) => append(out, header, &target, content.as_slice(), size)?,
+                    (Some(out), None) => append(out, header, &target, &mut entry, size)?,
+                    (None, Some(_)) => {}
+                    (None, None) => {
+                        if measure(&mut entry, size, false)?.0 != size {
+                            return Err(DAMAGED.to_string());
+                        }
+                    }
                 }
             }
-            b'5' => survey.entry(&name, true, 0)?,
-            b'2' => {
-                survey.entry(&name, false, 0)?;
-                check_link(&name, &link)?;
+            EntryType::Directory => {
+                let path = survey.entry(&name, true)?;
+                if let Some(out) = out.as_deref_mut().filter(|_| !path.is_empty()) {
+                    append(out, header(entry_type, 0, mode, mtime), &target, io::empty(), 0)?;
+                }
             }
-            b'1' => return Err(format!("The archive holds a hard link (\"{}\").", name.escape_debug())),
+            EntryType::Symlink => {
+                let path = survey.entry(&name, false)?;
+                let link = entry.link_name_bytes().ok_or(DAMAGED)?.into_owned();
+                if path.is_empty() {
+                    return Err(DAMAGED.to_string());
+                }
+                survey.links.insert(path, String::from_utf8_lossy(&link).into_owned());
+                if let Some(out) = out.as_deref_mut() {
+                    let link = OsString::from_vec(link);
+                    out.append_link(&mut header(entry_type, 0, mode, mtime), &target, link)
+                        .map_err(|_| DAMAGED)?;
+                }
+            }
+            EntryType::Link => {
+                return Err(format!("The archive holds a hard link (\"{}\").", name.escape_debug()));
+            }
             _ => {
                 return Err(format!(
                     "The archive holds a special file (\"{}\").",
@@ -438,7 +537,6 @@ fn inspect_tar(mut reader: impl Read, kind: ArchiveKind) -> Result<Inspected, St
                 ));
             }
         }
-        skip(&mut reader, padded).map_err(|_| damaged())?;
     }
     survey.finish(kind)
 }

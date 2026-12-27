@@ -1,4 +1,7 @@
-use crate::docker::{DockerCli, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent, core::ArgBuilder};
+use crate::docker::{
+    ContainerStats, DockerCli, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent, core::ArgBuilder,
+    handles::resources::single_target_in_api_mode, parse_json_lines,
+};
 use tokio::sync::mpsc;
 
 pub struct StatsBuilder<'a> {
@@ -45,6 +48,15 @@ impl<'a> StatsBuilder<'a> {
         a.push(&self.id);
         a.push_all(self.more_ids);
         self.cli.execute(&a).await
+    }
+
+    /// One decoded report; always `--no-stream`, since a live report never returns.
+    pub async fn list(mut self) -> DockerResult<Vec<ContainerStats>> {
+        single_target_in_api_mode(&self.args, &self.more_ids)?;
+        if !self.args.clone().build().iter().any(|arg| arg == "--no-stream") {
+            self = self.no_stream();
+        }
+        parse_json_lines(&self.run().await?.stdout)
     }
 
     pub async fn stream(self, sender: mpsc::Sender<DockerStreamEvent>) -> DockerResult<DockerExitStatus> {

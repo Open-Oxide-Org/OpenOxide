@@ -2,13 +2,14 @@ use app::console::queue_swarm_syncs;
 use app::events::{ClusterSnapshot, SwarmAction, SwarmOperationChanged, SwarmSnapshotsChanged};
 use app::jobs::{RunSwarmOperation, SwarmOperation, SyncSwarm};
 use app::models::{Server, ServerStatus, ServerTransport, SwarmSnapshot, User};
+use app::services::swarm;
+use app::services::swarm::snapshots::SyncRequest;
 use app::services::swarm::{
     DemoteBlock, MoveBlock, NodeChange, NodeState, STALE_NODE_MESSAGE, SwarmNode, SwarmStatus, advertise_addr,
     demote_blocker, friendly_error, is_ghost_of, is_last_manager, is_last_manager_of_others, is_stale_raft_error,
     join_command, join_target, move_blocker, needs_drain_before_leave, panel_status_from, pins_state,
     registered_server, stateful_message, valid_label, verify_overlay,
 };
-use app::services::swarm_snapshots::{self, SyncRequest};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use laravel::{broadcast, queue};
@@ -961,7 +962,7 @@ async fn a_fresh_snapshot_is_served_without_any_sync(_app: Application) -> larav
     let queue = laravel::queue::fake();
 
     for _ in 0..10 {
-        assert_eq!(swarm_snapshots::request(server.id, false).await?, SyncRequest::Fresh);
+        assert_eq!(swarm::snapshots::request(server.id, false).await?, SyncRequest::Fresh);
     }
 
     queue.assert_pushed_times::<SyncSwarm>(0);
@@ -976,16 +977,19 @@ async fn concurrent_requests_for_a_stale_snapshot_queue_one_sync(_app: Applicati
     snapshot_aged(&server, 300).await?;
     let queue = laravel::queue::fake();
 
-    assert_eq!(swarm_snapshots::request(server.id, false).await?, SyncRequest::Queued);
+    assert_eq!(swarm::snapshots::request(server.id, false).await?, SyncRequest::Queued);
     for _ in 0..9 {
-        assert_eq!(swarm_snapshots::request(server.id, false).await?, SyncRequest::InFlight);
+        assert_eq!(
+            swarm::snapshots::request(server.id, false).await?,
+            SyncRequest::InFlight
+        );
     }
     // A manual refresh joins the sync in flight instead of starting another.
-    assert_eq!(swarm_snapshots::request(server.id, true).await?, SyncRequest::InFlight);
+    assert_eq!(swarm::snapshots::request(server.id, true).await?, SyncRequest::InFlight);
     queue.assert_pushed_times::<SyncSwarm>(1);
 
-    swarm_snapshots::release(server.id).await?;
-    assert_eq!(swarm_snapshots::request(server.id, true).await?, SyncRequest::Queued);
+    swarm::snapshots::release(server.id).await?;
+    assert_eq!(swarm::snapshots::request(server.id, true).await?, SyncRequest::Queued);
     queue.assert_pushed_times::<SyncSwarm>(2);
 
     Ok(())
@@ -998,7 +1002,7 @@ async fn a_sync_stores_and_pushes_the_snapshot_and_frees_the_server(_app: Applic
     snapshot_aged(&server, 300).await?;
     let queue = laravel::queue::fake();
     let broadcasts = broadcast::fake();
-    swarm_snapshots::request(server.id, false).await?;
+    swarm::snapshots::request(server.id, false).await?;
     queue.assert_pushed_times::<SyncSwarm>(1);
 
     SyncSwarm { server_id: server.id }.handle().await?;
@@ -1101,9 +1105,9 @@ async fn a_workspace_does_not_list_the_nodes_of_another_workspaces_servers(_app:
     })
     .await?;
 
-    assert!(swarm_snapshots::shows_in(&local, Some(other.id + 1)));
-    assert!(!swarm_snapshots::shows_in(&hidden, Some(other.id + 1)));
-    assert!(swarm_snapshots::shows_in(&hidden, Some(other.id)));
+    assert!(swarm::snapshots::shows_in(&local, Some(other.id + 1)));
+    assert!(!swarm::snapshots::shows_in(&hidden, Some(other.id + 1)));
+    assert!(swarm::snapshots::shows_in(&hidden, Some(other.id)));
 
     let snapshot = ClusterSnapshot {
         server_id: local.id,
@@ -1118,10 +1122,23 @@ async fn a_workspace_does_not_list_the_nodes_of_another_workspaces_servers(_app:
         synced_at: None,
         manager_reachable: true,
     };
-    let shown = swarm_snapshots::conceal_nodes(snapshot, &[hidden]);
+    let shown = swarm::snapshots::conceal_nodes(snapshot, &[hidden]);
     let nodes = shown.overview.expect("overview").nodes;
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].id, "n1");
 
     Ok(())
+}
+
+#[test]
+fn a_node_from_a_stored_snapshot_still_loads() {
+    let node: SwarmNode = serde_json::from_str(
+        r#"{"id":"n1","hostname":"m1","role":"manager","availability":"drain","status":"disconnected",
+            "addr":"10.0.0.1","leader":true,"reachability":"reachable","engine_version":"29.1.0",
+            "labels":{},"current":false}"#,
+    )
+    .unwrap();
+
+    assert_eq!(node.status, NodeState::Disconnected);
+    assert_eq!(serde_json::to_value(&node).unwrap()["status"], "disconnected");
 }

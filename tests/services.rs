@@ -1,3 +1,7 @@
+#[path = "support/api_token.rs"]
+mod api_token;
+
+use api_token::bearer;
 use app::jobs::DeployService;
 use app::jobs::deploy_service::{
     DeployPlan, Publish, Readiness, compose_service_names, merge_env, plan_deploy, readiness,
@@ -7,7 +11,8 @@ use app::models::{
     Registry, Schedule, Server, Service, ServiceBackup, ServiceDomain, ServiceKind, ServiceMount, ServicePort,
     ServiceRedirect, ServiceStatus, SshKey, User,
 };
-use app::services::containers::{self, LiveContainer};
+use app::services::server;
+use app::services::server::containers::LiveContainer;
 use laravel::http::{StatusCode, client};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
@@ -629,7 +634,8 @@ async fn database_plans_use_each_engines_data_directory_and_stay_private(_app: A
     let (_, project) = owner_with_project("plans@example.com").await?;
 
     for (kind, image, path, port) in [
-        ("postgres", "postgres:17", "/var/lib/postgresql/data", 5432),
+        // Settled from the pulled image at deploy time, see `deploy_data_safety`.
+        ("postgres", "postgres:17", "/var/lib/postgresql", 5432),
         ("postgres", "postgres:18-alpine", "/var/lib/postgresql", 5432),
         ("mysql", "mysql:8", "/var/lib/mysql", 3306),
         ("mariadb", "mariadb:11", "/var/lib/mysql", 3306),
@@ -869,14 +875,14 @@ async fn containers_are_only_sampled_for_a_subscribed_channel() {
         .with("*channels/private-servers.2?*", json!({ "occupied": false }))
         .with("*", client::failed_connection());
 
-    assert!(containers::has_viewers(1).await);
-    assert!(!containers::has_viewers(2).await);
-    assert!(!containers::has_viewers(3).await);
+    assert!(server::containers::has_viewers(1).await);
+    assert!(!server::containers::has_viewers(2).await);
+    assert!(!server::containers::has_viewers(3).await);
 }
 
 #[laravel::test]
 async fn containers_are_not_sampled_without_reverb(_app: Application) {
-    assert!(!containers::has_viewers(1).await);
+    assert!(!server::containers::has_viewers(1).await);
 }
 
 #[laravel::test]
@@ -1022,8 +1028,13 @@ async fn deploying_a_service_without_a_server_is_refused_before_queueing(app: Ap
         format!("/services/{}/deploy", service.id),
         format!("/api/v1/services/{}/deploy", service.id),
     ] {
-        app.post(url)
-            .acting_as(&user)
+        let request = if url.starts_with("/api/") {
+            let token = bearer(&user).await?;
+            app.post(url).header("authorization", token)
+        } else {
+            app.post(url).acting_as(&user)
+        };
+        request
             .json(serde_json::json!({}))
             .await
             .assert_status(StatusCode::CONFLICT);

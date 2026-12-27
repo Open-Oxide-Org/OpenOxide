@@ -214,7 +214,7 @@ async fn backed_up(f: &Fixture, cluster: Cluster) -> laravel::Result<(ServiceBac
         .get()
         .await?
         .into_iter()
-        .map(|command| (command.server_id, command.payload))
+        .map(|command| (command.server_id, command.payload.into_inner()))
         .collect();
 
     Ok((ServiceBackup::find_or_fail(f.backup.id).await?, commands))

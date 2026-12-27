@@ -51,13 +51,22 @@ pub struct Latest {
 
 /// `(major, minor, patch)` of a stable `vX.Y.Z`; pre-releases are never offered.
 pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
-    let parsed = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
-    parts.next().is_none().then_some(parsed)
+    // Releases have always been read leniently about `+1` and `01`, which SemVer refuses.
+    let bare = version
+        .strip_prefix('v')
+        .unwrap_or(version)
+        .split('.')
+        .map(|part| {
+            let digits = part.strip_prefix('+').unwrap_or(part);
+            match digits.trim_start_matches('0') {
+                "" if !digits.is_empty() => "0",
+                trimmed => trimmed,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".");
+    let parsed = semver::Version::parse(&bare).ok()?;
+    (parsed.pre.is_empty() && parsed.build.is_empty()).then_some((parsed.major, parsed.minor, parsed.patch))
 }
 
 pub fn is_newer(candidate: &str, current: &str) -> bool {

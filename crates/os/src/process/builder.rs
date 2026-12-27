@@ -57,29 +57,36 @@ impl<'a> ProcessBuilder<'a> {
     }
 }
 
-pub struct PkillBuilder<'a> {
+#[derive(bon::Builder)]
+#[builder(
+    builder_type(name = PkillBuilder, vis = "pub"),
+    start_fn(name = builder, vis = ""),
+    finish_fn(name = finish, vis = "")
+)]
+struct PkillSpec<'a> {
+    #[builder(start_fn)]
     executor: &'a CommandExecutor,
+    #[builder(field)]
     signal: Option<String>,
-    full_match: bool,
-    exact_match: bool,
-    user: Option<String>,
-    pattern: Option<String>,
+    #[builder(field)]
     env_var: Option<(String, String)>,
+    #[builder(default = true)]
+    full_match: bool,
+    #[builder(default)]
+    exact_match: bool,
+    #[builder(into)]
+    user: Option<String>,
+    #[builder(into)]
+    pattern: Option<String>,
 }
 
 impl<'a> PkillBuilder<'a> {
     pub fn new(executor: &'a CommandExecutor) -> Self {
-        Self {
-            executor,
-            signal: None,
-            full_match: true,
-            exact_match: false,
-            user: None,
-            pattern: None,
-            env_var: None,
-        }
+        PkillSpec::builder(executor)
     }
+}
 
+impl<'a, S: pkill_builder::State> PkillBuilder<'a, S> {
     pub fn signal(mut self, sig: impl Into<String>) -> Self {
         self.signal = Some(sig.into());
         self
@@ -95,31 +102,19 @@ impl<'a> PkillBuilder<'a> {
         self
     }
 
-    pub fn full_match(mut self, enabled: bool) -> Self {
-        self.full_match = enabled;
-        self
-    }
-
-    pub fn exact_match(mut self, enabled: bool) -> Self {
-        self.exact_match = enabled;
-        self
-    }
-
-    pub fn user(mut self, user: impl Into<String>) -> Self {
-        self.user = Some(user.into());
-        self
-    }
-
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env_var = Some((key.into(), value.into()));
         self
     }
+}
 
-    pub fn pattern(mut self, pattern: impl Into<String>) -> Self {
-        self.pattern = Some(pattern.into());
-        self
+impl<'a, S: pkill_builder::IsComplete> PkillBuilder<'a, S> {
+    pub async fn run(self) -> crate::exec::ExecResult<crate::exec::ExecOutput> {
+        self.finish().run().await
     }
+}
 
+impl<'a> PkillSpec<'a> {
     pub async fn run(self) -> crate::exec::ExecResult<crate::exec::ExecOutput> {
         let mut args = Vec::new();
         if let Some(sig) = &self.signal {

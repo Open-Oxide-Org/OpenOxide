@@ -2,8 +2,10 @@ use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
 
 pub mod command;
+pub mod port_probe;
 
 pub use command::NetworkCommandBuilder;
+pub use port_probe::{PortProbe, probe_port};
 
 pub struct NetworkCli<'a> {
     pub(crate) executor: &'a CommandExecutor,
@@ -84,6 +86,24 @@ impl<'a> NetworkCli<'a> {
     }
     pub fn listen_ports_detailed(&self) -> NetworkCommandBuilder<'a> {
         NetworkCommandBuilder::new(self.executor, "ss", vec!["-H".into(), "-ltnu".into()])
+    }
+    /// Every address of every interface, both families.
+    pub fn addresses(&self) -> NetworkCommandBuilder<'a> {
+        NetworkCommandBuilder::new(self.executor, "ip", vec!["-o".into(), "addr".into(), "show".into()])
+    }
+    /// Established TCP connections to a local port, as `Recv-Q Send-Q Local Peer`.
+    pub fn established_tcp(&self, port: u16) -> NetworkCommandBuilder<'a> {
+        NetworkCommandBuilder::new(
+            self.executor,
+            "ss",
+            vec![
+                "-H".into(),
+                "-tn".into(),
+                "state".into(),
+                "established".into(),
+                format!("( sport = :{port} )"),
+            ],
+        )
     }
     pub fn route_table(&self) -> NetworkCommandBuilder<'a> {
         NetworkCommandBuilder::new(self.executor, "ip", vec!["route".to_string(), "show".to_string()])

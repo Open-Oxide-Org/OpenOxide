@@ -43,6 +43,15 @@ pub struct DeploymentError {
 }
 
 impl DeploymentOperation {
+    /// Drops the build log, which the failure message also quotes.
+    pub fn without_logs(mut self) -> Self {
+        self.logs = None;
+        if let Some(error) = &mut self.error {
+            error.message = "The deployment failed.".to_string();
+        }
+        self
+    }
+
     pub async fn load(d: Deployment) -> Self {
         let text = log_files::read(d.log_path.as_deref()).await;
         let logs = (!text.is_empty()).then_some(text);

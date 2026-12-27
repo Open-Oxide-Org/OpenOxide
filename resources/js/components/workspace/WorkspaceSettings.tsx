@@ -16,11 +16,10 @@ function Skeleton() {
     );
 }
 
-/** Photo, name, overview and the danger zone of the active workspace. */
+/** Photo, name and overview of the active workspace. */
 function WorkspaceSettingsPanel({ settings }: { settings?: WorkspaceSettingsData }) {
     const { auth } = usePage<WorkspaceSharedProps>().props;
     const { active } = auth.workspaces;
-    const [deleting, setDeleting] = useState(false);
     const [leaving, setLeaving] = useState(false);
 
     if (!settings) return <Skeleton />;
@@ -30,11 +29,7 @@ function WorkspaceSettingsPanel({ settings }: { settings?: WorkspaceSettingsData
     return (
         <>
             <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-4 pt-3 pb-5 sm:px-6">
-                <WorkspaceGeneral
-                    settings={settings}
-                    onDelete={() => setDeleting(true)}
-                    onLeave={() => setLeaving(true)}
-                />
+                <WorkspaceGeneral settings={settings} onLeave={() => setLeaving(true)} />
             </div>
 
             <ConfirmDialog
@@ -49,18 +44,6 @@ function WorkspaceSettingsPanel({ settings }: { settings?: WorkspaceSettingsData
                 title="Leave workspace"
                 description={`You will lose access to "${active.name}" and everything in it.`}
                 confirmLabel="Leave"
-            />
-            <ConfirmDialog
-                open={deleting}
-                onClose={() => setDeleting(false)}
-                onConfirm={() =>
-                    router.delete(`/workspaces/${active.id}`, {
-                        onFinish: () => setDeleting(false),
-                    })
-                }
-                title="Delete workspace"
-                description={`This permanently removes "${active.name}" and its memberships. This can’t be undone.`}
-                typeToConfirm={active.name}
             />
         </>
     );

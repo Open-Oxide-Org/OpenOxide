@@ -2,17 +2,22 @@ use laravel::db;
 use laravel::http::StatusCode;
 use laravel::model::{create, update};
 use laravel::prelude::*;
+use laravel::validation::invalid;
 use platform::utils::backup::database::ENCRYPTED_SUFFIX;
 use platform::utils::backup::retention::{self, StoredObject};
 
+use crate::actions::log_cleanup;
+use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
+use crate::http::dto::services::SaveServiceBackup;
 use crate::jobs::{BackupOperation, RunPanelBackup, RunServiceBackup};
 use crate::models::{
-    Destination, PanelBackup, Project, ScheduleStatus, Server, Service, ServiceBackup, ServiceBackupRun, ServiceKind,
+    AuditChange, Destination, DestinationPolicy, PanelBackup, Project, ScheduleStatus, Server, Service, ServiceBackup,
+    ServiceBackupRun, ServiceKind, User,
 };
 use crate::services::deploy::{DatabaseDump, data_dir};
 use crate::services::log_files::{self, LogKind};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 
 const LISTED_OBJECTS: usize = 500;
 
@@ -341,4 +346,198 @@ pub async fn queue_panel(backup_id: u64) -> laravel::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// Callers of the rule changes below authorize the service first.
+/// A rule's columns, with blank choices dropped and only the fields its kind of backup uses kept.
+struct BackupFields<'a> {
+    volume_name: &'a str,
+    compose_service: Option<&'a str>,
+    db_type: Option<&'a str>,
+    db_user: Option<&'a str>,
+    db_password: Option<&'a str>,
+}
+
+fn filled(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|value| !value.is_empty())
+}
+
+async fn backup_fields<'a>(
+    user: &User,
+    service: &Service,
+    form: &'a SaveServiceBackup,
+) -> laravel::Result<BackupFields<'a>> {
+    if let Some(dest_id) = form.destination_id {
+        let dest = Destination::query().find_or_fail(dest_id).await?;
+        user.authorize(DestinationPolicy::view, &dest).await?;
+    }
+    let Some(compose_service) = filled(&form.compose_service) else {
+        let volume_name = form.volume_name.as_deref().unwrap_or_default();
+        if volume_source(service.id, volume_name).is_err() {
+            invalid!(volume_name => "Use a Docker volume name; host paths cannot be backed up.");
+        }
+        return Ok(BackupFields {
+            volume_name,
+            compose_service: None,
+            db_type: None,
+            db_user: None,
+            db_password: None,
+        });
+    };
+    if service.kind != ServiceKind::Compose {
+        invalid!(compose_service => "Only a compose stack has services to back up.");
+    }
+    let db_type = filled(&form.db_type);
+    if matches!(db_type, Some("mysql" | "mariadb")) && filled(&form.database_name).is_none() {
+        invalid!(database_name => "Enter the name of the database to back up.");
+    }
+
+    Ok(BackupFields {
+        volume_name: "",
+        compose_service: Some(compose_service),
+        db_type,
+        db_user: filled(&form.db_user),
+        db_password: form.db_password.as_deref().filter(|password| !password.is_empty()),
+    })
+}
+
+pub async fn create_rule(user: &User, service: &Service, form: &SaveServiceBackup) -> laravel::Result<ServiceBackup> {
+    let fields = backup_fields(user, service, form).await?;
+
+    let backup = create!(ServiceBackup {
+        service_id: service.id,
+        destination_id: form.destination_id,
+        name: &form.name,
+        volume_name: fields.volume_name,
+        prefix: filled(&form.prefix),
+        file_name: filled(&form.file_name),
+        database_name: filled(&form.database_name),
+        compose_service: fields.compose_service,
+        db_type: fields.db_type,
+        db_user: fields.db_user,
+        db_password_encrypted: fields.db_password,
+        cron_expression: &form.cron_expression,
+        keep_latest: form.keep_latest,
+        turn_off: form.turn_off,
+        enabled: form.enabled,
+    })
+    .await?;
+
+    AuditRecorded::emit(
+        user,
+        "service.backup_created",
+        "deployments",
+        "service",
+        Some(&service.name),
+        Some(&form.name),
+    )
+    .await;
+
+    Ok(backup)
+}
+
+pub async fn update_rule(
+    user: &User,
+    service: &Service,
+    mut backup: ServiceBackup,
+    form: &SaveServiceBackup,
+) -> laravel::Result<ServiceBackup> {
+    let fields = backup_fields(user, service, form).await?;
+
+    let before = backup.clone();
+    update!(backup {
+        destination_id: form.destination_id,
+        name: &form.name,
+        volume_name: fields.volume_name,
+        prefix: filled(&form.prefix),
+        file_name: filled(&form.file_name),
+        database_name: filled(&form.database_name),
+        compose_service: fields.compose_service,
+        db_type: fields.db_type,
+        db_user: fields.db_user,
+        cron_expression: &form.cron_expression,
+        keep_latest: form.keep_latest,
+        turn_off: form.turn_off,
+        enabled: form.enabled,
+    })
+    .await?;
+    // A compose rule keeps its stored password when the field is left blank.
+    if fields.compose_service.is_none() || fields.db_password.is_some() {
+        update!(backup {
+            db_password_encrypted: fields.db_password,
+        })
+        .await?;
+    }
+
+    AuditRecorded::emit_changed(
+        user,
+        "service.backup_updated",
+        "deployments",
+        "service_backup",
+        Some(&form.name),
+        None,
+        AuditChange::between(&before, &backup).await,
+    )
+    .await;
+
+    Ok(backup)
+}
+
+pub async fn set_enabled(user: &User, mut backup: ServiceBackup, enabled: bool) -> laravel::Result<ServiceBackup> {
+    let before = backup.clone();
+    update!(backup { enabled: enabled }).await?;
+
+    let action = if enabled {
+        "service.backup_resumed"
+    } else {
+        "service.backup_paused"
+    };
+    AuditRecorded::emit_changed(
+        user,
+        action,
+        "deployments",
+        "service_backup",
+        Some(&backup.name),
+        None,
+        AuditChange::between(&before, &backup).await,
+    )
+    .await;
+
+    Ok(backup)
+}
+
+/// Queues a run now. 409 while a backup or restore of this rule is in progress.
+pub async fn run(user: &User, backup: &ServiceBackup) -> laravel::Result<()> {
+    queue_backup(backup.id).await?;
+
+    AuditRecorded::emit(
+        user,
+        "service.backup_run",
+        "deployments",
+        "service_backup",
+        Some(&backup.name),
+        None,
+    )
+    .await;
+
+    Ok(())
+}
+
+pub async fn delete_rule(user: &User, backup: ServiceBackup) -> laravel::Result<()> {
+    let name = backup.name.clone();
+    let logs = log_cleanup::backup_runs(vec![backup.id]).await?;
+    backup.delete().await?;
+    log_cleanup::remove(logs).await;
+
+    AuditRecorded::emit(
+        user,
+        "service.backup_deleted",
+        "deployments",
+        "service_backup",
+        Some(&name),
+        None,
+    )
+    .await;
+
+    Ok(())
 }

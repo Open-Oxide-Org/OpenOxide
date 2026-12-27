@@ -1,63 +1,13 @@
 use crate::docker::{
-    DockerOutput, DockerResult,
-    client::DockerCli,
-    core::{
-        ArgBuilder,
-        types::{NodeAvailability, NodeRole},
-    },
+    core::types::{NodeAvailability, NodeRole},
+    macros::docker_cmd,
 };
 
-pub struct NodeUpdateBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
-    node_id: String,
-}
-
-impl<'a> NodeUpdateBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, node_id: impl Into<String>) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["node", "update"]),
-            node_id: node_id.into(),
-        }
-    }
-
-    pub fn availability(mut self, avail: NodeAvailability) -> Self {
-        self.args.pair("--availability", avail.to_string());
-        self
-    }
-    pub fn role(mut self, role: NodeRole) -> Self {
-        self.args.pair("--role", role.to_string());
-        self
-    }
-    pub fn label(mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Self {
-        self.args
-            .pair("--label-add", format!("{}={}", key.as_ref(), value.as_ref()));
-        self
-    }
-    pub fn remove_label(mut self, key: impl AsRef<str>) -> Self {
-        self.args.pair("--label-rm", key);
-        self
-    }
-
-    pub async fn run(mut self) -> DockerResult<DockerOutput> {
-        self.args.push(&self.node_id);
-        self.cli.execute(&self.args).await
-    }
-}
-crate::impl_builder_opts!(NodeUpdateBuilder);
-
-impl NodeUpdateBuilder<'_> {
-    /// The command as it would be run, for logs and tests.
-    pub fn print(&self) -> String {
-        let mut args = self.args.clone();
-        args.push(&self.node_id);
-        args.preview()
-    }
-}
-
-impl crate::exec::script::IntoCommand for NodeUpdateBuilder<'_> {
-    fn build_str(&self) -> String {
-        self.print()
+docker_cmd! {
+    pub struct NodeUpdateBuilder(node_id) = ["node", "update"], api, [run, print, into_command] {
+        display availability(NodeAvailability) = "--availability";
+        display role(NodeRole) = "--role";
+        kv label = "--label-add";
+        value remove_label = "--label-rm";
     }
 }

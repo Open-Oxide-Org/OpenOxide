@@ -3,7 +3,7 @@
 #[path = "support/mcp.rs"]
 mod support;
 
-use app::models::{ApiToken, McpScope, Workspace, WorkspaceMember, WorkspaceRole};
+use app::models::{ApiToken, TokenScope, Workspace, WorkspaceMember, WorkspaceRole};
 use laravel::model::create;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -13,7 +13,7 @@ use support::{ALL, rpc, token, user};
 const TOKEN: &str = "oxo_mcp-test-token";
 const MODERN: &str = "2026-07-28";
 
-async fn connected(scopes: &[McpScope]) -> laravel::Result<()> {
+async fn connected(scopes: &[TokenScope]) -> laravel::Result<()> {
     let owner = user("owner@example.com").await?;
     let team = Workspace::open(&owner, "Team", false).await?;
     token(&owner, &team, TOKEN, scopes).await?;
@@ -39,7 +39,7 @@ async fn modern(app: &Application, method: &str, name: Option<&str>, mut params:
 async fn only_a_live_scoped_token_of_a_workspace_connects(app: Application) -> laravel::Result<()> {
     let owner = user("owner@example.com").await?;
     let team = Workspace::open(&owner, "Team", false).await?;
-    let scoped = token(&owner, &team, TOKEN, &[McpScope::Read]).await?;
+    let scoped = token(&owner, &team, TOKEN, &[TokenScope::Read]).await?;
     create!(ApiToken {
         user_id: owner.id,
         workspace_id: Some(team.id),
@@ -53,7 +53,7 @@ async fn only_a_live_scoped_token_of_a_workspace_connects(app: Application) -> l
         name: "homeless",
         prefix: "oxo_home",
         token_hash: ApiToken::hash("oxo_homeless-token"),
-        scopes: Some(laravel::db::Json(vec![McpScope::Read])),
+        scopes: Some(laravel::db::Json(vec![TokenScope::Read])),
     })
     .await?;
 
@@ -101,7 +101,7 @@ async fn leaving_the_workspace_ends_the_token(app: Application) -> laravel::Resu
         role: WorkspaceRole::Member,
     })
     .await?;
-    token(&member, &team, TOKEN, &[McpScope::Read]).await?;
+    token(&member, &team, TOKEN, &[TokenScope::Read]).await?;
 
     rpc(&app, TOKEN, "ping", json!({})).await.assert_ok();
     membership.delete().await?;
@@ -132,7 +132,7 @@ async fn browsers_and_other_verbs_are_turned_away(app: Application) -> laravel::
 
 #[laravel::test]
 async fn a_legacy_client_initializes_lists_and_calls(app: Application) -> laravel::Result<()> {
-    connected(&[McpScope::Read]).await?;
+    connected(&[TokenScope::Read]).await?;
 
     rpc(&app, TOKEN, "initialize", json!({ "protocolVersion": "2025-06-18" }))
         .await
@@ -149,7 +149,7 @@ async fn a_legacy_client_initializes_lists_and_calls(app: Application) -> larave
         .await
         .assert_status(202);
     let listed = rpc(&app, TOKEN, "tools/list", json!({})).await.assert_ok().json();
-    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(5));
+    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(11));
     assert!(listed["result"].get("resultType").is_none());
     rpc(&app, TOKEN, "tools/call", json!({ "name": "list_servers" }))
         .await
@@ -178,7 +178,7 @@ async fn a_modern_client_discovers_lists_and_calls(app: Application) -> laravel:
         .assert_json_path("result.supportedVersions.0", MODERN)
         .assert_json_path("id", "a");
     let listed = modern(&app, "tools/list", None, json!({})).await.assert_ok().json();
-    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(12));
+    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(25));
     for name in ["list_servers", "=?base64?bGlzdF9zZXJ2ZXJz?="] {
         modern(&app, "tools/call", Some(name), json!({ "name": "list_servers" }))
             .await
@@ -267,7 +267,7 @@ async fn bad_messages_get_their_json_rpc_codes(app: Application) -> laravel::Res
 
 #[laravel::test]
 async fn requests_are_limited_per_user(app: Application) -> laravel::Result<()> {
-    connected(&[McpScope::Read]).await?;
+    connected(&[TokenScope::Read]).await?;
 
     for _ in 0..120 {
         rpc(&app, TOKEN, "ping", json!({})).await.assert_ok();

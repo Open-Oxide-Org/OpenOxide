@@ -1,7 +1,8 @@
 //! The studio's object tree: its statements on a real SQLite, and its endpoints against a stand-in `sqld`.
 
 use app::models::{Project, Server, ServerTransport, Service, ServiceKind, ServiceStatus, User};
-use app::services::studio_objects::{self, ObjectKind, ObjectRef, StudioObject};
+use app::services::studio;
+use app::services::studio::objects::{ObjectKind, ObjectRef, StudioObject};
 use host_runner::db_studio::DbEngine;
 use host_runner::db_studio::sql::{Dialect, check};
 use laravel::db::{self, AssertSqlSafe, Row};
@@ -22,7 +23,7 @@ async fn run(statement: &str) -> laravel::Result<Vec<Row>> {
 
 /// A listing's rows as the studio's drivers would hand them over.
 async fn list(kind: ObjectKind, name: Option<&str>, table: Option<&str>) -> laravel::Result<Vec<StudioObject>> {
-    let statement = studio_objects::listing(LITE, kind, name, table.map(|table| (table, None))).unwrap();
+    let statement = studio::objects::listing(LITE, kind, name, table.map(|table| (table, None))).unwrap();
     let mut rows = Vec::new();
     for row in run(&statement).await? {
         let mut cells = Vec::new();
@@ -34,7 +35,7 @@ async fn list(kind: ObjectKind, name: Option<&str>, table: Option<&str>) -> lara
         }
         rows.push(cells);
     }
-    Ok(studio_objects::objects(kind, &rows))
+    Ok(studio::objects::objects(kind, &rows))
 }
 
 fn named(kind: ObjectKind, name: &str) -> ObjectRef {
@@ -48,7 +49,7 @@ fn named(kind: ObjectKind, name: &str) -> ObjectRef {
 }
 
 async fn one(kind: ObjectKind, name: &str) -> laravel::Result<StudioObject> {
-    Ok(studio_objects::find(list(kind, Some(name), None).await?, &named(kind, name)).expect("listed"))
+    Ok(studio::objects::find(list(kind, Some(name), None).await?, &named(kind, name)).expect("listed"))
 }
 
 /// A table whose name would end a quoted identifier or a literal if it were pasted in.
@@ -85,7 +86,7 @@ async fn sqlite_objects_are_listed_defined_emptied_and_dropped(_app: Application
         .find(|index| index.name.starts_with("sqlite_autoindex"))
         .expect("the UNIQUE constraint's index");
     assert!(!constraint.droppable);
-    assert_eq!(studio_objects::drop_statement(LITE, &constraint), None);
+    assert_eq!(studio::objects::drop_statement(LITE, &constraint), None);
 
     for (kind, name) in [
         (ObjectKind::View, "odd_view"),
@@ -94,14 +95,14 @@ async fn sqlite_objects_are_listed_defined_emptied_and_dropped(_app: Application
         (ObjectKind::Table, AWKWARD),
     ] {
         let object = one(kind, name).await?;
-        let lookup = studio_objects::definition(LITE, &object).unwrap();
+        let lookup = studio::objects::definition(LITE, &object).unwrap();
         check(&lookup.statement, Dialect::Sqlite, true).unwrap();
         let defined: String = run(&lookup.statement).await?[0].try_get(lookup.column)?;
         assert!(defined.starts_with("CREATE"), "{defined}");
     }
 
     let table = one(ObjectKind::Table, AWKWARD).await?;
-    run(&studio_objects::truncate_statement(LITE, &table).unwrap()).await?;
+    run(&studio::objects::truncate_statement(LITE, &table).unwrap()).await?;
     assert!(run(&format!("SELECT * FROM {quoted}")).await?.is_empty());
 
     for (kind, name) in [
@@ -111,7 +112,7 @@ async fn sqlite_objects_are_listed_defined_emptied_and_dropped(_app: Application
         (ObjectKind::Table, AWKWARD),
     ] {
         let object = one(kind, name).await?;
-        run(&studio_objects::drop_statement(LITE, &object).unwrap()).await?;
+        run(&studio::objects::drop_statement(LITE, &object).unwrap()).await?;
         assert!(list(kind, Some(name), None).await?.is_empty(), "{name}");
     }
     assert_eq!(one(ObjectKind::Table, "keep").await?.name, "keep");
@@ -129,12 +130,12 @@ fn every_lookup_passes_the_read_only_guard() {
     let hostile = "x'; DROP TABLE users; --\\";
     for (engine, dialect) in engines {
         for &kind in
-            studio_objects::tree_kinds(engine)
+            studio::objects::tree_kinds(engine)
                 .iter()
                 .chain(&[ObjectKind::Table, ObjectKind::View, ObjectKind::Column])
         {
             let statement =
-                studio_objects::listing(engine, kind, Some(hostile), Some((hostile, Some(hostile)))).unwrap();
+                studio::objects::listing(engine, kind, Some(hostile), Some((hostile, Some(hostile)))).unwrap();
             assert!(!statement.contains("users"), "{statement}");
             check(&statement, dialect, true).unwrap_or_else(|error| panic!("{error}: {statement}"));
 
@@ -147,17 +148,17 @@ fn every_lookup_passes_the_read_only_guard() {
                 detail: None,
                 droppable: true,
             };
-            if let Some(lookup) = studio_objects::definition(engine, &object) {
+            if let Some(lookup) = studio::objects::definition(engine, &object) {
                 check(&lookup.statement, dialect, true).unwrap_or_else(|error| panic!("{error}: {}", lookup.statement));
             }
-            if let Some(statement) = studio_objects::drop_statement(engine, &object) {
+            if let Some(statement) = studio::objects::drop_statement(engine, &object) {
                 assert_eq!(check(&statement, dialect, false), Ok(()));
                 assert!(check(&statement, dialect, true).is_err(), "{statement}");
             }
         }
     }
-    assert!(studio_objects::tree_kinds(DbEngine::Redis).is_empty());
-    assert!(!studio_objects::tree_kinds(DbEngine::LibSql).contains(&ObjectKind::Function));
+    assert!(studio::objects::tree_kinds(DbEngine::Redis).is_empty());
+    assert!(!studio::objects::tree_kinds(DbEngine::LibSql).contains(&ObjectKind::Function));
 }
 
 #[test]
@@ -171,7 +172,7 @@ fn drops_follow_each_engine() {
         detail: (!detail.is_empty()).then(|| detail.into()),
         droppable: true,
     };
-    let drop = |engine, kind, detail: &str| studio_objects::drop_statement(engine, &object(kind, detail)).unwrap();
+    let drop = |engine, kind, detail: &str| studio::objects::drop_statement(engine, &object(kind, detail)).unwrap();
     let (pg, my) = (DbEngine::Postgres, DbEngine::MySql);
     assert_eq!(drop(pg, ObjectKind::View, "m"), r#"DROP MATERIALIZED VIEW "s"."n""#);
     assert_eq!(drop(pg, ObjectKind::Trigger, ""), r#"DROP TRIGGER "n" ON "s"."t""#);
@@ -182,11 +183,11 @@ fn drops_follow_each_engine() {
     assert_eq!(drop(my, ObjectKind::Index, ""), "DROP INDEX `n` ON `s`.`t`");
     assert_eq!(drop(my, ObjectKind::Procedure, ""), "DROP PROCEDURE `s`.`n`");
     assert_eq!(
-        studio_objects::truncate_statement(pg, &object(ObjectKind::Table, "r")).unwrap(),
+        studio::objects::truncate_statement(pg, &object(ObjectKind::Table, "r")).unwrap(),
         r#"TRUNCATE TABLE "s"."n""#
     );
     assert_eq!(
-        studio_objects::truncate_statement(pg, &object(ObjectKind::View, "v")),
+        studio::objects::truncate_statement(pg, &object(ObjectKind::View, "v")),
         None
     );
 }

@@ -822,7 +822,7 @@ async fn sent_with(word: &str) -> laravel::Result<Vec<String>> {
         .get()
         .await?
         .into_iter()
-        .map(|command| command.payload)
+        .map(|command| command.payload.into_inner())
         .filter(|payload| payload.contains(&needle))
         .collect())
 }

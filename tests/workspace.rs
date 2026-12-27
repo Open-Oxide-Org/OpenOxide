@@ -7,6 +7,9 @@ use laravel::storage;
 use laravel::testing::prelude::*;
 use serde_json::json;
 
+#[path = "../database/migrations/2026_12_27_000100_keep_one_starred_workspace_per_user.rs"]
+mod keep_one_star;
+
 async fn user(email: &str) -> laravel::Result<User> {
     create!(User {
         name: "Worker",
@@ -571,6 +574,77 @@ async fn non_members_cannot_star_a_workspace(app: Application) -> laravel::Resul
         .assert_not_found();
 
     assert!(!Workspace::for_user(owner.id).await?[0].2);
+
+    Ok(())
+}
+
+async fn starred_ids(user: &User) -> laravel::Result<Vec<u64>> {
+    Ok(Workspace::for_user(user.id)
+        .await?
+        .into_iter()
+        .filter_map(|(workspace, _, starred)| starred.then_some(workspace.id))
+        .collect())
+}
+
+#[laravel::test]
+async fn starring_a_workspace_takes_the_star_off_the_users_other_one(app: Application) -> laravel::Result<()> {
+    let owner = user("owner@example.com").await?;
+    let teammate = user("teammate@example.com").await?;
+    let first = team_with_member(&owner, &teammate, WorkspaceRole::Member).await?;
+    let second = Workspace::open(&owner, "Second", false).await?;
+
+    for (member, workspace) in [(&teammate, &first), (&owner, &first), (&owner, &second)] {
+        app.put(format!("/workspaces/{}/star", workspace.id))
+            .acting_as(&fresh(member).await?)
+            .json(json!({ "starred": true }))
+            .await
+            .assert_redirect();
+    }
+
+    assert_eq!(starred_ids(&owner).await?, [second.id]);
+    assert_eq!(starred_ids(&teammate).await?, [first.id]);
+
+    // Unstarring one that holds no star leaves the starred one alone.
+    app.put(format!("/workspaces/{}/star", first.id))
+        .acting_as(&fresh(&owner).await?)
+        .json(json!({ "starred": false }))
+        .await
+        .assert_redirect();
+    assert_eq!(starred_ids(&owner).await?, [second.id]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_migration_keeps_only_the_latest_star_of_each_user(_app: Application) -> laravel::Result<()> {
+    let owner = user("owner@example.com").await?;
+    let other = user("other@example.com").await?;
+    Workspace::open(&owner, "First", false).await?;
+    let latest = Workspace::open(&owner, "Second", false).await?;
+    let theirs = Workspace::open(&other, "Theirs", false).await?;
+    update!(WorkspaceMember::query() { starred: true }).await?;
+
+    laravel::db::transaction(async |tx| keep_one_star::migrate(tx).await).await?;
+
+    assert_eq!(starred_ids(&owner).await?, [latest.id]);
+    assert_eq!(starred_ids(&other).await?, [theirs.id]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_only_workspace_of_its_owner_cannot_be_deleted(app: Application) -> laravel::Result<()> {
+    let owner = user("owner@example.com").await?;
+    let only = Workspace::open(&owner, "Only", false).await?;
+    only.switch_to(&owner).await?;
+
+    app.delete(format!("/workspaces/{}", only.id))
+        .acting_as(&fresh(&owner).await?)
+        .await
+        .assert_redirect();
+
+    assert!(Workspace::find(only.id).await?.is_some());
+    assert_eq!(fresh(&owner).await?.active_workspace_id, Some(only.id));
 
     Ok(())
 }

@@ -4,7 +4,8 @@ use laravel::prelude::*;
 use serde::Serialize;
 
 use crate::models::{DnsProvider, Server, Service, ServicePolicy, User};
-use crate::services::domain_dns::{self, RecordSuggestion, ZoneOption};
+use crate::services::domains;
+use crate::services::domains::dns::{RecordSuggestion, ZoneOption};
 
 #[derive(Serialize)]
 pub struct DomainZones {
@@ -30,16 +31,16 @@ impl DomainZones {
         service: &Service,
         errors: Vec<ProviderError>,
     ) -> laravel::Result<Self> {
-        let zones = domain_dns::zones(providers).await?;
+        let zones = domains::dns::zones(providers).await?;
         let server = match service.server_id {
             Some(id) => Server::find(id).await?,
             None => None,
         };
-        let addresses = server.as_ref().map(domain_dns::server_addresses).unwrap_or_default();
-        let records = domain_dns::records(&zones).await?;
+        let addresses = server.as_ref().map(domains::dns::server_addresses).unwrap_or_default();
+        let records = domains::dns::records(&zones).await?;
 
         Ok(Self {
-            records: domain_dns::suggest(&zones, &records, &addresses),
+            records: domains::dns::suggest(&zones, &records, &addresses),
             refreshing: false,
             zones,
             has_providers: !providers.is_empty(),
@@ -55,12 +56,12 @@ pub async fn index(Authenticated(user): Authenticated<User>, service: Service) -
     let Some(project) = service.project.try_loaded() else {
         return Err(laravel::abort(404));
     };
-    let providers = domain_dns::providers(&user, project).await?;
+    let providers = domains::dns::providers(&user, project).await?;
 
     let mut zones = DomainZones::of(&providers, &service, Vec::new()).await?;
     // With nothing cached the form reads the zone list itself; a second reader would race it.
     if !zones.zones.is_empty() {
-        zones.refreshing = domain_dns::refresh_stale(&providers).await?;
+        zones.refreshing = domains::dns::refresh_stale(&providers).await?;
     }
 
     Ok(Json(zones))

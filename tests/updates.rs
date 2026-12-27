@@ -628,3 +628,36 @@ async fn the_docker_updater_container_gets_the_socket_storage_and_compose_projec
     }
     assert!(run.ends_with("sha256:abc update:run 1-a"), "{run}");
 }
+
+#[test]
+fn release_versions_are_three_numbers_with_an_optional_v() {
+    for (version, parsed) in [
+        ("v1.2.3", (1, 2, 3)),
+        ("1.2.3", (1, 2, 3)),
+        ("v01.002.0", (1, 2, 0)),
+        ("+1.+0.+00", (1, 0, 0)),
+    ] {
+        assert_eq!(release::parse_version(version), Some(parsed), "{version}");
+    }
+    for version in [
+        "",
+        "v",
+        "vv1.2.3",
+        "1.2",
+        "1.2.3.4",
+        "1..3",
+        "1.2.+",
+        "1.2.++3",
+        "1.2.0+1",
+        "1.2.00+1",
+        "1.2.3-rc.1",
+        "1.2.3+build",
+        " 1.2.3",
+        "1.2.3 ",
+        "1.2.x",
+        "-1.2.3",
+        "1.2.18446744073709551616",
+    ] {
+        assert_eq!(release::parse_version(version), None, "{version}");
+    }
+}

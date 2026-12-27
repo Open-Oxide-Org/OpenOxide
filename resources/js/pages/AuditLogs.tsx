@@ -187,6 +187,26 @@ const ACTION_LABELS: Record<string, string> = {
     'server.packages_upgraded': 'Upgraded packages',
     'server.package_installed': 'Installed package',
     'server.package_removed': 'Removed package',
+    'server.docker_container_started': 'Started container',
+    'server.docker_container_stopped': 'Stopped container',
+    'server.docker_container_restarted': 'Restarted container',
+    'server.docker_container_paused': 'Paused container',
+    'server.docker_container_unpaused': 'Unpaused container',
+    'server.docker_container_killed': 'Killed container',
+    'server.docker_container_removed': 'Removed container',
+    'server.docker_terminal_opened': 'Opened container terminal',
+    'server.docker_image_pulled': 'Pulled image',
+    'server.docker_image_removed': 'Removed image',
+    'server.docker_images_pruned': 'Removed unused images',
+    'server.docker_volume_created': 'Created volume',
+    'server.docker_volume_removed': 'Removed volume',
+    'server.docker_volumes_pruned': 'Removed unused volumes',
+    'server.docker_network_created': 'Created network',
+    'server.docker_network_removed': 'Removed network',
+    'server.docker_network_connected': 'Connected container to network',
+    'server.docker_network_disconnected': 'Disconnected container from network',
+    'server.docker_networks_pruned': 'Removed unused networks',
+    'server.cleanup_run': 'Ran Docker cleanup',
     'server.reboot_requested': 'Requested server reboot',
     'server.reboot_cancelled': 'Cancelled server reboot',
     'dns.record_created': 'Added DNS record',
@@ -580,11 +600,11 @@ export default function AuditLogs({
 
     return (
         <>
-            <Head title="Audit Log" />
+            <Head title="Audit log" />
 
             <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-5">
                 <SectionHeader
-                    title="Audit Log"
+                    title="Audit log"
                     description="Chronological record of account, security, and operational actions."
                     action={
                         <a
@@ -746,7 +766,7 @@ export default function AuditLogs({
                                             </span>
                                         </Td>
                                         <Td className="max-sm:hidden">
-                                            <span className="rounded-full border border-border/70 px-2 py-0.5 text-[11px] font-medium text-muted-foreground capitalize">
+                                            <span className="truncate text-muted-foreground capitalize">
                                                 {ev.category}
                                             </span>
                                         </Td>

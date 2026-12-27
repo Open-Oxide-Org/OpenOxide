@@ -129,17 +129,17 @@ fn oneshot_setup_script_contains_expected_steps() {
     assert!(!script.contains("https://nixpacks.com/install.sh"));
     assert!(!script.contains("_openoxide_pack_url="));
     assert!(script.contains(
-            "_openoxide_vpn_addr=$(ip '-4' '-o' 'addr' 'show' | grep '-E' '^[0-9]+: (tailscale|wg|zt|wt|nebula|ipsec|ppp|tun|tap)' | grep '-oE' '([0-9]+\\.){3}[0-9]+' | head '-n' '1')"
+            "_openoxide_vpn_addr=$(ip '-4' '-o' 'addr' 'show' | grep '-E' '^[0-9]+: (tailscale|wg|zt|wt|nebula|ipsec|ppp|tun|tap)' | grep '-oE' \"([0-9]+\\\\.){3}[0-9]+\" | head '-n' '1')"
         ));
     assert!(script.contains("test '-n' \"$_openoxide_vpn_addr\""));
-    assert!(script.contains("docker swarm init --advertise-addr $_openoxide_vpn_addr"));
+    assert!(script.contains("docker swarm init --advertise-addr \"$_openoxide_vpn_addr\""));
     assert!(script.contains("test '-n' \"$_openoxide_cgnat_addr\""));
-    assert!(script.contains("docker swarm init --advertise-addr $_openoxide_cgnat_addr"));
-    assert!(script.contains("^100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\."));
+    assert!(script.contains("docker swarm init --advertise-addr \"$_openoxide_cgnat_addr\""));
+    assert!(script.contains("'^100'\"\\\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\\\.\""));
     assert!(script.contains("hostname '-I' | awk"));
     assert!(script.contains("[ -z \"$_openoxide_advertise_addr\" ] && _openoxide_advertise_addr="));
     assert!(!script.contains("https://ifconfig.io"));
-    assert!(script.contains("docker swarm init --advertise-addr $_openoxide_advertise_addr"));
+    assert!(script.contains("docker swarm init --advertise-addr \"$_openoxide_advertise_addr\""));
     assert!(script.contains("docker network create --driver overlay --attachable openoxide"));
     assert!(script.contains("traefik:v"));
     assert!(script.contains("dubeyanand/openoxide-agent:latest"));

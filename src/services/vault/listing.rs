@@ -4,7 +4,7 @@ use laravel::http::client;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Connection, PREFIX, Store, get};
+use super::{Connection, PREFIX, Store, VaultKind, get};
 
 pub const UNSUPPORTED_MESSAGE: &str = "This provider does not support listing keys; enter the secret name manually";
 
@@ -76,7 +76,15 @@ impl Found {
 }
 
 pub async fn list_keys(provider_name: &str, connection: &Connection<'_>, location: Location<'_>) -> Listing {
-    let mut store = Store::new(provider_name, connection);
+    if VaultKind::lenient(connection.provider_type).is_none() {
+        return Listing::Unsupported {
+            message: UNSUPPORTED_MESSAGE.to_string(),
+        };
+    }
+    let mut store = match Store::new(provider_name, connection) {
+        Ok(store) => store,
+        Err(message) => return Listing::Failed { message },
+    };
     match store.list(location).await {
         Ok(found) => listed(provider_name, found),
         Err(ListError::Unsupported) => Listing::Unsupported {
@@ -129,18 +137,18 @@ impl Store {
     async fn list(&mut self, location: Location<'_>) -> Result<Found, ListError> {
         self.check_token()?;
         let path = location.path.map(str::trim).filter(|path| !path.is_empty());
-        match self.kind.as_str() {
-            "HASHICORP" => match location.secret.filter(|secret| !secret.is_empty()) {
+        match self.kind {
+            VaultKind::Hashicorp => match location.secret.filter(|secret| !secret.is_empty()) {
                 Some(secret) => self.list_hashicorp_fields(secret).await,
                 None => self.list_hashicorp_paths(path.unwrap_or_default()).await,
             },
-            "DOPPLER" => self.list_doppler().await,
-            "INFISICAL" => self.list_infisical(path).await,
-            "AWS" => self.list_aws_secrets().await,
-            "AWS_PARAMETER_STORE" => self.list_parameters().await,
-            "AZURE" => self.list_azure().await,
-            "SCALEWAY" => self.list_scaleway().await,
-            "PHASE" => {
+            VaultKind::Doppler => self.list_doppler().await,
+            VaultKind::Infisical => self.list_infisical(path).await,
+            VaultKind::Aws => self.list_aws_secrets().await,
+            VaultKind::AwsParameterStore => self.list_parameters().await,
+            VaultKind::Azure => self.list_azure().await,
+            VaultKind::Scaleway => self.list_scaleway().await,
+            VaultKind::Phase => {
                 let secrets = self.phase_secrets().await?;
                 let mut found = Found::default();
                 for key in items(&secrets).filter_map(|entry| entry["key"].as_str()) {
@@ -148,7 +156,6 @@ impl Store {
                 }
                 Ok(found)
             }
-            _ => Err(ListError::Unsupported),
         }
     }
 

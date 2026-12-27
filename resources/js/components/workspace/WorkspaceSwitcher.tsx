@@ -1,8 +1,11 @@
 import { router, usePage } from '@inertiajs/react';
-import { Check, ChevronsUpDown, Pencil, Plus, Search, Star } from 'lucide-react';
-import { useState } from 'react';
-import type { SharedWorkspaces } from '../../types/workspace';
+import { Check, ChevronsUpDown, Pencil, Plus, Search, Star, Trash2 } from 'lucide-react';
+import { type ComponentProps, useState } from 'react';
+import { toast } from '../../lib/toast';
+import { cn } from '../../lib/utils';
+import type { SharedWorkspaces, WorkspaceSummary } from '../../types/workspace';
 import { ROLE_LABEL } from '../../types/workspace';
+import { ConfirmDialog } from '../ListKit';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -14,6 +17,30 @@ import { CreateWorkspaceSheet } from './CreateWorkspaceSheet';
 import { WorkspaceBadge } from './WorkspaceBadge';
 import { WorkspaceSettingsSheet } from './WorkspaceSettings';
 
+/** Why the server would refuse to delete a workspace its owner asks to delete, when that is known up front. */
+function deleteRefusal(workspace: WorkspaceSummary, count: number) {
+    if (workspace.is_personal) return 'A personal workspace cannot be deleted.';
+    if (count === 1) return 'This is your only workspace. Create another one before deleting it.';
+    return null;
+}
+
+function RowAction({ className, ...props }: ComponentProps<'button'>) {
+    return (
+        <button
+            type="button"
+            className={cn(
+                'flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground outline-none transition-[color,background-color,opacity] hover:bg-foreground/[0.08] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40',
+                className,
+            )}
+            {...props}
+        />
+    );
+}
+
+/** Shown on hover or keyboard focus, and always where there is no hover. Its place is kept, so nothing moves. */
+const REVEALED =
+    'opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 [@media(hover:none)]:opacity-100';
+
 /** The sidebar's workspace picker. Switching reloads the page with the other workspace's data. */
 export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed?: boolean; onNavigate?: () => void }) {
     const workspaces = usePage<{ auth?: { workspaces?: SharedWorkspaces } }>().props.auth?.workspaces;
@@ -21,6 +48,7 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
     const [query, setQuery] = useState('');
     const [creating, setCreating] = useState(false);
     const [configuring, setConfiguring] = useState(false);
+    const [deleting, setDeleting] = useState<WorkspaceSummary | null>(null);
     if (!workspaces) return null;
     const { active, all } = workspaces;
     const needle = query.trim().toLowerCase();
@@ -37,8 +65,29 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
         router.put('/active-workspace', { workspace_id: id }, { onSuccess: then });
     };
 
+    // Only one workspace is starred at a time, so starring one shows the others without theirs at once.
     const toggleStar = (id: number, starred: boolean) =>
-        router.put(`/workspaces/${id}/star`, { starred }, { preserveScroll: true, preserveState: true });
+        router
+            .optimistic<{ auth: { workspaces: SharedWorkspaces } }>(({ auth }) => {
+                const restar = (w: WorkspaceSummary) => ({
+                    ...w,
+                    starred: w.id === id ? starred : w.starred && !starred,
+                });
+                return {
+                    auth: {
+                        ...auth,
+                        workspaces: { active: restar(auth.workspaces.active), all: auth.workspaces.all.map(restar) },
+                    },
+                };
+            })
+            .put(`/workspaces/${id}/star`, { starred }, { preserveScroll: true, preserveState: true });
+
+    const askToDelete = (workspace: WorkspaceSummary) => {
+        const refusal = deleteRefusal(workspace, all.length);
+        if (refusal) return void toast.info(refusal);
+        changeOpen(false);
+        setDeleting(workspace);
+    };
 
     return (
         <>
@@ -66,7 +115,7 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
                         </>
                     )}
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="w-72 p-0">
+                <DropdownMenuContent align="start" className="w-80 p-0">
                     <div className="flex items-center gap-2 border-b border-border px-3">
                         <Search className="size-3.5 shrink-0 text-muted-foreground" />
                         <input
@@ -90,11 +139,12 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
                         )}
                         {matches.map((workspace) => {
                             const isActive = workspace.id === active.id;
+                            const refusal = deleteRefusal(workspace, all.length);
                             return (
                                 <div key={workspace.id} className="group/row relative">
                                     <DropdownMenuItem
                                         onClick={() => switchTo(workspace.id)}
-                                        className={`gap-2.5 py-1.5 pr-16 ${isActive ? 'bg-accent/50' : ''}`}
+                                        className={`gap-2.5 py-1.5 pr-[88px] group-hover/row:bg-accent/70 ${isActive ? 'bg-accent/50' : ''}`}
                                     >
                                         <WorkspaceBadge
                                             name={workspace.name}
@@ -103,40 +153,53 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
                                             className="size-6 rounded-md text-[11px]"
                                         />
                                         <span className="min-w-0 flex-1">
-                                            <span className="block truncate text-[13px] font-medium">
-                                                {workspace.name}
+                                            <span className="flex items-center gap-1.5">
+                                                <span className="truncate text-[13px] font-medium">
+                                                    {workspace.name}
+                                                </span>
+                                                {isActive && <Check aria-label="Active" className="size-3.5" />}
                                             </span>
                                             <span className="block text-[11px] leading-tight text-muted-foreground">
                                                 {ROLE_LABEL[workspace.role]}
                                             </span>
                                         </span>
                                     </DropdownMenuItem>
-                                    <span className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center gap-1.5 text-muted-foreground transition-opacity group-focus-within/row:opacity-0 group-hover/row:opacity-0">
-                                        {workspace.starred && (
-                                            <Star className="size-3.5 fill-amber-500 text-amber-500" />
+                                    <div className="absolute inset-y-0 right-1.5 flex items-center gap-0.5">
+                                        {workspace.role === 'owner' && (
+                                            <RowAction
+                                                aria-label={`Delete ${workspace.name}`}
+                                                aria-disabled={!!refusal}
+                                                title={refusal ?? 'Delete workspace'}
+                                                onClick={() => askToDelete(workspace)}
+                                                className={cn(
+                                                    REVEALED,
+                                                    refusal
+                                                        ? 'cursor-not-allowed text-muted-foreground/40 hover:bg-transparent hover:text-muted-foreground/40'
+                                                        : 'hover:bg-destructive/10 hover:text-destructive',
+                                                )}
+                                            >
+                                                <Trash2 className="size-3.5" />
+                                            </RowAction>
                                         )}
-                                        {isActive && <Check className="size-4 text-foreground" />}
-                                    </span>
-                                    <div className="absolute inset-y-0 right-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100">
-                                        <button
-                                            type="button"
+                                        <RowAction
+                                            aria-label={`Edit ${workspace.name}`}
+                                            title="Edit workspace"
+                                            onClick={() => switchTo(workspace.id, () => setConfiguring(true))}
+                                            className={REVEALED}
+                                        >
+                                            <Pencil className="size-3.5" />
+                                        </RowAction>
+                                        <RowAction
                                             aria-label={`${workspace.starred ? 'Unstar' : 'Star'} ${workspace.name}`}
                                             aria-pressed={workspace.starred}
                                             title={workspace.starred ? 'Unstar' : 'Pin to top'}
                                             onClick={() => toggleStar(workspace.id, !workspace.starred)}
-                                            className={`flex size-6 cursor-pointer items-center justify-center rounded-md outline-none transition-colors hover:bg-background focus-visible:ring-2 focus-visible:ring-ring/40 ${workspace.starred ? 'text-amber-500' : 'text-muted-foreground hover:text-foreground'}`}
+                                            className={
+                                                workspace.starred ? 'text-amber-500 hover:text-amber-500' : REVEALED
+                                            }
                                         >
                                             <Star className={`size-3.5 ${workspace.starred ? 'fill-current' : ''}`} />
-                                        </button>
-                                        <button
-                                            type="button"
-                                            aria-label={`Edit ${workspace.name}`}
-                                            title="Edit workspace"
-                                            onClick={() => switchTo(workspace.id, () => setConfiguring(true))}
-                                            className="flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
-                                        >
-                                            <Pencil className="size-3.5" />
-                                        </button>
+                                        </RowAction>
                                     </div>
                                 </div>
                             );
@@ -158,6 +221,19 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
             </DropdownMenu>
             <CreateWorkspaceSheet open={creating} onOpenChange={setCreating} />
             <WorkspaceSettingsSheet open={configuring} onOpenChange={setConfiguring} />
+            <ConfirmDialog
+                open={!!deleting}
+                onClose={() => setDeleting(null)}
+                onConfirm={() => {
+                    if (deleting)
+                        router.delete(`/workspaces/${deleting.id}`, {
+                            onError: (messages) => toast.error(Object.values(messages)[0]),
+                        });
+                }}
+                title="Delete workspace"
+                description={`This permanently removes "${deleting?.name}" and its memberships. Its servers and projects must be moved or deleted first. This can’t be undone.`}
+                typeToConfirm={deleting?.name}
+            />
         </>
     );
 }

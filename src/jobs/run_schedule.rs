@@ -18,7 +18,7 @@ use crate::models::{
 use crate::services::deploy::swarm::task_location::{Cluster, is_running, runs_tasks, service_tasks, stack_of};
 use crate::services::log_files;
 use crate::services::notifications::{self, NotificationEvent};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
 
 const MAX_OUTPUT_CHARS: usize = 4000;

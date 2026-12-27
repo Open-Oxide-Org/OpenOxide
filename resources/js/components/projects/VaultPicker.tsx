@@ -122,7 +122,7 @@ export function VaultPicker({
                 <p className="text-xs leading-5 text-muted-foreground">
                     No vault provider of yours can be used in this project.{' '}
                     <Link href="/vault-providers" className="text-foreground underline">
-                        Vault Providers
+                        Vault
                     </Link>
                 </p>
             )}

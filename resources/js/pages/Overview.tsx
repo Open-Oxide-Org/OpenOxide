@@ -103,7 +103,7 @@ const LINK = cn('rounded-sm text-xs text-muted-foreground transition-colors hove
 const SERVER_STATUS: Record<OverviewServer['status'], { label: string; dot: string }> = {
     online: { label: 'Online', dot: 'bg-emerald-500' },
     offline: { label: 'Offline', dot: 'bg-rose-500' },
-    pending: { label: 'Pending', dot: 'bg-muted-foreground/50' },
+    pending: { label: 'Pending', dot: 'bg-amber-500' },
 };
 
 /** What needs attention leads the grid. */
@@ -111,7 +111,7 @@ const SERVICE_STATUS: Record<OverviewService['status'], { order: number; tone: D
     failed: { order: 0, tone: 'danger', label: 'Failed' },
     building: { order: 1, tone: 'warning', label: 'Building' },
     running: { order: 2, tone: 'success', label: 'Running' },
-    stopped: { order: 3, tone: 'muted', label: 'Stopped' },
+    stopped: { order: 3, tone: 'danger', label: 'Stopped' },
     idle: { order: 4, tone: 'muted', label: 'Idle' },
 };
 

@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{DockerCli, DockerInfo, DockerResult, core::ArgBuilder};
 
 pub struct SystemInfoBuilder<'a> {
@@ -13,16 +14,15 @@ impl<'a> SystemInfoBuilder<'a> {
         }
     }
 
-    pub fn format(mut self, fmt: impl Into<String>) -> Self {
-        self.args.pair("--format", fmt.into());
-        self
-    }
-
     pub async fn run(self) -> DockerResult<DockerInfo> {
-        let args = self.args.build();
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.cli.json(&refs).await
+        crate::docker::decode(self.cli.execute(&self.args).await?.stdout)
     }
 }
 
 crate::impl_builder_opts!(SystemInfoBuilder);
+
+docker_cmd! {
+    impl SystemInfoBuilder {
+        text format = "--format";
+    }
+}

@@ -42,13 +42,13 @@ impl<'a> NodesHandle<'a> {
 
     pub async fn inspect(&self, node_id: impl AsRef<str>) -> DockerResult<crate::docker::NodeInspect> {
         let out = self.cli.run(["node", "inspect", node_id.as_ref()]).await?;
-        let mut json: Vec<crate::docker::NodeInspect> = serde_json::from_str(&out.stdout)?;
+        let mut json: Vec<crate::docker::NodeInspect> = crate::docker::decode(&out.stdout)?;
         Ok(json.pop().unwrap_or_default())
     }
 
     pub async fn inspect_raw(&self, node_id: impl AsRef<str>) -> DockerResult<serde_json::Value> {
         let out = self.cli.run(["node", "inspect", node_id.as_ref()]).await?;
-        let mut json: Vec<serde_json::Value> = serde_json::from_str(&out.stdout)?;
+        let mut json: Vec<serde_json::Value> = crate::docker::decode(&out.stdout)?;
         Ok(json.pop().unwrap_or_default())
     }
 
@@ -62,7 +62,7 @@ impl<'a> NodesHandle<'a> {
         let mut args = vec!["node".to_string(), "inspect".to_string()];
         args.extend(node_ids.iter().cloned());
         let out = self.cli.run(args).await?;
-        Ok(serde_json::from_str(&out.stdout)?)
+        Ok(crate::docker::decode(&out.stdout)?)
     }
 }
 

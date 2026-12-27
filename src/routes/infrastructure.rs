@@ -1,11 +1,18 @@
-use laravel::http::middleware::Timeout;
+use laravel::http::middleware::{LimitBody, LimitUploads, Throttle, Timeout};
 use laravel::prelude::*;
 use laravel::routing::resource;
 
+use crate::http::handlers::servers::docker::{
+    container_file_contents, container_file_directories, container_file_downloads, container_file_renames,
+    container_file_uploads, container_files,
+};
 use crate::http::handlers::servers::{
     agent, agent_commands, agent_upgrades, cleanups, cluster_cleanups, container_metrics, firewall_rules, firewalls,
     package_removals, package_runs, packages, reboots, setup, swarm, swarm_drain_previews, swarm_join_tokens,
     swarm_joins, swarm_nodes, updates,
+};
+use crate::http::handlers::servers::{
+    file_contents, file_directories, file_downloads, file_renames, file_uploads, files,
 };
 use crate::http::handlers::{
     certificate_installations, certificate_regenerations, certificates, infra, proxy_modes, schedule_cancellations,
@@ -65,6 +72,10 @@ pub fn routes(route: &mut Router) {
 
     route.get("/servers/{server}/containers", servers::containers::index);
     route.get("/servers/{server}/container-metrics", container_metrics::index);
+    file_routes(route);
+    container_file_routes(route);
+    crate::http::handlers::servers::fail2ban::routes(route);
+    crate::http::handlers::servers::docker::routes(route);
     route.get("/servers/{server}/firewall", firewalls::show);
     // Enabling waits for the host to take a new connection, which can pass the default timeout.
     route
@@ -155,4 +166,101 @@ pub fn routes(route: &mut Router) {
     route.post("/infra/servers/{server}/stop", infra::stop);
     route.post("/infra/servers/{server}/restart", infra::restart);
     route.get("/infra/servers/{server}/logs", infra::logs);
+}
+
+fn file_routes(route: &mut Router) {
+    // One person saving and uploading outpaces the host-control limit.
+    let changes = || Throttle::per_minute(120).bucket("server-files");
+    // A large transfer over a slow link outlasts the default timeout.
+    let transfer = || Timeout::after(5.minutes());
+
+    route.get("/servers/{server}/files", files::index);
+    route
+        .post("/servers/{server}/files", files::store)
+        .middleware(changes());
+    route
+        .delete("/servers/{server}/files", files::destroy)
+        .middleware(changes())
+        .middleware(transfer());
+    route.get("/servers/{server}/files/content", file_contents::show);
+    // 512 KiB of text can triple in size once JSON-escaped.
+    route
+        .put("/servers/{server}/files/content", file_contents::update)
+        .middleware(changes())
+        .middleware(LimitBody::megabytes(4));
+    route
+        .post("/servers/{server}/files/directories", file_directories::store)
+        .middleware(changes());
+    route
+        .post("/servers/{server}/files/renames", file_renames::store)
+        .middleware(changes());
+    route
+        .get("/servers/{server}/files/download", file_downloads::show)
+        .middleware(transfer());
+    route
+        .post("/servers/{server}/files/uploads", file_uploads::store)
+        .middleware(changes())
+        .middleware(LimitUploads::megabytes(27))
+        .middleware(transfer());
+}
+
+/// Any container on a server, with the limits of the server file manager.
+fn container_file_routes(route: &mut Router) {
+    let changes = || Throttle::per_minute(120).bucket("server-container-files");
+    let transfer = || Timeout::after(5.minutes());
+
+    route.get(
+        "/servers/{server}/docker/containers/{container}/files",
+        container_files::index,
+    );
+    route
+        .post(
+            "/servers/{server}/docker/containers/{container}/files",
+            container_files::store,
+        )
+        .middleware(changes());
+    route
+        .delete(
+            "/servers/{server}/docker/containers/{container}/files",
+            container_files::destroy,
+        )
+        .middleware(changes())
+        .middleware(transfer());
+    route.get(
+        "/servers/{server}/docker/containers/{container}/files/content",
+        container_file_contents::show,
+    );
+    route
+        .put(
+            "/servers/{server}/docker/containers/{container}/files/content",
+            container_file_contents::update,
+        )
+        .middleware(changes())
+        .middleware(LimitBody::megabytes(4));
+    route
+        .post(
+            "/servers/{server}/docker/containers/{container}/files/directories",
+            container_file_directories::store,
+        )
+        .middleware(changes());
+    route
+        .post(
+            "/servers/{server}/docker/containers/{container}/files/renames",
+            container_file_renames::store,
+        )
+        .middleware(changes());
+    route
+        .get(
+            "/servers/{server}/docker/containers/{container}/files/download",
+            container_file_downloads::show,
+        )
+        .middleware(transfer());
+    route
+        .post(
+            "/servers/{server}/docker/containers/{container}/files/uploads",
+            container_file_uploads::store,
+        )
+        .middleware(changes())
+        .middleware(LimitUploads::megabytes(27))
+        .middleware(transfer());
 }

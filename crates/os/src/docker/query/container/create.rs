@@ -2,91 +2,89 @@ use super::types::{Mount, MountKind, PortBinding, Protocol, RestartPolicy};
 use crate::docker::{DockerCli, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent};
 use tokio::sync::mpsc;
 
-/// Fluent builder for `docker container create` / `docker container run`.
-///
-/// Terminal methods: [`.create()`], [`.run()`], [`.run_stream()`].
-pub struct ContainerCreate<'a> {
+#[derive(bon::Builder)]
+#[builder(
+    builder_type(name = ContainerCreate, vis = "pub", doc {
+        /// Fluent builder for `docker container create` / `docker container run`.
+        ///
+        /// Terminal methods: [`.create()`], [`.run()`], [`.run_stream()`].
+    }),
+    start_fn(name = builder, vis = ""),
+    finish_fn(name = finish, vis = "")
+)]
+struct ContainerCreateSpec<'a> {
+    #[builder(start_fn)]
     cli: &'a DockerCli,
+    #[builder(start_fn)]
     image: String,
-    name: Option<String>,
-    hostname: Option<String>,
+    #[builder(field)]
     env: Vec<(String, String)>,
+    #[builder(field)]
     labels: Vec<(String, String)>,
+    #[builder(field)]
     networks: Vec<String>,
+    #[builder(field)]
     ports: Vec<PortBinding>,
+    #[builder(field)]
     mounts: Vec<Mount>,
+    #[builder(field)]
+    command: Vec<String>,
+    #[builder(field)]
+    entrypoint: Vec<String>,
+    #[builder(field)]
+    interactive: bool,
+    #[builder(field)]
+    detach: bool,
+    #[builder(field)]
+    rm: bool,
+    #[builder(field)]
+    privileged: bool,
+    #[builder(field)]
+    cap_add: Vec<String>,
+    #[builder(field)]
+    cap_drop: Vec<String>,
+    #[builder(field)]
+    add_hosts: Vec<String>,
+    #[builder(field)]
+    dns: Vec<String>,
+    #[builder(field)]
+    security_opts: Vec<String>,
+    #[builder(field)]
+    init: bool,
+    #[builder(field)]
+    devices: Vec<String>,
+    #[builder(field)]
+    network_aliases: Vec<String>,
+    #[builder(field)]
+    extra: Vec<String>,
+    #[builder(into)]
+    name: Option<String>,
+    #[builder(into)]
+    hostname: Option<String>,
+    #[builder(into)]
     memory: Option<String>,
+    #[builder(into)]
     cpus: Option<String>,
     restart: Option<RestartPolicy>,
-    command: Vec<String>,
-    entrypoint: Vec<String>,
+    #[builder(into)]
     workdir: Option<String>,
+    #[builder(into)]
     user: Option<String>,
+    #[builder(into)]
     platform: Option<String>,
+    #[builder(default)]
     tty: bool,
-    interactive: bool,
-    detach: bool,
-    rm: bool,
-    privileged: bool,
-    cap_add: Vec<String>,
-    cap_drop: Vec<String>,
-    add_hosts: Vec<String>,
-    dns: Vec<String>,
+    #[builder(into)]
     shm_size: Option<String>,
-    security_opts: Vec<String>,
-    init: bool,
-    devices: Vec<String>,
-    network_aliases: Vec<String>,
-    extra: Vec<String>,
 }
 
 impl<'a> ContainerCreate<'a> {
     pub(crate) fn new(cli: &'a DockerCli, image: impl Into<String>) -> Self {
-        Self {
-            cli,
-            image: image.into(),
-            name: None,
-            hostname: None,
-            env: vec![],
-            labels: vec![],
-            networks: vec![],
-            ports: vec![],
-            mounts: vec![],
-            memory: None,
-            cpus: None,
-            restart: None,
-            command: vec![],
-            entrypoint: vec![],
-            workdir: None,
-            user: None,
-            platform: None,
-            tty: false,
-            interactive: false,
-            detach: false,
-            rm: false,
-            privileged: false,
-            cap_add: vec![],
-            cap_drop: vec![],
-            add_hosts: vec![],
-            dns: vec![],
-            shm_size: None,
-            security_opts: vec![],
-            init: false,
-            devices: vec![],
-            network_aliases: vec![],
-            extra: vec![],
-        }
+        ContainerCreateSpec::builder(cli, image.into())
     }
+}
 
-    pub fn name(mut self, v: impl Into<String>) -> Self {
-        self.name = Some(v.into());
-        self
-    }
-    pub fn hostname(mut self, v: impl Into<String>) -> Self {
-        self.hostname = Some(v.into());
-        self
-    }
-
+impl<'a, S: container_create::State> ContainerCreate<'a, S> {
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
         self
@@ -170,43 +168,12 @@ impl<'a> ContainerCreate<'a> {
         self
     }
 
-    pub fn memory(mut self, v: impl Into<String>) -> Self {
-        self.memory = Some(v.into());
-        self
-    }
-    pub fn cpus(mut self, v: impl Into<String>) -> Self {
-        self.cpus = Some(v.into());
-        self
-    }
-    pub fn restart(mut self, policy: RestartPolicy) -> Self {
-        self.restart = Some(policy);
-        self
-    }
-    pub fn workdir(mut self, v: impl Into<String>) -> Self {
-        self.workdir = Some(v.into());
-        self
-    }
-    pub fn user(mut self, v: impl Into<String>) -> Self {
-        self.user = Some(v.into());
-        self
-    }
-    pub fn platform(mut self, v: impl Into<String>) -> Self {
-        self.platform = Some(v.into());
-        self
-    }
-
     pub fn command(mut self, cmd: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.command = cmd.into_iter().map(Into::into).collect();
         self
     }
     pub fn entrypoint(mut self, ep: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.entrypoint = ep.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Allocate a pseudo-TTY (`-t`).
-    pub fn tty(mut self, enabled: bool) -> Self {
-        self.tty = enabled;
         self
     }
 
@@ -246,10 +213,6 @@ impl<'a> ContainerCreate<'a> {
         self.dns.push(server.into());
         self
     }
-    pub fn shm_size(mut self, size: impl Into<String>) -> Self {
-        self.shm_size = Some(size.into());
-        self
-    }
     pub fn security_opt(mut self, opt: impl Into<String>) -> Self {
         self.security_opts.push(opt.into());
         self
@@ -266,8 +229,32 @@ impl<'a> ContainerCreate<'a> {
         self.network_aliases.push(alias.into());
         self
     }
+}
 
-    pub(crate) fn build_opts(&self) -> Vec<String> {
+impl<'a, S: container_create::IsComplete> ContainerCreate<'a, S> {
+    #[cfg(test)]
+    pub(crate) fn build_opts(self) -> Vec<String> {
+        self.finish().build_opts()
+    }
+
+    /// `docker container create …` — returns the new container ID.
+    pub async fn create(self) -> DockerResult<String> {
+        self.finish().create().await
+    }
+
+    /// `docker container run …` — returns the combined output.
+    pub async fn run(self) -> DockerResult<DockerOutput> {
+        self.finish().run().await
+    }
+
+    /// `docker container run …` — streams output events.
+    pub async fn run_stream(self, sender: mpsc::Sender<DockerStreamEvent>) -> DockerResult<DockerExitStatus> {
+        self.finish().run_stream(sender).await
+    }
+}
+
+impl ContainerCreateSpec<'_> {
+    fn build_opts(&self) -> Vec<String> {
         let mut a: Vec<String> = vec![];
 
         if let Some(n) = &self.name {
@@ -388,8 +375,7 @@ impl<'a> ContainerCreate<'a> {
         a
     }
 
-    /// `docker container create …` — returns the new container ID.
-    pub async fn create(self) -> DockerResult<String> {
+    async fn create(self) -> DockerResult<String> {
         let cli = self.cli;
         let mut args = vec!["container".to_string(), "create".to_string()];
         args.extend(self.build_opts());
@@ -397,8 +383,7 @@ impl<'a> ContainerCreate<'a> {
         Ok(cli.run(refs).await?.stdout.trim().to_string())
     }
 
-    /// `docker container run …` — returns the combined output.
-    pub async fn run(self) -> DockerResult<DockerOutput> {
+    async fn run(self) -> DockerResult<DockerOutput> {
         let cli = self.cli;
         let mut args = vec!["container".to_string(), "run".to_string()];
         args.extend(self.build_opts());
@@ -406,8 +391,7 @@ impl<'a> ContainerCreate<'a> {
         cli.run(refs).await
     }
 
-    /// `docker container run …` — streams output events.
-    pub async fn run_stream(self, sender: mpsc::Sender<DockerStreamEvent>) -> DockerResult<DockerExitStatus> {
+    async fn run_stream(self, sender: mpsc::Sender<DockerStreamEvent>) -> DockerResult<DockerExitStatus> {
         let cli = self.cli;
         let mut args = vec!["container".to_string(), "run".to_string()];
         args.extend(self.build_opts());

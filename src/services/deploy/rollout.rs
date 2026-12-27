@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use os::OsCli;
@@ -6,11 +7,15 @@ use os::docker::DockerCli;
 use os::docker::core::{Mount, Port};
 use os::docker::handles::RestartPolicy;
 use os::docker::query::filter::ContainerFilter;
-use os::exec::ExecError;
+use os::exec::{CommandExecutor, ExecError};
 use os::git::types::GitAuth;
 use tokio_util::sync::CancellationToken;
 
+use super::compose_restore::ComposeUndo;
+use super::error::{DeployError, is_transient};
+use super::health_wait::{HEALTHCHECK_FORMAT, ready_limit};
 use super::plan::ContainerPlan;
+use super::retry;
 use super::stream::follow_until_idle;
 use crate::config::timeouts::Timeouts;
 use crate::jobs::deploy_log::DeployLog;
@@ -18,7 +23,6 @@ use crate::jobs::deploy_log::DeployLog;
 /// A server that stops sending mid-clone fails the deployment after this long, not at its 30 minute deadline.
 const FETCH_IDLE_LIMIT: Duration = Duration::from_secs(180);
 const READY_POLL: Duration = Duration::from_secs(2);
-const READY_ATTEMPTS: u32 = 90;
 /// Consecutive good polls before a container without a `HEALTHCHECK` counts as up.
 const STABLE_POLLS: u32 = 3;
 pub(super) const STARTUP_LOG_LINES: usize = 30;
@@ -51,6 +55,9 @@ pub fn readiness(inspect: &str) -> Readiness {
     }
 }
 
+/// Brings `dir` to the tip of `branch`. `keep_replaced` moves a directory that is not yet a
+/// checkout aside instead of deleting it, as a compose stack may keep data under it.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_repository(
     cli: &OsCli<'_>,
     dir: &str,
@@ -58,45 +65,62 @@ pub(super) async fn sync_repository(
     branch: &str,
     submodules: bool,
     auth: Option<&GitAuth>,
+    keep_replaced: bool,
     log: &mut DeployLog,
 ) -> Result<(), String> {
     let git = cli.git();
     let cancel = CancellationToken::new();
-    let has_clone = match cli.dir_api().dir(format!("{dir}/.git")).exists().run().await {
-        Ok(_) => true,
-        Err(ExecError::CommandFailed { code: Some(1), .. }) => false,
-        Err(error) => return Err(format!("Could not inspect {dir}: {error}")),
-    };
+    let has_clone = directory_exists(cli, &format!("{dir}/.git")).await?;
 
     if !has_clone {
-        let mut clone = git.clone(repo_url).branch(branch).destination(dir).progress();
+        // Cloned beside the directory, which may hold an uploaded archive or half a clone.
+        let staging = format!("{dir}.clone");
+        delete_directory(cli, &staging).await?;
+        let mut clone = git.clone(repo_url).branch(branch).destination(&staging).progress();
         if let Some(auth) = auth {
             clone = clone.auth(auth.clone());
         }
-        Box::pin(follow_until_idle(log, FETCH_IDLE_LIMIT, |sender| {
+        let cloned = Box::pin(follow_until_idle(log, FETCH_IDLE_LIMIT, |sender| {
             clone.stream_cancelled(sender, &cancel)
         }))
-        .await
-        .map_err(|e| format!("git clone failed: {e}"))?;
+        .await;
+        if let Err(error) = cloned {
+            // The clone's own error is the one worth reporting.
+            let _ = delete_directory(cli, &staging).await;
+            return Err(format!("git clone failed: {error}"));
+        }
+        move_into_place(cli, &staging, dir, keep_replaced, log).await?;
         return update_submodules(&git, dir, submodules, auth, log).await;
     }
 
     // Fetching by URL follows a changed remote, and a forced checkout follows a force-push.
     let repository = Clone::clone(&git).with_repository(dir);
-    let mut fetch = repository
-        .fetch()
-        .end_of_options()
-        .remote(repo_url)
-        .refspec(branch)
-        .progress();
-    if let Some(auth) = auth {
-        fetch = fetch.auth(auth.clone());
+    let mut delays = retry::delays();
+    loop {
+        let mut fetch = repository
+            .fetch()
+            .end_of_options()
+            .remote(repo_url)
+            .refspec(branch)
+            .progress();
+        if let Some(auth) = auth {
+            fetch = fetch.auth(auth.clone());
+        }
+        let fetched = Box::pin(follow_until_idle(log, FETCH_IDLE_LIMIT, |sender| {
+            fetch.stream_cancelled(sender, &cancel)
+        }))
+        .await;
+        match fetched {
+            Ok(()) => break,
+            Err(error) => match delays.next().filter(|_| is_transient(&error)) {
+                Some(delay) => {
+                    log.step("Fetch was interrupted; trying again").await;
+                    tokio::time::sleep(delay).await;
+                }
+                None => return Err(DeployError::Fetch(error).into()),
+            },
+        }
     }
-    Box::pin(follow_until_idle(log, FETCH_IDLE_LIMIT, |sender| {
-        fetch.stream_cancelled(sender, &cancel)
-    }))
-    .await
-    .map_err(|e| format!("git fetch failed: {e}"))?;
     let out = repository
         .checkout()
         .force()
@@ -108,6 +132,82 @@ pub(super) async fn sync_repository(
 
     log.output(&out.stdout);
     log.output(&out.stderr);
+    update_submodules(&git, dir, submodules, auth, log).await
+}
+
+async fn directory_exists(cli: &OsCli<'_>, dir: &str) -> Result<bool, String> {
+    match cli.dir_api().dir(dir).exists().run().await {
+        Ok(_) => Ok(true),
+        Err(ExecError::CommandFailed { code: Some(1), .. }) => Ok(false),
+        Err(error) => Err(format!("Could not inspect {dir}: {error}")),
+    }
+}
+
+async fn delete_directory(cli: &OsCli<'_>, dir: &str) -> Result<(), String> {
+    cli.dir_api()
+        .dir(dir)
+        .delete()
+        .run()
+        .await
+        .map(drop)
+        .map_err(|e| format!("Clearing {dir} failed: {e}"))
+}
+
+async fn move_into_place(
+    cli: &OsCli<'_>,
+    staging: &str,
+    dir: &str,
+    keep_replaced: bool,
+    log: &mut DeployLog,
+) -> Result<(), String> {
+    let moved = |from: String, to: String| async move {
+        cli.file_api()
+            .file(from.as_str())
+            .move_to(to.as_str())
+            .force()
+            .execute()
+            .await
+            .map(drop)
+            .map_err(|e| format!("Moving {from} to {to} failed: {e}"))
+    };
+    if directory_exists(cli, dir).await? {
+        if keep_replaced {
+            // Succeeds, leaving nothing to move aside, only when the directory is empty.
+            let _ = cli.dir_api().dir(dir).remove_if_empty().run().await;
+            if directory_exists(cli, dir).await? {
+                let aside = format!("{dir}.replaced-{}", uuid::Uuid::new_v4().simple());
+                log.step(format!("{dir} was not a Git checkout; it was moved to {aside}"))
+                    .await;
+                moved(dir.to_string(), aside).await?;
+            }
+        } else {
+            delete_directory(cli, dir).await?;
+        }
+    }
+    moved(staging.to_string(), dir.to_string()).await
+}
+
+/// Checks `commit` out as `branch`, with the submodules that commit records.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn checkout_commit(
+    cli: &OsCli<'_>,
+    dir: &str,
+    branch: &str,
+    commit: &str,
+    submodules: bool,
+    auth: Option<&GitAuth>,
+    log: &mut DeployLog,
+) -> Result<(), String> {
+    let git = cli.git();
+    Clone::clone(&git)
+        .with_repository(dir)
+        .checkout()
+        .force()
+        .create_or_reset(branch)
+        .start_point(commit)
+        .run()
+        .await
+        .map_err(|e| format!("git checkout failed: {e}"))?;
     update_submodules(&git, dir, submodules, auth, log).await
 }
 
@@ -153,9 +253,19 @@ fn previous_name(name: &str) -> String {
     format!("{name}-previous")
 }
 
+/// The replaced container on its way out, which is never restored.
+fn retired_name(name: &str) -> String {
+    format!("{name}-retired")
+}
+
 /// What a rollout in progress has changed on the host, so an abandoned one can be undone.
 #[derive(Default)]
-pub(crate) struct Swap(AtomicU8);
+pub(crate) struct Swap {
+    stage: AtomicU8,
+    /// Deploy keys written to hosts, with the executor that wrote each.
+    keys: Mutex<Vec<(CommandExecutor, String)>>,
+    compose: Mutex<Option<Arc<ComposeUndo>>>,
+}
 
 impl Swap {
     const IDLE: u8 = 0;
@@ -169,7 +279,7 @@ impl Swap {
     const TRIAL: u8 = 5;
 
     fn set(&self, stage: u8) {
-        self.0.store(stage, Ordering::SeqCst);
+        self.stage.store(stage, Ordering::SeqCst);
     }
 
     pub(crate) fn mark(&self, stage: u8) {
@@ -177,7 +287,39 @@ impl Swap {
     }
 
     pub(crate) fn stage(&self) -> u8 {
-        self.0.load(Ordering::SeqCst)
+        self.stage.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn set_compose(&self, undo: Option<ComposeUndo>) {
+        *self.compose.lock().unwrap_or_else(PoisonError::into_inner) = undo.map(Arc::new);
+    }
+
+    pub(super) fn compose(&self) -> Option<Arc<ComposeUndo>> {
+        self.compose.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Recorded before the key is written, so that a cancelled write is still cleaned up.
+    pub(super) fn keep_key(&self, executor: &CommandExecutor, path: &str) {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.push((executor.clone(), path.to_string()));
+    }
+
+    /// Deletes this deployment's keys from their hosts, and says which could not be.
+    pub(crate) async fn remove_keys(&self) -> Vec<String> {
+        let keys = std::mem::take(&mut *self.keys.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut failures = Vec::new();
+        for (executor, path) in keys {
+            let removed = bounded(async {
+                let cli = OsCli::new(&executor);
+                let delete = cli.file_api().file(path.as_str()).delete();
+                delete.run().await.map(drop).map_err(|e| e.to_string())
+            })
+            .await;
+            if let Err(error) = removed {
+                failures.push(format!("The deploy key {path} was left on the server: {error}"));
+            }
+        }
+        failures
     }
 }
 
@@ -212,7 +354,7 @@ async fn start_previous(docker: &DockerCli, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn bounded<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+pub(super) async fn bounded<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     let limit = laravel::config().section::<Timeouts>().restore();
     tokio::time::timeout(limit, work)
         .await
@@ -225,7 +367,7 @@ pub(crate) async fn abandon_rollout(
     name: &str,
     swap: &Swap,
 ) -> Result<Option<&'static str>, String> {
-    match swap.0.load(Ordering::SeqCst) {
+    match swap.stage() {
         Swap::TRIAL => {
             bounded(async {
                 docker
@@ -278,14 +420,13 @@ pub(crate) async fn abandon_swarm(
 async fn wait_until_ready(docker: &DockerCli, name: &str, log: &mut DeployLog) -> Result<(), String> {
     let mut stable = 0;
     let mut reported = None;
-    for attempt in 0..READY_ATTEMPTS {
-        let out = docker
-            .containers()
-            .inspect_cmd(name)
-            .format(INSPECT_FORMAT)
-            .run()
+    let mut limit = None;
+    let containers = docker.containers();
+    let mut attempt = 0_u32;
+    loop {
+        let out = retry::transient(|| containers.inspect_cmd(name).format(INSPECT_FORMAT).run())
             .await
-            .map_err(|e| format!("docker inspect failed: {e}"))?;
+            .map_err(DeployError::Inspect)?;
         let state = readiness(&out.stdout);
         let progress = match &state {
             Readiness::Healthy => "Health check passed",
@@ -298,7 +439,7 @@ async fn wait_until_ready(docker: &DockerCli, name: &str, log: &mut DeployLog) -
                 .await;
             reported = Some(progress);
         }
-        match state {
+        match &state {
             Readiness::Healthy => return Ok(()),
             Readiness::Running => stable += 1,
             Readiness::Starting => stable = 0,
@@ -307,9 +448,17 @@ async fn wait_until_ready(docker: &DockerCli, name: &str, log: &mut DeployLog) -
         if stable >= STABLE_POLLS {
             return Ok(());
         }
+        // Asked only of a container still starting, which may have a slow healthcheck.
+        if state == Readiness::Starting && limit.is_none() {
+            let check = containers.inspect_cmd(name).format(HEALTHCHECK_FORMAT).run().await;
+            limit = check.ok().map(|check| ready_limit(check.stdout.trim()));
+        }
+        attempt += 1;
+        if u64::from(attempt) * READY_POLL.as_secs() >= limit.unwrap_or_else(|| ready_limit("")).as_secs() {
+            return Err("Container did not become ready in time.".to_string());
+        }
         tokio::time::sleep(READY_POLL).await;
     }
-    Err("Container did not become ready in time.".to_string())
 }
 
 /// The container is removed after a failed rollout, so its output has to be read first.
@@ -476,6 +625,21 @@ fn run_error(error: &str, port: Option<u16>) -> String {
     }
 }
 
+/// Deletes the replaced container. It is renamed first, so that a failed delete cannot make the
+/// next rollout mistake it for an unfinished one and bring the old release back.
+async fn retire(docker: &DockerCli, previous: &str, retired: &str, swap: &Swap, log: &mut DeployLog) {
+    let renamed = docker.containers().rename(previous, retired).run().await;
+    let target = if renamed.is_ok() { retired } else { previous };
+    // The new release is the one to keep from here on, even if this deployment is cancelled.
+    swap.set(Swap::IDLE);
+    if let Err(error) = docker.container(target).remove().force().run().await {
+        log.step(format!(
+            "Warning: the replaced container {target} could not be removed: {error}"
+        ))
+        .await;
+    }
+}
+
 /// Swaps the running container for the planned one, keeping the old one until the new one is ready.
 /// A stateless release is first proven beside the live container, so a broken one causes no outage.
 /// `swap` records how far it got, for [`abandon_rollout`].
@@ -487,6 +651,9 @@ pub(super) async fn roll_out(
 ) -> Result<(), String> {
     let name = &plan.name;
     let previous = previous_name(name);
+    let retired = retired_name(name);
+    // Usually absent; it is deleted here when the last rollout could not.
+    let _ = docker.container(&retired).remove().force().run().await;
     restore_previous(docker, name).await?;
     let replacing = container_exists(docker, name).await?;
 
@@ -520,10 +687,7 @@ pub(super) async fn roll_out(
     .await;
 
     match &result {
-        Ok(_) if replacing => {
-            // A leftover is cleared by the next rollout.
-            let _ = docker.container(&previous).remove().force().run().await;
-        }
+        Ok(_) if replacing => retire(docker, &previous, &retired, swap, log).await,
         Ok(_) => {}
         Err(error) if replacing => {
             log.step("Restoring the previous container").await;

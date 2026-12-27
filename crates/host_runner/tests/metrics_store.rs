@@ -7,12 +7,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agent_grpc::v1::{
-    AgentInfoRequest, ContainerHistoryPoint, GetMetricsHistoryRequest, MetricsRange, ServerHistoryPoint,
+    AgentInfoRequest, ContainerHistoryPoint, DatabaseHistoryPoint, DbMetricsStatus, DbStudioEngine,
+    GetMetricsHistoryRequest, MetricsRange, ServerHistoryPoint,
 };
 use agent_grpc::{AgentService, METRICS_HISTORY_CAPABILITY};
 use host_runner::capabilities::exec::Policy;
 use host_runner::metrics_recorder::Recorder;
-use host_runner::metrics_store::{MetricsStore, Tier};
+use host_runner::metrics_store::{DatabaseSample, MetricsStore, Tier};
 use host_runner::service::{HostConfig, HostService};
 use tonic::{Code, Request};
 
@@ -310,4 +311,94 @@ async fn only_a_host_with_a_store_offers_history() {
         .await
         .unwrap_err();
     assert_eq!(unknown.code(), Code::InvalidArgument);
+}
+
+fn database(timestamp: i64) -> DatabaseSample {
+    DatabaseSample {
+        name: "shop".into(),
+        engine: DbStudioEngine::Postgres,
+        status: DbMetricsStatus::Unspecified,
+        point: Some(DatabaseHistoryPoint {
+            timestamp,
+            connections: Some(3.0),
+            connections_max: Some(4.0),
+            connection_limit: Some(100),
+            ops_rate: Some(5.0),
+            ops_max: Some(6.0),
+            read_rate: Some(7.0),
+            write_rate: None,
+            hit_ratio: Some(0.9),
+            size_bytes: Some(4096),
+        }),
+    }
+}
+
+/// Recreates `table` with `columns` as its definition before the store opens the file.
+fn prepare_table(directory: &Path, table: &str, columns: &str) {
+    let db = rusqlite::Connection::open(directory.join("metrics.sqlite")).unwrap();
+    db.execute_batch(&format!("CREATE TABLE {table} ({columns}) WITHOUT ROWID;"))
+        .unwrap();
+}
+
+#[test]
+fn values_follow_column_names_not_their_order() {
+    let directory = tempfile::tempdir().unwrap();
+    prepare_table(
+        directory.path(),
+        "server_samples",
+        "containers_running INTEGER, net_tx_rate REAL, net_rx_rate REAL, net_tx INTEGER, net_rx INTEGER, \
+         load1 REAL, disk_total INTEGER, disk_used INTEGER, mem_total INTEGER, mem_used_max INTEGER, \
+         mem_used INTEGER, cpu_max REAL, cpu REAL, at INTEGER, tier INTEGER, PRIMARY KEY (tier, at)",
+    );
+    prepare_table(
+        directory.path(),
+        "container_samples",
+        "block_write_rate REAL, block_read_rate REAL, net_tx_rate REAL, net_rx_rate REAL, mem_limit INTEGER, \
+         mem_max INTEGER, mem_used INTEGER, cpu_max REAL, cpu REAL, name TEXT, at INTEGER, tier INTEGER, \
+         PRIMARY KEY (tier, at, name)",
+    );
+    prepare_table(
+        directory.path(),
+        "db_samples",
+        "size_bytes INTEGER, hit_ratio REAL, write_rate REAL, read_rate REAL, ops_max REAL, ops_rate REAL, \
+         connection_limit INTEGER, connections_max REAL, connections REAL, engine INTEGER, name TEXT, \
+         at INTEGER, tier INTEGER, PRIMARY KEY (tier, at, name)",
+    );
+    let store = open(directory.path());
+    // Ten minutes, so the roll-up statements write to the reordered tables too.
+    for minute in 1..=11 {
+        let at = START + minute * MINUTE;
+        store
+            .record_all(&server(at, 5.0), &[container("web", at, 5.0)], &[database(at)])
+            .unwrap();
+    }
+    let now = START + 11 * MINUTE;
+
+    for (range, at) in [
+        (MetricsRange::Hour, START + MINUTE),
+        (MetricsRange::HalfDay, START + 10 * MINUTE),
+    ] {
+        let history = store.history(range, true, now).unwrap();
+        assert_eq!(history.server_points[0], server(at, 5.0));
+        assert_eq!(history.container_series[0].points[0], container("web", at, 5.0).1);
+        let databases = store.database_history(range, now).unwrap();
+        assert_eq!(databases[0].points[0], database(at).point.unwrap());
+    }
+}
+
+#[test]
+fn a_table_that_lost_a_column_is_an_error_not_shifted_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open(directory.path());
+    store.record(&server(START, 1.0), &[]).unwrap();
+    let db = rusqlite::Connection::open(directory.path().join("metrics.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE server_samples RENAME COLUMN load1 TO load_one")
+        .unwrap();
+
+    for error in [
+        store.history(MetricsRange::Hour, false, START).unwrap_err(),
+        store.record(&server(START + MINUTE, 1.0), &[]).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("load1"), "{error}");
+    }
 }

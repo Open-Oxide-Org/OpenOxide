@@ -1,51 +1,12 @@
-use crate::docker::{DockerOutput, DockerResult, client::DockerCli, core::ArgBuilder};
+use crate::docker::macros::docker_cmd;
 
-pub struct SwarmInitBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
-}
-
-impl<'a> SwarmInitBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["swarm", "init"]),
-        }
-    }
-
-    pub fn advertise_addr(mut self, addr: impl AsRef<str>) -> Self {
-        self.args.pair("--advertise-addr", addr);
-        self
-    }
-    pub fn listen_addr(mut self, addr: impl AsRef<str>) -> Self {
-        self.args.pair("--listen-addr", addr);
-        self
-    }
-    pub fn force_new_cluster(mut self) -> Self {
-        self.args.flag("--force-new-cluster");
-        self
-    }
-    pub fn data_path_port(mut self, port: u16) -> Self {
-        self.args.pair("--data-path-port", port.to_string());
-        self
-    }
-    pub fn default_addr_pool(mut self, pool: impl AsRef<str>) -> Self {
-        self.args.pair("--default-addr-pool", pool);
-        self
-    }
-    pub fn default_addr_pool_mask_length(mut self, len: u8) -> Self {
-        self.args.pair("--default-addr-pool-mask-length", len.to_string());
-        self
-    }
-
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        self.cli.execute(&self.args).await
-    }
-}
-crate::impl_builder_opts!(SwarmInitBuilder);
-
-impl crate::exec::script::IntoCommand for SwarmInitBuilder<'_> {
-    fn build_str(&self) -> String {
-        self.args.preview()
+docker_cmd! {
+    pub struct SwarmInitBuilder() = ["swarm", "init"], api, [run, into_command] {
+        value advertise_addr = "--advertise-addr";
+        value listen_addr = "--listen-addr";
+        flag force_new_cluster = "--force-new-cluster";
+        display data_path_port(u16) = "--data-path-port";
+        value default_addr_pool = "--default-addr-pool";
+        display default_addr_pool_mask_length(u8) = "--default-addr-pool-mask-length";
     }
 }

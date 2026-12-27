@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{DockerCli, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent, core::ArgBuilder};
 use tokio::sync::mpsc;
 
@@ -37,28 +38,8 @@ impl<'a> ExecBuilder<'a> {
             shell: ShellKind::default(),
         }
     }
-    pub fn user(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("-u", v.into());
-        self
-    }
-    pub fn workdir(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("-w", v.into());
-        self
-    }
     pub fn env(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
         self.args.env_var(k, v);
-        self
-    }
-    pub fn tty(mut self, enabled: bool) -> Self {
-        self.args.flag_if("-t", enabled);
-        self
-    }
-    pub fn interactive(mut self) -> Self {
-        self.args.flag("-i");
-        self
-    }
-    pub fn detach(mut self) -> Self {
-        self.args.flag("-d");
         self
     }
     /// The shell [`Self::run_tracked`] hands its command line to.
@@ -117,12 +98,17 @@ impl<'a> ExecBuilder<'a> {
         cmd: impl IntoIterator<Item = impl Into<String>>,
         stdin: impl AsRef<[u8]>,
     ) -> DockerResult<DockerOutput> {
+        if self.args.api {
+            return Err(crate::docker::DockerError::Docker(
+                "Docker Engine API mode cannot pipe stdin to exec; remove .api()".into(),
+            ));
+        }
         let mut a = ArgBuilder::cmd(&["container", "exec"]);
         a.inherit_meta(&self.args);
         a.push_all(self.args.build());
         a.push(&self.id);
         a.push_all(cmd.into_iter().map(Into::into));
-        self.cli.run_with_stdin(a.build(), stdin).await
+        self.cli.execute_process(&a, &[], Some(stdin.as_ref())).await
     }
 
     pub async fn run_stream(
@@ -181,6 +167,16 @@ impl<'a> ExecBuilder<'a> {
     }
 }
 crate::impl_builder_opts!(ExecBuilder);
+
+docker_cmd! {
+    impl ExecBuilder {
+        text user = "-u";
+        text workdir = "-w";
+        switch tty = "-t";
+        flag interactive = "-i";
+        flag detach = "-d";
+    }
+}
 
 impl crate::exec::script::IntoCommand for ExecBuilder<'_> {
     /// Renders `docker container exec <flags> <id> <command…>` with every

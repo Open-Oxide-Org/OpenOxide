@@ -9,7 +9,6 @@ import {
     FileCode2,
     ListTree,
     Loader2,
-    LockOpen,
     MoreHorizontal,
     RefreshCw,
     SquareFunction,
@@ -433,9 +432,6 @@ export interface ObjectTreeProps {
     loading: boolean;
     /** Reloads the indexes, functions and triggers when it changes. */
     version: unknown;
-    /** Writes are locked, so nothing can be dropped or emptied. */
-    locked: boolean;
-    onUnlock?: () => void;
     /** A table or view clicked in the tree. */
     onPick: (item: StudioItem) => void;
     /** Browse data, asked for from the menu. */
@@ -461,8 +457,6 @@ export const ObjectTree = memo(function ObjectTree({
     active,
     loading,
     version,
-    locked,
-    onUnlock,
     onPick,
     onOpen,
     onRefresh,
@@ -566,8 +560,7 @@ export const ObjectTree = memo(function ObjectTree({
         item && tableDefinition ? tableDefinition(item) : api.definition(object);
     const columnNames = async ({ name, schema }: StudioItem) =>
         (await api.columns({ name, schema }, AbortSignal.timeout(30_000))).objects.map((column) => column.name);
-    const starter = (item: StudioItem) =>
-        selectQuery(item, family, { filter: null, sort: null, meta: null, limit: 50 });
+    const starter = (item: StudioItem) => selectQuery(item, family, { filters: [], sort: null, meta: null, limit: 50 });
     const columnSelect = async (item: StudioItem) => {
         const names = (await columnNames(item)).map((column) => quoteName(column, family)).join(', ');
         return `SELECT ${names || '*'} FROM ${tableName(item, family)} LIMIT 50;`;
@@ -667,16 +660,14 @@ export const ObjectTree = memo(function ObjectTree({
         onChanged(action, done);
     };
 
-    const unlock: Actions = locked && onUnlock ? [{ label: 'Unlock writes', icon: LockOpen, run: onUnlock }] : [];
     const destructive = (object: ObjectRef, droppable: boolean): Actions => {
         if (!droppable) return [];
-        const found: Actions = [null, ...unlock];
+        const found: Actions = [null];
         if (object.kind === 'table') {
             found.push({
                 label: engine === 'libsql' ? 'Delete all rows' : 'Truncate table',
                 icon: Eraser,
                 destructive: true,
-                disabled: locked,
                 run: () => ask('truncate', [object]),
             });
         }
@@ -684,7 +675,6 @@ export const ObjectTree = memo(function ObjectTree({
             label: `Drop ${NOUNS[object.kind]}`,
             icon: Trash2,
             destructive: true,
-            disabled: locked,
             run: () => ask('drop', [object]),
         });
         return found;
@@ -756,12 +746,10 @@ export const ObjectTree = memo(function ObjectTree({
             refresh,
             { label: 'Clear selection', icon: X, run: clearSelection },
             null,
-            ...unlock,
             {
                 label: `Drop ${targets.length} ${plural(targets)}`,
                 icon: Trash2,
                 destructive: true,
-                disabled: locked,
                 run: () => ask('drop', targets),
             },
         );

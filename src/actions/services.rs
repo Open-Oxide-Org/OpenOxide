@@ -1,13 +1,29 @@
+//! Service changes, shared by every surface. Callers authorize the project or service first.
+
+mod containers;
+mod create;
+mod definition;
+mod update;
+pub mod variables;
+
+pub(crate) use containers::{CONTAINER_TIMEOUT, ContainerOperation, executor_for, operate, operate_container};
+pub(crate) use containers::{host_unavailable, remote_failed, stack};
+pub use containers::{restart, stop};
+pub use create::{NewService, create};
+pub(crate) use definition::{authorized_server, ensure_references_owned};
+pub use update::{UpdatedService, replica_ceiling, update};
+
 use laravel::cache;
 use laravel::prelude::*;
 
 use crate::actions::deployments::operation_lock;
 use crate::actions::log_cleanup;
+use crate::events::AuditRecorded;
 use crate::jobs::SyncRoutes;
-use crate::models::{Deployment, DeploymentStatus, Server, Service, ServiceDomain, ServiceStatus};
+use crate::models::{Deployment, DeploymentStatus, Server, Service, ServiceDomain, ServiceStatus, User};
 use crate::services::deploy::archive::forget;
 use crate::services::deploy::remove_from_host;
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
 
 /// The job that takes a routed service's files off `server` and its manager. A service without
@@ -97,4 +113,18 @@ pub async fn delete(service: Service, remove_volumes: bool) -> laravel::Result<R
         .await?;
 
     Ok(outcome.unwrap_or_else(|| Err(busy.to_string())))
+}
+
+/// [`delete`], recorded against who asked for it.
+pub async fn destroy(
+    user: &User,
+    service: Service,
+    remove_volumes: bool,
+) -> laravel::Result<Result<Vec<String>, String>> {
+    let name = service.name.clone();
+    let outcome = delete(service, remove_volumes).await?;
+    if outcome.is_ok() {
+        AuditRecorded::emit(user, "service.deleted", "deployments", "service", Some(&name), None).await;
+    }
+    Ok(outcome)
 }

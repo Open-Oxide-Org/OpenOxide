@@ -7,7 +7,7 @@ use os::exec::script::IntoCommand;
 use os::exec::script::dsl::OutputTarget;
 use os::exec::{CommandExecutor, ExecStreamEvent, LocalExecutor};
 use os::file::FileMode;
-use os::ssh::{RusshSession, capture_host_key, connect_russh, execute_russh_cmd_stream};
+use os::ssh::{RusshSession, connect_russh, execute_russh_cmd_stream};
 use sh_macros::sh;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use crate::config::agent::Agent;
 use crate::models::{AgentRelease, Server, SshKey};
 use crate::services::agent::{self, mtls, releases};
-use crate::services::ssh::{build_auth, shell_command};
+use crate::services::ssh::{build_auth, connect_error, shell_command, trusted_host_key};
 
 const SERVICE: &str = "openoxide-host";
 pub(crate) const UNIT: &str = include_str!("../../deploy/openoxide-host.service");
@@ -43,15 +43,7 @@ pub async fn connect(server: &Server, key: &SshKey) -> Result<RusshSession, Stri
     let port = u16::try_from(server.port).map_err(|_| "Invalid SSH port".to_string())?;
     let timeout = Duration::from_secs(15);
 
-    let fingerprint = match &server.host_fingerprint {
-        Some(fp) if !fp.is_empty() => fp.clone(),
-        _ => {
-            capture_host_key(&server.host, port, timeout)
-                .await
-                .map_err(|e| format!("Host key capture failed: {e}"))?
-                .fingerprint
-        }
-    };
+    let fingerprint = trusted_host_key(server).await?;
 
     connect_russh(
         &server.host,
@@ -62,7 +54,7 @@ pub async fn connect(server: &Server, key: &SshKey) -> Result<RusshSession, Stri
         timeout,
     )
     .await
-    .map_err(|e| format!("SSH connection failed: {e}"))
+    .map_err(connect_error)
 }
 
 /// Installs or refreshes `openoxide-host` as a systemd service, replacing a legacy container.
@@ -617,6 +609,13 @@ fn uninstall_script() -> String {
         ir!(cli.file(legacy_binary.as_str()).delete());
         ir!(cli.file(PREVIOUS_BINARY_PATH).delete());
         ir!(cli.file(PREVIOUS_UNIT_PATH).delete());
+        // Only when empty: anything an operator added there is theirs.
+        if raw!(cli.dir(mtls::REMOTE_DIR).remove_if_empty()).stderr(OutputTarget::Null) {
+            echo("==> Removed the empty certificate directory.");
+        }
+        if raw!(cli.dir("/etc/openoxide").remove_if_empty()).stderr(OutputTarget::Null) {
+            echo("==> Removed the empty configuration directory.");
+        }
         if raw!(cli.has_command("docker")) {
             if raw!(cli.docker().containers().inspect_cmd(LEGACY_CONTAINER))
                 .stdout(OutputTarget::Null)

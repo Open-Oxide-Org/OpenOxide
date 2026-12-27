@@ -28,15 +28,16 @@ import { toast } from '../../lib/toast';
 import type { AgentCommandRun, AgentMetrics, AgentOverview, AgentStatus, CommandKind } from '../../types/agent';
 import { formatBytes, formatMemoryPair } from '../shared/serviceStats';
 import { Button } from '../ui/button';
+import { DotLabel, type DotTone } from '../ui/dot-label';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 import { SearchSelect } from '../ui/search-select';
 import { iconOption } from '../shared/OptionIcons';
 
-const STATUS_STYLE: Record<AgentStatus, string> = {
-    connected: 'border-success-border bg-success-bg text-success',
-    updating: 'border-info-border bg-info-bg text-info',
-    unreachable: 'border-danger-border bg-danger-bg text-danger',
-    disconnected: 'border-neutral-border bg-neutral-bg text-neutral',
+const STATUS_TONE: Record<AgentStatus, DotTone> = {
+    connected: 'success',
+    updating: 'info',
+    unreachable: 'danger',
+    disconnected: 'danger',
 };
 
 const COMMANDS: Array<{
@@ -68,15 +69,11 @@ const COMMANDS: Array<{
     },
 ];
 
-export function AgentStatusBadge({ status }: { status: AgentStatus | undefined }) {
-    const value = status ?? 'disconnected';
-
+export function AgentStatusLabel({ status = 'disconnected' }: { status?: AgentStatus }) {
     return (
-        <span
-            className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase ${STATUS_STYLE[value]}`}
-        >
-            agent {value}
-        </span>
+        <DotLabel tone={STATUS_TONE[status]} pulse={status === 'updating'} className="text-xs capitalize">
+            {status}
+        </DotLabel>
     );
 }
 
@@ -336,7 +333,7 @@ export function AgentPanel({ server, onClose }: { server: { id: number; name: st
                                         Checking…
                                     </span>
                                 ) : (
-                                    <AgentStatusBadge status={overview?.status} />
+                                    <AgentStatusLabel status={overview?.status} />
                                 )}
                                 <Button
                                     type="button"

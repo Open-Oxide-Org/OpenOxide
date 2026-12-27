@@ -7,7 +7,7 @@ import { memoryPercent, useLiveServerMetrics } from '../hooks/useLiveServerMetri
 import { ForceRemoveDialog } from '../components/servers/ForceRemoveDialog';
 import { useRetained } from '../hooks/useRetained';
 import { toast } from '../lib/toast';
-import { CellTitle, DataTable, PaginationFooter, StatusBadge, Td, Th, Tr, usePagination } from '../components/ui/table';
+import { CellTitle, DataTable, PaginationFooter, Td, Th, Tr, usePagination } from '../components/ui/table';
 import {
     Activity,
     Bot,
@@ -31,7 +31,7 @@ import { OsLogo } from '../components/OsLogo';
 import { dockerLabel, ServerCard } from '../components/servers/ServerCard';
 import { SshKeySteps } from '../components/servers/SshKeyInstall';
 import { ServerTerminalModal } from '../components/lazy';
-import { fullDate, lastChecked } from '../lib/deployment-format';
+import { formatWhen, fullDate } from '../lib/deployment-format';
 import type { AgentStatus } from '../types/agent';
 import { csrfToken } from '../lib/csrfToken';
 import { errorMessage } from '../lib/errorMessage';
@@ -48,6 +48,7 @@ import {
     ClearFilters,
 } from '../components/ListKit';
 import { Button } from '../components/ui/button';
+import { DotLabel } from '../components/ui/dot-label';
 import { SearchSelect } from '../components/ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../components/ui/sheet';
 import { DropdownMenuItem } from '../components/ui/dropdown';
@@ -61,6 +62,23 @@ const SERVER_TONE = {
     offline: 'danger',
     pending: 'warning',
 } as const;
+
+const AGENT_TONE = {
+    connected: 'success',
+    updating: 'info',
+    unreachable: 'danger',
+    disconnected: 'danger',
+} as const satisfies Record<AgentStatus, string>;
+
+function AgentState({ server }: { server: Server }) {
+    if (!server.agent_version) return <DotLabel tone="muted">Not installed</DotLabel>;
+    const status = server.agent_status ?? 'disconnected';
+    return (
+        <DotLabel tone={AGENT_TONE[status]} pulse={status === 'updating'} className="capitalize">
+            {status}
+        </DotLabel>
+    );
+}
 
 function Meter({ percent }: { percent: number | null }) {
     if (percent === null) return <span className="text-muted-foreground">—</span>;
@@ -473,9 +491,9 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
     return (
         <>
             {metricFeeds}
-            <Head title="Remote Servers" />
+            <Head title="Servers" />
             <SectionHeader
-                title="Remote Servers"
+                title="Servers"
                 description="Bare-metal and VPS hosts OpenOxide provisions and deploys your services onto over SSH."
                 action={
                     <button
@@ -553,16 +571,21 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                     </ViewGrid>
                 ) : (
                     <DataTable
-                        storageKey="servers"
+                        storageKey="servers-columns"
                         head={
                             <>
                                 <Th first>Server</Th>
-                                <Th width={130}>Status</Th>
-                                <Th className="max-lg:hidden">System</Th>
-                                <Th width={130} className="max-xl:hidden">
+                                <Th width={110}>Status</Th>
+                                <Th width={130}>Agent</Th>
+                                <Th width={136}>Last checked</Th>
+                                <Th className="max-lg:hidden">OS</Th>
+                                <Th width={100} className="max-lg:hidden">
+                                    Docker
+                                </Th>
+                                <Th width={110} className="max-xl:hidden">
                                     CPU
                                 </Th>
-                                <Th width={130} className="max-xl:hidden">
+                                <Th width={110} className="max-xl:hidden">
                                     Memory
                                 </Th>
                                 <Th align="right" width={64}>
@@ -595,41 +618,34 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                                     />
                                 </Td>
                                 <Td>
-                                    <div className="flex flex-col items-start gap-0.5">
-                                        <StatusBadge tone={SERVER_TONE[server.status]}>
-                                            <span className="capitalize">{server.status}</span>
-                                        </StatusBadge>
-                                        {server.agent_version && (
-                                            <span className="text-[11px]/4 text-muted-foreground">
-                                                Agent {server.agent_status ?? 'disconnected'}
-                                            </span>
-                                        )}
-                                        {server.last_checked_at && server.agent_status !== 'connected' && (
-                                            <span
-                                                className="text-[11px]/4 whitespace-nowrap text-muted-foreground"
-                                                title={fullDate(server.last_checked_at)}
-                                            >
-                                                {lastChecked(server.last_checked_at)}
-                                            </span>
-                                        )}
-                                    </div>
+                                    <DotLabel tone={SERVER_TONE[server.status]} className="capitalize">
+                                        {server.status}
+                                    </DotLabel>
+                                </Td>
+                                <Td>
+                                    <AgentState server={server} />
+                                </Td>
+                                <Td muted>
+                                    {/* A connected agent reports by heartbeat, so its last SSH probe is old news. */}
+                                    <span title={fullDate(server.last_checked_at)}>
+                                        {server.agent_status === 'connected'
+                                            ? 'Live'
+                                            : formatWhen(server.last_checked_at)}
+                                    </span>
                                 </Td>
                                 <Td className="max-lg:hidden">
-                                    {server.os_info || server.docker_version ? (
-                                        <div
-                                            className="min-w-0"
-                                            title={[server.os_info, server.docker_version].filter(Boolean).join(' · ')}
-                                        >
-                                            <div className="truncate">
-                                                {server.os_info?.replace(/\s*\([^)]*\)/, '') ?? 'Unknown OS'}
-                                            </div>
-                                            <div className="truncate text-xs/4 text-muted-foreground">
-                                                {dockerLabel(server.docker_version)}
-                                            </div>
-                                        </div>
+                                    {server.os_info ? (
+                                        <span className="truncate" title={server.os_info}>
+                                            {server.os_info.replace(/\s*\([^)]*\)/, '')}
+                                        </span>
                                     ) : (
                                         <span className="text-muted-foreground">Not detected</span>
                                     )}
+                                </Td>
+                                <Td mono muted className="max-lg:hidden">
+                                    <span className="truncate" title={server.docker_version ?? undefined}>
+                                        {dockerLabel(server.docker_version)?.replace('Docker ', '') ?? '—'}
+                                    </span>
                                 </Td>
                                 <Td className="max-xl:hidden">
                                     <Meter percent={server.cpu_percent} />

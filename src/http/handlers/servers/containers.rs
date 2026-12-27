@@ -8,8 +8,9 @@ use laravel::prelude::*;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::servers::LiveContainersResponse;
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::containers::{self, LiveContainer};
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server;
+use crate::services::server::containers::LiveContainer;
+use crate::services::server::executor::ServerExecutor;
 
 const SAMPLE_TTL: Duration = Duration::from_secs(4);
 
@@ -26,7 +27,7 @@ pub async fn index(
     // are cached too, so an unreachable host is not retried by each of them.
     let sampled: Result<Vec<LiveContainer>, String> =
         cache::remember(&format!("servers.{}.containers", server.id), SAMPLE_TTL, async || {
-            Ok(containers::sample(&executor).await)
+            Ok(server::containers::sample(&executor).await)
         })
         .await?;
     let containers = sampled.map_err(|error| ApiError::response(StatusCode::BAD_GATEWAY, "remote_failed", error))?;

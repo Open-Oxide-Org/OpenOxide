@@ -1,13 +1,18 @@
+pub(crate) mod args;
 pub(crate) mod build;
 pub(crate) mod exec;
 mod mapping;
 pub(crate) mod mutations;
+mod rows;
+pub(crate) mod run;
 mod socket;
+mod stream;
 mod transport;
 
-pub use mapping::{ResponseShape, encode_query_public, map_cli_args};
-pub use mutations::patch_swarm_spec;
+pub use mapping::{ApiRequest, ResponseShape, encode_query_public, map_cli_args};
+pub use mutations::{parse_bytes, parse_duration_ns, patch_swarm_spec};
 pub use socket::{DockerIo, DockerSocket};
+pub(crate) use stream::check_error_lines;
 pub use transport::DockerApi;
 
 pub const API_VERSION: &str = "v1.52";

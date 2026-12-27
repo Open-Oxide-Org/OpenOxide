@@ -16,7 +16,7 @@ use crate::http::dto::packages::{StorePackageRun, StreamFrom};
 use crate::jobs::RunPackageOperation;
 use crate::jobs::run_package_operation::{LEASE_SECONDS, lease_owner};
 use crate::models::{PackageOperation, PackageRunStatus, Server, ServerPackageRun, ServerPolicy, User};
-use crate::services::{log_files, protected_packages};
+use crate::services::{log_files, server};
 
 const POLL: Duration = Duration::from_millis(500);
 const MAX_STREAM: Duration = Duration::from_secs(900);
@@ -49,7 +49,7 @@ pub async fn store(
     if form.operation == PackageOperation::Remove
         && let Some((name, group)) = names
             .iter()
-            .find_map(|name| Some((name, protected_packages::protection(name.as_str())?)))
+            .find_map(|name| Some((name, server::protected_packages::protection(name.as_str())?)))
     {
         let message = format!("{} is protected: it is part of {}.", name.as_str(), group.label());
         return Err(ApiError::response(StatusCode::CONFLICT, "package_protected", message));

@@ -3,11 +3,12 @@ use std::time::Duration;
 
 use laravel::model::update;
 use os::OsCli;
-use os::docker::DockerCli;
 use os::docker::core::types::NodeRole;
 use os::docker::core::{Mount, Port};
+use os::docker::error::is_already_exists;
 use os::docker::handles::RestartPolicy;
 use os::docker::query::filter::{ContainerFilter, TaskDesiredState, TaskFilter};
+use os::docker::{DockerCli, TaskState};
 use os::exec::{ExecError, ExecStreamEvent};
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -17,9 +18,9 @@ use crate::services::agent::types::{
     ProxyStatusReport, SWARM_NETWORK, TRAEFIK_CONTAINER, TRAEFIK_CONTAINER_DIR, TRAEFIK_HOST_DIR, TRAEFIK_IMAGE,
     TRAEFIK_NETWORK, parse_traefik_routes, render_legacy_traefik_config, render_traefik_config,
 };
-use crate::services::server_executor::{Route, ServerExecutor};
+use crate::services::server::executor::{Route, ServerExecutor};
 use crate::services::swarm;
-use crate::services::swarm_stacks::{
+use crate::services::swarm::stacks::{
     EDGE_NODE_LABEL, TRAEFIK_SERVICE, TRAEFIK_STACK, assert_host_ports, render_traefik_stack, stack_file,
 };
 
@@ -487,7 +488,7 @@ async fn swarm_service_state(docker: &DockerCli) -> Result<(String, Option<Strin
         .map_err(|error| error.to_string())?;
     let status = if tasks.is_empty() {
         "stopped"
-    } else if tasks.iter().any(|task| task.current_state.starts_with("Running")) {
+    } else if tasks.iter().any(|task| task.state() == TaskState::Running) {
         "running"
     } else {
         "error"
@@ -645,7 +646,7 @@ pub(crate) async fn ensure_network(docker: &DockerCli) -> Result<(), String> {
         Err(ExecError::CommandFailed { .. }) => match networks.create(TRAEFIK_NETWORK).run().await {
             Ok(_) => Ok(()),
             // A concurrent deployment created it between the inspect and the create.
-            Err(ExecError::CommandFailed { stderr, .. }) if stderr.contains("already exists") => Ok(()),
+            Err(error) if is_already_exists(&error) => Ok(()),
             Err(error) => Err(error.to_string()),
         },
         Err(error) => Err(error.to_string()),
@@ -935,12 +936,12 @@ async fn wait_for_task(docker: &DockerCli) -> Result<(), String> {
             .run_json()
             .await
             .map_err(|error| error.to_string())?;
-        if tasks.iter().any(|task| task.current_state.starts_with("Running")) {
+        if tasks.iter().any(|task| task.state() == TaskState::Running) {
             return Ok(());
         }
         if let Some(task) = tasks
             .iter()
-            .find(|task| task.current_state.starts_with("Rejected") || task.current_state.starts_with("Failed"))
+            .find(|task| matches!(task.state(), TaskState::Rejected | TaskState::Failed))
         {
             return Err(format!("Traefik's task did not start: {}", task.error));
         }

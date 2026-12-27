@@ -6,8 +6,9 @@ use os::package::PackageName;
 
 use crate::http::dto::errors::ApiError;
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::package_control::{self, Removal};
-use crate::services::server_inspection::Inspected;
+use crate::services::server;
+use crate::services::server::inspection::Inspected;
+use crate::services::server::packages::Removal;
 
 /// What removing a package would take with it. Nothing is changed.
 pub async fn show(
@@ -25,9 +26,9 @@ pub async fn show(
     };
 
     let preview = async {
-        let executor = package_control::executor(&server).await?;
-        let manager = package_control::support(&executor).await?;
-        package_control::preview_removal(&executor, manager, &name).await
+        let executor = server::packages::executor(&server).await?;
+        let manager = server::packages::support(&executor).await?;
+        server::packages::preview_removal(&executor, manager, &name).await
     };
     Ok(Json(match preview.await {
         Ok(report) => Inspected::Ready { report },

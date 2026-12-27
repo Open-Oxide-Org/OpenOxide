@@ -1,30 +1,60 @@
 //! Credentials for cloning a service's repository, from its Git provider.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use base64::Engine as _;
+use os::git::{GitRemote, GitScheme};
+use secrecy::{ExposeSecret, SecretString};
 
 use super::plan::{ComposeSource, DeployPlan};
 use crate::models::{GitProvider, Project, Service, SshKey};
 use crate::services::git::{self, setting};
-use crate::services::git_oauth;
 
-#[derive(Debug, PartialEq, Eq)]
 pub enum RepositoryAuth {
     /// `token` is `user:secret`, sent as HTTP Basic to `url`.
     Token {
         url: String,
-        token: String,
+        token: SecretString,
     },
     SshKey {
         provider_id: u64,
-        key: String,
+        key: SecretString,
     },
     /// The key chosen on the service itself, for a Git URL with no provider.
     ServiceKey {
         key_id: u64,
-        key: String,
+        key: SecretString,
     },
+}
+
+// `SecretString` is not comparable on its own.
+impl PartialEq for RepositoryAuth {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Token { url, token }, Self::Token { url: u, token: t }) => {
+                url == u && token.expose_secret() == t.expose_secret()
+            }
+            (Self::SshKey { provider_id: id, key }, Self::SshKey { provider_id: i, key: k })
+            | (Self::ServiceKey { key_id: id, key }, Self::ServiceKey { key_id: i, key: k }) => {
+                id == i && key.expose_secret() == k.expose_secret()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RepositoryAuth {}
+
+// Written by hand so that a token or private key can never be printed.
+impl fmt::Debug for RepositoryAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Token { .. } => f.write_str("Token([REDACTED])"),
+            Self::SshKey { provider_id, .. } => write!(f, "SshKey(provider {provider_id}, [REDACTED])"),
+            Self::ServiceKey { key_id, .. } => write!(f, "ServiceKey(key {key_id}, [REDACTED])"),
+        }
+    }
 }
 
 impl RepositoryAuth {
@@ -33,7 +63,8 @@ impl RepositoryAuth {
         let Self::Token { token, .. } = self else {
             return Vec::new();
         };
-        let secret = token.split_once(':').map_or(token.as_str(), |(_, secret)| secret);
+        let token = token.expose_secret();
+        let secret = token.split_once(':').map_or(token, |(_, secret)| secret);
         vec![
             secret.to_string(),
             base64::engine::general_purpose::STANDARD.encode(token),
@@ -41,37 +72,43 @@ impl RepositoryAuth {
     }
 }
 
-/// The host and path of an HTTPS, `ssh://` or `git@host:path` remote.
-fn remote_parts(url: &str) -> Option<(String, &str)> {
-    let (authority, path) = match url.split_once("://") {
-        Some((_, rest)) => rest.split_once('/')?,
-        None => url.split_once(':')?,
-    };
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    Some((host.to_ascii_lowercase(), path.trim_start_matches('/')))
+/// An HTTPS, `ssh://` or `git@host:path` remote.
+fn remote(url: &str) -> Option<GitRemote> {
+    url.parse().ok()
 }
 
 /// One address of a provider; `prefix` is the path it is installed under.
 struct Origin {
     scheme: String,
+    /// With the port, when it is not the scheme's own.
     host: String,
+    hostname: String,
     prefix: String,
 }
 
 impl Origin {
     fn parse(kind: &str, url: Option<&str>) -> Option<Self> {
-        let url = git::base_url(kind, url)?;
-        let (scheme, rest) = url.split_once("://")?;
-        let (host, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+        let address = remote(&git::base_url(kind, url)?)?;
+        let prefix = address.path.trim_end_matches('/');
         Some(Self {
-            scheme: scheme.to_ascii_lowercase(),
-            host: host.to_ascii_lowercase(),
+            scheme: address.scheme.to_string(),
+            host: address.authority(),
             prefix: if prefix.is_empty() {
                 String::new()
             } else {
                 format!("{prefix}/")
             },
+            hostname: address.host,
         })
+    }
+
+    /// Whether `remote` is on this server. SSH listens on a port of its own, so only web remotes
+    /// have to agree on it.
+    fn serves(&self, remote: &GitRemote) -> bool {
+        match remote.scheme {
+            GitScheme::Http | GitScheme::Https => self.host == remote.authority(),
+            GitScheme::Ssh | GitScheme::Git => self.hostname == remote.host,
+        }
     }
 
     fn public(provider: &GitProvider) -> Option<Self> {
@@ -92,23 +129,21 @@ impl Origin {
 
 /// `repo_url` as the provider's other address (public or internal) spells it.
 pub fn repository_aliases(provider: &GitProvider, repo_url: &str) -> Vec<String> {
-    let (Some((host, path)), Some(public), Some(internal)) = (
-        remote_parts(repo_url),
-        Origin::public(provider),
-        Origin::internal(provider),
-    ) else {
+    let (Some(remote), Some(public), Some(internal)) =
+        (remote(repo_url), Origin::public(provider), Origin::internal(provider))
+    else {
         return Vec::new();
     };
 
     [(&public, &internal), (&internal, &public)]
         .into_iter()
-        .filter(|(from, _)| from.host == host)
-        .map(|(from, to)| to.url_for(from, path))
+        .filter(|(from, _)| from.serves(&remote))
+        .map(|(from, to)| to.url_for(from, &remote.path))
         .collect()
 }
 
 fn is_ssh(repo_url: &str) -> bool {
-    !repo_url.starts_with("http://") && !repo_url.starts_with("https://")
+    !remote(repo_url).is_some_and(|remote| matches!(remote.scheme, GitScheme::Http | GitScheme::Https))
 }
 
 /// The provider's linked SSH key comes first, then its stored settings, then its GitHub App.
@@ -125,7 +160,7 @@ pub async fn clone_auth(provider: &GitProvider, repo_url: &str) -> Result<Option
 
         return Ok(Some(RepositoryAuth::SshKey {
             provider_id: provider.id,
-            key: (*key.private_key_encrypted).clone(),
+            key: (*key.private_key_encrypted).clone().into(),
         }));
     }
 
@@ -145,29 +180,30 @@ pub fn repository_auth(provider: &GitProvider, repo_url: &str) -> Option<Reposit
     {
         return Some(RepositoryAuth::SshKey {
             provider_id: provider.id,
-            key: key.to_string(),
+            key: key.into(),
         });
     }
 
-    let (host, path) = remote_parts(repo_url)?;
+    let remote = remote(repo_url)?;
+    let path = remote.path.as_str();
     let public = Origin::public(provider)?;
     let internal = Origin::internal(provider);
     let matching: Vec<&Origin> = [Some(&public), internal.as_ref()]
         .into_iter()
         .flatten()
-        .filter(|origin| origin.host == host)
+        .filter(|origin| origin.serves(&remote))
         .collect();
     let from = *matching.first()?;
     // Plain HTTP only for a self-hosted server that was configured that way.
     let plain = matches!(provider.provider_type.as_str(), "gitlab" | "gitea")
         && matching.iter().any(|origin| origin.scheme == "http");
-    if repo_url.starts_with("http://") && !plain {
+    if remote.scheme == GitScheme::Http && !plain {
         return None;
     }
     let url = match &internal {
         Some(internal) => internal.url_for(from, path),
-        None if plain && !repo_url.starts_with("https://") => format!("http://{host}/{path}"),
-        None => format!("https://{host}/{path}"),
+        None if plain && remote.scheme != GitScheme::Https => format!("http://{}/{path}", from.host),
+        None => format!("https://{}/{path}", from.host),
     };
     let token = match provider.provider_type.as_str() {
         "github" => format!("x-access-token:{}", setting(config, "access_token")?),
@@ -175,7 +211,10 @@ pub fn repository_auth(provider: &GitProvider, repo_url: &str) -> Option<Reposit
         _ => format!("oauth2:{}", setting(config, "access_token")?),
     };
 
-    Some(RepositoryAuth::Token { url, token })
+    Some(RepositoryAuth::Token {
+        url,
+        token: token.into(),
+    })
 }
 
 fn bitbucket_token(config: &BTreeMap<String, String>) -> Option<String> {
@@ -206,12 +245,13 @@ pub async fn app_auth(provider: &GitProvider, repo_url: &str) -> Result<Option<R
     {
         return Ok(None);
     }
-    let Some((host, path)) = remote_parts(repo_url) else {
+    let Some(remote) = remote(repo_url) else {
         return Ok(None);
     };
-    if Origin::public(provider).is_none_or(|origin| host != origin.host) {
+    let Some(origin) = Origin::public(provider).filter(|origin| origin.serves(&remote)) else {
         return Ok(None);
-    }
+    };
+    let (host, path) = (origin.host, remote.path.as_str());
     let failed = |error: String| format!("GitHub App authentication failed: {error}");
 
     let api = git::github_api_base(provider.url.as_deref()).map_err(failed)?;
@@ -231,7 +271,7 @@ pub async fn app_auth(provider: &GitProvider, repo_url: &str) -> Result<Option<R
 
     Ok(Some(RepositoryAuth::Token {
         url: format!("https://{host}/{path}"),
-        token: format!("x-access-token:{token}"),
+        token: format!("x-access-token:{token}").into(),
     }))
 }
 
@@ -260,7 +300,7 @@ pub(crate) async fn resolve_auth(service: &Service, plan: &DeployPlan) -> Result
 
         return Ok(Some(RepositoryAuth::ServiceKey {
             key_id,
-            key: (*key.private_key_encrypted).clone(),
+            key: (*key.private_key_encrypted).clone().into(),
         }));
     }
     let Some(provider_id) = service.git_provider_id else {
@@ -280,7 +320,7 @@ pub(crate) async fn resolve_auth(service: &Service, plan: &DeployPlan) -> Result
         return Err("The service's Git provider no longer exists.".to_string());
     };
 
-    git_oauth::ensure_fresh(&mut provider).await?;
+    git::oauth::ensure_fresh(&mut provider).await?;
 
     clone_auth(&provider, repo_url).await
 }

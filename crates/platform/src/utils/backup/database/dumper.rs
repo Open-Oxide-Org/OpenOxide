@@ -57,128 +57,111 @@ impl DatabaseDumper {
     /// a typed `os` builder (fully shell-quoted, Gate G3) written inline in
     /// `sh!`, so the code reads exactly like the shell it emits.
     pub fn inner_dump_command(&self, executor: &CommandExecutor) -> String {
+        let pipeline = ScriptPipeline::new();
         let script = match self {
-            Self::Postgres { creds: c, .. } => sh!(
-                pipe![
-                    PgDumpBuilder::new()
-                        .format_custom()
-                        .no_acl()
-                        .no_owner()
-                        .host("localhost")
-                        .username(&c.user)
-                        .no_password()
-                        .database(&c.database),
-                    GzipBuilder::new()
-                ];
-            ),
-            Self::Mysql { creds: c, .. } => sh!(
-                // Password is delivered via MYSQL_PWD (see `secret_env`), not argv.
-                pipe![
-                    MysqldumpBuilder::new()
-                        .default_character_set("utf8mb4")
-                        .username("root")
-                        .single_transaction()
-                        .no_tablespaces()
-                        .routines()
-                        .quick()
-                        .database(&c.database),
-                    GzipBuilder::new()
-                ];
-            ),
-            Self::MariaDb { creds: c, .. } => sh!(
-                pipe![
-                    MariadbDumpBuilder::new()
-                        .username(&c.user)
-                        .single_transaction()
-                        .routines()
-                        .quick()
-                        .databases(&c.database),
-                    GzipBuilder::new()
-                ];
-            ),
-            Self::Mongo { creds: c, .. } => sh!(
-                MongodumpBuilder::new()
-                    .database(&c.database)
+            Self::Postgres { creds: c, .. } => pipeline.piped(
+                sh!(PgDumpBuilder::new()
+                    .format_custom()
+                    .no_acl()
+                    .no_owner()
+                    .host("localhost")
                     .username(&c.user)
-                    .password(&c.password)
-                    .archive()
-                    .authentication_database("admin")
-                    .gzip();
+                    .no_password()
+                    .database(&c.database);),
+                sh!(GzipBuilder::new();),
             ),
-            Self::LibSql { database, .. } => sh!(
-                pipe![
-                    OsCli::new(executor)
-                        .archive("/dev/null")
-                        .tar()
-                        .compression(TarCompression::None)
-                        .create()
-                        .to_stdout()
-                        .entry_from("/var/lib/sqld", database),
-                    GzipBuilder::new()
-                ];
+            // Password is delivered via MYSQL_PWD (see `secret_env`), not argv.
+            Self::Mysql { creds: c, .. } => pipeline.piped(
+                sh!(MysqldumpBuilder::new()
+                    .default_character_set("utf8mb4")
+                    .username("root")
+                    .single_transaction()
+                    .no_tablespaces()
+                    .routines()
+                    .quick()
+                    .database(&c.database);),
+                sh!(GzipBuilder::new();),
             ),
-            Self::Redis { .. } => sh!(
-                RedisCliBuilder::new().bgsave();
-                sleep(1);
-                pipe![cmd("cat", "/data/dump.rdb"), GzipBuilder::new()];
+            Self::MariaDb { creds: c, .. } => pipeline.piped(
+                sh!(MariadbDumpBuilder::new()
+                    .username(&c.user)
+                    .single_transaction()
+                    .routines()
+                    .quick()
+                    .databases(&c.database);),
+                sh!(GzipBuilder::new();),
             ),
+            Self::Mongo { creds: c, .. } => pipeline.cmd(sh!(MongodumpBuilder::new()
+                .database(&c.database)
+                .username(&c.user)
+                .password(&c.password)
+                .archive()
+                .authentication_database("admin")
+                .gzip();)),
+            Self::LibSql { database, .. } => pipeline.piped(
+                sh!(OsCli::new(executor)
+                    .archive("/dev/null")
+                    .tar()
+                    .compression(TarCompression::None)
+                    .create()
+                    .to_stdout()
+                    .entry_from("/var/lib/sqld", database);),
+                sh!(GzipBuilder::new();),
+            ),
+            Self::Redis { .. } => pipeline
+                .cmd(sh!(
+                    RedisCliBuilder::new().bgsave();
+                    sleep(1);
+                ))
+                .piped(sh!(cmd("cat", "/data/dump.rdb");), sh!(GzipBuilder::new();)),
         };
-        ScriptPipeline::new().pipefail(true).cmd(script).compile()
+        script.compile()
     }
 
     /// The in-container restore command as a compiled shell script (reads the
     /// backup stream on stdin).
     pub fn inner_restore_command(&self, executor: &CommandExecutor) -> String {
+        let pipeline = ScriptPipeline::new();
         let script = match self {
-            Self::Postgres { creds: c, .. } => sh!(
-                pipe![
-                    GunzipBuilder::new(),
-                    PgRestoreBuilder::new()
-                        .username(&c.user)
-                        .database(&c.database)
-                        .no_owner()
-                        .clean()
-                        .if_exists()
-                ];
-            ),
-            Self::Mysql { creds: c, .. } => sh!(
-                pipe![
-                    GunzipBuilder::new(),
-                    MysqlClientBuilder::new().username("root").database(&c.database)
-                ];
-            ),
-            Self::MariaDb { creds: c, .. } => sh!(
-                pipe![
-                    GunzipBuilder::new(),
-                    MariadbClientBuilder::new().username(&c.user).database(&c.database)
-                ];
-            ),
-            Self::Mongo { creds: c, .. } => sh!(
-                MongorestoreBuilder::new()
+            Self::Postgres { creds: c, .. } => pipeline.piped(
+                sh!(GunzipBuilder::new();),
+                sh!(PgRestoreBuilder::new()
                     .username(&c.user)
-                    .password(&c.password)
-                    .authentication_database("admin")
                     .database(&c.database)
-                    .archive()
-                    .gzip()
-                    .drop();
+                    .no_owner()
+                    .clean()
+                    .if_exists();),
             ),
-            Self::LibSql { .. } => sh!(
-                pipe![
-                    GunzipBuilder::new(),
-                    OsCli::new(executor)
-                        .archive("/dev/null")
-                        .tar()
-                        .compression(TarCompression::None)
-                        .extract_to("/var/lib/sqld")
-                        .from_stdin()
-                ];
+            Self::Mysql { creds: c, .. } => pipeline.piped(
+                sh!(GunzipBuilder::new();),
+                sh!(MysqlClientBuilder::new().username("root").database(&c.database);),
             ),
-            Self::Redis { .. } => sh!(
+            Self::MariaDb { creds: c, .. } => pipeline.piped(
+                sh!(GunzipBuilder::new();),
+                sh!(MariadbClientBuilder::new().username(&c.user).database(&c.database);),
+            ),
+            Self::Mongo { creds: c, .. } => pipeline.cmd(sh!(MongorestoreBuilder::new()
+                .username(&c.user)
+                .password(&c.password)
+                .authentication_database("admin")
+                .database(&c.database)
+                .archive()
+                .gzip()
+                .drop();)),
+            Self::LibSql { .. } => pipeline.piped(
+                sh!(GunzipBuilder::new();),
+                sh!(OsCli::new(executor)
+                    .archive("/dev/null")
+                    .tar()
+                    .compression(TarCompression::None)
+                    .extract_to("/var/lib/sqld")
+                    .from_stdin();),
+            ),
+            Self::Redis { .. } => pipeline.cmd(sh!(
                 cmd("gunzip").stdout(os::exec::script::dsl::OutputTarget::file("/data/dump.rdb"));
-            ),
+            )),
         };
-        ScriptPipeline::new().pipefail(true).cmd(script).compile()
+        script.compile()
     }
 
     /// Env var that carries the database password into the container so it

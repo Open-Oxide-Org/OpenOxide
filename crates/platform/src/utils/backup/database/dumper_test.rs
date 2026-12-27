@@ -33,11 +33,11 @@ fn mysql(user: &str, password: &str, db: &str) -> DatabaseDumper {
 
 #[test]
 fn single_quote_in_credential_cannot_break_out() {
-    // Gate G3: a `'` in a username must be escaped as '\'', not terminate
-    // the surrounding single-quoted token inside the container shell.
+    // Gate G3: a `'` in a username must stay inside its own quoted word
+    // in the container shell.
     let dump = pg("o'brien", "ignored", "orders").inner_dump_command(&executor());
     assert!(
-        dump.contains("'-U' 'o'\\''brien'"),
+        dump.contains("'-U' \"o'brien\""),
         "username not safely quoted, got: {dump}"
     );
     // The injected fragment must not survive as bare shell syntax.
@@ -48,7 +48,7 @@ fn single_quote_in_credential_cannot_break_out() {
 fn normal_credentials_are_wrapped_intact() {
     let dump = pg("app", "p@ss w0rd", "mydb").inner_dump_command(&executor());
     assert!(dump.contains("'-U' 'app'"));
-    assert!(dump.contains("'mydb' | gzip"));
+    assert!(dump.contains("'mydb' || echo $? >&4; } | { gzip"));
 }
 
 #[test]
@@ -61,10 +61,33 @@ fn mysql_password_never_appears_in_dump_argv() {
     );
 }
 
+/// The POSIX status check `ScriptPipeline::piped` renders around `from | into`.
+fn checked(from: &str, into: &str) -> String {
+    format!(
+        "{{\nexec 3>&1\nfailed=$({{ {{ {from} || echo $? >&4; }} | {{ {into} || echo $? >&4; }} >&3; }} 4>&1)\n[ -z \"$failed\" ] || exit 1\n}}\n"
+    )
+}
+
+/// Runs a script the way the host executor does: fed to `sh` over stdin.
+fn sh_status(script: &str) -> i32 {
+    use std::io::Write;
+    let mut child = std::process::Command::new("sh")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    child.wait().unwrap().code().unwrap()
+}
+
 #[test]
-fn pipefail_is_set_for_dump_chains() {
-    let dump = pg("app", "x", "db").inner_dump_command(&executor());
-    assert!(dump.starts_with("set -eo pipefail"));
+fn a_failure_on_either_side_of_a_pipe_fails_the_script() {
+    let status = |from, into| sh_status(&ScriptPipeline::new().piped(from, into).compile());
+    assert_eq!(status("true", "cat"), 0);
+    assert_eq!(status("false", "cat"), 1);
+    assert_eq!(status("true", "false"), 1);
+    // A first stage that drains stdin must not swallow the status check.
+    assert_eq!(status("cat", "false"), 1);
 }
 
 fn creds(user: &str, password: &str, database: &str) -> DbCredentials {
@@ -92,11 +115,23 @@ fn golden_generated_scripts_for_every_engine() {
     let postgres = pg("app", "pw", "mydb");
     assert_eq!(
         dump(&postgres),
-        "set -eo pipefail\npg_dump '-Fc' '--no-acl' '--no-owner' '-h' 'localhost' '-U' 'app' '--no-password' 'mydb' | gzip\n"
+        format!(
+            "set -e\n{}",
+            checked(
+                "pg_dump '-Fc' '--no-acl' '--no-owner' '-h' 'localhost' '-U' 'app' '--no-password' 'mydb'",
+                "gzip"
+            )
+        )
     );
     assert_eq!(
         restore(&postgres),
-        "set -eo pipefail\ngunzip | pg_restore '-U' 'app' '-d' 'mydb' '-O' '--clean' '--if-exists'\n"
+        format!(
+            "set -e\n{}",
+            checked(
+                "gunzip",
+                "pg_restore '-U' 'app' '-d' 'mydb' '-O' '--clean' '--if-exists'"
+            )
+        )
     );
     assert_eq!(
         check(&postgres),
@@ -106,11 +141,17 @@ fn golden_generated_scripts_for_every_engine() {
     let mysql = mysql("app", "pw", "orders");
     assert_eq!(
         dump(&mysql),
-        "set -eo pipefail\nmysqldump '--default-character-set=utf8mb4' '-u' 'root' '--single-transaction' '--no-tablespaces' '--routines' '--quick' 'orders' | gzip\n"
+        format!(
+            "set -e\n{}",
+            checked(
+                "mysqldump '--default-character-set=utf8mb4' '-u' 'root' '--single-transaction' '--no-tablespaces' '--routines' '--quick' 'orders'",
+                "gzip"
+            )
+        )
     );
     assert_eq!(
         restore(&mysql),
-        "set -eo pipefail\ngunzip | mysql '-u' 'root' 'orders'\n"
+        format!("set -e\n{}", checked("gunzip", "mysql '-u' 'root' 'orders'"))
     );
     assert_eq!(check(&mysql), "set -e\nmysqladmin '-u' 'root' 'ping'\n");
 
@@ -120,11 +161,17 @@ fn golden_generated_scripts_for_every_engine() {
     };
     assert_eq!(
         dump(&mariadb),
-        "set -eo pipefail\nmariadb-dump '--user=maria' '--single-transaction' '--routines' '--quick' '--databases' 'shop' | gzip\n"
+        format!(
+            "set -e\n{}",
+            checked(
+                "mariadb-dump '--user=maria' '--single-transaction' '--routines' '--quick' '--databases' 'shop'",
+                "gzip"
+            )
+        )
     );
     assert_eq!(
         restore(&mariadb),
-        "set -eo pipefail\ngunzip | mariadb '-u' 'maria' 'shop'\n"
+        format!("set -e\n{}", checked("gunzip", "mariadb '-u' 'maria' 'shop'"))
     );
     assert_eq!(check(&mariadb), "set -e\nmariadb-admin '--user=maria' 'ping'\n");
 
@@ -134,11 +181,11 @@ fn golden_generated_scripts_for_every_engine() {
     };
     assert_eq!(
         dump(&mongo),
-        "set -eo pipefail\nmongodump '-d' 'logs' '-u' 'mongo' '-p' 'pw' '--archive' '--authenticationDatabase' 'admin' '--gzip'\n"
+        "set -e\nmongodump '-d' 'logs' '-u' 'mongo' '-p' 'pw' '--archive' '--authenticationDatabase' 'admin' '--gzip'\n"
     );
     assert_eq!(
         restore(&mongo),
-        "set -eo pipefail\nmongorestore '--username' 'mongo' '--password' 'pw' '--authenticationDatabase' 'admin' '--db' 'logs' '--archive' '--gzip' '--drop'\n"
+        "set -e\nmongorestore '--username' 'mongo' '--password' 'pw' '--authenticationDatabase' 'admin' '--db' 'logs' '--archive' '--gzip' '--drop'\n"
     );
     assert_eq!(
         check(&mongo),
@@ -151,11 +198,14 @@ fn golden_generated_scripts_for_every_engine() {
     };
     assert_eq!(
         dump(&libsql),
-        "set -eo pipefail\ntar '-cf' '-' '-C' '/var/lib/sqld' 'main' | gzip\n"
+        format!(
+            "set -e\n{}",
+            checked("tar '-cf' '-' '-C' '/var/lib/sqld' 'main'", "gzip")
+        )
     );
     assert_eq!(
         restore(&libsql),
-        "set -eo pipefail\ngunzip | tar '-xf' '-' '-C' '/var/lib/sqld'\n"
+        format!("set -e\n{}", checked("gunzip", "tar '-xf' '-' '-C' '/var/lib/sqld'"))
     );
     assert_eq!(check(&libsql), "set -e\ntest '-d' '/var/lib/sqld'\n");
 
@@ -165,9 +215,12 @@ fn golden_generated_scripts_for_every_engine() {
     };
     assert_eq!(
         dump(&redis),
-        "set -eo pipefail\nredis-cli 'BGSAVE'\nsleep '1'\ncat '/data/dump.rdb' | gzip\n"
+        format!(
+            "set -e\nredis-cli 'BGSAVE'\nsleep '1'\n{}",
+            checked("cat '/data/dump.rdb'", "gzip")
+        )
     );
-    assert_eq!(restore(&redis), "set -eo pipefail\ngunzip > '/data/dump.rdb'\n");
+    assert_eq!(restore(&redis), "set -e\ngunzip > '/data/dump.rdb'\n");
     assert_eq!(check(&redis), "set -e\nredis-cli 'PING'\n");
 }
 

@@ -1,10 +1,13 @@
 import { useHttp } from '@inertiajs/react';
+import { X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useEventSource } from '../../../hooks/useEventSource';
+import { formatDuration, formatWhen } from '../../../lib/deployment-format';
 import { errorMessage } from '../../../lib/errorMessage';
 import { toast } from '../../../lib/toast';
 import { LogViewer } from '../../services/LogViewer';
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../../ui/sheet';
+import { Button } from '../../ui/button';
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../../ui/sheet';
 import { type DotTone, DotLabel } from '../swarmShared';
 
 export type PackageOperation =
@@ -21,6 +24,9 @@ export interface PackageRun {
     packages: string[];
     status: 'queued' | 'running' | 'succeeded' | 'failed';
     message: string | null;
+    exit_code: number | null;
+    created_at: string;
+    finished_at: string | null;
 }
 
 export const OPERATION_LABEL: Record<PackageOperation, string> = {
@@ -71,7 +77,12 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
                         events.close();
                         setRun((current) =>
                             current?.id === id
-                                ? { ...current, status: data.ok ? 'succeeded' : 'failed', message: data.message }
+                                ? {
+                                      ...current,
+                                      status: data.ok ? 'succeeded' : 'failed',
+                                      message: data.message,
+                                      finished_at: current.finished_at ?? new Date().toISOString(),
+                                  }
                                 : current,
                         );
                         if (live) finished.current();
@@ -100,9 +111,8 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
     useEffect(() => {
         void latest.get(base, {
             onSuccess: (response) => {
-                if (!response) return;
-                show(response);
-                if (isActive(response)) setOpen(true);
+                // The section offers its log; a panel nobody asked for would cover the page.
+                if (response) show(response);
             },
         });
         return () => window.clearTimeout(retry.current);
@@ -137,44 +147,79 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
     return { run, log, open, setOpen, start, starting: starter.processing };
 }
 
+/** What the header says under the title: how the run went, then the packages, which may be cut short. */
+function describe(run: PackageRun, named: boolean): string {
+    const parts: string[] = [];
+    if (isActive(run)) parts.push('Keeps running if you close this');
+    else if (run.finished_at) {
+        parts.push(`Took ${formatDuration(run.created_at, run.finished_at)}`, formatWhen(run.finished_at));
+    }
+    if (run.status === 'failed' && run.exit_code !== null) parts.push(`Exit code ${run.exit_code}`);
+    if (!named) parts.push(run.packages.join(', '));
+    return parts.filter(Boolean).join(' · ') || 'Output from the server';
+}
+
 export function PackageRunSheet({ runs }: { runs: ReturnType<typeof usePackageRuns> }) {
     const { run, log, open, setOpen } = runs;
-    const note = run?.status === 'failed' ? run.message : isActive(run) ? 'Closing this panel does not stop it.' : null;
+    const panel = useRef<HTMLDivElement>(null);
 
     return (
         <Sheet open={open && run !== null} onOpenChange={(next) => !next && setOpen(false)}>
             <SheetContent
+                ref={panel}
+                // Otherwise the first toolbar control takes focus and shows its ring.
+                initialFocus={panel}
                 side="right"
-                className="data-[side=right]:max-w-[calc(100vw-1.5rem)] sm:data-[side=right]:max-w-2xl"
+                showCloseButton={false}
+                className="overflow-hidden bg-card outline-none data-[side=right]:h-[calc(100dvh-1.5rem)] data-[side=right]:w-[calc(100%-1.5rem)] sm:data-[side=right]:max-w-4xl"
             >
-                {run && (
-                    <>
-                        <SheetHeader>
-                            <SheetTitle className="pr-8">{OPERATION_LABEL[run.operation]}</SheetTitle>
-                            <SheetDescription className="truncate" title={run.packages.join(', ') || undefined}>
-                                {run.packages.join(', ') || 'Output from the server.'}
-                            </SheetDescription>
-                        </SheetHeader>
-                        <div className="flex min-h-0 flex-1 flex-col gap-3 p-6">
-                            <p
-                                aria-live="polite"
-                                className="flex shrink-0 flex-wrap items-center gap-x-2 text-xs/5 text-muted-foreground"
-                            >
-                                <DotLabel tone={RUN_STATUS[run.status].tone} className="font-medium text-foreground">
-                                    {RUN_STATUS[run.status].label}
-                                </DotLabel>
-                                {note && <span className="min-w-0 break-words">{note}</span>}
-                            </p>
-                            <LogViewer
-                                logs={log}
-                                live={isActive(run)}
-                                emptyText="Waiting for output…"
-                                className="min-h-0 flex-1"
-                            />
-                        </div>
-                    </>
-                )}
+                {run && <PackageRunLog key={run.id} run={run} log={log} />}
             </SheetContent>
         </Sheet>
+    );
+}
+
+function PackageRunLog({ run, log }: { run: PackageRun; log: string }) {
+    const live = isActive(run);
+    const status = RUN_STATUS[run.status];
+    const named = (run.operation === 'install' || run.operation === 'remove') && run.packages.length === 1;
+    const title = named ? `${OPERATION_LABEL[run.operation]} ${run.packages[0]}` : OPERATION_LABEL[run.operation];
+    const description = describe(run, named);
+
+    return (
+        <>
+            <SheetHeader className="flex-row items-center gap-2.5 border-border/60 py-2.5 pr-3 pl-5">
+                <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                        <SheetTitle className="truncate text-sm leading-5" title={title}>
+                            {title}
+                        </SheetTitle>
+                        <span aria-live="polite" className="flex shrink-0 text-xs text-muted-foreground">
+                            <DotLabel tone={status.tone}>{status.label}</DotLabel>
+                        </span>
+                    </div>
+                    <SheetDescription title={description} className="truncate text-xs leading-4 tabular-nums">
+                        {description}
+                    </SheetDescription>
+                </div>
+                <SheetClose render={<Button variant="ghost" size="icon-sm" aria-label="Close" title="Close (Esc)" />}>
+                    <X />
+                </SheetClose>
+            </SheetHeader>
+            {run.status === 'failed' && run.message && (
+                <p
+                    role="alert"
+                    className="max-h-24 shrink-0 overflow-y-auto border-b border-border/60 px-5 py-2 text-xs/5 break-words text-destructive"
+                >
+                    {run.message}
+                </p>
+            )}
+            <LogViewer
+                logs={log}
+                live={live}
+                emptyText={live ? 'Waiting for output…' : 'This run left no output.'}
+                className="min-h-0 flex-1"
+            />
+        </>
     );
 }

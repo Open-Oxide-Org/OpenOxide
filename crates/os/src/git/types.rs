@@ -31,10 +31,19 @@ pub struct GitBranch {
     pub current: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitAuth {
     Token(String),
     SshKey(String),
+}
+
+impl std::fmt::Debug for GitAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token(_) => f.write_str("Token([REDACTED])"),
+            Self::SshKey(path) => f.debug_tuple("SshKey").field(path).finish(),
+        }
+    }
 }
 
 fn base64_encode(data: &[u8]) -> String {

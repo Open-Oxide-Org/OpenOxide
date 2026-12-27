@@ -1,10 +1,11 @@
-import { Head, router } from '@inertiajs/react';
+import { Head, router, usePage } from '@inertiajs/react';
 import {
     Activity,
     Archive,
     ChartColumn,
     Clock,
     DatabaseZap,
+    FolderOpen,
     Globe,
     HardDrive,
     type LucideIcon,
@@ -31,6 +32,7 @@ import { DomainsTab } from '../components/services/DomainsTab';
 import { GeneralTab } from '../components/services/GeneralTab';
 import { LogsTab } from '../components/services/LogsTab';
 import { SchedulesTab } from '../components/services/SchedulesTab';
+import { ServiceFilesTab } from '../components/services/ServiceFilesTab';
 import { ServiceMonitoringTab } from '../components/services/ServiceMonitoringTab';
 import { SwarmTasksTab } from '../components/services/SwarmTasksTab';
 import {
@@ -62,6 +64,8 @@ import { useDeploymentFallbackPolling } from '../hooks/useDeploymentFallbackPoll
 import { deploymentTone, serviceStatusForDeployment, TONE_STYLE } from '../lib/deployment-format';
 import { type ContextGroupId, setPageContext } from '../lib/pageContextNav';
 import { requestId } from '../lib/requestId';
+import type { WorkspaceSharedProps } from '../components/workspace/settings-shared';
+import { canManageWorkspace } from '../types/workspace';
 import { ServiceIcon } from '../components/shared/ServiceIcon';
 
 interface ServiceShowProps {
@@ -101,6 +105,7 @@ const TAB_ICONS: Record<ServiceTabId, LucideIcon> = {
     Backups: Archive,
     'Volume Backups': HardDrive,
     Logs: ScrollText,
+    Files: FolderOpen,
     Monitoring: Activity,
     Analytics: ChartColumn,
     Advanced: Wrench,
@@ -245,10 +250,13 @@ export default function ServiceShow({
         const replica = replicas?.find((container) => container.state === 'running') ?? replicas?.[0];
         return { ...target, state: replica?.state ?? (containers ? 'removed' : null) };
     });
+    // Files reach into the server, so only those who manage the workspace are offered them.
+    const canBrowseFiles = canManageWorkspace(usePage<WorkspaceSharedProps>().props.auth.workspaces.active.role);
     const tabs = tabsForService(
         service,
         studioTargets.length > 0,
         studioTargets.some((target) => hasInsights(target.engine)),
+        canBrowseFiles,
     );
     const [activeTab, setActiveTabState] = useState<ServiceTabId>(() => readInitialTab(tabs, targets === null));
 
@@ -262,6 +270,7 @@ export default function ServiceShow({
         'Backups',
         'Volume Backups',
         'Logs',
+        'Files',
         'Architecture',
     ].includes(effectiveTab);
     // Below lg the Studio stacks taller than the viewport, so its wrappers must grow with it.
@@ -401,6 +410,7 @@ export default function ServiceShow({
                             )}
                             {effectiveTab === 'Swarm Tasks' && <SwarmTasksTab service={service} servers={servers} />}
                             {effectiveTab === 'Logs' && <LogsTab service={service} />}
+                            {effectiveTab === 'Files' && <ServiceFilesTab key={service.id} service={service} />}
                             {effectiveTab === 'Monitoring' && (
                                 <ServiceMonitoringTab
                                     key={service.id}

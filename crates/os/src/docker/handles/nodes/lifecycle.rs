@@ -1,90 +1,18 @@
-use crate::docker::{DockerOutput, DockerResult, client::DockerCli, core::ArgBuilder};
+use crate::docker::macros::docker_cmd;
 
 // Promote
-pub struct NodePromoteBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
-    node_id: String,
+docker_cmd! {
+    pub struct NodePromoteBuilder(node_id) = ["node", "promote"], api, [run] {}
 }
-
-impl<'a> NodePromoteBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, node_id: impl Into<String>) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["node", "promote"]),
-            node_id: node_id.into(),
-        }
-    }
-
-    pub async fn run(mut self) -> DockerResult<DockerOutput> {
-        self.args.push(&self.node_id);
-        self.cli.execute(&self.args).await
-    }
-}
-crate::impl_builder_opts!(NodePromoteBuilder);
 
 // Demote
-pub struct NodeDemoteBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
-    node_id: String,
+docker_cmd! {
+    pub struct NodeDemoteBuilder(node_id) = ["node", "demote"], api, [run] {}
 }
-
-impl<'a> NodeDemoteBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, node_id: impl Into<String>) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["node", "demote"]),
-            node_id: node_id.into(),
-        }
-    }
-
-    pub async fn run(mut self) -> DockerResult<DockerOutput> {
-        self.args.push(&self.node_id);
-        self.cli.execute(&self.args).await
-    }
-}
-crate::impl_builder_opts!(NodeDemoteBuilder);
 
 // Remove
-pub struct NodeRemoveBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
-    node_id: String,
-}
-
-impl<'a> NodeRemoveBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, node_id: impl Into<String>) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["node", "rm"]),
-            node_id: node_id.into(),
-        }
-    }
-
-    pub fn force(mut self) -> Self {
-        self.args.flag("--force");
-        self
-    }
-
-    pub async fn run(mut self) -> DockerResult<DockerOutput> {
-        self.args.push(&self.node_id);
-        self.cli.execute(&self.args).await
-    }
-}
-crate::impl_builder_opts!(NodeRemoveBuilder);
-
-impl NodeRemoveBuilder<'_> {
-    /// The command as it would be run, for logs and tests.
-    pub fn print(&self) -> String {
-        let mut args = self.args.clone();
-        args.push(&self.node_id);
-        args.preview()
-    }
-}
-
-impl crate::exec::script::IntoCommand for NodeRemoveBuilder<'_> {
-    fn build_str(&self) -> String {
-        self.print()
+docker_cmd! {
+    pub struct NodeRemoveBuilder(node_id) = ["node", "rm"], api, [run, print, into_command] {
+        flag force = "--force";
     }
 }

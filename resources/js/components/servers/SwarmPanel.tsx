@@ -125,7 +125,7 @@ function Nodes({
                                             <span className="text-xs text-muted-foreground">this server</span>
                                         )}
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-1.5">
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
                                         <NodeRole node={node} />
                                         <NodeAvailability node={node} />
                                         <NodeStatus node={node} />

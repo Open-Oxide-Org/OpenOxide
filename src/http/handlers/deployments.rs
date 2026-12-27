@@ -1,3 +1,4 @@
+use axum::Extension;
 use laravel::auth::Authenticated;
 use laravel::db;
 use laravel::http::{Json, Query, StatusCode};
@@ -12,7 +13,8 @@ use crate::http::dto::deployments::{
 };
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::pagination::{ResultList, page_size};
-use crate::models::{Deployment, Project, Service, ServicePolicy, User, Workspace};
+use crate::http::guards::ApiAccess;
+use crate::models::{Deployment, Project, Service, ServicePolicy, TokenScope, User, Workspace};
 use crate::services::log_files;
 
 pub(crate) async fn owned_by(user: &User) -> laravel::Result<db::Builder<Deployment>> {
@@ -226,6 +228,7 @@ async fn record_deleted(user: &User, deleted: usize, skipped: usize, service: Op
 
 pub async fn api_cancel(
     Authenticated(user): Authenticated<User>,
+    Extension(access): Extension<ApiAccess>,
     Params(id): Params<u64>,
 ) -> laravel::Result<Json<DeploymentOperation>> {
     let deployment = owned_by(&user)
@@ -238,7 +241,7 @@ pub async fn api_cancel(
 
     let deployment = actions::deployments::cancel(&user, &service, deployment.id).await?;
 
-    Ok(Json(DeploymentOperation::load(deployment).await))
+    Ok(Json(visible(deployment, &access).await))
 }
 
 pub async fn api_list(
@@ -263,6 +266,7 @@ pub async fn api_list(
 
 pub async fn api_get(
     Authenticated(user): Authenticated<User>,
+    Extension(access): Extension<ApiAccess>,
     Params(id): Params<u64>,
 ) -> laravel::Result<Json<DeploymentOperation>> {
     let deployment = owned_by(&user)
@@ -272,11 +276,12 @@ pub async fn api_get(
         .await?
         .ok_or_else(ApiError::not_found)?;
 
-    Ok(Json(DeploymentOperation::load(deployment).await))
+    Ok(Json(visible(deployment, &access).await))
 }
 
 pub async fn api_deploy(
     Authenticated(user): Authenticated<User>,
+    Extension(access): Extension<ApiAccess>,
     Params(id): Params<u64>,
     Valid(input): Valid<DeployInput>,
 ) -> laravel::Result<(StatusCode, Json<DeploymentOperation>)> {
@@ -291,5 +296,15 @@ pub async fn api_deploy(
 
     let deployment = actions::deployments::start(&user, &service, input.request_id.as_deref()).await?;
 
-    Ok((StatusCode::ACCEPTED, Json(DeploymentOperation::load(deployment).await)))
+    Ok((StatusCode::ACCEPTED, Json(visible(deployment, &access).await)))
+}
+
+/// The operation as this token may see it.
+pub(crate) async fn visible(deployment: Deployment, access: &ApiAccess) -> DeploymentOperation {
+    let operation = DeploymentOperation::load(deployment).await;
+    if access.allows(TokenScope::Logs) {
+        operation
+    } else {
+        operation.without_logs()
+    }
 }

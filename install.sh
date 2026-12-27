@@ -5,6 +5,8 @@
 #   curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh | bash -s -- --binary  # binary + systemd
 #   curl -sSL .../install.sh | OPENOXIDE_JOIN_TOKEN=oxj_... bash -s -- --agent https://panel.example.com  # join a panel
 #
+#   --uninstall [--dry-run] [--yes] [--agent-only] [--purge-data]
+#              Removes OpenOxide from this machine through uninstall.sh; apps and databases are left alone.
 #   --agent <panel-url>
 #              Installs only `openoxide-host` on this machine and enrolls it with a one-time join token from the panel
 #              (OPENOXIDE_JOIN_TOKEN). The panel needs no SSH access. Plain http:// is refused except on loopback,
@@ -44,6 +46,22 @@ mode="${OPENOXIDE_INSTALL_MODE:-}"
 migrate_compose=0
 panel_url=""
 
+# Everything but the flag itself belongs to uninstall.sh: the one next to this script, else the published one.
+for arg in "$@"; do
+    [ "$arg" = --uninstall ] || continue
+    rest=()
+    for other in "$@"; do [ "$other" = --uninstall ] || rest+=("$other"); done
+    if [ -f "${BASH_SOURCE[0]:-}" ]; then
+        beside="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/uninstall.sh"
+        [ ! -f "$beside" ] || exec bash "$beside" ${rest[@]+"${rest[@]}"}
+    fi
+    fetched="$(mktemp)"
+    trap 'rm -f "$fetched"' EXIT
+    curl -fsSL "$raw/uninstall.sh" -o "$fetched" || { echo "could not download uninstall.sh" >&2; exit 1; }
+    bash "$fetched" ${rest[@]+"${rest[@]}"}
+    exit
+done
+
 while [ $# -gt 0 ]; do
     arg="$1"
     shift
@@ -54,7 +72,7 @@ while [ $# -gt 0 ]; do
         --swarm) mode=swarm ;;
         --sqlite) ;;
         --migrate-from-compose) migrate_compose=1 ;;
-        -h|--help) sed -n '2,37p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true; exit 0 ;;
+        -h|--help) sed -n '2,39p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true; exit 0 ;;
         *) echo "unknown argument: $arg (use --swarm, --docker or --binary)" >&2; exit 2 ;;
     esac
 done
@@ -799,23 +817,27 @@ setup_local_agent() {
     }
 }
 
-# Installs the `openoxide` command from the release, given a command that prints it. Optional: it never fails an install.
+# Installs `openoxide-panel` from the release, given a command that prints it, and keeps `openoxide` pointing at the
+# same script for old habits unless something else (the remote CLI) owns that name. Optional: never fails an install.
 install_cli() {
     cli_hint=""
-    local target=/usr/local/bin/openoxide script as=()
+    local target script as=()
     script="$(mktemp)" || return 0
     if ! "$@" > "$script" 2>/dev/null || [ ! -s "$script" ]; then
-        note "This release has no openoxide command; panel commands still run inside the panel."
-    elif [ -e "$target" ] && ! grep -q '^# OpenOxide command line' < <(head -n2 "$target"); then
-        warn "$target already exists and is not OpenOxide's; left it alone."
-    else
-        [ "$(id -u)" -eq 0 ] || as=(sudo -n)
-        if ${as[@]+"${as[@]}"} install -m 0755 "$script" "$target"; then
-            cli_hint=$'\n    password: openoxide reset-password'
-        else
-            warn "could not write $target; run the installer as root to add the openoxide command."
-        fi
+        note "This release has no panel command; panel commands still run inside the panel."
+        rm -f "$script"
+        return 0
     fi
+    [ "$(id -u)" -eq 0 ] || as=(sudo -n)
+    for target in /usr/local/bin/openoxide-panel /usr/local/bin/openoxide; do
+        if [ -e "$target" ] && ! grep -q '^# OpenOxide command line' < <(head -n2 "$target"); then
+            warn "$target already exists and is not the panel command; left it alone."
+        elif ${as[@]+"${as[@]}"} install -m 0755 "$script" "$target"; then
+            [ -n "$cli_hint" ] || cli_hint=$'\n    password: '"${target##*/} reset-password"
+        else
+            warn "could not write $target; run the installer as root to add the panel command."
+        fi
+    done
     rm -f "$script"
 }
 

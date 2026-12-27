@@ -222,7 +222,7 @@ impl RunAgentCommand {
 
 #[derive(serde::Serialize)]
 pub struct LiveContainersResponse {
-    pub containers: Vec<crate::services::containers::LiveContainer>,
+    pub containers: Vec<crate::services::server::containers::LiveContainer>,
 }
 
 /// An application of the panel that is deployed on the server being viewed.

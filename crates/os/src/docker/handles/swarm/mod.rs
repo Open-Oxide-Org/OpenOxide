@@ -10,6 +10,22 @@ pub use update::SwarmUpdateBuilder;
 
 // ── SwarmHandle ─────────────────────────────────────────────────────────────
 
+/// The version a swarm update has to carry.
+fn swarm_version(swarm: &serde_json::Value) -> crate::docker::DockerResult<u64> {
+    swarm["Version"]["Index"]
+        .as_u64()
+        .ok_or_else(|| crate::docker::DockerError::Docker("swarm has no Version.Index".into()))
+}
+
+/// A secret the daemon was asked for; an empty answer is a failure, not an empty secret.
+fn required_text(value: &serde_json::Value, what: &str) -> crate::docker::DockerResult<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| crate::docker::DockerError::Docker(format!("Docker returned no {what}")))
+}
+
 pub struct SwarmHandle<'a> {
     cli: &'a DockerCli,
 }

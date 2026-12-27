@@ -123,7 +123,7 @@ async fn run(f: &Fixture) -> laravel::Result<Vec<String>> {
         .get()
         .await?
         .into_iter()
-        .map(|command| command.payload)
+        .map(|command| command.payload.into_inner())
         .collect())
 }
 

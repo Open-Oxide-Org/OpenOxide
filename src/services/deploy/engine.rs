@@ -1,5 +1,10 @@
 use base64::Engine as _;
+use os::docker::DockerCli;
 
+use super::error::DeployError;
+use super::plan::ContainerPlan;
+use super::retry;
+use super::swarm::render::Mount;
 use crate::models::Service;
 
 #[derive(Clone, Copy)]
@@ -51,11 +56,11 @@ impl Engine {
         }
     }
 
-    pub(super) fn data_path(self, image: &str) -> &'static str {
+    /// Where the image keeps its data. For Postgres this is only a placeholder: the real path is
+    /// read from the pulled image by [`with_postgres_data`] before a container is created.
+    pub(super) fn data_path(self) -> &'static str {
         match self {
-            // The official image moved its volume up one level in PostgreSQL 18.
-            Self::Postgres if major_version(image).is_none_or(|major| major >= 18) => "/var/lib/postgresql",
-            Self::Postgres => "/var/lib/postgresql/data",
+            Self::Postgres => PG_PARENT,
             Self::MySql | Self::MariaDb => "/var/lib/mysql",
             Self::Mongo => "/data/db",
             Self::Redis => "/data",
@@ -144,14 +149,70 @@ impl Engine {
     }
 }
 
-fn major_version(image: &str) -> Option<u32> {
-    let (_, tag) = image.rsplit('/').next()?.split_once(':')?;
-    let digits: String = tag
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().ok()
+const PG_PARENT: &str = "/var/lib/postgresql";
+const PG_DATA: &str = "/var/lib/postgresql/data";
+
+/// `container` with its data directory mounted where its Postgres image keeps it.
+pub(super) async fn with_postgres_data(docker: &DockerCli, container: &ContainerPlan) -> Result<ContainerPlan, String> {
+    let path = postgres_data_path(docker, &container.image).await?;
+    let mut located = container.clone();
+    if let Some((source, target)) = &mut located.mount {
+        for mount in located.swarm.iter_mut().flat_map(|swarm| &mut swarm.mounts) {
+            if let Mount::Bind {
+                source: from,
+                target: to,
+                ..
+            } = mount
+                && from == source
+            {
+                to.clone_from(&path);
+            }
+        }
+        *target = path;
+    }
+    Ok(located)
+}
+
+/// The directory to persist for a Postgres image, from the `PGDATA` and `PG_MAJOR` it declares.
+/// Fails rather than guessing, as a wrong mount leaves the database in a throwaway volume.
+async fn postgres_data_path(docker: &DockerCli, image: &str) -> Result<String, String> {
+    let inspected = retry::transient(|| async { docker.image(image).inspect().await })
+        .await
+        .map_err(|source| DeployError::PostgresImage {
+            image: image.to_string(),
+            source,
+        })?;
+    let declared = |name: &str| {
+        inspected
+            .config
+            .env
+            .iter()
+            .find_map(|entry| entry.strip_prefix(name)?.strip_prefix('='))
+    };
+
+    if let Some(data) = declared("PGDATA").map(|data| data.trim_end_matches('/'))
+        && data.starts_with('/')
+    {
+        let within = |dir: &str| {
+            data.strip_prefix(dir)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        // The official image keeps its volume at `data` up to 17 and one level up from 18.
+        return Ok(match () {
+            () if within(PG_DATA) => PG_DATA,
+            () if within(PG_PARENT) => PG_PARENT,
+            () => data,
+        }
+        .to_string());
+    }
+    match declared("PG_MAJOR").and_then(|major| major.parse::<u32>().ok()) {
+        Some(18..) => Ok(PG_PARENT.to_string()),
+        Some(_) => Ok(PG_DATA.to_string()),
+        None => Err(format!(
+            "The image {image} declares neither PGDATA nor PG_MAJOR, so where it keeps its data is unknown. \
+             Nothing was started. Use an official-based Postgres image, or one that sets PGDATA."
+        )),
+    }
 }
 
 pub const SQLD_NODES: [&str; 3] = ["standalone", "primary", "replica"];

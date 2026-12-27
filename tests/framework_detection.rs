@@ -18,6 +18,9 @@ fn tar(files: &[(&str, &str)]) -> Vec<u8> {
         block[124..135].copy_from_slice(format!("{:011o}", content.len()).as_bytes());
         block[156] = b'0';
         block[257..263].copy_from_slice(b"ustar\0");
+        block[148..156].fill(b' ');
+        let sum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
         out.extend_from_slice(&block);
         let mut data = vec![0u8; content.len().div_ceil(512) * 512];
         data[..content.len()].copy_from_slice(content.as_bytes());

@@ -399,7 +399,7 @@ async fn settled(id: u64, seconds: u64) -> Deployment {
             let commands = app::models::AgentCommand::query().get().await.unwrap_or_default();
             let rows: Vec<String> = commands
                 .iter()
-                .map(|c| format!("#{} {:?} {}", c.id, c.status, c.payload))
+                .map(|c| format!("#{} {:?} {}", c.id, c.status, c.payload.as_str()))
                 .collect();
             panic!(
                 "deployment {id} still {:?} after {seconds}s\nlogs: {:?}\nagent commands: {rows:#?}",
@@ -586,7 +586,7 @@ async fn chaos_command_failure_disk_full_and_stalls_leave_a_retryable_error(_app
         .await;
     assert_eq!(code, 0, "{out}");
     let executor =
-        app::services::server_executor::ServerExecutor::new(&Server::query().find_or_fail(panel.server.id).await?)
+        app::services::server::executor::ServerExecutor::new(&Server::query().find_or_fail(panel.server.id).await?)
             .unwrap();
     let service = Service::query().find_or_fail(panel.service.id).await?;
     let synced = routing::sync(&service, &executor, &executor).await;

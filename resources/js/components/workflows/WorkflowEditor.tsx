@@ -18,6 +18,7 @@ import {
 import '@xyflow/react/dist/style.css';
 import { Maximize2, Minimize2, Plus, Search, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
@@ -215,7 +216,7 @@ function AddNodeMenu({
         >
             <PopoverTrigger
                 render={
-                    <Button type="button" size="sm" className="shadow-md">
+                    <Button type="button" size="sm">
                         <Plus /> Add step
                     </Button>
                 }
@@ -311,7 +312,10 @@ function EditorInner({
     onTriggerChange,
     expanded,
     onToggleExpanded,
+    addStepSlot,
 }: {
+    /** Where "Add step" sits outside the canvas. */
+    addStepSlot: HTMLElement | null;
     expanded: boolean;
     onToggleExpanded: () => void;
     graph: WorkflowGraph;
@@ -477,6 +481,14 @@ function EditorInner({
     const nodeActions = useMemo(() => ({ open: setOpenId, remove: removeNode }), []);
 
     const selected = nodes.find((node) => node.id === openId);
+    const addMenu = (
+        <AddNodeMenu
+            onAdd={addNode}
+            onOpenChange={(open) => {
+                menuOpen.current = open;
+            }}
+        />
+    );
 
     return (
         <NodeActionsContext.Provider value={nodeActions}>
@@ -527,14 +539,11 @@ function EditorInner({
                         {expanded ? <Minimize2 /> : <Maximize2 />}
                         <span className="max-sm:hidden">{expanded ? 'Restore' : 'Expand'}</span>
                     </Button>
-                    <AddNodeMenu
-                        onAdd={addNode}
-                        onOpenChange={(open) => {
-                            menuOpen.current = open;
-                        }}
-                    />
+                    {/* The expanded canvas covers the page, so the button comes inside with it. */}
+                    {expanded && addMenu}
                 </Panel>
             </ReactFlow>
+            {!expanded && addStepSlot && createPortal(addMenu, addStepSlot)}
             <NodeConfigSheet
                 nodeId={openId}
                 name={selected?.data.name ?? ''}

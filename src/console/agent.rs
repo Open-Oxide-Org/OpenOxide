@@ -8,7 +8,7 @@ use crate::jobs::ReconcileAgentVersions;
 use crate::models::{AgentCommand, AgentStatus, Server, ServerSetupStatus, SshKey};
 use crate::services::agent::grpc::{self, ModulePushPayload, ModuleRollbackPayload};
 use crate::services::agent::{self, releases};
-use crate::services::{local_server, ssh_agent};
+use crate::services::{server, ssh_agent};
 
 /// Publish an `openoxide-host` binary built by scripts/build-host.sh.
 #[command("agent:publish")]
@@ -46,15 +46,15 @@ pub async fn publish(
 /// wait for the running panel to finish the setup.
 #[command("host:local")]
 pub async fn setup_local(console: &mut Console) -> laravel::Result<u8> {
-    local_server::provision().await?;
-    let pending = local_server::pending_setups().await?;
+    server::local::provision().await?;
+    let pending = server::local::pending_setups().await?;
     if pending.is_empty() {
         return Ok(0);
     }
 
     console.info("Setting up this machine (Docker, host agent, Traefik); this can take a few minutes...");
     let mut code = 0;
-    for setup in local_server::wait_for_setups(pending).await? {
+    for setup in server::local::wait_for_setups(pending).await? {
         let message = setup.message.as_deref().unwrap_or_default();
         match setup.status {
             ServerSetupStatus::Succeeded => console.success(message),

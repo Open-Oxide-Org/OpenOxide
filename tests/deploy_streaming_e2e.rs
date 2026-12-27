@@ -38,6 +38,8 @@ async fn slow_agent(server_id: u64, deployment_id: u64, command_finished: Arc<At
                     tokio::time::sleep(CHUNK_EVERY).await;
                 }
                 command_finished.store(true, Ordering::SeqCst);
+            } else if command.payload.contains(r#""image","inspect""#) {
+                output.push_str(r#"[{"Config":{"Env":["PG_MAJOR=17","PGDATA=/var/lib/postgresql/data"]}}]"#);
             } else {
                 output.push_str("running|0|");
             }

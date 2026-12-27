@@ -5,7 +5,8 @@ use laravel::prelude::*;
 
 use crate::http::dto::errors::ApiError;
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::swarm_drain::{self, DrainPreview};
+use crate::services::swarm;
+use crate::services::swarm::drain::DrainPreview;
 
 pub async fn show(
     Authenticated(user): Authenticated<User>,
@@ -18,7 +19,7 @@ pub async fn show(
         return Err(refused("This server is not part of a Swarm.".to_string()));
     };
 
-    let mut preview = swarm_drain::drain_preview(cluster_id, &node_id)
+    let mut preview = swarm::drain::drain_preview(cluster_id, &node_id)
         .await
         .map_err(refused)?;
     let members = Server::query()

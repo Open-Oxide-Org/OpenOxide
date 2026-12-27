@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{DockerCli, DockerExitStatus, DockerResult, DockerStreamEvent, core::ArgBuilder};
 use tokio::sync::mpsc;
 
@@ -14,29 +15,18 @@ impl<'a> SystemEventsBuilder<'a> {
         }
     }
 
-    pub fn filter(mut self, f: impl Into<String>) -> Self {
-        self.args.pair("--filter", f.into());
-        self
-    }
-
-    pub fn since(mut self, timestamp: impl Into<String>) -> Self {
-        self.args.pair("--since", timestamp.into());
-        self
-    }
-
-    pub fn until(mut self, timestamp: impl Into<String>) -> Self {
-        self.args.pair("--until", timestamp.into());
-        self
-    }
-
-    pub fn format(mut self, fmt: impl Into<String>) -> Self {
-        self.args.pair("--format", fmt.into());
-        self
-    }
-
     pub async fn stream(self, sender: mpsc::Sender<DockerStreamEvent>) -> DockerResult<DockerExitStatus> {
         self.cli.execute_stream(&self.args, sender).await
     }
 }
 
 crate::impl_builder_opts!(SystemEventsBuilder);
+
+docker_cmd! {
+    impl SystemEventsBuilder {
+        text filter = "--filter";
+        text since = "--since";
+        text until = "--until";
+        text format = "--format";
+    }
+}

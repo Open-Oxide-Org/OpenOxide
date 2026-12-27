@@ -1,11 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use laravel::auth::Authenticated;
-use laravel::db;
 use laravel::inertia::{self, Page, props};
-use laravel::model::{create, update};
 use laravel::prelude::*;
-use laravel::validation::invalid;
 use serde::Serialize;
 
 pub mod analytics_syncs;
@@ -24,6 +21,12 @@ pub mod service_domain_validations;
 pub mod service_domain_zone_syncs;
 pub mod service_domain_zones;
 pub mod service_drops;
+pub mod service_file_contents;
+pub mod service_file_directories;
+pub mod service_file_downloads;
+pub mod service_file_renames;
+pub mod service_file_uploads;
+pub mod service_files;
 pub mod service_links;
 pub mod service_resources;
 pub mod service_scalings;
@@ -33,20 +36,14 @@ pub mod service_swarm_tasks;
 pub mod services;
 
 use crate::actions;
-use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope};
 use crate::http::dto::environments::EnvironmentView;
 use crate::http::dto::projects::{ProjectCardView, SaveProject, ServiceSummary};
 use crate::http::dto::services::ServiceView;
 use crate::models::{
-    AuditChange, Deployment, DeploymentStatus, Environment, GitProvider, Project, ProjectPolicy, Registry, Server,
-    ServerStatus, Service, Tag, User, VaultProvider, Workspace,
+    Deployment, DeploymentStatus, Environment, GitProvider, Project, ProjectPolicy, Registry, Server, ServerStatus,
+    Service, Tag, User, VaultProvider, Workspace,
 };
 use crate::services::topology;
-
-fn slugify(input: &str) -> String {
-    let slug = input.slug();
-    if slug.is_empty() { "project".to_string() } else { slug }
-}
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let workspace = Workspace::active(&user).await?;
@@ -197,171 +194,34 @@ struct ProjectDependency {
     env_key: String,
 }
 
-async fn resolve_tag_ids(user_id: u64, tag_ids: &[u64], tag_names: &[String]) -> laravel::Result<Vec<u64>> {
-    let mut attach_ids: Vec<u64> = Vec::new();
-    if !tag_ids.is_empty() {
-        let valid_tags = Tag::query()
-            .filter(Tag::user_id.eq(user_id) & Tag::id.is_in(tag_ids))
-            .get()
-            .await?;
-        attach_ids.extend(valid_tags.into_iter().map(|t| t.id));
-    }
-
-    if !tag_names.is_empty() {
-        let existing_tags = Tag::query().filter(Tag::user_id.eq(user_id)).get().await?;
-        for name in tag_names {
-            if name.len() > 60 {
-                continue;
-            }
-            if let Some(found) = existing_tags.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
-                if !attach_ids.contains(&found.id) {
-                    attach_ids.push(found.id);
-                }
-            } else {
-                let created = create!(Tag {
-                    user_id: user_id,
-                    name: name,
-                    color: "#3b82f6",
-                    description: None::<String>,
-                })
-                .await?;
-                if !attach_ids.contains(&created.id) {
-                    attach_ids.push(created.id);
-                }
-            }
-        }
-    }
-
-    Ok(attach_ids)
-}
-
 pub async fn store(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<SaveProject>,
 ) -> laravel::Result<Redirect> {
     let workspace = Workspace::active(&user).await?;
-    let scope = workspace.scope();
-    let slug = slugify(&form.name);
-    if Project::query()
-        .filter(crate::in_workspace!(Project, scope) & Project::slug.eq(&slug))
-        .exists()
-        .await?
-    {
-        invalid!(name => "A project with this name already exists.");
-    }
-
-    let project = db::transaction(async |_| {
-        let project = create!(Project {
-            user_id: user.id,
-            workspace_id: Some(workspace.id()),
-            name: &form.name,
-            slug: &slug,
-            description: form.description.as_deref(),
-        })
-        .await?;
-
-        create!(Environment {
-            project_id: project.id,
-            name: "production",
-            description: Some("Default production environment".to_string()),
-        })
-        .await?;
-
-        let attach_ids = resolve_tag_ids(user.id, &form.tag_ids, &form.tag_names).await?;
-        if !attach_ids.is_empty() {
-            project.tags().attach(&attach_ids).await?;
-        }
-
-        Ok(project)
-    })
-    .await?;
-
-    AuditRecorded::emit(
-        &user,
-        "project.created",
-        "deployments",
-        "project",
-        Some(project.name.as_str()),
-        None,
-    )
-    .await;
+    actions::projects::create(&user, &workspace, &form).await?;
 
     Ok(redirect!(index).with("status", "Project created."))
 }
 
 pub async fn update(
     Authenticated(user): Authenticated<User>,
-    mut project: Project,
+    project: Project,
     Valid(form): Valid<SaveProject>,
 ) -> laravel::Result<Redirect> {
     let workspace = Workspace::active(&user).await?;
-    let scope = workspace.scope();
     user.authorize(ProjectPolicy::update, &project).await?;
-
-    let slug = slugify(&form.name);
-    if slug != project.slug
-        && Project::query()
-            .filter(crate::in_workspace!(Project, scope) & Project::slug.eq(&slug))
-            .exists()
-            .await?
-    {
-        invalid!(name => "A project with this name already exists.");
-    }
-
-    let before = project.clone();
-    let tags_before = project.tags().get().await?;
-    db::transaction(async |_| {
-        update!(project {
-            name: &form.name,
-            slug: &slug,
-            description: form.description.as_deref(),
-        })
-        .await?;
-
-        let sync_ids = resolve_tag_ids(user.id, &form.tag_ids, &form.tag_names).await?;
-        project.tags().sync(&sync_ids).await?;
-
-        DashboardInvalidated::new(user.id, DashboardScope::Projects, Some(project.id))
-            .for_project(project.id)
-            .after_commit()
-            .await;
-        Ok(())
-    })
-    .await?;
-
-    let mut changes = AuditChange::between(&before, &project).await;
-    changes.extend(AuditChange::tags(&tags_before, &project.tags().get().await?));
-    AuditRecorded::emit_changed(
-        &user,
-        "project.updated",
-        "deployments",
-        "project",
-        Some(project.name.as_str()),
-        None,
-        changes,
-    )
-    .await;
+    actions::projects::update(&user, &workspace, project, &form).await?;
 
     Ok(redirect!(index).with("status", "Project updated."))
 }
 
 pub async fn destroy(Authenticated(user): Authenticated<User>, project: Project) -> laravel::Result<Redirect> {
     user.authorize(ProjectPolicy::delete, &project).await?;
-    let name = project.name.clone();
-    // The database cascade would drop the services and leave their containers running.
-    for service in Service::query()
-        .filter(Service::project_id.eq(project.id))
-        .get()
-        .await?
-    {
-        let service_name = service.name.clone();
-        if let Err(reason) = actions::services::delete(service, false).await? {
-            return Ok(Redirect::back().with("status", format!("Delete failed for {service_name}: {reason}")));
-        }
+    // The web page confirms that the services go with the project.
+    if let Err(reason) = actions::projects::delete(&user, project, true).await? {
+        return Ok(Redirect::back().with("status", reason));
     }
-    project.delete().await?;
-
-    AuditRecorded::emit(&user, "project.deleted", "deployments", "project", Some(&name), None).await;
 
     Ok(redirect!(index).with("status", "Project deleted."))
 }

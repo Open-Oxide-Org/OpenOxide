@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use app::services::mail::send_smtp;
 use app::services::notifications::NotificationChannelConfig;
+use app::services::notifications::mail::send_smtp;
 use serde_json::json;
 use tokio::net::TcpListener;
 

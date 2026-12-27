@@ -3,7 +3,7 @@ use serde_json::json;
 
 use crate::http::dto::errors::ApiError;
 use crate::models::PackageOperation;
-use crate::services::package_control::MAX_SELECTED;
+use crate::services::server::packages::MAX_SELECTED;
 
 #[laravel::input]
 #[validate(authenticated)]
@@ -42,6 +42,7 @@ pub struct RebootServer {
 #[laravel::query]
 pub struct SearchPackages {
     pub query: Option<String>,
+    pub refresh: Option<u8>,
 }
 
 #[laravel::query]

@@ -221,7 +221,11 @@ export function ScheduleRuns({
                                 {pagination.paged.map((run) => (
                                     <Tr key={run.id} testId="schedule-run" onClick={() => setLogsRunId(run.id)}>
                                         <Td first>
-                                            <DotLabel tone={TONE[run.status]} className="text-xs capitalize">
+                                            <DotLabel
+                                                tone={TONE[run.status]}
+                                                pulse={run.status === 'running'}
+                                                className="text-xs capitalize"
+                                            >
                                                 {run.status}
                                             </DotLabel>
                                         </Td>

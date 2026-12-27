@@ -17,7 +17,11 @@ import {
     StreamLanguage,
     syntaxHighlighting,
 } from '@codemirror/language';
-import { json } from '@codemirror/legacy-modes/mode/javascript';
+import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
+import { javascript, json } from '@codemirror/legacy-modes/mode/javascript';
+import { nginx } from '@codemirror/legacy-modes/mode/nginx';
+import { properties } from '@codemirror/legacy-modes/mode/properties';
+import { python } from '@codemirror/legacy-modes/mode/python';
 import { shell } from '@codemirror/legacy-modes/mode/shell';
 import { mariaDB, mySQL, pgSQL, sqlite } from '@codemirror/legacy-modes/mode/sql';
 import { toml } from '@codemirror/legacy-modes/mode/toml';
@@ -35,9 +39,23 @@ import {
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { load, YAMLException } from 'js-yaml';
+import { completionPopupOptions, completionPopupTheme } from './completionPopup';
 import type { StudioEngine } from './studioCompletion';
 
-export type CodeLanguage = 'yaml' | 'toml' | 'sql' | 'shell' | 'json' | 'headers' | 'redis';
+export type CodeLanguage =
+    | 'yaml'
+    | 'toml'
+    | 'sql'
+    | 'shell'
+    | 'json'
+    | 'headers'
+    | 'redis'
+    | 'javascript'
+    | 'python'
+    | 'nginx'
+    | 'properties'
+    | 'dockerfile'
+    | 'plain';
 
 // Colours follow the app's card surface; the app marks dark mode with `.dark` on the root element.
 const theme = EditorView.theme({
@@ -117,11 +135,6 @@ const theme = EditorView.theme({
         backgroundRepeat: 'no-repeat',
     },
     '.cm-tooltip': { pointerEvents: 'auto', zIndex: '200' },
-    '.cm-tooltip-autocomplete ul li[aria-selected]': {
-        backgroundColor: 'var(--vsc-selection)',
-        color: 'var(--vsc-fg)',
-    },
-    '.cm-completionDetail': { opacity: '0.6', marginLeft: '1em' },
     '.cm-panels, .cm-tooltip': {
         backgroundColor: 'var(--vsc-widget)',
         color: 'var(--vsc-fg)',
@@ -364,6 +377,18 @@ function languageSupport(language: CodeLanguage, engine: StudioEngine): Extensio
             return StreamLanguage.define(redisParser);
         case 'yaml':
             return yaml();
+        case 'javascript':
+            return StreamLanguage.define(javascript);
+        case 'python':
+            return StreamLanguage.define(python);
+        case 'nginx':
+            return StreamLanguage.define(nginx);
+        case 'properties':
+            return StreamLanguage.define(properties);
+        case 'dockerfile':
+            return StreamLanguage.define(dockerFile);
+        case 'plain':
+            return [];
     }
 }
 
@@ -546,7 +571,8 @@ function completionExtension(
     if (language === 'headers') sources.push(headersSource);
     if (sources.length === 0) return [];
     return [
-        autocompletion({ override: sources, icons: false }),
+        autocompletion({ override: sources, ...completionPopupOptions }),
+        completionPopupTheme,
         // Tab accepts the highlighted suggestion; with none open it keeps its normal focus behaviour.
         Prec.highest(keymap.of([{ key: 'Tab', run: acceptCompletion }])),
         // Body-level so the popup is never clipped by, or stacked under, a sheet or the expanded editor.

@@ -271,9 +271,9 @@ export default function Registry({ registries, servers }: { registries: Registry
 
     return (
         <>
-            <Head title="Registries" />
+            <Head title="Registry" />
             <SectionHeader
-                title="Registries"
+                title="Registry"
                 description="Container registries your services pull their images from."
                 action={
                     <Button onClick={openCreate} className="h-9 gap-1.5">

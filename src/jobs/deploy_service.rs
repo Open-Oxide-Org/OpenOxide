@@ -16,15 +16,16 @@ use crate::models::{
 };
 use crate::services::deploy::swarm::distribute::attach_registry;
 use crate::services::deploy::swarm::execute::{Host, SwarmDeploy, dropped_out};
+use crate::services::deploy::{
+    Access, RepositoryAuth, Swap, abandon_compose, abandon_rollout, abandon_swarm, apply_options, execute,
+    execute_swarm, generate_password, is_serving, needs_password, registry_sign_in, released, resolve_auth,
+    secret_values,
+};
 pub use crate::services::deploy::{
     ComposePlan, ComposeSource, ContainerPlan, DeployPlan, Publish, Readiness, RegistryLogin, Released, compose_plan,
     compose_service_names, container_name, merge_env, plan_deploy, readiness,
 };
-use crate::services::deploy::{
-    RepositoryAuth, Swap, abandon_rollout, abandon_swarm, apply_options, execute, execute_swarm, generate_password,
-    is_serving, needs_password, registry_sign_in, released, resolve_auth, secret_values,
-};
-use crate::services::server_executor::{Route, ServerExecutor};
+use crate::services::server::executor::{Route, ServerExecutor};
 use crate::services::swarm::{ClusterRoute, PlacementTarget};
 use crate::services::{log_files, routing, swarm, vault};
 
@@ -198,7 +199,7 @@ async fn deploy(
         };
         let mut secrets = secret_values(service, &env_text);
         secrets.extend(vault_secrets.into_iter().filter(|secret| secret.len() >= 3));
-        secrets.extend(registry.iter().map(|registry| registry.password.clone()));
+        secrets.extend(registry.iter().map(|registry| registry.password.expose().to_string()));
         Ok::<_, String>((plan, auth, registry, control, via, secrets))
     }
     .await;
@@ -294,6 +295,27 @@ async fn deploy(
                         .await;
                     }
                 }
+            } else if let DeployPlan::Compose(compose) = &plan {
+                let access = Access {
+                    executor,
+                    auth: auth.as_ref(),
+                    swap: &swap,
+                };
+                match abandon_compose(compose, &access, &mut log).await {
+                    Ok(Some(done)) => {
+                        log.step(done).await;
+                        // Restored containers are new ones, which have to rejoin the proxy network.
+                        if let Err(error) = routing::sync(service, server_executor, server_executor).await {
+                            log.step(format!("Domain routing was not updated: {error}")).await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(deployment_id, %error, "could not undo the compose deployment");
+                        log.step(format!("Could not undo the compose deployment: {error}"))
+                            .await;
+                    }
+                }
             } else if let DeployPlan::App { container, .. }
             | DeployPlan::Image { container }
             | DeployPlan::Release { container }
@@ -319,6 +341,11 @@ async fn deploy(
             }
         }
     };
+
+    for failure in swap.remove_keys().await {
+        tracing::warn!(deployment_id, %failure, "a deploy key was not removed");
+        log.step(format!("Warning: {failure}")).await;
+    }
 
     Ok(result.map(|result| {
         let (released, error) = match result {

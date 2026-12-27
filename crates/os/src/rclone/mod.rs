@@ -1,4 +1,4 @@
-pub use builder::{RcloneBuilder, RcloneListFormat, RcloneSeparator};
+pub use builder::{RcloneBuilder, RcloneListFormat, RcloneSeparator, rclone_builder};
 pub use command::RcloneCommand;
 pub use target::{RcloneTarget, obscure_secret};
 

@@ -236,46 +236,37 @@ function Overview({ active, settings }: { active: WorkspaceSummary; settings: Wo
     );
 }
 
-function DangerZone({ owner, onAction }: { owner: boolean; onAction: () => void }) {
-    const label = owner ? 'Delete workspace' : 'Leave workspace';
+function LeaveWorkspace({ onLeave }: { onLeave: () => void }) {
     return (
-        <SettingsSection title="Danger zone">
-            <div className="flex items-center justify-between gap-4 rounded-xl border border-destructive/25 bg-card p-4">
-                <div className="min-w-0">
-                    <p className="text-[13px] leading-5 font-medium">{label}</p>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                        {owner
-                            ? 'Removes the workspace and its memberships for good. Remove its servers and projects first.'
-                            : 'You lose access to its servers and projects until someone invites you back.'}
-                    </p>
-                </div>
-                <Button variant="destructive" size="icon" aria-label={label} title={label} onClick={onAction}>
-                    {owner ? <Trash2 /> : <LogOut />}
+        <SettingsSection title="Leave workspace">
+            <div className="flex items-center justify-between gap-4">
+                <p className="text-xs text-muted-foreground">
+                    You lose access to its servers and projects until someone invites you back.
+                </p>
+                <Button
+                    variant="destructive"
+                    size="icon"
+                    aria-label="Leave workspace"
+                    title="Leave workspace"
+                    onClick={onLeave}
+                >
+                    <LogOut />
                 </Button>
             </div>
         </SettingsSection>
     );
 }
 
-export function WorkspaceGeneral({
-    settings,
-    onDelete,
-    onLeave,
-}: {
-    settings: WorkspaceSettingsData;
-    onDelete: () => void;
-    onLeave: () => void;
-}) {
+export function WorkspaceGeneral({ settings, onLeave }: { settings: WorkspaceSettingsData; onLeave: () => void }) {
     const { active } = usePage<WorkspaceSharedProps>().props.auth.workspaces;
     const canManage = canManageWorkspace(active.role);
-    const owner = active.role === 'owner';
 
     return (
         <>
             <WorkspaceHero active={active} canManage={canManage} />
             <NameForm active={active} canManage={canManage} />
             <Overview active={active} settings={settings} />
-            {(!owner || !active.is_personal) && <DangerZone owner={owner} onAction={owner ? onDelete : onLeave} />}
+            {active.role !== 'owner' && <LeaveWorkspace onLeave={onLeave} />}
         </>
     );
 }

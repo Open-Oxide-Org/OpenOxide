@@ -1,5 +1,5 @@
 use app::models::{Project, Server, ServerTransport, Service, ServiceKind, User};
-use app::services::server_inspection::{PortProtocol, UpdateManager, parse_listening, parse_updates};
+use app::services::server::inspection::{PortProtocol, UpdateManager, parse_listening, parse_updates};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 

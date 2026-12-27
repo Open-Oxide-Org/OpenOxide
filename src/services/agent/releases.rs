@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::config::agent::Agent;
 use crate::config::servers::Servers;
 use crate::models::{AgentModule, AgentRelease, Server};
+use crate::services::urls::host_of;
 
 /// Directory `scripts/build-host.sh` stages builds in.
 const STAGING_DIR: &str = "storage/app/agent";
@@ -51,17 +52,6 @@ pub fn public_url() -> String {
 
 pub fn is_loopback_url(url: &str) -> bool {
     host_of(url).is_some_and(|host| host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1")
-}
-
-pub fn host_of(url: &str) -> Option<&str> {
-    let without_scheme = url.trim().split_once("://").map_or(url.trim(), |(_, rest)| rest);
-    let authority = without_scheme.split('/').next().unwrap_or("");
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    (!host.is_empty()).then_some(host)
 }
 
 /// `host:port` a dial-out `openoxide-host` connects to: the panel's public host plus the tunnel port,

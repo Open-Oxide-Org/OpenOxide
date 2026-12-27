@@ -112,6 +112,7 @@ async fn a_token_stays_in_its_workspace_when_the_user_switches(app: Application)
 #[laravel::test]
 async fn a_token_stops_working_once_its_workspace_is_out_of_reach(app: Application) -> laravel::Result<()> {
     let owner = user("tokens@example.com").await?;
+    Workspace::open(&owner, "Home", true).await?;
     let member = user("member@example.com").await?;
     let team = Workspace::open(&owner, "Team", false).await?;
     let membership = create!(WorkspaceMember {
@@ -172,14 +173,14 @@ async fn scopes_make_an_mcp_token_and_always_include_read(app: Application) -> l
 
     app.post("/settings/api-tokens")
         .acting_as(&owner)
-        .json(json!({ "name": "agent", "scopes": ["deploy", "logs", "deploy"] }))
+        .json(json!({ "name": "agent", "kind": "mcp", "scopes": ["deploy", "logs", "deploy"] }))
         .await
         .assert_status(201)
         .assert_json_path("record.scopes", json!(["read", "logs", "deploy"]));
     app.post("/settings/api-tokens")
         .acting_as(&owner)
         .header("accept", "application/json")
-        .json(json!({ "name": "none", "scopes": [] }))
+        .json(json!({ "name": "none", "kind": "mcp", "scopes": [] }))
         .await
         .assert_status(422);
     app.post("/settings/api-tokens")

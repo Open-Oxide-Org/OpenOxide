@@ -1,7 +1,7 @@
 use app::actions;
 use app::jobs::InstallCertificate;
 use app::models::{Certificate, CertificateRenewal, InAppNotification, Server, User};
-use app::services::certificates::{Pair, certificate_dir, check_pair, self_signed, tls_config};
+use app::services::domains::certificates::{Pair, certificate_dir, check_pair, self_signed, tls_config};
 use laravel::model::{create, update};
 use laravel::queue;
 use laravel::testing::prelude::*;

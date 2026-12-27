@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{
     DockerOutput, DockerResult,
     client::DockerCli,
@@ -23,22 +24,6 @@ impl<'a> SwarmJoinBuilder<'a> {
         self.remote = Some(remote.into());
         self
     }
-    pub fn token(mut self, token: impl AsRef<str>) -> Self {
-        self.args.pair("--token", token);
-        self
-    }
-    pub fn advertise_addr(mut self, addr: impl AsRef<str>) -> Self {
-        self.args.pair("--advertise-addr", addr);
-        self
-    }
-    pub fn listen_addr(mut self, addr: impl AsRef<str>) -> Self {
-        self.args.pair("--listen-addr", addr);
-        self
-    }
-    pub fn data_path_port(mut self, port: u16) -> Self {
-        self.args.pair("--data-path-port", port.to_string());
-        self
-    }
 
     pub async fn run(mut self) -> DockerResult<DockerOutput> {
         if let Some(r) = self.remote.take() {
@@ -48,6 +33,15 @@ impl<'a> SwarmJoinBuilder<'a> {
     }
 }
 crate::impl_builder_opts!(SwarmJoinBuilder);
+
+docker_cmd! {
+    impl SwarmJoinBuilder {
+        value token = "--token";
+        value advertise_addr = "--advertise-addr";
+        value listen_addr = "--listen-addr";
+        display data_path_port(u16) = "--data-path-port";
+    }
+}
 
 pub struct SwarmJoinTokenBuilder<'a> {
     cli: &'a DockerCli,
@@ -94,7 +88,7 @@ impl<'a> SwarmJoinTokenBuilder<'a> {
 async fn swarm_token(cli: &DockerCli, role: SwarmRole, rotate: bool) -> DockerResult<String> {
     let swarm = cli.api_get_json("/swarm").await?;
     if rotate {
-        let version = swarm["Version"]["Index"].as_u64().unwrap_or(0);
+        let version = super::swarm_version(&swarm)?;
         let spec = swarm["Spec"].clone();
         cli.api_json_request(
             &format!(
@@ -112,5 +106,5 @@ async fn swarm_token(cli: &DockerCli, role: SwarmRole, rotate: bool) -> DockerRe
     } else {
         "Worker"
     };
-    Ok(swarm["JoinTokens"][key].as_str().unwrap_or_default().to_owned())
+    super::required_text(&swarm["JoinTokens"][key], "join token")
 }

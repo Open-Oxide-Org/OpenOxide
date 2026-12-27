@@ -215,9 +215,6 @@ export function FirewallRuleSheet({
                         )}
                     </div>
                     <SheetFooter>
-                        <Button type="button" variant="outline" onClick={onClose}>
-                            Cancel
-                        </Button>
                         <Button type="submit" disabled={changes.processing || !draft.port}>
                             {changes.processing && <Loader2 className="animate-spin" />}
                             Add rule

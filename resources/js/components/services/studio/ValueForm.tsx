@@ -16,10 +16,24 @@ export interface ValueFormProps {
     nullable: boolean;
     /** `undefined` leaves the cell as it was. */
     onApply: (value: string | null | undefined) => void;
-    onCancel: () => void;
+    /** Left out where the surrounding panel already has its own way to close. */
+    onCancel?: () => void;
+    /** Follows what is being typed, so another editor can take it over. */
+    onDraft?: (draft: string | null) => void;
+    /** Tighter spacing, for a popover. */
+    compact?: boolean;
 }
 
-export function ValueForm({ label, initial, type, nullable, onApply, onCancel }: ValueFormProps) {
+export function ValueForm({
+    label,
+    initial,
+    type,
+    nullable,
+    onApply,
+    onCancel,
+    onDraft,
+    compact = false,
+}: ValueFormProps) {
     const jsonColumn = /^json/i.test(type);
     const json = jsonColumn || (initial != null && jsonText(initial) !== null);
     const [start] = useState(() => {
@@ -46,26 +60,37 @@ export function ValueForm({ label, initial, type, nullable, onApply, onCancel }:
         setText(next);
         setNull(false);
         setError(null);
+        onDraft?.(next);
     };
 
+    /** `false` when the text cannot be applied, and says why. */
     const apply = () => {
-        if (isNull) return onApply(initial === null ? undefined : null);
-        if (initial === undefined && text === '') return onApply(undefined);
+        const done = (value: string | null | undefined) => {
+            onApply(value);
+            return true;
+        };
+        if (isNull) return done(initial === null ? undefined : null);
+        if (initial === undefined && text === '') return done(undefined);
         if (jsonColumn) {
-            if (!isJson(text)) return setError('This is not valid JSON.');
+            if (!isJson(text)) {
+                setError('This is not valid JSON.');
+                return false;
+            }
             // Re-indenting alone is not an edit.
             const unchanged = initial !== null && compactJson(text) === compactJson(start);
-            return onApply(unchanged ? undefined : compactJson(text));
+            return done(unchanged ? undefined : compactJson(text));
         }
-        onApply(initial !== null && text === start ? undefined : text);
+        return done(initial !== null && text === start ? undefined : text);
     };
 
     // Captured before CodeMirror, which would otherwise insert a blank line.
     const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
+        if (!(event.ctrlKey || event.metaKey)) return;
+        const save = event.key.toLowerCase() === 's';
+        if (event.key !== 'Enter' && !save) return;
         event.preventDefault();
-        event.stopPropagation();
-        apply();
+        // Ctrl/⌘ + S carries on to the save once the value is in.
+        if (!apply() || !save) event.stopPropagation();
     };
 
     return (
@@ -88,7 +113,10 @@ export function ValueForm({ label, initial, type, nullable, onApply, onCancel }:
                         placeholder={isNull ? 'NULL' : 'Empty string'}
                         spellCheck={false}
                         onChange={(event) => change(event.target.value)}
-                        className="min-h-0 flex-1 resize-none bg-card p-6 font-mono text-xs leading-5 outline-none placeholder:text-muted-foreground/70"
+                        className={cn(
+                            'min-h-0 flex-1 resize-none bg-card font-mono text-xs leading-5 outline-none placeholder:text-muted-foreground/70',
+                            compact ? 'p-3' : 'p-6',
+                        )}
                     />
                 )}
                 {error && (
@@ -100,7 +128,7 @@ export function ValueForm({ label, initial, type, nullable, onApply, onCancel }:
                     </p>
                 )}
             </div>
-            <SheetFooter className="flex-wrap gap-2">
+            <SheetFooter className={cn('flex-wrap gap-2', compact && 'px-2 py-2')}>
                 <div className="mr-auto flex items-center gap-2">
                     {nullable && (
                         <Button
@@ -112,6 +140,7 @@ export function ValueForm({ label, initial, type, nullable, onApply, onCancel }:
                             onClick={() => {
                                 setNull(!isNull);
                                 setError(null);
+                                onDraft?.(isNull ? text : null);
                             }}
                         >
                             NULL
@@ -133,9 +162,11 @@ export function ValueForm({ label, initial, type, nullable, onApply, onCancel }:
                         </Button>
                     )}
                 </div>
-                <Button variant="outline" size="sm" onClick={onCancel}>
-                    Cancel
-                </Button>
+                {onCancel && (
+                    <Button variant="outline" size="sm" onClick={onCancel}>
+                        Cancel
+                    </Button>
+                )}
                 <Button size="sm" title="Apply (Ctrl/⌘ + Enter)" onClick={apply}>
                     Apply
                 </Button>

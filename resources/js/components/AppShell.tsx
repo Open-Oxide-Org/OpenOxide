@@ -3,15 +3,16 @@ import type { AccountUser } from './account/AccountForms';
 import { UserAvatar } from './shared/UserAvatar';
 import { Link, router, usePage } from '@inertiajs/react';
 import {
+    ArrowUpRight,
     CircleCheckIcon,
     InfoIcon,
     Loader2Icon,
+    MonitorSmartphone,
     PanelLeft,
     LogOut,
     OctagonXIcon,
     TriangleAlertIcon,
     User,
-    Users,
 } from 'lucide-react';
 import { Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Toaster } from 'sonner';
@@ -20,6 +21,7 @@ import { DashboardRealtimeConnected, useDashboardRealtime } from '../hooks/useDa
 import { HELP_LINKS } from '../lib/helpLinks';
 import { type SidebarContext, usePageContext } from '../lib/pageContextNav';
 import { dismissToast, toast } from '../lib/toast';
+import { cn } from '../lib/utils';
 import { RedesignedSidebarPanel } from './SidebarRedesigned';
 import { NotificationInbox } from './NotificationInbox';
 import { ModeToggle, PaletteMenu, useDarkMode } from './ThemeMenu';
@@ -50,20 +52,21 @@ const PAGE_TITLES: [href: string, title: string][] = [
     ['/deployments', 'Deployments'],
     ['/schedules', 'Schedules'],
     ['/workflows', 'Workflows'],
-    ['/servers', 'Remote Servers'],
+    ['/servers', 'Servers'],
     ['/swarm', 'Swarm'],
-    ['/infra', 'Traefik File System'],
+    ['/infra', 'Proxy'],
     ['/registries', 'Registry'],
     ['/certificates', 'Certificates'],
-    ['/dns-providers', 'DNS Providers'],
-    ['/destinations', 'S3 Destinations'],
-    ['/ssh-keys', 'SSH Keys'],
-    ['/git-providers', 'Git Providers'],
-    ['/vault-providers', 'Vault Providers'],
-    ['/ai', 'AI Providers'],
-    ['/notification-channels', 'Notifications'],
+    ['/dns-providers', 'DNS'],
+    ['/dns-zones', 'DNS'],
+    ['/destinations', 'Storage'],
+    ['/ssh-keys', 'SSH keys'],
+    ['/git-providers', 'Git'],
+    ['/vault-providers', 'Vault'],
+    ['/ai', 'AI'],
+    ['/notification-channels', 'Alerts'],
     ['/tags', 'Tags'],
-    ['/audit-logs', 'Audit Log'],
+    ['/audit-logs', 'Audit log'],
     ['/dev/db', 'SQLite Studio'],
     ['/settings/sessions', 'Sessions'],
     ['/settings/tokens', 'API tokens'],
@@ -75,6 +78,10 @@ const PAGE_TITLES: [href: string, title: string][] = [
 const isActivePath = (currentPath: string, href: string) => currentPath === href || currentPath.startsWith(`${href}/`);
 
 const SIDEBAR_KEY = 'openoxide.sidebarCollapsed';
+
+// Every user menu row shares one height, icon column and muted icon, so labels line up and lead.
+const USER_MENU_ROW =
+    'flex h-8 items-center gap-2.5 px-2.5 py-0 text-[13px] [&_svg]:stroke-[1.6] [&_svg]:text-muted-foreground focus:[&_svg]:text-foreground';
 
 const SEARCH_SELECTOR = 'input[data-page-search]';
 
@@ -89,7 +96,6 @@ export function AppShell({ title, actions, children }: { title?: string; actions
     const user = props.auth?.user;
     const realtimeConnected = useDashboardRealtime(user?.id);
     const onlineCount = useDashboardPresence(user?.id);
-    const PresenceIcon = onlineCount !== undefined && onlineCount > 1 ? Users : User;
     const dark = useDarkMode();
     const pageContext = usePageContext();
     const sidebarContext: SidebarContext | null = pageContext && 'items' in pageContext ? pageContext : null;
@@ -248,52 +254,67 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                     </div>
                     <div className="flex shrink-0 items-center justify-end gap-2">
                         {actions}
-                        <div className="flex shrink-0 items-center gap-1">
-                            {onlineCount !== undefined && (
-                                <span
-                                    title={`${onlineCount} ${onlineCount === 1 ? 'session' : 'sessions'} online`}
-                                    className="mr-1 inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums"
-                                >
-                                    <PresenceIcon
-                                        aria-hidden="true"
-                                        className={`size-3.5 ${onlineCount > 0 ? 'text-emerald-500' : 'text-muted-foreground/60'}`}
-                                        strokeWidth={1.7}
-                                    />
-                                    {onlineCount}
-                                </span>
-                            )}
-                            <NotificationInbox />
+                        <div className="flex shrink-0 items-center gap-0.5">
                             <ModeToggle />
                             <PaletteMenu />
+                            <NotificationInbox />
                             <DropdownMenu>
                                 <DropdownMenuTrigger
                                     aria-label="Open user menu"
-                                    className="ml-1 flex size-8 cursor-pointer items-center justify-center rounded-md transition-colors outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
+                                    className="group/avatar -mr-1 ml-1.5 flex size-8 cursor-pointer items-center justify-center rounded-full outline-none"
                                 >
-                                    <UserAvatar avatar={user?.avatar} />
+                                    <span className="rounded-full ring-foreground/15 transition-shadow group-hover/avatar:ring-3 group-focus-visible/avatar:ring-3 group-focus-visible/avatar:ring-ring/60 group-aria-expanded/avatar:ring-3">
+                                        <UserAvatar avatar={user?.avatar} />
+                                    </span>
                                 </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end" className="w-56">
-                                    <div className="px-2 py-1.5">
-                                        <p className="truncate text-sm font-medium">{displayName}</p>
-                                        <p className="truncate text-xs text-muted-foreground">{user?.email}</p>
+                                <DropdownMenuContent align="end" sideOffset={6} className="w-64">
+                                    <div className="px-2.5 pt-1.5 pb-2">
+                                        <p className="truncate text-[13px] leading-5 font-medium">{displayName}</p>
+                                        <p className="truncate text-xs leading-4 text-muted-foreground">
+                                            {user?.email}
+                                        </p>
                                     </div>
                                     <DropdownMenuSeparator />
-                                    <DropdownMenuItem onClick={() => setAccountOpen(true)}>
+                                    <DropdownMenuItem className={USER_MENU_ROW} onClick={() => setAccountOpen(true)}>
                                         <User />
                                         Account
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem
+                                        className={USER_MENU_ROW}
+                                        render={<Link href="/settings/sessions" />}
+                                    >
+                                        <MonitorSmartphone />
+                                        Sessions
+                                        {onlineCount !== undefined && (
+                                            <span className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+                                                <span
+                                                    aria-hidden="true"
+                                                    className={`size-1.5 rounded-full ${onlineCount > 0 ? 'bg-success-solid' : 'bg-muted-foreground/50'}`}
+                                                />
+                                                {onlineCount} online
+                                            </span>
+                                        )}
                                     </DropdownMenuItem>
                                     <DropdownMenuSeparator />
                                     {HELP_LINKS.map(({ label, href, icon: Icon }) => (
                                         <DropdownMenuItem
                                             key={label}
+                                            className={cn(USER_MENU_ROW, 'group/link text-muted-foreground')}
                                             render={<a href={href} target="_blank" rel="noopener noreferrer" />}
                                         >
                                             <Icon />
                                             {label}
+                                            <ArrowUpRight className="ml-auto size-3.5 opacity-50 group-focus/link:opacity-100" />
                                         </DropdownMenuItem>
                                     ))}
                                     <DropdownMenuSeparator />
-                                    <DropdownMenuItem onClick={logout}>
+                                    <DropdownMenuItem
+                                        className={cn(
+                                            USER_MENU_ROW,
+                                            'focus:bg-danger/10 focus:text-danger focus:[&_svg]:text-danger',
+                                        )}
+                                        onClick={logout}
+                                    >
                                         <LogOut />
                                         Log out
                                     </DropdownMenuItem>

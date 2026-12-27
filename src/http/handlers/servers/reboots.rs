@@ -1,5 +1,4 @@
 use laravel::auth::Authenticated;
-use laravel::cache;
 use laravel::http::{Json, StatusCode};
 use laravel::prelude::*;
 use os::OsCli;
@@ -11,8 +10,8 @@ use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::packages::RebootServer;
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::package_control;
-use crate::services::server_inspection::{failure, updates_cache_key};
+use crate::services::server;
+use crate::services::server::inspection::failure;
 
 const OWNER: &str = "reboot";
 const DELAY_MINUTES: u32 = 1;
@@ -26,7 +25,7 @@ pub struct Boot {
 }
 
 async fn boot_id(server: &Server) -> Option<String> {
-    let executor = package_control::executor(server).await.ok()?;
+    let executor = server::packages::executor(server).await.ok()?;
     let output = OsCli::new(&executor).system().boot_id().run().await.ok()?;
     Some(output.stdout.trim().to_string()).filter(|id| !id.is_empty())
 }
@@ -58,7 +57,7 @@ pub async fn store(
         ));
     }
     let scheduled = async {
-        let executor = package_control::executor(&server).await?;
+        let executor = server::packages::executor(&server).await?;
         let os = OsCli::new(&executor);
         // Read first: it is how the page later tells that the host came back.
         let before = os.system().boot_id().run().await.map_err(|error| failure(&error))?;
@@ -76,7 +75,7 @@ pub async fn store(
             return Err(ApiError::response(StatusCode::BAD_GATEWAY, "reboot_failed", reason));
         }
     };
-    cache::forget(&updates_cache_key(server.id)).await?;
+    server::snapshot::invalidate(server.id).await?;
     audit(&user, &server, "server.reboot_requested").await;
 
     Ok((StatusCode::ACCEPTED, Json(Boot { boot_id: Some(before) })))
@@ -86,7 +85,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, server: Server) -
     user.authorize(ServerPolicy::administer, &server).await?;
 
     let cancel = async {
-        let executor = package_control::executor(&server).await?;
+        let executor = server::packages::executor(&server).await?;
         OsCli::new(&executor)
             .system()
             .cancel_shutdown()

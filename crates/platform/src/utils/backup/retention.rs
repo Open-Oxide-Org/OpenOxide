@@ -1,6 +1,6 @@
 use crate::utils::backup::database::destination::{ENCRYPTED_SUFFIX, S3Destination};
 use crate::utils::exec::{CommandExecutor, ExecError, ExecOutput, ExecResult};
-use crate::utils::rclone::{RcloneBuilder, RcloneCommand, RcloneListFormat, RcloneSeparator};
+use crate::utils::rclone::{RcloneBuilder, RcloneCommand, RcloneListFormat, RcloneSeparator, rclone_builder};
 
 /// Deletes all but the `keep_latest` newest objects of `current`'s kind (same extension, e.g. `.tar` or
 /// `.dump.gz`, encrypted or not) directly under `directory`, returning the deleted keys. `current` is always one of those kept, and a `keep_latest` of zero keeps everything.
@@ -99,9 +99,20 @@ async fn listed(
         .collect())
 }
 
+/// The builder state [`bounded`] leaves behind: its four limits are set and cannot be set again.
+pub type Bounded<S> = rclone_builder::SetTimeout<
+    rclone_builder::SetConnectTimeout<rclone_builder::SetLowLevelRetries<rclone_builder::SetRetries<S>>>,
+>;
+
 /// An unreachable bucket must fail a transfer or its housekeeping in seconds: rclone's own retry schedule keeps a
 /// dead endpoint busy for minutes, and a backup that stopped a container for the transfer holds it down meanwhile.
-pub fn bounded(rclone: RcloneBuilder) -> RcloneBuilder {
+pub fn bounded<S: rclone_builder::State>(rclone: RcloneBuilder<S>) -> RcloneBuilder<Bounded<S>>
+where
+    S::Retries: rclone_builder::IsUnset,
+    S::LowLevelRetries: rclone_builder::IsUnset,
+    S::ConnectTimeout: rclone_builder::IsUnset,
+    S::Timeout: rclone_builder::IsUnset,
+{
     rclone
         .retries(2)
         .low_level_retries(3)

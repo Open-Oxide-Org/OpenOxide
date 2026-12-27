@@ -1,4 +1,4 @@
-//! `deploy/openoxide` against stub `docker`, `systemctl`, `sudo` and `journalctl`, so no real service is touched.
+//! `deploy/openoxide-panel` against stub `docker`, `systemctl`, `sudo` and `journalctl`, so no real service is touched.
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -76,7 +76,7 @@ impl Machine {
 
     fn pipe(&self, arguments: &[&str], input: &str) -> Output {
         let mut child = Command::new("sh")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/openoxide"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/openoxide-panel"))
             .args(arguments)
             .env_clear()
             .env(
@@ -145,7 +145,7 @@ fn help_never_reaches_the_panel() {
         let machine = Machine::new().with("SWARM", "task");
         let output = machine.run(arguments);
         assert!(output.status.success());
-        assert!(stdout(&output).starts_with("Usage: openoxide"));
+        assert!(stdout(&output).starts_with("Usage: openoxide-panel"));
         assert_eq!(machine.calls(), "");
     }
     let machine = Machine::new().with("SWARM", "task");
@@ -196,4 +196,30 @@ fn logs_come_from_docker_or_the_journal() {
 
     let binary = Machine::new().binary_install().run(&["logs", "-f"]);
     assert_eq!(stdout(&binary), "journalctl -u openoxide -f\n");
+}
+
+#[test]
+fn the_old_openoxide_name_still_recovers_a_locked_out_owner_with_a_deprecation_note() {
+    let machine = Machine::new().with("SWARM", "task");
+    let bin = machine.root.path().join("bin");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/openoxide-panel");
+    std::fs::copy(&script, bin.join("openoxide-panel")).unwrap();
+    std::fs::copy(&script, bin.join("openoxide")).unwrap();
+
+    for command in ["reset-password", "user:list", "server:list"] {
+        // Run through `sh`: executing a file another thread may still hold open is `Text file busy`.
+        let output = Command::new("sh")
+            .arg(bin.join("openoxide"))
+            .arg(command)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LOG", machine.root.path().join("calls"))
+            .env("SWARM", "task")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).contains(&format!("[openoxide-entrypoint][{command}]")));
+        assert!(stderr(&output).contains("deprecated"), "{}", stderr(&output));
+    }
 }

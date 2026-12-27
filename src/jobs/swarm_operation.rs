@@ -1,5 +1,7 @@
+use laravel::cache;
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
+use laravel::time::ToSpan;
 use os::docker::core::types::{NodeRole, SwarmRole};
 use serde::{Deserialize, Serialize};
 
@@ -7,9 +9,10 @@ use crate::actions::server_leases;
 use crate::events::{AuditRecorded, SwarmAction, SwarmFailureCode, SwarmOperationChanged, SwarmPhase};
 use crate::models::{Server, ServerStatus, User};
 use crate::services::swarm::{self, JoinError, MoveBlock, NodeChange, NodeChangeError, RemoveNodeError};
-use crate::services::swarm_snapshots;
 
 const LEASE_SECONDS: i64 = 11 * 60;
+/// Like the lease, outlasts the job timeout.
+const LOCK_TTL_MINUTES: i64 = 11;
 
 /// One cluster mutation. Each runs as a queued job so it finishes even when the browser disconnects
 /// between, say, leaving one cluster and joining the next.
@@ -89,14 +92,16 @@ impl RunSwarmOperation {
         self.announce(SwarmPhase::Started).await;
 
         let outcome = match load(self.operation.server_id()).await {
-            Ok(_) => match server_leases::holding(self.operation.server_id(), LEASE_SECONDS, self.run()).await {
-                Ok(Some(outcome)) => outcome,
-                Ok(None) => Err(Failure::new(
-                    SwarmFailureCode::ServerBusy,
-                    "Another operation is running on this server. Retry when it finishes.",
-                )),
-                Err(error) => Err(Failure::remote(error.to_string())),
-            },
+            Ok(_) => {
+                match server_leases::holding(self.operation.server_id(), LEASE_SECONDS, self.run_in_cluster()).await {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) => Err(Failure::new(
+                        SwarmFailureCode::ServerBusy,
+                        "Another operation is running on this server. Retry when it finishes.",
+                    )),
+                    Err(error) => Err(Failure::remote(error.to_string())),
+                }
+            }
             Err(failure) => Err(failure),
         };
         self.settle(outcome).await;
@@ -170,7 +175,7 @@ impl RunSwarmOperation {
         ids.extend_from_slice(extra);
         ids.sort_unstable();
         ids.dedup();
-        if let Err(error) = swarm_snapshots::capture_with(&ids, cached).await {
+        if let Err(error) = swarm::snapshots::capture_with(&ids, cached).await {
             tracing::warn!(%error, "Could not refresh the Swarm snapshot after an operation");
         }
     }
@@ -193,6 +198,56 @@ impl RunSwarmOperation {
             },
         };
         send(event).await;
+    }
+
+    /// The clusters this operation changes: a move changes both the one left and the one joined. A
+    /// server with no recorded cluster stands for itself. Sorted, so two moves cannot refuse each other.
+    async fn cluster_locks(&self) -> Result<Vec<String>, Failure> {
+        let server = load(self.operation.server_id()).await?;
+        let mut keys = match &self.operation {
+            SwarmOperation::Join { manager_server_id, .. } => {
+                let manager = load(*manager_server_id).await?;
+                let mut keys = vec![cluster_lock(&manager)];
+                if server.swarm_cluster_id.is_some() {
+                    keys.push(cluster_lock(&server));
+                }
+                keys
+            }
+            _ => vec![cluster_lock(&server)],
+        };
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// Runs the operation while no other one changes its clusters, on this process or any other. The
+    /// server lease alone lets two managers of one cluster demote each other at once.
+    async fn run_in_cluster(&self) -> Result<Done, Failure> {
+        let keys = self.cluster_locks().await?;
+        let ran = match keys.as_slice() {
+            [first, rest @ ..] => cache::lock(first, LOCK_TTL_MINUTES.minutes())
+                .map_err(Failure::remote)?
+                .get(|| async {
+                    match rest.first() {
+                        Some(second) => {
+                            cache::lock(second, LOCK_TTL_MINUTES.minutes())?
+                                .get(|| async { Ok(self.run().await) })
+                                .await
+                        }
+                        None => Ok(Some(self.run().await)),
+                    }
+                })
+                .await
+                .map_err(Failure::remote)?
+                .flatten(),
+            [] => None,
+        };
+        ran.unwrap_or_else(|| {
+            Err(Failure::new(
+                SwarmFailureCode::ServerBusy,
+                "Another operation is changing this Swarm cluster. Retry when it finishes.",
+            ))
+        })
     }
 
     async fn run(&self) -> Result<Done, Failure> {
@@ -255,7 +310,7 @@ impl RunSwarmOperation {
         let previous_cluster_id = status.cluster_id.clone().or_else(|| server.swarm_cluster_id.clone());
         let node_id = status.node_id.clone().or_else(|| server.swarm_node_id.clone());
         // A manager recorded as online may not answer; the leave must not wait on it.
-        let survivor = match swarm::surviving_manager(&server).await {
+        let survivor = match swarm::surviving_manager(&server).await.map_err(Failure::remote)? {
             Some((survivor, docker)) if swarm::status(&docker).await.is_ok_and(|status| status.manager) => {
                 Some((survivor, docker))
             }
@@ -280,7 +335,7 @@ impl RunSwarmOperation {
 
         let mut done = Done::new(format!("{} left the Swarm.", server.name)).in_cluster(previous_cluster_id.clone());
         if let (Some(cluster_id), Some(node_id)) = (previous_cluster_id.as_deref(), node_id.as_deref()) {
-            done.cached = swarm_snapshots::forget_node(server.user_id, cluster_id, node_id)
+            done.cached = swarm::snapshots::forget_node(server.user_id, cluster_id, node_id)
                 .await
                 .map_err(Failure::remote)?;
         }
@@ -477,6 +532,13 @@ impl Failure {
 
     fn remote(message: impl ToString) -> Self {
         Self::new(SwarmFailureCode::RemoteFailed, message.to_string())
+    }
+}
+
+fn cluster_lock(server: &Server) -> String {
+    match &server.swarm_cluster_id {
+        Some(cluster_id) => format!("swarm.cluster.{cluster_id}"),
+        None => format!("swarm.server.{}", server.id),
     }
 }
 

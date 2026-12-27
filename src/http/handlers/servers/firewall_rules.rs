@@ -6,7 +6,7 @@ use laravel::prelude::*;
 use super::firewalls::{FirewallChanged, change};
 use crate::http::dto::firewall::{RemoveFirewallRule, StoreFirewallRule};
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::firewall_control::Operation;
+use crate::services::firewall::control::Operation;
 
 pub async fn store(
     Authenticated(user): Authenticated<User>,

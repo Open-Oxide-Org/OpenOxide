@@ -7,7 +7,7 @@ use app::actions::server_leases;
 use app::jobs::RunPackageOperation;
 use app::jobs::run_package_operation::resume_package_runs;
 use app::models::{AuditLog, PackageRunStatus, Server, ServerPackageRun, User};
-use app::services::server_inspection::{UpdateManager, parse_updates};
+use app::services::server::inspection::{UpdateManager, parse_updates};
 use laravel::model::update;
 use laravel::testing::prelude::*;
 use laravel::time::{Dates, ToSpan};

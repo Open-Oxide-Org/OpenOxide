@@ -1,7 +1,6 @@
 import type { ReactNode } from 'react';
 import { FileText } from 'lucide-react';
-import { TONE_STYLE } from '../../lib/deployment-format';
-import { cn } from '../../lib/utils';
+import { DotLabel } from '../ui/dot-label';
 import { SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 
 // The panel width and inset shared with the deployment logs sidebar.
@@ -21,23 +20,15 @@ export function VariablesSheetHeader({
     /** Further facts for the line under the title, led by whose variables these are. */
     children: ReactNode;
 }) {
-    const tone = state === 'saved' ? TONE_STYLE.success : TONE_STYLE.queued;
-
     return (
         <SheetHeader className="gap-2.5 border-b-0 pr-14 pb-4">
             <div className="flex flex-wrap items-center gap-2.5">
                 <SheetTitle>Environment variables</SheetTitle>
                 <span role="status">
                     {state && (
-                        <span
-                            className={cn(
-                                'inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium',
-                                tone.pill,
-                            )}
-                        >
-                            <span className={cn('size-1.5 rounded-full', tone.dot)} />
+                        <DotLabel tone={state === 'saved' ? 'success' : 'warning'} className="text-xs font-medium">
                             {state === 'saved' ? 'Saved' : 'Unsaved'}
-                        </span>
+                        </DotLabel>
                     )}
                 </span>
             </div>

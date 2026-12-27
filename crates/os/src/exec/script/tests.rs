@@ -756,7 +756,7 @@ fn test_file_write_escapes_multiline_literals() {
         .build_str();
 
     assert!(command.contains("printf '%b'"));
-    assert!(command.contains("global:\\n  sendAnonymousUsage: false\\nproviders:"));
+    assert!(command.contains(r"global:\\n  sendAnonymousUsage: false\\nproviders:"));
     assert!(!command.contains("global:\n"));
 }
 

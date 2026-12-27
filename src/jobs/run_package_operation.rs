@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use laravel::cache;
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
 use os::OsCli;
@@ -17,8 +16,9 @@ use crate::events::AuditRecorded;
 use crate::models::{PackageRunStatus, Server, ServerPackageRun, User};
 use crate::services::agent;
 use crate::services::log_files::{self, LogKind};
-use crate::services::package_control;
-use crate::services::server_inspection::{failure, updates_cache_key};
+use crate::services::server;
+use crate::services::server::inspection::failure;
+use crate::services::server::snapshot;
 
 const HOST_LOG_DIR: &str = "/var/log/openoxide";
 const CHUNK: u64 = 64 * 1024;
@@ -110,9 +110,9 @@ async fn note(run: &mut ServerPackageRun, text: &str) -> laravel::Result<()> {
 /// Checks the host again and starts the unit; `false` when the run ended here.
 async fn start(server: &Server, run: &mut ServerPackageRun) -> laravel::Result<bool> {
     let prepared: Result<(CommandExecutor, Option<PackageCommand>), String> = async {
-        let executor = package_control::executor(server).await?;
-        let manager = package_control::support(&executor).await?;
-        let command = package_control::command(&executor, manager, run.operation, &run.packages.0).await?;
+        let executor = server::packages::executor(server).await?;
+        let manager = server::packages::support(&executor).await?;
+        let command = server::packages::command(&executor, manager, run.operation, &run.packages.0).await?;
         Ok((executor, command))
     }
     .await;
@@ -240,7 +240,7 @@ async fn follow(server: &Server, mut run: ServerPackageRun) -> laravel::Result<(
         if executor.is_none() {
             // The route can change while a run lasts, such as when the agent restarts.
             let server = Server::query().find_or_fail(server.id).await?;
-            executor = package_control::executor(&server).await.ok();
+            executor = server::packages::executor(&server).await.ok();
         }
         let state = match &executor {
             Some(executor) => unit_state(executor, &run).await.ok(),
@@ -318,7 +318,7 @@ async fn finish(
     }
     run.status = status;
     server_leases::release(run.server_id, &lease_owner(run.id)).await?;
-    cache::forget(&updates_cache_key(run.server_id)).await?;
+    snapshot::invalidate(run.server_id).await?;
 
     let server = Server::query().find_or_fail(run.server_id).await?;
     let user = User::query().find_or_fail(run.user_id).await?;

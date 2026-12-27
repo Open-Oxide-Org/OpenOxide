@@ -350,3 +350,22 @@ async fn a_vault_provider_keeps_its_type_and_rejects_unusable_input(app: Applica
 
     Ok(())
 }
+
+#[laravel::test]
+async fn a_corrupt_config_is_reported_as_such_rather_than_as_a_missing_setting(
+    _app: Application,
+) -> laravel::Result<()> {
+    for (config_json, reason) in [("{\"project\":", "not valid JSON"), ("[1]", "not a JSON object")] {
+        let error = app::services::vault::test_connection(&app::services::vault::Connection {
+            provider_type: "DOPPLER",
+            api_url: None,
+            auth_token: "token",
+            namespace: None,
+            config_json: Some(config_json),
+        })
+        .await
+        .expect_err("corrupt config");
+        assert!(error.contains(reason), "{error}");
+    }
+    Ok(())
+}

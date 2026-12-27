@@ -1,0 +1,168 @@
+start: container start a
+start.sh: docker container start a
+stop: container stop a
+stop.sh: docker container stop a
+stop.argv: ["container", "stop", "a"]
+restart: container restart a
+restart.sh: docker container restart a
+restart.argv: ["container", "restart", "a"]
+pause: container pause a
+unpause: container unpause a
+kill: container kill a
+wait: container wait a
+port: container port a
+top: container top a
+rm: container rm --force --volumes --link a
+rm.sh: docker container rm --force 'a b'
+rename: container rename a b
+update: container update --memory 1m --memory 2m --cpus 1.50 --cpus 2 --restart always a
+inspect: container inspect --format {{.Id}} a b
+inspect.sh: docker container inspect a b
+create.print: docker container run --name n --hostname h --workdir /w --user u --network net --env K=V --env A=B --label l=1 --label m=2 --publish 1:2/tcp --sysctl s=1 --memory 1m --cpus 1.00 --restart no --memory-reservation 1m --stop-timeout 3 --log-driver json-file --health-cmd true --health-interval 1s --health-timeout 2s --health-retries 3 --platform linux/amd64 --entrypoint 'e f' --tty --interactive --detach --rm --privileged --cap-add A --cap-drop B --add-host h:1 --dns 1.1.1.1 --shm-size 1m --security-opt o --init --device /dev/x --network-alias al --pid host img c d
+create.argv: ["container", "run", "--name", "n", "--hostname", "h", "--workdir", "/w", "--user", "u", "--network", "net", "--env", "K=V", "--env", "A=B", "--label", "l=1", "--label", "m=2", "--publish", "1:2/tcp", "--sysctl", "s=1", "--memory", "1m", "--cpus", "1.00", "--restart", "no", "--memory-reservation", "1m", "--stop-timeout", "3", "--log-driver", "json-file", "--health-cmd", "true", "--health-interval", "1s", "--health-timeout", "2s", "--health-retries", "3", "--platform", "linux/amd64", "--entrypoint", "e f", "--tty", "--interactive", "--detach", "--rm", "--privileged", "--cap-add", "A", "--cap-drop", "B", "--add-host", "h:1", "--dns", "1.1.1.1", "--shm-size", "1m", "--security-opt", "o", "--init", "--device", "/dev/x", "--network-alias", "al", "--pid", "host", "img", "c", "d"]
+create.run: container run --name n --hostname h --workdir /w --user u --network net --env K=V --env A=B --label l=1 --label m=2 --publish 1:2/tcp --sysctl s=1 --memory 1m --cpus 1.00 --restart no --memory-reservation 1m --stop-timeout 3 --log-driver json-file --health-cmd true --health-interval 1s --health-timeout 2s --health-retries 3 --platform linux/amd64 --entrypoint e f --tty --interactive --detach --rm --privileged --cap-add A --cap-drop B --add-host h:1 --dns 1.1.1.1 --shm-size 1m --security-opt o --init --device /dev/x --network-alias al --pid host img c d
+exec.print: docker container exec -u u -w /w --env K=V -t -i -d a ls
+exec: container exec -u u -w /w --env K=V -t -i -d a ls
+logs.print: docker container logs --follow --timestamps --tail 1 --since s --until u a
+logs: container logs --follow --timestamps --tail 1 --since s --until u a
+stats: container stats --format {{json .}} --no-stream a b
+push: image push i
+push.sh: docker image push i
+image.rm: image rm --force i
+image.rm.sh: docker image rm --force i
+tag: image tag a b
+tag.sh: docker image tag a b
+history: image history i
+history.sh: docker image history i
+save: image save --output o i
+save.sh: docker image save --output o i
+load: image load --input f
+load.sh: docker image load --input f
+import: image import --message m s
+import.sh: docker image import --message m s
+pull.print: docker image pull --platform linux/arm64 --all-tags i
+pull: image pull --platform linux/arm64 --all-tags i
+build.print: docker image build --file D --tag t --target g --build-arg k=v --cache-from cf --cache-to ct --secret s --ssh h --no-cache --pull --platform linux/amd64 --label l=1 --progress plain ctx
+build: image build --file D --tag t --target g --build-arg k=v --cache-from cf --cache-to ct --secret s --ssh h --no-cache --pull --platform linux/amd64 --label l=1 --progress plain ctx
+image.ls: docker image ls --format '{{json .}}' --all --filter reference=r
+network.rm: network rm n
+network.connect: network connect n c
+network.connect.sh: docker network connect n c
+network.disconnect: network disconnect n c
+network.inspect: network inspect n
+network.inspect.sh: docker network inspect n
+network.ls: docker network ls --format '{{json .}}' --filter name=x
+network.create: docker network create --driver overlay --subnet s --gateway g --label l=1 --opt o=2 --attachable --internal --ipv6 --scope swarm n
+volume.rm: volume rm v
+volume.ls: docker volume ls --format '{{json .}}' --filter name=x
+volume.create: docker volume create --driver local --label l=1 --opt o=2 v
+service.create: service create --name n --replicas 2 --env K=V img
+service.create.sh: docker service create --name n --replicas 2 --env K=V img
+service.rm: service rm s
+service.rm.sh: docker service rm s
+service.inspect: service inspect s
+service.inspect.sh: docker service inspect s
+service.ls: service ls --filter id=1 --filter name=x
+service.ls.sh: docker service ls --filter id=1 --filter name=x
+service.ls.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1): service ls --filter id=1 --filter name=x --format {{json .}}
+service.ps: service ps --filter id=1 --filter name=x --no-trunc --format f s
+service.ps.sh: docker service ps --filter id=1 --filter name=x --no-trunc s
+service.ps.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1): service ps --filter id=1 --filter name=x --no-trunc --format {{json .}} s
+service.logs: service logs --follow --timestamps --since s --no-task-ids --tail 1 s
+service.logs.sh: docker service logs --follow --timestamps --since s --no-task-ids --tail 1 s
+service.logs.stream: Stdout([115, 101, 114, 118, 105, 99, 101, 32, 108, 111, 103, 115, 32, 45, 45, 102, 111, 108, 108, 111, 119, 32, 45, 45, 116, 105, 109, 101, 115, 116, 97, 109, 112, 115, 32, 45, 45, 115, 105, 110, 99, 101, 32, 115, 32, 45, 45, 110, 111, 45, 116, 97, 115, 107, 45, 105, 100, 115, 32, 45, 45, 116, 97, 105, 108, 32, 49, 32, 115, 10]);
+scale: service scale --detach a=1 b=2
+scale.sh: docker service scale a=1
+rollback: service rollback --detach s
+rollback.sh: docker service rollback s
+update.argv: ["service", "update", "--image", "i", "--replicas", "1", "--force", "--label-add", "a=1", "--label-rm", "b", "--env-add", "c=2", "--env-rm", "d", "--limit-memory", "1m", "--update-parallelism", "1", "--update-delay", "1s", "--update-order", "start-first", "--update-failure-action", "rollback", "--rollback-order", "stop-first", "--rollback-parallelism", "2", "--rollback-delay", "2s", "--network-add", "n1", "--network-rm", "n2", "--constraint-add", "c1", "--constraint-rm", "c2", "--publish-add", "published=80,target=81,protocol=tcp,mode=ingress", "--publish-rm", "82/tcp", "--mount-add", "type=tmpfs,target=/t", "--mount-rm", "/t", "--config-add", "source=p", "--config-rm", "p", "--secret-add", "source=p", "--secret-rm", "p", "--placement-pref-add", "spread=node.labels.z", "--placement-pref-rm", "spread=node.labels.z", "--limit-cpu", "1", "--reserve-cpu", "2", "--reserve-memory", "3m", "--health-cmd", "h", "--health-interval", "1s", "--health-timeout", "2s", "--health-retries", "3", "--health-start-period", "4s", "--with-registry-auth", "--detach", "s"]
+update.sh: docker service update --image i --replicas 1 --force --label-add a=1 --label-rm b --env-add c=2 --env-rm d --limit-memory 1m --update-parallelism 1 --update-delay 1s --update-order start-first --update-failure-action rollback --rollback-order stop-first --rollback-parallelism 2 --rollback-delay 2s --network-add n1 --network-rm n2 --constraint-add c1 --constraint-rm c2 --publish-add published=80,target=81,protocol=tcp,mode=ingress --publish-rm 82/tcp --mount-add type=tmpfs,target=/t --mount-rm /t --config-add source=p --config-rm p --secret-add source=p --secret-rm p --placement-pref-add spread=node.labels.z --placement-pref-rm spread=node.labels.z --limit-cpu 1 --reserve-cpu 2 --reserve-memory 3m --health-cmd h --health-interval 1s --health-timeout 2s --health-retries 3 --health-start-period 4s --with-registry-auth --detach s
+update: service update --image i --replicas 1 --force --label-add a=1 --label-rm b --env-add c=2 --env-rm d --limit-memory 1m --update-parallelism 1 --update-delay 1s --update-order start-first --update-failure-action rollback --rollback-order stop-first --rollback-parallelism 2 --rollback-delay 2s --network-add n1 --network-rm n2 --constraint-add c1 --constraint-rm c2 --publish-add published=80,target=81,protocol=tcp,mode=ingress --publish-rm 82/tcp --mount-add type=tmpfs,target=/t --mount-rm /t --config-add source=p --config-rm p --secret-add source=p --secret-rm p --placement-pref-add spread=node.labels.z --placement-pref-rm spread=node.labels.z --limit-cpu 1 --reserve-cpu 2 --reserve-memory 3m --health-cmd h --health-interval 1s --health-timeout 2s --health-retries 3 --health-start-period 4s --with-registry-auth --detach s
+promote: node promote n
+demote: node demote n
+node.rm: node rm --force n
+node.rm.print: docker node rm --force n
+node.rm.sh: docker node rm n
+node.ls: node ls --filter id=1 --filter name=x
+node.ls.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected ident at line 1 column 2): node ls --filter id=1 --filter name=x --format {{json .}}
+node.ps: node ps --filter id=1 --filter name=x n
+node.ps.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected ident at line 1 column 2): node ps --filter id=1 --filter name=x --format {{json .}} n
+node.update.print: docker node update --availability drain --role manager --label-add a=1 --label-rm b n
+node.update.sh: docker node update --availability drain --role manager --label-add a=1 --label-rm b n
+node.update: node update --availability drain --role manager --label-add a=1 --label-rm b n
+init: swarm init --advertise-addr a --listen-addr l --force-new-cluster --data-path-port 1 --default-addr-pool p --default-addr-pool-mask-length 24
+init.sh: docker swarm init --advertise-addr a --listen-addr l --force-new-cluster --data-path-port 1 --default-addr-pool p --default-addr-pool-mask-length 24
+join: swarm join --token t --advertise-addr a --listen-addr l --data-path-port 1 r:1
+leave: swarm leave --force
+leave.print: docker swarm leave --force
+leave.sh: docker swarm leave
+swarm.update: swarm update --autolock=true --task-history-limit 1 --cert-expiry 1h --snapshot-interval 2 --dispatcher-heartbeat 5s
+ca: swarm ca --rotate --detach --cert-expiry 1h --external-ca url=u --ca-cert c --ca-key k
+active: info --format {{.Swarm.LocalNodeState}}
+active.sh: docker info --format '{{.Swarm.LocalNodeState}}' | grep -q '^active$'
+stack.rm: stack rm s
+stack.rm.sh: docker stack rm s
+stack.config: stack config --compose-file f
+stack.config.sh: docker stack config --compose-file f
+stack.ls: stack ls
+stack.ls.sh: docker stack ls
+stack.ls.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1): stack ls --format {{json .}}
+stack.ps: stack ps --filter id=1 --filter name=x s
+stack.ps.sh: docker stack ps --filter id=1 --filter name=x s
+stack.ps.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1): stack ps --filter id=1 --filter name=x --format {{json .}} s
+stack.services: stack services --format f s
+stack.services.sh: docker stack services s
+stack.deploy: ["stack", "deploy", "--compose-file", "f", "--with-registry-auth", "--prune", "--resolve-image", "never", "--x", "s"]
+secret.rm: secret rm s
+secret.ls: secret ls --filter name=x
+secret.ls.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1): secret ls --filter id=1 --format {{json .}}
+secret.create: secret create --label a=1 s -
+config.rm: config rm c
+config.ls: config ls --filter name=x
+config.ls.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1): config ls --filter id=1 --format {{json .}}
+config.create: config create --label a=1 c -
+events: Stdout([115, 121, 115, 116, 101, 109, 32, 101, 118, 101, 110, 116, 115, 32, 45, 45, 102, 105, 108, 116, 101, 114, 32, 102, 32, 45, 45, 115, 105, 110, 99, 101, 32, 115, 32, 45, 45, 117, 110, 116, 105, 108, 32, 117, 32, 45, 45, 102, 111, 114, 109, 97, 116, 32, 120, 10]);
+info: encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1
+up.sh: docker compose --profile q --project-name p --env-file e --file f up s --detach --build --pull always --no-build --no-deps --remove-orphans --force-recreate --no-recreate --no-start --quiet-pull --abort-on-container-exit --wait --timeout 1 --scale s=2
+up: compose --profile q --project-name p --env-file e --file f up s --detach --build --pull always --no-build --no-deps --remove-orphans --force-recreate --no-recreate --no-start --quiet-pull --abort-on-container-exit --wait --timeout 1 --scale s=2
+up.print: docker compose up --detach
+up.stream: Stdout([99, 111, 109, 112, 111, 115, 101, 32, 117, 112, 10]);
+down.sh: docker compose --profile q --project-name p --env-file e --file f down --volumes --remove-orphans --rmi all --timeout 1
+down: compose --profile q --project-name p --env-file e --file f down --volumes --remove-orphans --rmi all --timeout 1
+down.print: docker compose down
+compose.build.sh: docker compose --profile q --project-name p --env-file e --file f build s --no-cache --pull --quiet --build-arg k=v --ssh h --progress plain
+compose.build: compose --profile q --project-name p --env-file e --file f build s --no-cache --pull --quiet --build-arg k=v --ssh h --progress plain
+compose.build.stream: Stdout([99, 111, 109, 112, 111, 115, 101, 32, 98, 117, 105, 108, 100, 10]);
+compose.pull.sh: docker compose --profile q --project-name p --env-file e --file f pull s --ignore-pull-failures --parallel
+compose.pull: compose --profile q --project-name p --env-file e --file f pull s --ignore-pull-failures --parallel
+compose.pull.stream: Stdout([99, 111, 109, 112, 111, 115, 101, 32, 112, 117, 108, 108, 10]);
+compose.push.sh: docker compose --profile q --project-name p --env-file e --file f push s --ignore-push-failures
+compose.push: compose --profile q --project-name p --env-file e --file f push s --ignore-push-failures
+compose.push.stream: Stdout([99, 111, 109, 112, 111, 115, 101, 32, 112, 117, 115, 104, 10]);
+compose.start.sh: docker compose --profile q --project-name p --env-file e --file f start s
+compose.start: compose --profile q --project-name p --env-file e --file f start s
+compose.stop.sh: docker compose --profile q --project-name p --env-file e --file f stop s --timeout 1
+compose.stop: compose --profile q --project-name p --env-file e --file f stop s --timeout 1
+compose.rm.sh: docker compose --profile q --project-name p --env-file e --file f rm s --force --stop -v
+compose.rm: compose --profile q --project-name p --env-file e --file f rm s --force --stop -v
+compose.restart.sh: docker compose --profile q --project-name p --env-file e --file f restart a b --timeout 1
+compose.restart: compose --profile q --project-name p --env-file e --file f restart a b --timeout 1
+compose.restart.print: docker compose restart a
+compose.config.sh: docker compose --profile q --project-name p --env-file e --file f config --hash h --no-interpolate --quiet --services --volumes
+compose.config: compose --profile q --project-name p --env-file e --file f config --hash h --no-interpolate --quiet --services --volumes
+compose.config.json: failed to execute command: encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1
+compose.ps.sh: docker compose --profile q --project-name p --env-file e --file f ps --all s --filter f --status t --quiet --services
+compose.ps: compose --profile q --project-name p --env-file e --file f ps --all s --filter f --status t --quiet --services
+compose.ps.print: docker compose ps
+compose.ps.json: encountered unexpected or invalid data: unreadable docker output row (encountered unexpected or invalid data: command output parsing failed: at `.`: expected value at line 1 column 1): compose --profile q --project-name p --env-file e --file f ps --format json
+compose.exec.sh: docker compose --profile q --project-name p --env-file e --file f exec --detach --env k=v --user u --workdir /w --privileged --index 1 s
+compose.exec: compose --profile q --project-name p --env-file e --file f exec --detach --env k=v --user u --workdir /w --privileged --index 1 s ls
+compose.exec.stream: Stdout([99, 111, 109, 112, 111, 115, 101, 32, 45, 45, 112, 114, 111, 102, 105, 108, 101, 32, 113, 32, 45, 45, 112, 114, 111, 106, 101, 99, 116, 45, 110, 97, 109, 101, 32, 112, 32, 45, 45, 101, 110, 118, 45, 102, 105, 108, 101, 32, 101, 32, 45, 45, 102, 105, 108, 101, 32, 102, 32, 101, 120, 101, 99, 32, 45, 45, 100, 101, 116, 97, 99, 104, 32, 45, 45, 101, 110, 118, 32, 107, 61, 118, 32, 45, 45, 117, 115, 101, 114, 32, 117, 32, 45, 45, 119, 111, 114, 107, 100, 105, 114, 32, 47, 119, 32, 45, 45, 112, 114, 105, 118, 105, 108, 101, 103, 101, 100, 32, 45, 45, 105, 110, 100, 101, 120, 32, 49, 32, 115, 32, 108, 115, 10]);
+compose.run.sh: docker compose --profile q --project-name p --env-file e --file f run --build --detach --entrypoint e --env k=v --publish 1 --rm --service-ports --user u --workdir /w --volume v s
+compose.run: compose --profile q --project-name p --env-file e --file f run --build --detach --entrypoint e --env k=v --publish 1 --rm --service-ports --user u --workdir /w --volume v s ls
+compose.run.stream: Stdout([99, 111, 109, 112, 111, 115, 101, 32, 45, 45, 112, 114, 111, 102, 105, 108, 101, 32, 113, 32, 45, 45, 112, 114, 111, 106, 101, 99, 116, 45, 110, 97, 109, 101, 32, 112, 32, 45, 45, 101, 110, 118, 45, 102, 105, 108, 101, 32, 101, 32, 45, 45, 102, 105, 108, 101, 32, 102, 32, 114, 117, 110, 32, 45, 45, 98, 117, 105, 108, 100, 32, 45, 45, 100, 101, 116, 97, 99, 104, 32, 45, 45, 101, 110, 116, 114, 121, 112, 111, 105, 110, 116, 32, 101, 32, 45, 45, 101, 110, 118, 32, 107, 61, 118, 32, 45, 45, 112, 117, 98, 108, 105, 115, 104, 32, 49, 32, 45, 45, 114, 109, 32, 45, 45, 115, 101, 114, 118, 105, 99, 101, 45, 112, 111, 114, 116, 115, 32, 45, 45, 117, 115, 101, 114, 32, 117, 32, 45, 45, 119, 111, 114, 107, 100, 105, 114, 32, 47, 119, 32, 45, 45, 118, 111, 108, 117, 109, 101, 32, 118, 32, 115, 32, 108, 115, 10]);
+compose.logs.sh: docker compose --profile q --project-name p --env-file e --file f --project-directory /d logs --follow --tail 1 --timestamps --no-color --since s --until u s
+compose.logs.print: docker compose --profile q --project-name p --env-file e --file f --project-directory /d logs --follow --tail 1 --timestamps --no-color --since s --until u s
+compose.logs: compose --profile q --project-name p --env-file e --file f --project-directory /d logs --follow --tail 1 --timestamps --no-color --since s --until u s
+custom.argv: ["compose", "--project-name", "p", "--env-file", "e", "--file", "f", "x", "y"]
+custom: compose --project-name p --env-file e --file f x y

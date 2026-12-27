@@ -52,6 +52,7 @@ import { Disclosure, SHEET_INPUT_CLS, SheetField, SwitchRow } from '../component
 import { Button } from '../components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../components/ui/dropdown';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../components/ui/sheet';
+import { DotLabel, type DotTone } from '../components/ui/dot-label';
 import {
     DataTable,
     PaginationFooter,
@@ -62,7 +63,6 @@ import {
     CellTitle,
     CellIcon,
     Chip,
-    StatusBadge,
 } from '../components/ui/table';
 import { allOption } from '../components/shared/OptionIcons';
 
@@ -178,13 +178,13 @@ const KIND_NAMES: Record<GitProviderKind, string> = {
 const defaultUrl = (kind: GitProviderKind) => `https://${kind}.${kind === 'bitbucket' ? 'org' : 'com'}`;
 
 // Bitbucket has no sign-in step, so saved credentials prove nothing until a test passes.
-function connectionState(p: GitProviderItem): { ok: boolean; label: string } {
-    if (!p.configured) return { ok: false, label: 'Action required' };
-    if (p.last_test_status === 'failed') return { ok: false, label: 'Test failed' };
+function connectionState(p: GitProviderItem): { tone: DotTone; label: string } {
+    if (!p.configured) return { tone: 'warning', label: 'Action required' };
+    if (p.last_test_status === 'failed') return { tone: 'danger', label: 'Test failed' };
     if (p.provider_type === 'bitbucket' && p.last_test_status !== 'succeeded') {
-        return { ok: false, label: 'Not verified' };
+        return { tone: 'warning', label: 'Not verified' };
     }
-    return { ok: true, label: 'Connected' };
+    return { tone: 'success', label: 'Connected' };
 }
 
 function ProviderIcon({ p, className }: { p: GitProviderItem; className: string }) {
@@ -599,9 +599,9 @@ export default function GitProviders({
 
     return (
         <>
-            <Head title="Git Providers" />
+            <Head title="Git" />
             <SectionHeader
-                title="Git Providers"
+                title="Git"
                 description={`Connect ${supported} once and every project reuses the authorization for repository deployments and webhooks.`}
                 action={
                     <DropdownMenu>
@@ -761,11 +761,7 @@ export default function GitProviders({
                                         <span className="truncate">{hostLine(p)}</span>
                                     </CardBody>
                                     <CardFooter at={p.updated_at ?? p.created_at}>
-                                        <span
-                                            aria-hidden
-                                            className={`size-1.5 shrink-0 rounded-full ${connectionState(p).ok ? 'bg-emerald-500' : 'bg-amber-500'}`}
-                                        />
-                                        <span className="truncate">{connectionState(p).label}</span>
+                                        <DotLabel tone={connectionState(p).tone}>{connectionState(p).label}</DotLabel>
                                     </CardFooter>
                                 </ViewCard>
                             );
@@ -810,9 +806,7 @@ export default function GitProviders({
                                         <Chip>{GIT_PROVIDER_LABELS[p.provider_type] || p.provider_type}</Chip>
                                     </Td>
                                     <Td>
-                                        <StatusBadge tone={connectionState(p).ok ? 'success' : 'warning'}>
-                                            {connectionState(p).label}
-                                        </StatusBadge>
+                                        <DotLabel tone={connectionState(p).tone}>{connectionState(p).label}</DotLabel>
                                     </Td>
                                     <Td align="right">
                                         <RowMenu

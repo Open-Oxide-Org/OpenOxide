@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{DockerCli, DockerExitStatus, DockerResult, DockerStreamEvent, core::ArgBuilder};
 use tokio::sync::mpsc;
 
@@ -23,26 +24,6 @@ impl<'a> LogsBuilder<'a> {
         self
     }
 
-    pub fn follow(mut self) -> Self {
-        self.args.flag("--follow");
-        self
-    }
-    pub fn timestamps(mut self) -> Self {
-        self.args.flag("--timestamps");
-        self
-    }
-    pub fn tail(mut self, n: usize) -> Self {
-        self.args.pair("--tail", n.to_string());
-        self
-    }
-    pub fn since(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--since", v.into());
-        self
-    }
-    pub fn until(mut self, v: impl Into<String>) -> Self {
-        self.args.pair("--until", v.into());
-        self
-    }
     pub fn build_command_args(&self) -> Vec<String> {
         let mut a = ArgBuilder::cmd(&[self.kind, "logs"]);
         a.inherit_meta(&self.args);
@@ -80,3 +61,13 @@ impl<'a> LogsBuilder<'a> {
     }
 }
 crate::impl_builder_opts!(LogsBuilder);
+
+docker_cmd! {
+    impl LogsBuilder {
+        flag follow = "--follow";
+        flag timestamps = "--timestamps";
+        display tail(usize) = "--tail";
+        text since = "--since";
+        text until = "--until";
+    }
+}

@@ -3,15 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use os::docker::DockerCli;
 use os::docker::core::types::NodeAvailability;
+use os::docker::error::{DockerObject, is_missing, message_is_missing};
 use os::docker::query::filter::ContainerFilter;
+use os::docker::{DockerCli, TaskState};
 use os::exec::ExecError;
 use serde_json::Value;
 use serde_yaml_ng::{Mapping, Value as Yaml};
 use tokio::time::Instant;
 
+use super::error::DeployError;
 use super::plan::ComposePlan;
+use super::retry;
 use super::secrets::parse_env_pairs;
 use super::swarm::converge::{
     DEFAULT_POLL_INTERVAL_MS, ServiceSnapshot, UpdateState, failure_message, update_timeout_ms,
@@ -136,26 +139,32 @@ pub fn stack_env(env_file: &str) -> Vec<(String, String)> {
 pub(super) async fn remove_previous(docker: &DockerCli, stack: &str, log: &mut DeployLog) -> Result<(), String> {
     let prefix = format!("{stack}_");
     let belongs = |names: &[String]| names.iter().any(|name| name.starts_with(&prefix));
-    if stack_services(docker, stack).await.is_ok_and(|names| belongs(&names)) {
-        log.step(format!("Removing the Swarm stack {stack}")).await;
-        docker
-            .stacks()
-            .remove(stack)
-            .run()
-            .await
-            .map_err(|e| format!("docker stack rm failed: {e}"))?;
-        // Swarm tears down tasks and networks after the command returns.
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if stack_containers(docker, stack, None)
-                .await
-                .is_ok_and(|names| !belongs(&names))
-            {
-                break;
-            }
+    let services = match stack_services(docker, stack).await {
+        Ok(services) => services,
+        Err(error) if error.to_string().to_lowercase().contains("not a swarm manager") => return Ok(()),
+        Err(error) => return Err(format!("Could not check for the Swarm stack {stack}: {error}")),
+    };
+    if !belongs(&services) {
+        return Ok(());
+    }
+    log.step(format!("Removing the Swarm stack {stack}")).await;
+    docker
+        .stacks()
+        .remove(stack)
+        .run()
+        .await
+        .map_err(|e| format!("docker stack rm failed: {e}"))?;
+    // Swarm tears down tasks and networks after the command returns.
+    let mut left = String::new();
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match stack_containers(docker, stack, None).await {
+            Ok(names) if !belongs(&names) => return Ok(()),
+            Ok(_) => left = "its tasks are still running".to_string(),
+            Err(error) => left = format!("its tasks could not be listed ({error})"),
         }
     }
-    Ok(())
+    Err(format!("The Swarm stack {stack} was removed, but after 30s {left}."))
 }
 
 /// `docker compose up` reuses an existing container as-is, so one still attached to a network that
@@ -192,7 +201,9 @@ pub(super) async fn deploy(
         .run()
         .await
         .map_err(|e| format!("docker compose down failed: {e}"))?;
-    let before = observe_previous(docker, &plan.project).await;
+    let before = observe_previous(docker, &plan.project)
+        .await
+        .map_err(|e| format!("Could not read the stack's current state: {e}"))?;
     log.step(format!("Running docker stack deploy {}", plan.project)).await;
     let mut deploy = docker.stacks().deploy(&plan.project).compose_file(&plan.file);
     for file in overrides {
@@ -228,16 +239,24 @@ struct Before {
     task_ids: BTreeSet<String>,
 }
 
-async fn observe_previous(docker: &DockerCli, stack: &str) -> BTreeMap<String, Before> {
+async fn observe_previous(docker: &DockerCli, stack: &str) -> Result<BTreeMap<String, Before>, String> {
     let mut before = BTreeMap::new();
-    for name in stack_services(docker, stack).await.unwrap_or_default() {
-        let update_started_at = docker
-            .services()
-            .inspect_raw(&name)
-            .await
-            .ok()
-            .and_then(|raw| ServiceSnapshot::from_inspect(first(&raw)).update_started_at);
-        let tasks = rollout::tasks(docker, &name).await.unwrap_or_default();
+    let names = stack_services(docker, stack)
+        .await
+        .map_err(|e| format!("docker stack services failed: {e}"))?;
+    for name in names {
+        // A service removed since the listing has no previous state; any other failure is unknown state.
+        let raw = match docker.services().inspect_raw(&name).await {
+            Ok(raw) => raw,
+            Err(error) if is_missing(&error, DockerObject::Service, &name) => continue,
+            Err(error) => return Err(format!("docker service inspect of {name} failed: {error}")),
+        };
+        let update_started_at = ServiceSnapshot::from_inspect(first(&raw)).update_started_at;
+        let tasks = match rollout::tasks(docker, &name).await {
+            Ok(tasks) => tasks,
+            Err(error) if message_is_missing(&error, DockerObject::Service, &name) => continue,
+            Err(error) => return Err(error),
+        };
         let task_ids = tasks.into_iter().map(|task| task.id).collect();
         before.insert(
             name,
@@ -247,7 +266,7 @@ async fn observe_previous(docker: &DockerCli, stack: &str) -> BTreeMap<String, B
             },
         );
     }
-    before
+    Ok(before)
 }
 
 fn first(inspect: &Value) -> &Value {
@@ -287,20 +306,13 @@ struct Health {
     timeout_ms: u64,
 }
 
-fn state_word(task: &Task) -> String {
-    task.current_state
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_lowercase()
-}
-
 async fn health(docker: &DockerCli, name: &str, before: &Before, watched: &mut Watched) -> Result<Health, String> {
-    let raw = docker
-        .services()
-        .inspect_raw(name)
+    let raw = retry::transient(|| async { docker.services().inspect_raw(name).await })
         .await
-        .map_err(|e| format!("docker service inspect of {name} failed: {e}"))?;
+        .map_err(|source| DeployError::NamedServiceInspect {
+            name: name.to_string(),
+            source,
+        })?;
     let inspect = first(&raw);
     let spec = &inspect["Spec"];
     let snapshot = ServiceSnapshot::from_inspect(inspect);
@@ -313,7 +325,11 @@ async fn health(docker: &DockerCli, name: &str, before: &Before, watched: &mut W
 
     let tasks = rollout::tasks(docker, name).await.unwrap_or_default();
     for task in &tasks {
-        if matches!(state_word(task).as_str(), "failed" | "rejected") && !before.task_ids.contains(&task.id) {
+        if matches!(
+            TaskState::parse(&task.current_state),
+            TaskState::Failed | TaskState::Rejected
+        ) && !before.task_ids.contains(&task.id)
+        {
             watched.failed.insert(task.id.clone());
             let error = task.error.trim();
             if !error.is_empty() {
@@ -325,10 +341,13 @@ async fn health(docker: &DockerCli, name: &str, before: &Before, watched: &mut W
         .iter()
         .filter(|task| task.desired_state.eq_ignore_ascii_case("running"))
         .collect();
-    let running = wanted.iter().filter(|task| state_word(task) == "running").count() as u64;
+    let running = wanted
+        .iter()
+        .filter(|task| TaskState::parse(&task.current_state) == TaskState::Running)
+        .count() as u64;
     let completed = tasks
         .iter()
-        .filter(|task| state_word(task) == "complete")
+        .filter(|task| TaskState::parse(&task.current_state) == TaskState::Complete)
         .map(|task| task.name.as_str())
         .collect::<BTreeSet<_>>()
         .len() as u64;
@@ -462,7 +481,8 @@ pub async fn stack_services(docker: &DockerCli, stack: &str) -> Result<Vec<Strin
         .stdout
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        // The CLI's notice for an empty stack is on stderr, which some transports merge into stdout.
+        .filter(|line| !line.is_empty() && !line.starts_with("Nothing found in stack:"))
         .map(str::to_string)
         .collect())
 }

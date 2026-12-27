@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+pub mod files;
+
 use laravel::config::filesystems::S3Disk;
 use laravel::storage::{self, Disk};
 use laravel::stream::TryStreamExt;
@@ -11,10 +13,15 @@ const PROBE_BODY: &str = "openoxide connection test";
 /// Lists the bucket, then writes, reads back and removes one small object: what backups, restores
 /// and retention need.
 pub async fn probe_bucket(destination: &S3Destination) -> Result<(), String> {
-    let disk = storage::build(disk_config(destination)).map_err(|e| format!("Invalid S3 configuration: {e}"))?;
+    let disk = disk(destination)?;
     tokio::time::timeout(PROBE_TIMEOUT, exercise(&disk))
         .await
         .unwrap_or_else(|_| Err(format!("S3 connection timed out after {}s.", PROBE_TIMEOUT.as_secs())))
+}
+
+/// A disk on the destination's bucket.
+pub fn disk(destination: &S3Destination) -> Result<Disk, String> {
+    storage::build(disk_config(destination)).map_err(|e| format!("Invalid S3 configuration: {e}"))
 }
 
 fn disk_config(destination: &S3Destination) -> S3Disk {

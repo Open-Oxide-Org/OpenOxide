@@ -11,7 +11,7 @@ import { Checkbox } from '../components/ui/checkbox';
 import { Input } from '../components/ui/input';
 import { SearchSelect } from '../components/ui/search-select';
 import { Switch } from '../components/ui/switch';
-import { StatusBadge } from '../components/ui/table';
+import { DotLabel } from '../components/ui/dot-label';
 import { cronError, describeCron } from '../lib/cron';
 import { formatWhen, fullDate } from '../lib/deployment-format';
 import { cn } from '../lib/utils';
@@ -44,7 +44,7 @@ const RUN_STATUS = {
     running: { tone: 'info', label: 'Running' },
     succeeded: { tone: 'success', label: 'Succeeded' },
     failed: { tone: 'danger', label: 'Failed' },
-    cancelled: { tone: 'neutral', label: 'Cancelled' },
+    cancelled: { tone: 'muted', label: 'Cancelled' },
 } as const;
 
 function CardHeader({ title, children }: { title: string; children?: ReactNode }) {
@@ -74,9 +74,9 @@ function StatusCard({ backup, destination }: { backup: Backup | null; destinatio
     return (
         <section className={CARD}>
             <CardHeader title="Backup status">
-                <StatusBadge tone={status ? status.tone : 'neutral'}>
+                <DotLabel className="shrink-0 text-xs" tone={status ? status.tone : 'muted'}>
                     {status ? status.label : backup ? 'No runs yet' : 'Not set up'}
-                </StatusBadge>
+                </DotLabel>
             </CardHeader>
             <dl className="divide-y divide-border/60 px-5 py-1.5">
                 <Row label="Last run" title={fullDate(backup?.last_run_at)}>
@@ -290,7 +290,7 @@ export default function PanelBackup({
                                             Not encrypted: the archive holds private keys in readable form. Turn on
                                             encryption under{' '}
                                             <Link href="/destinations" className="underline underline-offset-2">
-                                                S3 Destinations
+                                                Storage
                                             </Link>
                                             .
                                         </p>

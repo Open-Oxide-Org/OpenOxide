@@ -9,7 +9,7 @@ use crate::mail::WorkspaceInvited;
 use crate::models::{
     ActiveWorkspace, InvitationStatus, MailProvider, User, Workspace, WorkspaceInvitation, WorkspaceRole,
 };
-use crate::services::mail;
+use crate::services::notifications;
 
 /// A provider may answer with a whole page, and the reason is shown in a toast.
 const FAILURE_LENGTH: usize = 300;
@@ -129,7 +129,7 @@ async fn email_invitation(
     let email = laravel::mail::render(WorkspaceInvited::new(invitation, workspace, inviter))
         .map_err(|error| format!("Could not build the email: {error}"))?;
 
-    mail::send_through(provider, &invitation.email, &email)
+    notifications::mail::send_through(provider, &invitation.email, &email)
         .await
         .map_err(|reason| reason.chars().take(FAILURE_LENGTH).collect())
 }

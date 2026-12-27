@@ -21,5 +21,5 @@ fn mysqldump_backup_shape() {
 fn password_token_quote_is_escape_safe() {
     // Gate G3: a `'` in the password must not break out of its token.
     let cmd = MysqlAdminBuilder::new().password("a'b").ping().build_str();
-    assert_eq!(cmd, "mysqladmin '--password=a'\\''b' 'ping'");
+    assert_eq!(cmd, r#"mysqladmin "--password=a'b" 'ping'"#);
 }

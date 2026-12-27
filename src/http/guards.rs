@@ -1,9 +1,12 @@
+use axum::Extension;
 use laravel::auth::RequestGuard;
 use laravel::container::singleton;
+use laravel::http::{Next, Request, Response, StatusCode, middleware};
 use laravel::model::update;
 use laravel::prelude::*;
 
-use crate::models::{ApiToken, McpScope, User, Workspace};
+use crate::http::dto::errors::ApiError;
+use crate::models::{ApiToken, TokenKind, TokenScope, User, Workspace};
 
 /// Guards `/api/v1` with the bearer tokens users issue under account settings.
 #[singleton]
@@ -16,15 +19,49 @@ impl RequestGuard for ApiGuard {
         let Some(token) = find_token(request).await? else {
             return Ok(None);
         };
-        // A scoped token is for MCP only: here it could do anything its owner can.
-        if token.scopes.is_some() {
+        if token.kind != TokenKind::Api {
             return Ok(None);
         }
         let Some(user) = User::find(token.user_id).await? else {
             return Ok(None);
         };
-        pin_workspace(user, token.workspace_id).await
+        let Some(user) = pin_workspace(user, token.workspace_id).await? else {
+            return Ok(None);
+        };
+
+        request.extensions_mut().insert(ApiAccess(token));
+
+        Ok(Some(user))
     }
+}
+
+/// The API token behind this request.
+#[derive(Clone)]
+pub struct ApiAccess(pub ApiToken);
+
+impl ApiAccess {
+    pub fn allows(&self, scope: TokenScope) -> bool {
+        self.0.granted_scopes().contains(&scope)
+    }
+}
+
+/// Refuses an API token that was not given `scope`. Goes on every `/api/v1` route behind [`ApiGuard`].
+#[middleware]
+pub async fn require_scope(
+    Extension(access): Extension<ApiAccess>,
+    request: Request,
+    next: Next,
+    scope: TokenScope,
+) -> laravel::Result<Response> {
+    if !access.allows(scope) {
+        return Err(ApiError::response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            format!("This token needs the `{}` scope.", scope.name()),
+        ));
+    }
+
+    Ok(next.run(request).await)
 }
 
 /// What the MCP token behind this request may do, and where.
@@ -33,10 +70,10 @@ pub struct McpAccess {
     pub token_id: u64,
     pub token_name: String,
     pub workspace_id: u64,
-    pub scopes: Vec<McpScope>,
+    pub scopes: Vec<TokenScope>,
 }
 
-/// Guards `/mcp`: only scoped tokens that belong to a workspace.
+/// Guards `/mcp`: only MCP tokens that belong to a workspace.
 #[singleton]
 pub struct McpGuard;
 
@@ -46,7 +83,7 @@ impl RequestGuard for McpGuard {
     async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         let challenge = || laravel::abort(401).with_header("WWW-Authenticate", "Bearer");
         let token = find_token(request).await?.ok_or_else(challenge)?;
-        let (Some(scopes), Some(workspace_id)) = (token.scopes, token.workspace_id) else {
+        let (TokenKind::Mcp, Some(scopes), Some(workspace_id)) = (token.kind, token.scopes, token.workspace_id) else {
             return Err(challenge());
         };
         let user = User::find(token.user_id).await?.ok_or_else(challenge)?;
@@ -74,6 +111,9 @@ async fn find_token(request: &Request) -> laravel::Result<Option<ApiToken>> {
     else {
         return Ok(None);
     };
+    if token.is_expired() {
+        return Ok(None);
+    }
     // Written at most once a minute, so a busy client does not write on every request.
     if token
         .last_used_at

@@ -218,6 +218,9 @@ pub struct Service {
     pub backups: HasMany<ServiceBackup>,
     #[has_many]
     pub schedules: HasMany<Schedule>,
+    /// Set by a client that wants a retried create to find this service again.
+    #[serde(skip_serializing)]
+    pub request_id: Option<String>,
 }
 
 impl Service {

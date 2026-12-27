@@ -21,7 +21,7 @@ fn pg_dump_backup_shape() {
 fn credential_quote_cannot_break_out() {
     // Gate G3: `'` inside a username stays inside its token.
     let cmd = PgIsReadyBuilder::new().username("o'brien").build_str();
-    assert_eq!(cmd, "pg_isready '-U' 'o'\\''brien'");
+    assert_eq!(cmd, r#"pg_isready '-U' "o'brien""#);
 }
 
 #[test]

@@ -15,9 +15,9 @@ import { Field } from './AccountForms';
 import { formatDate } from './formatDate';
 import { RowsLoading } from './RowsLoading';
 
-type McpScope = 'read' | 'logs' | 'deploy' | 'write' | 'dangerous';
+type TokenScope = 'read' | 'logs' | 'deploy' | 'write' | 'dangerous' | 'secrets';
 
-const SCOPES: { value: McpScope; hint: string; warning?: string }[] = [
+const SCOPES: { value: TokenScope; hint: string; warning?: string }[] = [
     { value: 'read', hint: 'Servers, services and deployments' },
     { value: 'logs', hint: 'Build and container logs', warning: 'Unknown secrets an app prints are not masked.' },
     { value: 'deploy', hint: 'Deploy, cancel and roll back' },
@@ -25,8 +25,17 @@ const SCOPES: { value: McpScope; hint: string; warning?: string }[] = [
     { value: 'dangerous', hint: 'Stop services', warning: 'Can take services offline.' },
 ];
 
+/** MCP tools never read secrets, so only API tokens are offered this one. */
+const SECRETS_SCOPE: (typeof SCOPES)[number] = {
+    value: 'secrets',
+    hint: 'Read secret values',
+    warning: 'Exposes environment variables and credentials.',
+};
+
 interface ApiToken {
-    scopes: McpScope[] | null;
+    kind: 'api' | 'mcp';
+    expires_at: string | null;
+    scopes: TokenScope[] | null;
     id: number;
     name: string;
     prefix: string;
@@ -49,11 +58,13 @@ function headers() {
 }
 
 function ScopeList({
+    options,
     selected,
     onToggle,
 }: {
-    selected: McpScope[];
-    onToggle: (scope: McpScope, checked: boolean) => void;
+    options: typeof SCOPES;
+    selected: TokenScope[];
+    onToggle: (scope: TokenScope, checked: boolean) => void;
 }) {
     const id = useId();
 
@@ -61,7 +72,7 @@ function ScopeList({
         <fieldset className="mt-6">
             <legend className="pb-0.5 text-[13px] leading-5 font-medium text-foreground">Scopes</legend>
             <div className="flex flex-col">
-                {SCOPES.map(({ value, hint, warning }) => {
+                {options.map(({ value, hint, warning }) => {
                     const required = value === 'read';
                     return (
                         <label
@@ -117,9 +128,11 @@ export function ApiTokens({
     const mcp = kind === 'mcp';
     const label = mcp ? 'MCP' : 'API';
     const [loaded, setTokens] = useState<ApiToken[]>();
-    const tokens = loaded?.filter((token) => !!token.scopes === mcp);
-    const [scopes, setScopes] = useState<McpScope[]>(['read']);
+    const tokens = loaded?.filter((token) => token.kind === kind);
+    const [scopes, setScopes] = useState<TokenScope[]>(['read']);
     const [name, setName] = useState('');
+    const [limited, setLimited] = useState(false);
+    const [expires, setExpires] = useState('');
     const [issued, setIssued] = useState('');
     const [copied, setCopied] = useState(false);
     const [error, setError] = useState('');
@@ -129,6 +142,8 @@ export function ApiTokens({
     const [search, setSearch] = useState('');
     const [usage, setUsage] = useState<UsageFilter>('all');
     const nameId = useId();
+    const limitId = useId();
+    const expiresId = useId();
     const needle = search.trim().toLowerCase();
     const matches = (tokens ?? []).filter(
         (token) =>
@@ -142,6 +157,8 @@ export function ApiTokens({
         setIssued('');
         setName('');
         setScopes(['read']);
+        setLimited(false);
+        setExpires('');
         setError('');
     };
 
@@ -166,7 +183,13 @@ export function ApiTokens({
             const response = await fetch(endpoint, {
                 method: 'POST',
                 headers: headers(),
-                body: JSON.stringify(mcp ? { name, scopes } : { name }),
+                body: JSON.stringify({
+                    name,
+                    kind,
+                    scopes: mcp || limited ? scopes : null,
+                    // The chosen day counts in full, in the browser's time zone.
+                    expires_at: expires ? new Date(`${expires}T23:59:59`).toISOString() : null,
+                }),
             });
             const body = await response.json();
             if (!response.ok) {
@@ -230,13 +253,14 @@ export function ApiTokens({
                 )}
                 {matches.length > 0 && (
                     <DataTable
-                        minWidth={mcp ? 860 : 680}
+                        minWidth={1000}
                         footer={<PaginationFooter pagination={pagination} noun="token" />}
                         head={
                             <>
                                 <Th first>Name</Th>
                                 <Th width={170}>Token</Th>
-                                {mcp && <Th width={190}>Scopes</Th>}
+                                <Th width={190}>Scopes</Th>
+                                <Th width={130}>Expires</Th>
                                 <Th width={130}>Created</Th>
                                 <Th width={130}>Last used</Th>
                                 <Th width={60}>Actions</Th>
@@ -253,13 +277,20 @@ export function ApiTokens({
                                 <Td mono muted height={48}>
                                     {token.prefix}…
                                 </Td>
-                                {mcp && (
-                                    <Td muted height={48}>
-                                        <span title={token.scopes?.join(', ')} className="truncate">
-                                            {token.scopes?.join(', ')}
-                                        </span>
-                                    </Td>
-                                )}
+                                <Td muted height={48}>
+                                    <span title={token.scopes?.join(', ')} className="truncate">
+                                        {token.scopes?.join(', ') ?? 'Full access'}
+                                    </span>
+                                </Td>
+                                <Td muted height={48}>
+                                    <span title={fullDate(token.expires_at)}>
+                                        {!token.expires_at
+                                            ? 'Never'
+                                            : new Date(token.expires_at) <= new Date()
+                                              ? 'Expired'
+                                              : formatDate(token.expires_at)}
+                                    </span>
+                                </Td>
                                 <Td muted height={48}>
                                     <span title={fullDate(token.created_at)}>{formatDate(token.created_at)}</span>
                                 </Td>
@@ -299,8 +330,8 @@ export function ApiTokens({
                                     <code className="font-mono text-foreground">
                                         Authorization: Bearer &lt;token&gt;
                                     </code>{' '}
-                                    to <code className="font-mono text-foreground">/api/v1</code>. A token can do
-                                    anything you can.
+                                    to <code className="font-mono text-foreground">/api/v1</code>. A token without
+                                    limited scopes has full API access, including existing unscoped tokens.
                                 </>
                             )}
                         </SheetDescription>
@@ -357,8 +388,39 @@ export function ApiTokens({
                                         onChange={(e) => setName(e.target.value)}
                                     />
                                 </Field>
-                                {mcp && (
+                                <div className="mt-6">
+                                    <Field label="Expires" htmlFor={expiresId} hint="Leave empty to never expire.">
+                                        <Input
+                                            id={expiresId}
+                                            type="date"
+                                            min={new Date().toLocaleDateString('en-CA')}
+                                            value={expires}
+                                            onChange={(e) => setExpires(e.target.value)}
+                                        />
+                                    </Field>
+                                </div>
+                                {!mcp && (
+                                    <label
+                                        htmlFor={limitId}
+                                        className="mt-6 flex cursor-pointer items-start gap-3 text-xs leading-5"
+                                    >
+                                        <Checkbox
+                                            id={limitId}
+                                            className="mt-0.5"
+                                            checked={limited}
+                                            onCheckedChange={(checked) => setLimited(checked)}
+                                        />
+                                        <span className="min-w-0 flex-1">
+                                            <span className="block font-medium text-foreground">Limit scopes</span>
+                                            <span className="block text-muted-foreground">
+                                                Unchecked, the token has full API access.
+                                            </span>
+                                        </span>
+                                    </label>
+                                )}
+                                {(mcp || limited) && (
                                     <ScopeList
+                                        options={mcp ? SCOPES : [...SCOPES, SECRETS_SCOPE]}
                                         selected={scopes}
                                         onToggle={(scope, checked) =>
                                             setScopes((current) =>

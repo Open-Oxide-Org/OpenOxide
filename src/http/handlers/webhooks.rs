@@ -204,21 +204,11 @@ fn bitbucket_pushes(body: &[u8]) -> Vec<Push> {
         .collect()
 }
 
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-        .collect()
-}
-
 fn prefixed_signature(request: &Request, header: &str) -> Option<Proof> {
     request
         .header(header)
         .and_then(|value| value.strip_prefix("sha256="))
-        .and_then(decode_hex)
+        .and_then(|hex| hex::decode(hex).ok())
         .map(Proof::Signature)
 }
 
@@ -373,7 +363,7 @@ pub async fn gitlab(request: Request) -> laravel::Result<(StatusCode, Json<Value
 pub async fn gitea(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
     let proof = request
         .header("x-gitea-signature")
-        .and_then(decode_hex)
+        .and_then(|hex| hex::decode(hex).ok())
         .map(Proof::Signature)
         .or_else(|| prefixed_signature(&request, "x-hub-signature-256"))
         .ok_or_else(unauthorized)?;

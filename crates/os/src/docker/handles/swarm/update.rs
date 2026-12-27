@@ -1,41 +1,17 @@
-use crate::docker::{DockerOutput, DockerResult, client::DockerCli, core::ArgBuilder};
+use crate::docker::macros::docker_cmd;
 
-pub struct SwarmUpdateBuilder<'a> {
-    cli: &'a DockerCli,
-    args: ArgBuilder,
+docker_cmd! {
+    pub struct SwarmUpdateBuilder() = ["swarm", "update"], api, [run] {
+        display task_history_limit(u32) = "--task-history-limit";
+        value cert_expiry = "--cert-expiry";
+        display snapshot_interval(u32) = "--snapshot-interval";
+        value dispatcher_heartbeat = "--dispatcher-heartbeat";
+    }
 }
 
-impl<'a> SwarmUpdateBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli) -> Self {
-        Self {
-            cli,
-            args: ArgBuilder::cmd(&["swarm", "update"]),
-        }
-    }
-
+impl SwarmUpdateBuilder<'_> {
     pub fn autolock(mut self, lock: bool) -> Self {
         self.args.flag(&format!("--autolock={lock}"));
         self
     }
-    pub fn task_history_limit(mut self, limit: u32) -> Self {
-        self.args.pair("--task-history-limit", limit.to_string());
-        self
-    }
-    pub fn cert_expiry(mut self, duration: impl AsRef<str>) -> Self {
-        self.args.pair("--cert-expiry", duration);
-        self
-    }
-    pub fn snapshot_interval(mut self, interval: u32) -> Self {
-        self.args.pair("--snapshot-interval", interval.to_string());
-        self
-    }
-    pub fn dispatcher_heartbeat(mut self, duration: impl AsRef<str>) -> Self {
-        self.args.pair("--dispatcher-heartbeat", duration);
-        self
-    }
-
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        self.cli.execute(&self.args).await
-    }
 }
-crate::impl_builder_opts!(SwarmUpdateBuilder);

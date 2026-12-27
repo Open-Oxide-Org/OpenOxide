@@ -163,7 +163,7 @@ impl RcloneTarget {
                 if let Some(ps) = pass {
                     envs.insert(
                         format!("RCLONE_CONFIG_{}_PASS", name.to_uppercase()),
-                        obscure_password(ps),
+                        obscure_secret(ps),
                     );
                 }
                 if let Some(kf) = key_file {
@@ -191,7 +191,7 @@ impl RcloneTarget {
                 envs.insert(format!("RCLONE_CONFIG_{}_USER", name.to_uppercase()), user.clone());
                 envs.insert(
                     format!("RCLONE_CONFIG_{}_PASS", name.to_uppercase()),
-                    obscure_password(pass),
+                    obscure_secret(pass),
                 );
                 if let Some(p) = port {
                     envs.insert(format!("RCLONE_CONFIG_{}_PORT", name.to_uppercase()), p.to_string());
@@ -278,7 +278,7 @@ impl RcloneTarget {
                 envs.insert(format!("RCLONE_CONFIG_{}_USER", name.to_uppercase()), user.clone());
                 envs.insert(
                     format!("RCLONE_CONFIG_{}_PASS", name.to_uppercase()),
-                    obscure_password(pass),
+                    obscure_secret(pass),
                 );
                 if let Some(v) = vendor {
                     envs.insert(format!("RCLONE_CONFIG_{}_VENDOR", name.to_uppercase()), v.clone());
@@ -319,18 +319,6 @@ impl RcloneTarget {
             }
         }
     }
-}
-
-fn obscure_password(password: &str) -> String {
-    if let Ok(output) = std::process::Command::new("rclone")
-        .args(["obscure", password])
-        .output()
-        && output.status.success()
-    {
-        let obscured = String::from_utf8_lossy(&output.stdout);
-        return obscured.trim().to_string();
-    }
-    password.to_string()
 }
 
 /// The key `rclone obscure` uses. It only keeps a password from being read at a glance.

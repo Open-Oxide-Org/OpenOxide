@@ -102,6 +102,11 @@ impl<'a> OsCli<'a> {
             executor: self.executor,
         }
     }
+    pub fn fail2ban(&self) -> fail2ban::Fail2banCli<'a> {
+        fail2ban::Fail2banCli {
+            executor: self.executor,
+        }
+    }
     pub fn resource(&self) -> resource::ResourceCli<'a> {
         resource::ResourceCli {
             executor: self.executor,
@@ -399,6 +404,7 @@ pub mod dns;
 pub mod docker;
 pub mod env;
 pub mod exec;
+pub mod fail2ban;
 pub mod file;
 pub mod firewall;
 pub mod git;

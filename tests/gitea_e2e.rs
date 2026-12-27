@@ -16,6 +16,7 @@ use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use os::git::GitCli;
 use os::git::types::GitAuth;
+use secrecy::ExposeSecret;
 use testcontainers::core::{ExecCommand, Host, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
@@ -162,7 +163,7 @@ async fn a_real_gitea_serves_private_repositories_and_delivers_signed_pushes(app
     let destination = checkout.path().join("vault");
     GitCli::new_local()
         .clone(url)
-        .auth(GitAuth::Token(basic))
+        .auth(GitAuth::Token(basic.expose_secret().to_string()))
         .destination(destination.to_string_lossy())
         .run()
         .await

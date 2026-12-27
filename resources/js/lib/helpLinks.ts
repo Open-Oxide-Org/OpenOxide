@@ -7,3 +7,5 @@ export const HELP_LINKS = [
     { label: 'Support', href: `${REPOSITORY}/issues`, icon: CircleHelp },
     { label: 'Feedback', href: `${REPOSITORY}/issues/new`, icon: MessageSquare },
 ];
+
+export const SPONSOR_URL = 'https://buymeacoffee.com/openoxide';

@@ -11,7 +11,8 @@ import { Button } from '../ui/button';
 import { Checkbox } from '../ui/checkbox';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
-import { Chip, DataTable, PaginationFooter, StatusBadge, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
+import { DotLabel } from '../ui/dot-label';
+import { Chip, DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
 import { CronScheduleInput } from './CronScheduleInput';
 import { TimezoneSelect } from './TimezoneSelect';
 import { FormErrors } from './FormErrors';
@@ -44,10 +45,27 @@ export interface ScheduleTarget {
 const INPUT_CLS =
     'flex h-9 w-full rounded-md border border-input bg-card px-3 text-sm text-foreground shadow-[0_1px_1px_rgba(0,0,0,0.02)] transition-colors duration-150 outline-none placeholder:text-muted-foreground focus:border-foreground/40 focus:ring-2 focus:ring-ring/30';
 const LAST_RUN_TONE = {
+    cancelled: 'muted',
     succeeded: 'success',
     failed: 'danger',
     running: 'info',
 } as const;
+
+function ScheduleState({ enabled }: { enabled: boolean }) {
+    return <DotLabel tone={enabled ? 'success' : 'muted'}>{enabled ? 'Active' : 'Paused'}</DotLabel>;
+}
+
+function LastRun({ status }: { status: string }) {
+    return (
+        <DotLabel
+            tone={LAST_RUN_TONE[status as keyof typeof LAST_RUN_TONE] ?? 'warning'}
+            pulse={status === 'running'}
+            className="capitalize"
+        >
+            {status}
+        </DotLabel>
+    );
+}
 
 /**
  * Cron scripts of the panel host or of one server (Dokploy's `dokploy-server` and `server`
@@ -241,7 +259,7 @@ export function ScriptSchedules({
                 </ViewGrid>
             ) : (
                 <DataTable
-                    storageKey="schedules"
+                    storageKey="schedules-columns"
                     head={
                         <>
                             <Th first>Name</Th>
@@ -251,7 +269,8 @@ export function ScriptSchedules({
                             <Th width={160} className="max-md:hidden">
                                 Target
                             </Th>
-                            <Th width={170}>Status</Th>
+                            <Th width={120}>Status</Th>
+                            <Th width={130}>Last run</Th>
                             <Th align="right" width={64}>
                                 Actions
                             </Th>
@@ -260,7 +279,6 @@ export function ScriptSchedules({
                     footer={<PaginationFooter pagination={pagination} noun="schedule" />}
                 >
                     {pagination.paged.map((item) => {
-                        const tone = LAST_RUN_TONE[item.last_status as keyof typeof LAST_RUN_TONE] ?? 'warning';
                         return (
                             <Tr key={item.id} onClick={() => router.visit(`/schedules/${item.id}`)}>
                                 <Td first>
@@ -283,17 +301,9 @@ export function ScriptSchedules({
                                     </Chip>
                                 </Td>
                                 <Td>
-                                    <span className="flex items-center gap-1.5">
-                                        <StatusBadge tone={item.enabled ? 'success' : 'neutral'}>
-                                            {item.enabled ? 'Active' : 'Paused'}
-                                        </StatusBadge>
-                                        {item.last_status && (
-                                            <StatusBadge tone={tone}>
-                                                <span className="capitalize">{item.last_status}</span>
-                                            </StatusBadge>
-                                        )}
-                                    </span>
+                                    <ScheduleState enabled={item.enabled} />
                                 </Td>
+                                <Td muted>{item.last_status ? <LastRun status={item.last_status} /> : 'Never run'}</Td>
                                 <Td align="right">
                                     <RowMenu
                                         label={item.name}
@@ -339,7 +349,6 @@ export function ScriptSchedules({
                         <ul className="divide-y border-t">
                             {schedules.map((item) => {
                                 const cron = describeCron(item.cron_expression, item.timezone ?? 'UTC');
-                                const tone = LAST_RUN_TONE[item.last_status as keyof typeof LAST_RUN_TONE] ?? 'warning';
                                 return (
                                     <li key={item.id} className="flex items-center justify-between gap-3 px-4 py-3">
                                         <div className="flex min-w-0 flex-col gap-0.5">
@@ -352,15 +361,9 @@ export function ScriptSchedules({
                                             >
                                                 {cron ?? item.cron_expression}
                                             </span>
-                                            <span className="mt-1 flex items-center gap-1.5">
-                                                <StatusBadge tone={item.enabled ? 'success' : 'neutral'}>
-                                                    {item.enabled ? 'Active' : 'Paused'}
-                                                </StatusBadge>
-                                                {item.last_status && (
-                                                    <StatusBadge tone={tone}>
-                                                        <span className="capitalize">{item.last_status}</span>
-                                                    </StatusBadge>
-                                                )}
+                                            <span className="mt-1 flex items-center gap-3 text-xs">
+                                                <ScheduleState enabled={item.enabled} />
+                                                {item.last_status && <LastRun status={item.last_status} />}
                                             </span>
                                         </div>
                                         <RowMenu

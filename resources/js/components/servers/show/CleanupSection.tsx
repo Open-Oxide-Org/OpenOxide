@@ -1,12 +1,15 @@
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
 import { BrushCleaning, History, Loader2, RefreshCw, ServerOff, Target, Trash2, TriangleAlert } from 'lucide-react';
 import { type ReactNode, useCallback, useEffect, useState } from 'react';
+import { useRetained } from '../../../hooks/useRetained';
+import { useStaleFollowUp } from '../../../hooks/useStaleFollowUp';
 import { csrfToken } from '../../../lib/csrfToken';
 import { cronError } from '../../../lib/cron';
 import { formatDuration, formatWhen, fullDate } from '../../../lib/deployment-format';
 import { errorMessage } from '../../../lib/errorMessage';
 import { toast } from '../../../lib/toast';
 import { cn } from '../../../lib/utils';
+import { DIALOG_BACKDROP_MOTION, DIALOG_POPUP_MOTION } from '../../ListKit';
 import { CronScheduleInput } from '../../shared/CronScheduleInput';
 import { formatBytes } from '../../shared/serviceStats';
 import { Button } from '../../ui/button';
@@ -58,6 +61,7 @@ interface CleanupReport {
     disk_usage: Record<DiskCategory, DiskUsageCategory> | null;
     settings: CleanupSettings;
     runs: CleanupRun[];
+    stale: boolean;
 }
 
 interface CleanupRunResult {
@@ -137,33 +141,47 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 const sameTargets = (a: CleanupTarget[], b: CleanupTarget[]) =>
     a.length === b.length && a.every((target) => b.includes(target));
 
-export function CleanupSection({ serverId, active }: { serverId: number; active: boolean }) {
+export function CleanupSection({
+    serverId,
+    active,
+    canAdminister,
+}: {
+    serverId: number;
+    active: boolean;
+    canAdminister: boolean;
+}) {
     const url = `/servers/${serverId}/cleanup`;
     const [report, setReport] = useState<CleanupReport | null>(null);
     const [failure, setFailure] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
     const [cleaning, setCleaning] = useState<CleanupTarget[] | null>(null);
     const [confirming, setConfirming] = useState<CleanupTarget | null>(null);
+    const asked = useRetained(confirming) ?? 'images';
     const [confirmingAll, setConfirmingAll] = useState(false);
     const [root, setRoot] = useState<HTMLDivElement | null>(null);
     const sheet = root?.closest<HTMLElement>('[data-slot="sheet-content"]') ?? undefined;
 
-    const reload = useCallback(async () => {
-        setLoading(true);
-        try {
-            setReport(await request<CleanupReport>(url));
-            setFailure(null);
-        } catch (error) {
-            setFailure(messageOf(error));
-        } finally {
-            setLoading(false);
-        }
-    }, [url]);
+    const reload = useCallback(
+        async (refresh = false) => {
+            setLoading(true);
+            try {
+                setReport(await request<CleanupReport>(refresh ? `${url}?refresh=1` : url));
+                setFailure(null);
+            } catch (error) {
+                setFailure(messageOf(error));
+            } finally {
+                setLoading(false);
+            }
+        },
+        [url],
+    );
 
     useEffect(() => {
         if (active && report === null && !loading) void reload();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [active, url]);
+
+    useStaleFollowUp(report, loading || cleaning !== null, () => void reload());
 
     const clean = async (targets: CleanupTarget[]) => {
         setConfirming(null);
@@ -194,7 +212,7 @@ export function CleanupSection({ serverId, active }: { serverId: number; active:
         if (failure !== null) {
             return (
                 <div className="@container flex flex-col gap-4">
-                    <UsageToolbar status="Unavailable" loading={loading} onReload={() => void reload()} />
+                    <UsageToolbar status="Unavailable" loading={loading} onReload={() => void reload(true)} />
                     <TableEmpty
                         className="border-border! bg-card!"
                         icon={<ServerOff className="size-8" strokeWidth={1.5} />}
@@ -226,34 +244,38 @@ export function CleanupSection({ serverId, active }: { serverId: number; active:
                               : `${formatBytes(reclaimable)} of ${formatBytes(total)} reclaimable`
                     }
                     loading={loading}
-                    onReload={() => void reload()}
+                    onReload={() => void reload(true)}
                 >
-                    <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        aria-label="Clean networks"
-                        title="Clean unused networks"
-                        onClick={() => setConfirming('networks')}
-                        disabled={busy || !usage}
-                    >
-                        {cleaning?.length === 1 && cleaning[0] === 'networks' ? (
-                            <Loader2 className="animate-spin" />
-                        ) : (
-                            <BrushCleaning />
-                        )}
-                        Networks
-                    </Button>
-                    <Button
-                        type="button"
-                        variant="destructive"
-                        size="sm"
-                        onClick={() => setConfirmingAll(true)}
-                        disabled={busy || !report.available}
-                    >
-                        {cleaning && cleaning.length > 1 ? <Loader2 className="animate-spin" /> : <Trash2 />}
-                        Clean all
-                    </Button>
+                    {canAdminister && (
+                        <>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                aria-label="Clean networks"
+                                title="Clean unused networks"
+                                onClick={() => setConfirming('networks')}
+                                disabled={busy || !usage}
+                            >
+                                {cleaning?.length === 1 && cleaning[0] === 'networks' ? (
+                                    <Loader2 className="animate-spin" />
+                                ) : (
+                                    <BrushCleaning />
+                                )}
+                                Networks
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="destructive"
+                                size="sm"
+                                onClick={() => setConfirmingAll(true)}
+                                disabled={busy || !report.available}
+                            >
+                                {cleaning && cleaning.length > 1 ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                                Clean all
+                            </Button>
+                        </>
+                    )}
                 </UsageToolbar>
 
                 {warning && (
@@ -272,7 +294,7 @@ export function CleanupSection({ serverId, active }: { serverId: number; active:
                                 usage={usage[id]}
                                 cleaning={cleaning?.length === 1 && cleaning[0] === id}
                                 disabled={busy}
-                                onClean={() => setConfirming(id)}
+                                onClean={canAdminister ? () => setConfirming(id) : undefined}
                             />
                         ))}
                     </div>
@@ -288,6 +310,7 @@ export function CleanupSection({ serverId, active }: { serverId: number; active:
 
             <ScheduleCard
                 url={url}
+                canAdminister={canAdminister}
                 settings={report.settings}
                 onSaved={(settings) => setReport((current) => current && { ...current, settings })}
             />
@@ -299,8 +322,8 @@ export function CleanupSection({ serverId, active }: { serverId: number; active:
                 open={confirming !== null}
                 onClose={() => setConfirming(null)}
                 onConfirm={() => confirming && void clean([confirming])}
-                title={`Clean ${TARGETS[confirming ?? 'images'].label.toLowerCase()}?`}
-                description={TARGETS[confirming ?? 'images'].warning}
+                title={`Clean ${TARGETS[asked].label.toLowerCase()}?`}
+                description={TARGETS[asked].warning}
                 confirmLabel="Clean"
             />
             <CleanAllDialog
@@ -389,7 +412,7 @@ function UsageCard({
     usage: DiskUsageCategory;
     cleaning: boolean;
     disabled: boolean;
-    onClean: () => void;
+    onClean?: () => void;
 }) {
     const percent = Math.min(100, Math.max(0, usage.reclaimable_percent));
     const [size, unit] = formatBytes(usage.size_bytes).split(' ');
@@ -398,15 +421,17 @@ function UsageCard({
         <div className={cn(CARD, 'flex min-w-0 flex-col gap-4 p-5')}>
             <div className="flex items-center gap-2 text-muted-foreground">
                 <h4 className="min-w-0 flex-1 truncate text-xs">{title}</h4>
-                {/* Negative margins keep the header one text line tall. */}
-                <span className="-my-1.5 -mr-1.5 flex">
-                    <CleanButton
-                        label={`Clean ${title.toLowerCase()}`}
-                        cleaning={cleaning}
-                        disabled={disabled}
-                        onClick={onClean}
-                    />
-                </span>
+                {onClean && (
+                    // Negative margins keep the header one text line tall.
+                    <span className="-my-1.5 -mr-1.5 flex">
+                        <CleanButton
+                            label={`Clean ${title.toLowerCase()}`}
+                            cleaning={cleaning}
+                            disabled={disabled}
+                            onClick={onClean}
+                        />
+                    </span>
+                )}
             </div>
             <div className="flex flex-wrap items-baseline justify-between gap-x-3 tabular-nums">
                 <p className="text-[28px]/8 font-semibold tracking-[-0.03em] text-foreground">
@@ -442,10 +467,12 @@ function UsageCard({
 
 function ScheduleCard({
     url,
+    canAdminister,
     settings,
     onSaved,
 }: {
     url: string;
+    canAdminister: boolean;
     settings: CleanupSettings;
     onSaved: (settings: CleanupSettings) => void;
 }) {
@@ -507,19 +534,28 @@ function ScheduleCard({
                         </span>
                     </div>
                 </div>
-                <Switch
-                    aria-label="Enable scheduled cleanup"
-                    checked={form.enabled}
-                    // Switching off hides the fields, so it also drops edits that could block saving.
-                    onCheckedChange={(enabled) =>
-                        change(
-                            enabled ? { enabled } : { enabled, schedule: settings.schedule, targets: settings.targets },
-                        )
-                    }
-                />
+                {canAdminister ? (
+                    <Switch
+                        aria-label="Enable scheduled cleanup"
+                        checked={form.enabled}
+                        // Switching off hides the fields, so it also drops edits that could block saving.
+                        onCheckedChange={(enabled) =>
+                            change(
+                                enabled
+                                    ? { enabled }
+                                    : { enabled, schedule: settings.schedule, targets: settings.targets },
+                            )
+                        }
+                    />
+                ) : (
+                    <StateDot
+                        state={settings.enabled ? 'running' : 'stopped'}
+                        label={settings.enabled ? 'Enabled' : 'Off'}
+                    />
+                )}
             </div>
 
-            {(form.enabled || dirty) && (
+            {canAdminister && (form.enabled || dirty) && (
                 <div className={CARD}>
                     {form.enabled && (
                         <div className="grid @2xl:grid-cols-[2fr_3fr]">
@@ -621,7 +657,7 @@ function RunsList({ runs }: { runs: CleanupRun[] }) {
 
     return (
         <DataTable
-            storageKey="server-cleanup-runs"
+            storageKey="server-cleanup-run-columns"
             className="flex-none! border-border! bg-card!"
             minWidth={0}
             head={
@@ -636,6 +672,7 @@ function RunsList({ runs }: { runs: CleanupRun[] }) {
                     <Th width={120} icon={<Trash2 className="size-3.5" />} className="@max-2xl:hidden">
                         Reclaimed
                     </Th>
+                    <Th className="@max-2xl:hidden">Error</Th>
                     <Th width={120} className="@max-2xl:hidden">
                         When
                     </Th>
@@ -665,11 +702,8 @@ function RunsList({ runs }: { runs: CleanupRun[] }) {
                             </span>
                         </Td>
                         <Td muted height={44} className="@max-2xl:hidden">
-                            <span className="min-w-0">
-                                <span className="block truncate" title={targets}>
-                                    {targets}
-                                </span>
-                                {note}
+                            <span className="truncate" title={targets}>
+                                {targets}
                             </span>
                         </Td>
                         <Td height={44}>
@@ -677,6 +711,9 @@ function RunsList({ runs }: { runs: CleanupRun[] }) {
                         </Td>
                         <Td mono height={44} className="@max-2xl:hidden">
                             {reclaimed}
+                        </Td>
+                        <Td muted height={44} className="@max-2xl:hidden">
+                            {note ?? '—'}
                         </Td>
                         <Td muted height={44} className="@max-2xl:hidden">
                             <span
@@ -724,9 +761,14 @@ function CleanupDialog({
                 {/* Base UI leaves out the backdrop of a nested dialog unless it is forced. */}
                 <DialogPrimitive.Backdrop
                     forceRender
-                    className="absolute inset-0 z-[60] bg-black/60 backdrop-blur-[1px]"
+                    className={cn('absolute inset-0 z-[60] bg-black/60 backdrop-blur-[1px]', DIALOG_BACKDROP_MOTION)}
                 />
-                <DialogPrimitive.Popup className="absolute top-1/2 left-1/2 z-[60] max-h-[calc(100%-2rem)] w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border border-border bg-card p-6 shadow-2xl outline-none">
+                <DialogPrimitive.Popup
+                    className={cn(
+                        'absolute top-1/2 left-1/2 z-[60] max-h-[calc(100%-2rem)] w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border border-border bg-card p-6 shadow-2xl outline-none',
+                        DIALOG_POPUP_MOTION,
+                    )}
+                >
                     <DialogPrimitive.Title className="text-base font-semibold text-foreground">
                         {title}
                     </DialogPrimitive.Title>
@@ -740,7 +782,7 @@ function CleanupDialog({
                         </DialogPrimitive.Close>
                         <button
                             type="button"
-                            onClick={onConfirm}
+                            onClick={() => open && onConfirm()}
                             className="h-8 cursor-pointer rounded-md bg-destructive px-3 text-xs font-medium text-destructive-foreground transition-opacity hover:opacity-90"
                         >
                             {confirmLabel}
@@ -765,7 +807,7 @@ function CleanAllDialog({
 }) {
     const [volumes, setVolumes] = useState(false);
     useEffect(() => {
-        if (!open) setVolumes(false);
+        if (open) setVolumes(false);
     }, [open]);
 
     return (

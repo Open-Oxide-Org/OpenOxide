@@ -16,16 +16,16 @@ pub use nodes::NodesHandle;
 pub use resources::{
     DockerNetworkPruneBuilder, DockerVolumePruneBuilder, NetworkConnectBuilder, NetworkCreate,
     NetworkDisconnectBuilder, NetworkHandle, NetworkInspectBuilder, NetworkQuery, NetworkRemoveBuilder,
-    NetworkResource, NetworkRmBuilder, VolumeCreate, VolumeHandle, VolumeQuery, VolumeRemoveBuilder, VolumeResource,
-    VolumeRmBuilder,
+    NetworkResource, NetworkRmBuilder, VolumeCreate, VolumeHandle, VolumeInspectBuilder, VolumeQuery,
+    VolumeRemoveBuilder, VolumeResource, VolumeRmBuilder,
 };
 pub use secrets::SecretsHandle;
 pub use services::{ServiceInspectBuilder, ServicesHandle};
 pub use stacks::StacksHandle;
 pub use swarm::{SwarmActiveBuilder, SwarmHandle};
 pub use system::{
-    DockerBuildCachePruneBuilder, DockerSystemDfBuilder, DockerSystemPruneBuilder, SystemEventsBuilder, SystemHandle,
-    SystemInfoBuilder, SystemLoginBuilder, SystemLogoutBuilder,
+    DockerBuildCachePruneBuilder, DockerSystemDfBuilder, DockerSystemDfVerboseBuilder, DockerSystemPruneBuilder,
+    SystemEventsBuilder, SystemHandle, SystemInfoBuilder, SystemLoginBuilder, SystemLogoutBuilder,
 };
 pub use tasks::TasksHandle;
 

@@ -1,4 +1,7 @@
 use super::DockerApi;
+use super::args::ApiArgs;
+use super::mapping::encode_path;
+use crate::docker::core::types::duration::NANOS_PER_SECOND;
 use crate::docker::{DockerError, DockerOutput, DockerResult};
 
 pub fn handles(args: &[String]) -> bool {
@@ -10,9 +13,9 @@ pub fn handles(args: &[String]) -> bool {
     )
 }
 
-pub async fn execute(api: &DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
+pub async fn execute(api: &DockerApi, args: &[String], auth: Option<&str>) -> DockerResult<DockerOutput> {
     match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
-        (Some("service"), Some("update")) => service_update(api, args).await,
+        (Some("service"), Some("update")) => service_update(api, args, auth).await,
         (Some("service"), Some("scale")) => service_scale(api, args).await,
         (Some("service"), Some("rollback")) => service_rollback(api, args).await,
         (Some("node"), Some("update" | "promote" | "demote")) => node_update(api, args).await,
@@ -50,7 +53,7 @@ pub fn patch_swarm_spec(spec: &mut serde_json::Value, args: &[String]) -> Docker
                 rest.next().ok_or_else(|| error("flag needs a value"))?.as_str(),
             ),
         };
-        let duration = || match parse_duration_ns(value) {
+        let duration = || match parse_duration_ns(value)? {
             0 => Err(error("invalid duration")),
             nanos => Ok(serde_json::json!(nanos)),
         };
@@ -66,97 +69,108 @@ pub fn patch_swarm_spec(spec: &mut serde_json::Value, args: &[String]) -> Docker
     Ok(())
 }
 
-async fn service_update(api: &DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
-    let id = positional(
-        args,
-        2,
-        &[
-            "--image",
-            "--replicas",
-            "--env-add",
-            "--env-rm",
-            "--label-add",
-            "--label-rm",
-            "--limit-memory",
-            "--update-parallelism",
-            "--update-delay",
-        ],
-    )?;
-    let (version, mut spec) = inspect_spec(api, "services", &id).await?;
-    for pair in args.windows(2) {
-        match pair[0].as_str() {
-            "--image" => spec["TaskTemplate"]["ContainerSpec"]["Image"] = serde_json::json!(pair[1]),
-            "--replicas" => spec["Mode"]["Replicated"]["Replicas"] = number(&pair[1])?,
-            "--env-add" => add_array(&mut spec["TaskTemplate"]["ContainerSpec"]["Env"], pair[1].clone()),
-            "--env-rm" => remove_prefixed(&mut spec["TaskTemplate"]["ContainerSpec"]["Env"], &pair[1]),
-            "--label-add" => set_pair(&mut spec["Labels"], &pair[1])?,
+async fn service_update(api: &DockerApi, args: &[String], auth: Option<&str>) -> DockerResult<DockerOutput> {
+    let parsed = ApiArgs::parse(args)?;
+    let id = parsed.positional(0)?;
+    let auth = if parsed.has("--with-registry-auth") {
+        Some(auth.ok_or_else(|| error("--with-registry-auth needs a `.login().api()` on this client first"))?)
+    } else {
+        None
+    };
+    let (version, mut spec) = inspect_spec(api, "services", id).await?;
+    for (flag, value) in parsed.flags() {
+        match flag {
+            "--image" => spec["TaskTemplate"]["ContainerSpec"]["Image"] = serde_json::json!(value),
+            "--replicas" => spec["Mode"]["Replicated"]["Replicas"] = number(value)?,
+            "--env-add" => {
+                let env = &mut spec["TaskTemplate"]["ContainerSpec"]["Env"];
+                remove_prefixed(env, value.split_once('=').map_or(value, |(key, _)| key));
+                add_array(env, value.to_owned());
+            }
+            "--env-rm" => remove_prefixed(&mut spec["TaskTemplate"]["ContainerSpec"]["Env"], value),
+            "--label-add" => set_pair(&mut spec["Labels"], value)?,
             "--label-rm" => {
                 if let Some(map) = spec["Labels"].as_object_mut() {
-                    map.remove(&pair[1]);
+                    map.remove(value);
                 }
             }
             "--limit-memory" => {
-                spec["TaskTemplate"]["Resources"]["Limits"]["MemoryBytes"] = serde_json::json!(parse_bytes(&pair[1]))
+                spec["TaskTemplate"]["Resources"]["Limits"]["MemoryBytes"] = serde_json::json!(parse_bytes(value)?)
             }
-            "--update-parallelism" => spec["UpdateConfig"]["Parallelism"] = number(&pair[1])?,
-            "--update-delay" => spec["UpdateConfig"]["Delay"] = serde_json::json!(parse_duration_ns(&pair[1])),
-            _ => {}
+            "--update-parallelism" => spec["UpdateConfig"]["Parallelism"] = number(value)?,
+            "--update-delay" => spec["UpdateConfig"]["Delay"] = serde_json::json!(parse_duration_ns(value)?),
+            "--force" => {
+                let current = spec["TaskTemplate"]["ForceUpdate"].as_u64().unwrap_or(0);
+                spec["TaskTemplate"]["ForceUpdate"] = serde_json::json!(current + 1);
+            }
+            "--detach" | "--with-registry-auth" => {}
+            other => return Err(error(format!("unmapped service update flag {other}"))),
         }
     }
-    if args.iter().any(|arg| arg == "--force") {
-        let current = spec["TaskTemplate"]["ForceUpdate"].as_u64().unwrap_or(0);
-        spec["TaskTemplate"]["ForceUpdate"] = serde_json::json!(current + 1);
-    }
-    update(api, "services", &id, version, spec, None).await
+    update(api, "services", id, version, spec, None, auth).await
 }
 
 async fn service_scale(api: &DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
+    let parsed = ApiArgs::parse(args)?;
+    let targets = parsed
+        .positionals()
+        .iter()
+        .map(|item| {
+            let (id, replicas) = item
+                .split_once('=')
+                .ok_or_else(|| error("service scale expects SERVICE=REPLICAS"))?;
+            Ok((id, number(replicas)?))
+        })
+        .collect::<DockerResult<Vec<_>>>()?;
     let mut last = None;
-    for item in args.iter().skip(2).filter(|item| !item.starts_with('-')) {
-        let (id, replicas) = item
-            .split_once('=')
-            .ok_or_else(|| error("service scale expects SERVICE=REPLICAS"))?;
+    for (id, replicas) in targets {
         let (version, mut spec) = inspect_spec(api, "services", id).await?;
-        spec["Mode"]["Replicated"]["Replicas"] = number(replicas)?;
-        last = Some(update(api, "services", id, version, spec, None).await?);
+        spec["Mode"]["Replicated"]["Replicas"] = replicas;
+        last = Some(update(api, "services", id, version, spec, None, None).await?);
     }
     last.ok_or_else(|| error("service scale requires at least one service"))
 }
 
 async fn service_rollback(api: &DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
-    let id = args.get(2).ok_or_else(|| error("service rollback requires service"))?;
+    let parsed = ApiArgs::parse(args)?;
+    let id = parsed.positional(0)?;
     let (version, spec) = inspect_spec(api, "services", id).await?;
-    update(api, "services", id, version, spec, Some("rollback=previous")).await
+    update(api, "services", id, version, spec, Some("rollback=previous"), None).await
 }
 
 async fn node_update(api: &DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
-    let action = args.get(1).ok_or_else(|| error("node action required"))?;
-    let id = positional(args, 2, &["--availability", "--role", "--label-add", "--label-rm"])?;
-    let (version, mut spec) = inspect_spec(api, "nodes", &id).await?;
-    if action == "promote" {
-        spec["Role"] = serde_json::json!("manager");
+    let parsed = ApiArgs::parse(args)?;
+    let id = parsed.positional(0)?;
+    let (version, mut spec) = inspect_spec(api, "nodes", id).await?;
+    match args.get(1).map(String::as_str) {
+        Some("promote") => spec["Role"] = serde_json::json!("manager"),
+        Some("demote") => spec["Role"] = serde_json::json!("worker"),
+        _ => {}
     }
-    if action == "demote" {
-        spec["Role"] = serde_json::json!("worker");
-    }
-    for pair in args.windows(2) {
-        match pair[0].as_str() {
-            "--availability" => spec["Availability"] = serde_json::json!(pair[1]),
-            "--role" => spec["Role"] = serde_json::json!(pair[1]),
-            "--label-add" => set_pair(&mut spec["Labels"], &pair[1])?,
+    for (flag, value) in parsed.flags() {
+        match flag {
+            "--availability" => spec["Availability"] = serde_json::json!(value),
+            "--role" => spec["Role"] = serde_json::json!(value),
+            "--label-add" => {
+                let (key, value) = value.split_once('=').unwrap_or((value, ""));
+                if !spec["Labels"].is_object() {
+                    spec["Labels"] = serde_json::json!({});
+                }
+                spec["Labels"][key] = serde_json::json!(value);
+            }
             "--label-rm" => {
                 if let Some(map) = spec["Labels"].as_object_mut() {
-                    map.remove(&pair[1]);
+                    map.remove(value);
                 }
             }
-            _ => {}
+            other => return Err(error(format!("unmapped node update flag {other}"))),
         }
     }
-    update(api, "nodes", &id, version, spec, None).await
+    update(api, "nodes", id, version, spec, None, None).await
 }
 
 async fn inspect_spec(api: &DockerApi, kind: &str, id: &str) -> DockerResult<(u64, serde_json::Value)> {
-    let object: serde_json::Value = api.get_json(&format!("/{kind}/{id}")).await?;
+    let object: serde_json::Value = api.get_json(&format!("/{kind}/{}", encode_path(id))).await?;
     let version = object["Version"]["Index"]
         .as_u64()
         .ok_or_else(|| error("Docker object has no Version.Index"))?;
@@ -174,13 +188,15 @@ async fn update(
     version: u64,
     spec: serde_json::Value,
     extra: Option<&str>,
+    auth: Option<&str>,
 ) -> DockerResult<DockerOutput> {
     let suffix = extra.map(|value| format!("&{value}")).unwrap_or_default();
     let payload = api
-        .request(
+        .request_with_auth(
             "POST",
-            &format!("/{kind}/{id}/update?version={version}{suffix}"),
+            &format!("/{kind}/{}/update?version={version}{suffix}", encode_path(id)),
             Some(serde_json::to_vec(&spec).unwrap().into()),
+            auth,
         )
         .await?;
     Ok(output(payload))
@@ -192,19 +208,6 @@ fn output(payload: bytes::Bytes) -> DockerOutput {
         stdout: String::from_utf8_lossy(&payload).into_owned(),
         stderr: String::new(),
     }
-}
-
-fn positional(args: &[String], mut i: usize, valued: &[&str]) -> DockerResult<String> {
-    while i < args.len() {
-        if valued.contains(&args[i].as_str()) {
-            i += 2;
-        } else if args[i].starts_with('-') {
-            i += 1;
-        } else {
-            return Ok(args[i].clone());
-        }
-    }
-    Err(error("resource identifier required"))
 }
 
 fn add_array(target: &mut serde_json::Value, value: String) {
@@ -235,26 +238,67 @@ fn number(value: &str) -> DockerResult<serde_json::Value> {
         value.parse::<u64>().map_err(|_| error("invalid number"))?
     ))
 }
-fn parse_bytes(value: &str) -> i64 {
-    let value = value.to_ascii_lowercase();
-    let (n, m) = value
-        .strip_suffix('g')
-        .map(|v| (v, 1_i64 << 30))
-        .or_else(|| value.strip_suffix('m').map(|v| (v, 1_i64 << 20)))
-        .or_else(|| value.strip_suffix('k').map(|v| (v, 1_i64 << 10)))
-        .unwrap_or((&value, 1));
-    n.parse::<f64>().map(|n| (n * m as f64) as i64).unwrap_or(0)
+/// Docker's size syntax in binary units: `512`, `1.5g`, `512mb`, `512MiB`.
+/// Docker reads a limit of 0 as unlimited, so only a literal zero may produce it.
+pub fn parse_bytes(value: &str) -> DockerResult<i64> {
+    let invalid = || error(format!("invalid size {value:?}"));
+    let lower = value.trim().to_ascii_lowercase();
+    let split = lower
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(lower.len());
+    let (number, unit) = lower.split_at(split);
+    let shift = match unit.trim_start() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => return Err(invalid()),
+    };
+    let number: f64 = number.parse().map_err(|_| invalid())?;
+    let bytes = number * (1_u64 << shift) as f64;
+    if bytes >= i64::MAX as f64 || (number != 0.0 && bytes < 1.0) {
+        return Err(invalid());
+    }
+    Ok(bytes as i64)
 }
-fn parse_duration_ns(value: &str) -> u64 {
-    [
-        ("ms", 1_000_000),
-        ("s", 1_000_000_000),
-        ("m", 60_000_000_000),
-        ("h", 3_600_000_000_000),
-    ]
-    .into_iter()
-    .find_map(|(unit, nanos)| value.strip_suffix(unit)?.parse::<u64>().ok()?.checked_mul(nanos))
-    .unwrap_or(0)
+
+/// A Go duration as Docker accepts it, including compound forms such as `1m30s`.
+pub fn parse_duration_ns(value: &str) -> DockerResult<u64> {
+    let invalid = || error(format!("invalid duration {value:?}"));
+    if value == "0" {
+        return Ok(0);
+    }
+    let mut rest = value;
+    let mut total = 0_u64;
+    loop {
+        let split = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .ok_or_else(invalid)?;
+        let (number, tail) = rest.split_at(split);
+        let end = tail
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(tail.len());
+        let (unit, tail) = tail.split_at(end);
+        let scale: u64 = match unit {
+            "ns" => 1,
+            "us" | "µs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => NANOS_PER_SECOND,
+            "m" => 60 * NANOS_PER_SECOND,
+            "h" => 3_600 * NANOS_PER_SECOND,
+            _ => return Err(invalid()),
+        };
+        let nanos = number.parse::<f64>().map_err(|_| invalid())? * scale as f64;
+        if nanos >= u64::MAX as f64 {
+            return Err(invalid());
+        }
+        total = total.checked_add(nanos as u64).ok_or_else(invalid)?;
+        if tail.is_empty() {
+            return Ok(total);
+        }
+        rest = tail;
+    }
 }
 fn error(message: impl Into<String>) -> DockerError {
     DockerError::Docker(message.into())

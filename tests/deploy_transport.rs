@@ -66,6 +66,13 @@ async fn fixture(tag: &str, live: bool, transport: ServerTransport) -> laravel::
     })
 }
 
+/// What the pulled Postgres image says about itself, which decides where its data is mounted.
+fn image_inspect(payload: &str) -> Option<String> {
+    payload
+        .contains(r#""image","inspect""#)
+        .then(|| r#"[{"Config":{"Env":["PG_MAJOR=17","PGDATA=/var/lib/postgresql/data"]}}]"#.to_string())
+}
+
 /// Stands in for the connected agent: completes every queued command with exit 0.
 async fn answer_commands(server_id: u64, deployment_id: u64) -> laravel::Result<()> {
     answer_commands_with(server_id, deployment_id, |_| (0, "running|0|".to_string())).await
@@ -84,7 +91,10 @@ async fn answer_commands_with(
             .get()
             .await?;
         for mut command in pending {
-            let (exit_code, output) = reply(&command.payload);
+            let (exit_code, output) = match image_inspect(&command.payload) {
+                Some(image) => (0, image),
+                None => reply(&command.payload),
+            };
             let status = match exit_code {
                 0 => AgentCommandStatus::Succeeded,
                 _ => AgentCommandStatus::Failed,
@@ -273,7 +283,10 @@ async fn payloads(server_id: u64) -> laravel::Result<Vec<String>> {
         .order_by(AgentCommand::id.asc())
         .get()
         .await?;
-    Ok(commands.into_iter().map(|command| command.payload).collect())
+    Ok(commands
+        .into_iter()
+        .map(|command| command.payload.into_inner())
+        .collect())
 }
 
 #[laravel::test]
@@ -577,7 +590,8 @@ async fn answer_until_settled(
             .get()
             .await?;
         for mut command in pending {
-            let Some((exit_code, output)) = reply(&command.payload) else {
+            let answer = image_inspect(&command.payload).map(|image| (0, image));
+            let Some((exit_code, output)) = answer.or_else(|| reply(&command.payload)) else {
                 if let Some(during) = during.take() {
                     during().await?;
                 }

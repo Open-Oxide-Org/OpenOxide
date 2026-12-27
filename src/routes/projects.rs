@@ -1,9 +1,61 @@
-use laravel::http::middleware::LimitUploads;
+use laravel::http::middleware::{LimitBody, LimitUploads, Throttle, Timeout};
 use laravel::prelude::*;
 use laravel::routing::resource;
 
 use crate::http::handlers::{deployment_rollbacks, deployments, overview, projects, templates};
 use crate::routes::{analytics_sync_limit, backup_limit, backup_listing_limit, connection_test_limit, deploy_limit};
+
+/// The same limits as the server file manager.
+fn service_file_routes(route: &mut Router) {
+    let changes = || Throttle::per_minute(120).bucket("service-files");
+    let transfer = || Timeout::after(5.minutes());
+
+    route.get("/services/{service}/files", projects::service_files::index);
+    route
+        .post("/services/{service}/files", projects::service_files::store)
+        .middleware(changes());
+    route
+        .delete("/services/{service}/files", projects::service_files::destroy)
+        .middleware(changes())
+        .middleware(transfer());
+    route.get(
+        "/services/{service}/files/content",
+        projects::service_file_contents::show,
+    );
+    route
+        .put(
+            "/services/{service}/files/content",
+            projects::service_file_contents::update,
+        )
+        .middleware(changes())
+        .middleware(LimitBody::megabytes(4));
+    route
+        .post(
+            "/services/{service}/files/directories",
+            projects::service_file_directories::store,
+        )
+        .middleware(changes());
+    route
+        .post(
+            "/services/{service}/files/renames",
+            projects::service_file_renames::store,
+        )
+        .middleware(changes());
+    route
+        .get(
+            "/services/{service}/files/download",
+            projects::service_file_downloads::show,
+        )
+        .middleware(transfer());
+    route
+        .post(
+            "/services/{service}/files/uploads",
+            projects::service_file_uploads::store,
+        )
+        .middleware(changes())
+        .middleware(LimitUploads::megabytes(27))
+        .middleware(transfer());
+}
 
 pub fn routes(route: &mut Router) {
     route.get("/overview", overview::show);
@@ -91,6 +143,7 @@ pub fn routes(route: &mut Router) {
         .middleware(LimitUploads::megabytes(100));
     route.delete("/services/{service}/drop", projects::service_drops::destroy);
     route.post("/services/{service}/terminal", projects::services::terminal_open);
+    service_file_routes(route);
     route.get("/services/{service}/secrets", projects::services::secrets);
     route.post("/services/{service}/webhook/rotate", projects::services::rotate_webhook);
     route.delete("/services/{service}/deployments", projects::services::clear_deployments);

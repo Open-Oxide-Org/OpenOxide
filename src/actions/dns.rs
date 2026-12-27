@@ -10,7 +10,8 @@ use serde_json::json;
 use crate::events::AuditRecorded;
 use crate::models::{DnsProvider, DnsProviderPolicy, DnsRecord, DnsZone, Project, User};
 use crate::services::dns::Dns;
-use crate::services::domain_dns::{self, DnsState};
+use crate::services::domains;
+use crate::services::domains::dns::DnsState;
 
 /// Creates a record at the provider and audits it. The local cache is not refreshed.
 pub async fn create_record(
@@ -68,9 +69,9 @@ pub async fn point_host(
     host: &str,
     ip: Option<Ipv4Addr>,
 ) -> laravel::Result<Option<String>> {
-    let providers = domain_dns::providers(user, project).await?;
-    let zones = domain_dns::zones(&providers).await?;
-    let Some(option) = domain_dns::longest_zones(&zones, host)
+    let providers = domains::dns::providers(user, project).await?;
+    let zones = domains::dns::zones(&providers).await?;
+    let Some(option) = domains::dns::longest_zones(&zones, host)
         .into_iter()
         .find(|zone| zone.id == zone_id)
     else {
@@ -96,7 +97,7 @@ pub async fn point_host(
         .get()
         .await?;
 
-    match domain_dns::assess(&records, &zone.name, host, Some(ip)).state {
+    match domains::dns::assess(&records, &zone.name, host, Some(ip)).state {
         DnsState::Matches | DnsState::Wildcard => return Ok(None),
         DnsState::Conflict => {
             invalid!(dns_zone_id => format!(
@@ -113,7 +114,7 @@ pub async fn point_host(
 
     let record = dns::RecordInput {
         record_type: "A".to_string(),
-        name: domain_dns::normalize(host),
+        name: domains::dns::normalize(host),
         content: ip.to_string(),
         ttl: None,
         proxied: false,

@@ -35,46 +35,6 @@ pub struct SshCommand {
     pub temp_askpass_file: Option<TempPath>,
 }
 
-pub struct SshBuilder {
-    // Core parameters (Required)
-    host: String,
-    username: String,
-    auth: SshAuth,
-    host_key: SshHostKey,
-
-    // Core options (Default-enabled, editable)
-    multiplexing_enabled: bool,
-    control_path: Option<PathBuf>,
-    control_persist: String,
-
-    // Optional parameters (Chainable)
-    port: Option<u16>,
-    tty: Option<TtyMode>,
-    strict_host_key: Option<StrictHostKeyChecking>,
-    known_hosts_file: Option<PathBuf>,
-    known_hosts_command: Option<String>,
-    connect_timeout: Option<u32>,
-    server_alive_interval: Option<u32>,
-    server_alive_count_max: Option<u32>,
-    compression: Option<bool>,
-    quiet: Option<bool>,
-    verbosity: Option<u8>,
-    config_file: Option<PathBuf>,
-    ipv4_only: Option<bool>,
-    ipv6_only: Option<bool>,
-    local_forwards: Vec<String>,
-    remote_forwards: Vec<String>,
-    dynamic_forwards: Vec<String>,
-    custom_options: Vec<(String, String)>,
-}
-
-fn quote(value: &str) -> String {
-    if value.is_empty() {
-        return "''".into();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 /// Directories tried, in order, when writing a secret `ssh` has to read from a
 /// path. The first two are tmpfs on Linux, so the bytes stay in RAM and never
 /// reach persistent storage; `None` falls back to the OS temp dir.
@@ -119,42 +79,66 @@ fn write_secret(prefix: &str, contents: &[u8], mode: u32) -> Result<TempPath, st
     Err(last_error.unwrap_or_else(|| std::io::Error::other("no writable directory available for ssh secret")))
 }
 
+#[derive(bon::Builder)]
+#[builder(
+    builder_type(name = SshBuilder, vis = "pub"),
+    start_fn(name = builder, vis = ""),
+    finish_fn(name = finish, vis = ""),
+    derive(Clone)
+)]
+struct SshSpec {
+    #[builder(start_fn)]
+    host: String,
+    #[builder(start_fn)]
+    username: String,
+    #[builder(start_fn)]
+    auth: SshAuth,
+    #[builder(start_fn)]
+    host_key: SshHostKey,
+    #[builder(field = true)]
+    multiplexing_enabled: bool,
+    #[builder(field)]
+    control_path: Option<PathBuf>,
+    #[builder(field = "10m".to_string())]
+    control_persist: String,
+    #[builder(field = Some(10))]
+    connect_timeout: Option<u32>,
+    #[builder(field)]
+    ipv4_only: Option<bool>,
+    #[builder(field)]
+    ipv6_only: Option<bool>,
+    #[builder(field)]
+    local_forwards: Vec<String>,
+    #[builder(field)]
+    remote_forwards: Vec<String>,
+    #[builder(field)]
+    dynamic_forwards: Vec<String>,
+    #[builder(field)]
+    custom_options: Vec<(String, String)>,
+    port: Option<u16>,
+    tty: Option<TtyMode>,
+    #[builder(name = strict_host_key_checking)]
+    strict_host_key: Option<StrictHostKeyChecking>,
+    #[builder(name = user_known_hosts_file)]
+    known_hosts_file: Option<PathBuf>,
+    #[builder(into)]
+    known_hosts_command: Option<String>,
+    server_alive_interval: Option<u32>,
+    server_alive_count_max: Option<u32>,
+    compression: Option<bool>,
+    quiet: Option<bool>,
+    #[builder(name = verbose)]
+    verbosity: Option<u8>,
+    config_file: Option<PathBuf>,
+}
+
 impl SshBuilder {
     pub fn new(host: String, username: String, auth: SshAuth, host_key: SshHostKey) -> Self {
-        Self {
-            host,
-            username,
-            auth,
-            host_key,
-            multiplexing_enabled: true,
-            control_path: None,
-            control_persist: "10m".to_string(),
-            port: None,
-            tty: None,
-            strict_host_key: None,
-            known_hosts_file: None,
-            known_hosts_command: None,
-            connect_timeout: Some(10),
-            server_alive_interval: None,
-            server_alive_count_max: None,
-            compression: None,
-            quiet: None,
-            verbosity: None,
-            config_file: None,
-            ipv4_only: None,
-            ipv6_only: None,
-            local_forwards: Vec::new(),
-            remote_forwards: Vec::new(),
-            dynamic_forwards: Vec::new(),
-            custom_options: Vec::new(),
-        }
+        SshSpec::builder(host, username, auth, host_key)
     }
+}
 
-    pub fn port(mut self, port: u16) -> Self {
-        self.port = Some(port);
-        self
-    }
-
+impl<S: ssh_builder::State> SshBuilder<S> {
     pub fn disable_multiplexing(mut self) -> Self {
         self.multiplexing_enabled = false;
         self
@@ -167,58 +151,8 @@ impl SshBuilder {
         self
     }
 
-    pub fn tty(mut self, mode: TtyMode) -> Self {
-        self.tty = Some(mode);
-        self
-    }
-
-    pub fn strict_host_key_checking(mut self, checking: StrictHostKeyChecking) -> Self {
-        self.strict_host_key = Some(checking);
-        self
-    }
-
-    pub fn user_known_hosts_file(mut self, path: PathBuf) -> Self {
-        self.known_hosts_file = Some(path);
-        self
-    }
-
-    pub fn known_hosts_command(mut self, cmd: impl Into<String>) -> Self {
-        self.known_hosts_command = Some(cmd.into());
-        self
-    }
-
     pub fn connect_timeout(mut self, seconds: u32) -> Self {
         self.connect_timeout = Some(seconds);
-        self
-    }
-
-    pub fn server_alive_interval(mut self, seconds: u32) -> Self {
-        self.server_alive_interval = Some(seconds);
-        self
-    }
-
-    pub fn server_alive_count_max(mut self, count: u32) -> Self {
-        self.server_alive_count_max = Some(count);
-        self
-    }
-
-    pub fn compression(mut self, enabled: bool) -> Self {
-        self.compression = Some(enabled);
-        self
-    }
-
-    pub fn quiet(mut self, enabled: bool) -> Self {
-        self.quiet = Some(enabled);
-        self
-    }
-
-    pub fn verbose(mut self, level: u8) -> Self {
-        self.verbosity = Some(level);
-        self
-    }
-
-    pub fn config_file(mut self, path: PathBuf) -> Self {
-        self.config_file = Some(path);
         self
     }
 
@@ -253,7 +187,26 @@ impl SshBuilder {
         self.custom_options.push((key.into(), value.into()));
         self
     }
+}
 
+impl<S: ssh_builder::IsComplete> SshBuilder<S> {
+    /// Builds the ssh argument list.
+    ///
+    /// Async because a `KeyPair` auth starts a private ssh-agent and loads the
+    /// key into it. The returned session must be held for as long as the
+    /// command runs — dropping it kills the agent.
+    pub async fn build_args(
+        &self,
+    ) -> Result<(Vec<String>, Option<SshAgentSession>, Option<TempPath>, Option<PathBuf>), std::io::Error> {
+        self.clone().finish().build_args().await
+    }
+
+    pub async fn build_command(&self, program: &str, program_args: &[String]) -> Result<SshCommand, std::io::Error> {
+        self.clone().finish().build_command(program, program_args).await
+    }
+}
+
+impl SshSpec {
     fn push_option(args: &mut Vec<String>, key: &str, value: &str) {
         args.push("-o".to_string());
         args.push(format!("{}={}", key, value));
@@ -476,7 +429,7 @@ impl SshBuilder {
             SshAuth::Password(password) => {
                 // The askpass script holds the password in plaintext, so it is
                 // written to RAM-backed storage for the same reason as the key.
-                let script = format!("#!/bin/sh\necho {}\n", quote(password));
+                let script = format!("#!/bin/sh\necho {}\n", shell_single_quote(password));
                 let temp_file = write_secret("openoxide-ssh-askpass-", script.as_bytes(), 0o700)?;
 
                 temp_askpass_file = Some(temp_file);
@@ -497,7 +450,7 @@ impl SshBuilder {
 
         let quoted_cmd = std::iter::once(program.to_string())
             .chain(program_args.iter().cloned())
-            .map(|a| quote(&a))
+            .map(|a| shell_single_quote(&a))
             .collect::<Vec<_>>()
             .join(" ");
 

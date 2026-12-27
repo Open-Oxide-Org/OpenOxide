@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{DockerCli, DockerResult, VolumeDriver, core::ArgBuilder};
 
 pub struct VolumeCreate<'a> {
@@ -14,18 +15,6 @@ impl<'a> VolumeCreate<'a> {
             args: ArgBuilder::default(),
         }
     }
-    pub fn driver(mut self, d: VolumeDriver) -> Self {
-        self.args.pair("--driver", d.as_str());
-        self
-    }
-    pub fn label(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
-        self.args.label(k, v);
-        self
-    }
-    pub fn opt(mut self, k: impl AsRef<str>, v: impl AsRef<str>) -> Self {
-        self.args.pair("--opt", format!("{}={}", k.as_ref(), v.as_ref()));
-        self
-    }
     pub fn print(&self) -> String {
         let mut a = ArgBuilder::cmd(&["volume", "create"]);
         a.push_all(self.args.clone().build());
@@ -34,9 +23,18 @@ impl<'a> VolumeCreate<'a> {
     }
     pub async fn run(self) -> DockerResult<String> {
         let mut a = ArgBuilder::cmd(&["volume", "create"]);
+        a.inherit_meta(&self.args);
         a.push_all(self.args.build());
         a.push(&self.name);
         Ok(self.cli.execute(&a).await?.stdout.trim().to_string())
     }
 }
 crate::impl_builder_opts!(VolumeCreate);
+
+docker_cmd! {
+    impl VolumeCreate {
+        as_str driver(VolumeDriver) = "--driver";
+        label label;
+        kv opt = "--opt";
+    }
+}

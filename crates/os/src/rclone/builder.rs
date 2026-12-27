@@ -1,5 +1,6 @@
 use super::command::RcloneCommand;
 use super::target::RcloneTarget;
+use crate::exec::script::shell_single_quote;
 use crate::exec::{CommandExecutor, ExecOutput, ExecResult};
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
@@ -32,113 +33,74 @@ impl RcloneSeparator {
     }
 }
 
-#[derive(Clone)]
-pub struct RcloneBuilder {
+#[derive(bon::Builder)]
+#[builder(
+    builder_type(name = RcloneBuilder, vis = "pub"),
+    start_fn(name = builder, vis = ""),
+    finish_fn(name = finish, vis = ""),
+    derive(Clone),
+    state_mod(vis = "pub")
+)]
+struct RcloneSpec {
+    #[builder(start_fn)]
     command: RcloneCommand,
+    #[builder(field)]
+    fast_list: bool,
+    #[builder(field)]
+    use_mmap: bool,
+    #[builder(field)]
+    dry_run: bool,
+    #[builder(field)]
+    check_first: bool,
+    #[builder(field)]
+    ignore_errors: bool,
+    #[builder(field)]
+    ignore_existing: bool,
+    #[builder(field)]
+    update: bool,
+    #[builder(field)]
+    inplace: bool,
+    #[builder(field)]
+    checksum: bool,
+    #[builder(field)]
+    progress: bool,
+    #[builder(field)]
+    recursive: bool,
+    #[builder(field)]
+    files_only: bool,
     source: Option<RcloneTarget>,
     destination: Option<RcloneTarget>,
-
-    // Performance & Optimization
     transfers: Option<u32>,
     checkers: Option<u32>,
+    #[builder(into)]
     buffer_size: Option<String>,
+    #[builder(into)]
     bwlimit: Option<String>,
-    fast_list: bool,
-    use_mmap: bool,
-
-    // Timeouts & Retries
     retries: Option<u32>,
     low_level_retries: Option<u32>,
+    #[builder(into)]
     timeout: Option<String>,
+    #[builder(into)]
     connect_timeout: Option<String>,
+    #[builder(into)]
     retry_delay: Option<String>,
-
-    // Safety & Flags
-    dry_run: bool,
-    check_first: bool,
-    ignore_errors: bool,
-    ignore_existing: bool,
-    update: bool,
-    inplace: bool,
-    checksum: bool,
-
-    // Logging
+    #[builder(into)]
     log_file: Option<String>,
+    #[builder(into)]
     log_level: Option<String>,
+    #[builder(into)]
     stats: Option<String>,
-    progress: bool,
-
-    recursive: bool,
-    files_only: bool,
     list_format: Option<RcloneListFormat>,
     separator: Option<RcloneSeparator>,
 }
 
 impl RcloneBuilder {
     pub fn new(command: RcloneCommand) -> Self {
-        Self {
-            command,
-            source: None,
-            destination: None,
-            transfers: None,
-            checkers: None,
-            buffer_size: None,
-            bwlimit: None,
-            fast_list: false,
-            use_mmap: false,
-            retries: None,
-            low_level_retries: None,
-            timeout: None,
-            connect_timeout: None,
-            retry_delay: None,
-            dry_run: false,
-            check_first: false,
-            ignore_errors: false,
-            ignore_existing: false,
-            update: false,
-            inplace: false,
-            checksum: false,
-            log_file: None,
-            log_level: None,
-            stats: None,
-            progress: false,
-            recursive: false,
-            files_only: false,
-            list_format: None,
-            separator: None,
-        }
+        RcloneSpec::builder(command)
     }
+}
 
-    pub fn source(mut self, target: RcloneTarget) -> Self {
-        self.source = Some(target);
-        self
-    }
-
-    pub fn destination(mut self, target: RcloneTarget) -> Self {
-        self.destination = Some(target);
-        self
-    }
-
-    pub fn transfers(mut self, transfers: u32) -> Self {
-        self.transfers = Some(transfers);
-        self
-    }
-
-    pub fn checkers(mut self, checkers: u32) -> Self {
-        self.checkers = Some(checkers);
-        self
-    }
-
-    pub fn buffer_size(mut self, buffer_size: impl Into<String>) -> Self {
-        self.buffer_size = Some(buffer_size.into());
-        self
-    }
-
-    pub fn bwlimit(mut self, bwlimit: impl Into<String>) -> Self {
-        self.bwlimit = Some(bwlimit.into());
-        self
-    }
-
+impl<S: rclone_builder::State> RcloneBuilder<S> {
     pub fn fast_list(mut self) -> Self {
         self.fast_list = true;
         self
@@ -146,31 +108,6 @@ impl RcloneBuilder {
 
     pub fn use_mmap(mut self) -> Self {
         self.use_mmap = true;
-        self
-    }
-
-    pub fn retries(mut self, retries: u32) -> Self {
-        self.retries = Some(retries);
-        self
-    }
-
-    pub fn low_level_retries(mut self, low_level_retries: u32) -> Self {
-        self.low_level_retries = Some(low_level_retries);
-        self
-    }
-
-    pub fn timeout(mut self, timeout: impl Into<String>) -> Self {
-        self.timeout = Some(timeout.into());
-        self
-    }
-
-    pub fn connect_timeout(mut self, connect_timeout: impl Into<String>) -> Self {
-        self.connect_timeout = Some(connect_timeout.into());
-        self
-    }
-
-    pub fn retry_delay(mut self, retry_delay: impl Into<String>) -> Self {
-        self.retry_delay = Some(retry_delay.into());
         self
     }
 
@@ -211,21 +148,6 @@ impl RcloneBuilder {
         self
     }
 
-    pub fn log_file(mut self, log_file: impl Into<String>) -> Self {
-        self.log_file = Some(log_file.into());
-        self
-    }
-
-    pub fn log_level(mut self, log_level: impl Into<String>) -> Self {
-        self.log_level = Some(log_level.into());
-        self
-    }
-
-    pub fn stats(mut self, stats: impl Into<String>) -> Self {
-        self.stats = Some(stats.into());
-        self
-    }
-
     /// Show a live progress meter (`--progress`), useful when streaming output
     /// to a UI instead of plain logs.
     pub fn progress(mut self) -> Self {
@@ -242,17 +164,37 @@ impl RcloneBuilder {
         self.files_only = true;
         self
     }
+}
 
-    pub fn list_format(mut self, format: RcloneListFormat) -> Self {
-        self.list_format = Some(format);
-        self
+impl<S: rclone_builder::IsComplete> RcloneBuilder<S> {
+    pub fn build(&self) -> (Vec<String>, HashMap<String, String>) {
+        self.clone().finish().build()
     }
 
-    pub fn separator(mut self, separator: RcloneSeparator) -> Self {
-        self.separator = Some(separator);
-        self
+    pub fn to_command_string(&self) -> String {
+        self.clone().finish().to_command_string()
     }
 
+    /// `env NAME=value… rclone <args>`: the program-and-arguments form every executor runs, so the
+    /// remote credentials are never part of a shell script.
+    pub fn to_env_command(&self) -> Vec<String> {
+        self.clone().finish().to_env_command()
+    }
+
+    pub async fn execute(self, executor: &CommandExecutor) -> ExecResult<ExecOutput> {
+        self.finish().execute(executor).await
+    }
+
+    pub async fn execute_cancelled(
+        self,
+        executor: &CommandExecutor,
+        cancel: &CancellationToken,
+    ) -> ExecResult<ExecOutput> {
+        self.finish().execute_cancelled(executor, cancel).await
+    }
+}
+
+impl RcloneSpec {
     pub fn build(&self) -> (Vec<String>, HashMap<String, String>) {
         let mut args = Vec::new();
         let mut envs = HashMap::new();
@@ -383,8 +325,8 @@ impl RcloneBuilder {
         }
     }
 
-    /// `env NAME=value… rclone <args>`: the program-and-arguments form for hosts that have no shell
-    /// to hand a command string to (the gRPC host, which runs rclone from its toolbox).
+    /// `env NAME=value… rclone <args>`: the program-and-arguments form every executor runs, so the
+    /// remote credentials are never part of a shell script.
     pub fn to_env_command(&self) -> Vec<String> {
         let (args, envs) = self.build();
         let mut envs: Vec<_> = envs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -397,11 +339,7 @@ impl RcloneBuilder {
     }
 
     pub async fn execute(self, executor: &CommandExecutor) -> ExecResult<ExecOutput> {
-        if matches!(executor, CommandExecutor::Agent(_)) {
-            return executor.run("env", &self.to_env_command()[1..]).await;
-        }
-        let cmd = self.to_command_string();
-        executor.run("sh", &["-c", &cmd]).await
+        executor.run("env", &self.to_env_command()[1..]).await
     }
 
     pub async fn execute_cancelled(
@@ -409,16 +347,8 @@ impl RcloneBuilder {
         executor: &CommandExecutor,
         cancel: &CancellationToken,
     ) -> ExecResult<ExecOutput> {
-        if matches!(executor, CommandExecutor::Agent(_)) {
-            return executor.run_cancelled("env", &self.to_env_command()[1..], cancel).await;
-        }
-        let cmd = self.to_command_string();
-        executor.run_cancelled("sh", &["-c", &cmd], cancel).await
+        executor.run_cancelled("env", &self.to_env_command()[1..], cancel).await
     }
-}
-
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

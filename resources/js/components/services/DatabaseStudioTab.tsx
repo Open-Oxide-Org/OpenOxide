@@ -6,15 +6,11 @@ import {
     Database,
     Download,
     FileSpreadsheet,
-    Info,
     KeyRound,
     Loader2,
-    Lock,
-    LockOpen,
     Maximize2,
     Minimize2,
     Play,
-    Plus,
     RefreshCw,
     Search,
     SquareTerminal,
@@ -52,7 +48,7 @@ import {
 import { loadStructure, type StudioRead } from '../../lib/studioStructure';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
-import { SectionHeader } from '../ListKit';
+import { ConfirmDialog, SectionHeader } from '../ListKit';
 import { STATE_DOT } from '../servers/ServerSections';
 import { ServiceIcon } from '../shared/ServiceIcon';
 import { StudioDiagramPanel } from '../lazy';
@@ -63,10 +59,12 @@ import { Button } from '../ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../ui/dropdown';
 import { SearchSelect } from '../ui/search-select';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
-import { ChangesBar } from './studio/ChangesBar';
+import { DataToolbar } from './studio/DataToolbar';
+import { SqlPreview } from './studio/SqlPreview';
+import { columnKind, validate } from './studio/validate';
 import { CellSheet, CellValue, type InspectedCell } from './studio/cells';
 import { NO_CHANGES, stageChanges, useChanges } from './studio/changes';
-import { DataGrid } from './studio/DataGrid';
+import { DataGrid, type Jump } from './studio/DataGrid';
 import { download, toCsv, toJson } from './studio/export';
 import { FilterBar } from './studio/FilterBar';
 import { ObjectTree, type ObjectTreeProps } from './studio/ObjectTree';
@@ -77,6 +75,10 @@ import {
     type Filter,
     insertStatement,
     saveError,
+    draftRow,
+    enumQuery,
+    type SaveFailure,
+    type TableMeta,
     selectQuery,
     type Sort,
     type TableChanges,
@@ -113,6 +115,9 @@ interface StudioQueryResponse {
 interface StudioRun extends StudioQueryResponse {
     database: string | null;
     query: string;
+    /** Which table's rows these are, and the filter and order behind them; unset for a written query. */
+    tag?: string;
+    view?: string;
 }
 
 interface EngineProfile {
@@ -172,6 +177,9 @@ const TIMEOUT_SECS = 30;
 const NO_ITEMS: StudioItem[] = [];
 const NO_COLUMNS: string[] = [];
 const NO_DATABASES: string[] = [];
+const NO_FILTERS: Filter[] = [];
+const NO_ROWS: unknown[][] = [];
+const NO_META_COLUMNS: { name: string; type: string }[] = [];
 const EDITOR_HEIGHT = { inline: 160, expanded: 320 };
 const EDITOR_MIN_HEIGHT = 66;
 /** Toolbar, drag handle and enough of the results to stay usable. */
@@ -382,7 +390,7 @@ function useQueryRunner(serviceId: number, target: string | null) {
     useEffect(() => () => request.current?.abort(), []);
 
     const execute = useCallback(
-        async (query: string, readOnly: boolean, database: string | null) => {
+        async (query: string, readOnly: boolean, database: string | null, from?: { tag: string; view: string }) => {
             if (!query.trim()) return;
             request.current?.abort();
             const controller = new AbortController();
@@ -402,11 +410,12 @@ function useQueryRunner(serviceId: number, target: string | null) {
                         timeout_secs: TIMEOUT_SECS,
                     },
                 );
-                setResult({ ...next, database, query });
+                setResult({ ...next, database, query, ...from });
                 setRun((count) => count + 1);
             } catch (failure) {
                 if (controller.signal.aborted) return;
-                setResult(null);
+                // A table's rows stay on screen when asking for them differently fails.
+                setResult((previous) => (from && previous?.tag === from.tag ? previous : null));
                 setError(failureText(failure));
             }
             if (!controller.signal.aborted) setRunning(false);
@@ -414,7 +423,9 @@ function useQueryRunner(serviceId: number, target: string | null) {
         [serviceId, target],
     );
 
-    return { result, error, running, run, execute };
+    const dismiss = useCallback(() => setError(null), []);
+
+    return { result, error, running, run, execute, dismiss };
 }
 
 /** One completion source for the editor's lifetime, fed with whatever is loaded now. */
@@ -736,6 +747,80 @@ function ToolButton({ label, className, ...props }: ComponentProps<typeof Button
     );
 }
 
+/** A failure that leaves the rows on screen, at the top of them. */
+function ErrorStrip({ message, onJump, onDismiss }: { message: string; onJump?: () => void; onDismiss: () => void }) {
+    const text = 'max-h-16 min-w-0 flex-1 overflow-y-auto py-1.5 text-left font-mono break-words';
+    return (
+        <div
+            role="alert"
+            className="flex shrink-0 items-start gap-2 border-b border-destructive/30 bg-destructive/10 pr-1 pl-3 text-xs text-destructive"
+        >
+            <TriangleAlert className="mt-2 size-3.5 shrink-0" />
+            {onJump ? (
+                <button type="button" title="Go to the cell" onClick={onJump} className={cn(text, 'cursor-pointer')}>
+                    {message}
+                </button>
+            ) : (
+                <span className={text}>{message}</span>
+            )}
+            <ToolButton label="Dismiss" className="shrink-0 text-destructive" onClick={onDismiss}>
+                <X />
+            </ToolButton>
+        </div>
+    );
+}
+
+/** PostgreSQL's enum labels, which the column types do not carry. */
+function useEnumOptions(item: StudioItem | null, meta: TableMeta | null, read: StudioRead) {
+    const [found, setFound] = useState<{ meta: TableMeta; merged: TableMeta } | null>(null);
+    useEffect(() => {
+        if (!item || !meta?.columns.some((column) => columnKind(column.type) === 'other')) return;
+        let stale = false;
+        read(enumQuery(item)).then(
+            ({ rows }) => {
+                if (stale || !rows.length) return;
+                const options = new Map<string, string[]>();
+                for (const [column, label] of rows) {
+                    options.set(String(column), [...(options.get(String(column)) ?? []), String(label)]);
+                }
+                const columns = meta.columns.map((column) => ({ ...column, options: options.get(column.name) }));
+                setFound({ meta, merged: { ...meta, columns } });
+            },
+            // Without the labels the column is still edited as text.
+            () => {},
+        );
+        return () => {
+            stale = true;
+        };
+    }, [item, meta, read]);
+    return found && found.meta === meta ? found.merged : meta;
+}
+
+/** What stops a save before the database is asked. */
+function invalidCells(changes: TableChanges, meta: TableMeta) {
+    const columns = new Map(meta.columns.map((column) => [column.name, column]));
+    const rows = [
+        ...Object.entries(changes.rows)
+            .filter(([, row]) => !row.deleted)
+            .map(([row, change]) => ({ row, values: change.values, draft: false })),
+        ...changes.inserts.map((entry) => ({ row: draftRow(entry.id), values: entry.values, draft: true })),
+    ];
+    return rows.flatMap(({ row, values, draft }) => [
+        ...Object.entries(values).flatMap(([column, value]) => {
+            const info = columns.get(column);
+            const wrong = info && validate(info.type, value, info.nullable);
+            return wrong ? [{ row, column, message: wrong }] : [];
+        }),
+        ...(draft
+            ? meta.columns
+                  .filter(
+                      (column) => column.blank === 'required' && !column.locked && values[column.name] === undefined,
+                  )
+                  .map((column) => ({ row, column: column.name, message: 'A value is required' }))
+            : []),
+    ]);
+}
+
 function ResultSummary({ result }: { result: StudioQueryResponse }) {
     return (
         <>
@@ -766,18 +851,19 @@ function Results({
     result,
     error,
     running,
-    run,
+    gridKey,
     empty,
     grid,
 }: {
     result: StudioQueryResponse | null;
     error: string | null;
     running: boolean;
-    run: number;
+    /** A new key starts the grid afresh. */
+    gridKey: string | number;
     empty: ReactNode;
     grid: (result: StudioQueryResponse) => ReactNode;
 }) {
-    if (error) return <ErrorBanner message={error} className="m-3 overflow-y-auto" />;
+    if (error && !result) return <ErrorBanner message={error} className="m-3 overflow-y-auto" />;
     if (!result) {
         return running ? (
             <div role="status" className="flex items-center gap-2 p-4 text-xs text-muted-foreground">
@@ -791,7 +877,7 @@ function Results({
     return (
         <div className={cn('flex min-h-0 flex-1 flex-col', running && 'opacity-60')}>
             {result.columns.length > 0 ? (
-                <Fragment key={run}>{grid(result)}</Fragment>
+                <Fragment key={gridKey}>{grid(result)}</Fragment>
             ) : (
                 <TableEmpty
                     className={cn('min-h-0 flex-1 py-8', flush)}
@@ -1039,7 +1125,6 @@ function Studio({
     const [query, setQuery] = useState('');
     /** The last starter put in the editor, which may be replaced as long as it is unedited. */
     const [starter, setStarter] = useState('');
-    const [readOnly, setReadOnly] = useState(true);
     const [expanded, setExpanded] = useState(false);
     const editorHeight = useEditorHeight(expanded ? 'expanded' : 'inline');
     const pane = useRef<HTMLDivElement>(null);
@@ -1076,7 +1161,7 @@ function Studio({
     const runner = useQueryRunner(service.id, targetKey);
     const sql = engine !== 'mongodb' && engine !== 'redis';
     const family = sqlFamily(engine);
-    const [filter, setFilter] = useState<Filter | null>(null);
+    const [filters, setFilters] = useState<Filter[]>(NO_FILTERS);
     const [sort, setSort] = useState<Sort | null>(null);
     const [writes, setWrites] = useState(0);
     const structures = useStructureCache(schema?.items ?? NO_ITEMS, writes);
@@ -1099,21 +1184,47 @@ function Studio({
         [service.id, targetKey, target],
     );
     const structure = useStructure(structures, engine, database, sql ? active : null, read);
-    const meta = structure?.structure?.kind === 'sql' ? tableMeta(structure.structure) : null;
+    const described = structure?.structure;
+    const plainMeta = useMemo(
+        () => (described?.kind === 'sql' ? tableMeta(described, family) : null),
+        [described, family],
+    );
+    const meta = useEnumOptions(engine === 'postgres' ? active : null, plainMeta, read);
+    const tagOf = (item: StudioItem) => JSON.stringify([selected, item.schema, item.name]);
+    const viewOf = (where: Filter[], order: Sort | null) => JSON.stringify([where, order]);
     /** The rows of an item, narrowed and ordered as asked. */
-    const rowsQuery = (item: StudioItem, where: Filter | null, order: Sort | null) =>
+    const rowsQuery = (item: StudioItem, where: Filter[], order: Sort | null, orderBy?: string[]) =>
         sql
-            ? selectQuery(item, family, { filter: where, sort: order, meta, limit: BROWSE_ROWS })
+            ? selectQuery(item, family, { filters: where, sort: order, meta, limit: BROWSE_ROWS, orderBy })
             : starterQuery(engine, item, BROWSE_ROWS);
-    /** The query behind the rows on screen, kept as sent so a late structure lookup cannot disown them. */
-    const [browseQuery, setBrowseQuery] = useState<string | null>(null);
-    const fetchRows = (item: StudioItem, where: Filter | null, order: Sort | null) => {
-        const next = rowsQuery(item, where, order);
-        setBrowseQuery(next);
-        void browser.execute(next, true, selected);
+    /** The last read asked for, kept as sent so a late structure lookup cannot disown its rows. */
+    const [requested, setRequested] = useState<{ query: string; from: { tag: string; view: string } } | null>(null);
+    const fetchRows = (item: StudioItem, where: Filter[], order: Sort | null) => {
+        const next = { query: rowsQuery(item, where, order), from: { tag: tagOf(item), view: viewOf(where, order) } };
+        setRequested(next);
+        void browser.execute(next.query, true, selected, next.from);
     };
+    const reread = () => {
+        if (requested) void browser.execute(requested.query, true, selected, requested.from);
+    };
+    /** The order rows were in before a save, so that none of them moves under the user. */
+    const [kept, setKept] = useState<{ view: string; keys: string[] } | null>(null);
     // Rows of the item picked before this one are not shown under its name.
-    const data = browser.result?.query === browseQuery && browser.result?.database === selected ? browser.result : null;
+    const result = active && browser.result?.tag === tagOf(active) ? browser.result : null;
+    const data = useMemo(() => {
+        if (!result) return null;
+        // An empty result may arrive without its columns, and there is still a row to insert into.
+        const columns = result.columns.length ? result.columns : (meta?.columns.map((c) => c.name) ?? NO_COLUMNS);
+        let rows = result.rows;
+        if (meta && kept && kept.view === result.view) {
+            const places = new Map(kept.keys.map((key, index) => [key, index]));
+            const at = meta.identity.map((name) => columns.indexOf(name));
+            const place = (row: unknown[]) => places.get(JSON.stringify(at.map((index) => row[index]))) ?? places.size;
+            rows = [...rows].sort((a, b) => place(a) - place(b));
+        }
+        return { ...result, columns, rows };
+    }, [result, meta, kept]);
+    const dataRows = useMemo(() => data?.rows.slice(0, ROW_LIMIT) ?? NO_ROWS, [data]);
     const ran = runner.result?.database === selected ? runner.result : null;
     const completions = useStudioCompletions(
         service.id,
@@ -1130,12 +1241,16 @@ function Studio({
     const changes = useChanges(table);
     const pending = changeCount(changes);
     const [saving, setSaving] = useState(false);
-    const [failed, setFailed] = useState<{ table: string; message: string } | null>(null);
-    const nextInsert = useRef(Date.now());
+    const [failed, setFailed] = useState<(SaveFailure & { table: string }) | null>(null);
+    const [jump, setJump] = useState<Jump | null>(null);
+    const [confirm, setConfirm] = useState<'discard' | 'save' | null>(null);
+    const [previewing, setPreviewing] = useState(false);
+    const [slot, setSlot] = useState<HTMLDivElement | null>(null);
+    const focusedColumn = useRef<string | null>(null);
     /** What is on screen now, for a save that finishes after the user has moved on. */
-    const onScreen = useRef({ table, browseQuery, selected });
+    const onScreen = useRef(table);
     useEffect(() => {
-        onScreen.current = { table, browseQuery, selected };
+        onScreen.current = table;
     });
     const stage = (update: (current: TableChanges) => TableChanges) => {
         setFailed(null);
@@ -1150,7 +1265,6 @@ function Studio({
           : !meta.identity.length
             ? 'This table has no primary key or unique column, so its rows cannot be edited.'
             : null;
-    const editable = sql && !readOnly && meta !== null && uneditable === null;
     const statements = pending && meta && active ? changeStatements(changes, active, family, meta) : null;
     const script =
         statements &&
@@ -1159,11 +1273,46 @@ function Studio({
             family,
         );
 
+    const deletes = Object.values(changes.rows).filter((row) => row.deleted).length;
+    const saveBlocked = browser.running ? 'Loading rows' : null;
+    const failure = failed?.table === table ? failed : null;
+
+    const identityKey = (row: unknown[]) =>
+        JSON.stringify(meta?.identity.map((name) => row[data?.columns.indexOf(name) ?? -1]));
+    const rowName = (row: string) => {
+        if (row.startsWith('new-')) return 'New row';
+        const at = dataRows.findIndex((entry) => identityKey(entry) === row);
+        return at < 0 ? null : `Row ${at + 1}`;
+    };
+
+    /** Shows the first cell that must be put right, if any. */
+    const needsFixing = () => {
+        const wrong = meta ? invalidCells(changes, meta) : [];
+        const [first] = wrong;
+        if (!first) return false;
+        const cells = wrong.length === 1 ? '1 cell needs' : `${wrong.length} cells need`;
+        const where = [rowName(first.row), first.column].filter(Boolean).join(', ');
+        setFailed({
+            table,
+            row: first.row,
+            column: first.column,
+            message: `${cells} fixing. ${where}: ${first.message}. Nothing was saved.`,
+        });
+        setJump({ row: first.row, column: first.column, at: Date.now() });
+        return true;
+    };
+
     const save = async () => {
-        if (!statements || !script || saving || readOnly) return;
+        if (!statements || !script || !active || saving || saveBlocked) return;
         // The server takes at most 100 statements and 100,000 characters at once.
         if (statements.length > 98 || script.length > 100_000) {
-            setFailed({ table, message: 'Too much to save at once. Discard some changes and save in batches.' });
+            setFailed({
+                table,
+                row: null,
+                column: null,
+                message:
+                    'Too much to save at once: the limit is 100 statements and 100,000 characters. Save in batches.',
+            });
             return;
         }
         const saved = changes;
@@ -1186,24 +1335,58 @@ function Studio({
             toast.success('Changes saved');
             setWrites((count) => count + 1);
             refresh();
-            const now = onScreen.current;
-            if (now.table === table && now.browseQuery) void browser.execute(now.browseQuery, true, now.selected);
-        } catch (failure) {
-            setFailed({ table, message: saveError(failureText(failure), statements) });
+            if (onScreen.current === table && data?.view && requested && meta) {
+                setKept({ view: data.view, keys: dataRows.map(identityKey) });
+                const [where, order] = JSON.parse(data.view) as [Filter[], Sort | null];
+                // Ordered by identity where the edited row could otherwise fall past the limit.
+                const query =
+                    !order && data.truncated ? rowsQuery(active, where, null, meta.identity) : requested.query;
+                void browser.execute(query, true, selected, requested.from);
+            }
+        } catch (thrown) {
+            const next = saveError(failureText(thrown), statements, rowName);
+            setFailed({ table, ...next });
+            if (next.row) setJump({ row: next.row, column: next.column, at: Date.now() });
         }
         setSaving(false);
     };
 
-    const browse = (where: Filter | null, order: Sort | null) => {
+    /** Deletes are asked about here, at the step that cannot be undone. */
+    const requestSave = useStableCallback(() => {
+        if (!pending || saving || saveBlocked || needsFixing()) return;
+        if (deletes) setConfirm('save');
+        else void save();
+    });
+
+    const [saveAsked, setSaveAsked] = useState(0);
+    const savable = view === 'data' && sql && active !== null;
+    useEffect(() => {
+        if (!savable) return;
+        const onKey = (event: globalThis.KeyboardEvent) => {
+            if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return;
+            event.preventDefault();
+            // After the render that brings in what an open editor has just staged.
+            setSaveAsked((count) => count + 1);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [savable]);
+    useEffect(() => {
+        if (saveAsked) requestSave();
+    }, [saveAsked, requestSave]);
+
+    const browse = (where: Filter[], order: Sort | null) => {
         if (!active) return;
-        setFilter(where);
+        setFilters(where);
         setSort(order);
+        setKept(null);
+        setJump(null);
         fetchRows(active, where, order);
     };
 
     const sortBy = (column: string) =>
         browse(
-            filter,
+            filters,
             sort?.column !== column
                 ? { column, direction: 'asc' }
                 : sort.direction === 'asc'
@@ -1246,13 +1429,13 @@ function Studio({
 
     const execute = () => {
         if (runner.running) return;
-        const changes = !readOnly || CHANGES[engine].test(query);
-        void runner.execute(query, readOnly, selected).then(() => {
+        const changes = CHANGES[engine].test(query);
+        void runner.execute(query, false, selected).then(() => {
             if (!changes) return;
             // Even a failed script may have applied some of its statements.
             setWrites((count) => count + 1);
             refresh();
-            if (browseQuery) void browser.execute(browseQuery, true, selected);
+            reread();
         });
     };
 
@@ -1276,14 +1459,16 @@ function Studio({
         // Reopening the table on screen keeps its filter and order.
         const same = active !== null && itemKey(item) === itemKey(active);
         if (!same) {
-            setFilter(null);
+            setFilters(NO_FILTERS);
             setSort(null);
         }
+        setKept(null);
+        setJump(null);
         setActive(item);
         setView(next);
         // A query the user has written stays in the editor.
         if (!query.trim() || query === starter) seed(item);
-        fetchRows(item, same ? filter : null, same ? sort : null);
+        fetchRows(item, same ? filters : NO_FILTERS, same ? sort : null);
     };
 
     const openFromDiagram = useStableCallback((item: StudioItem, next: View) => {
@@ -1297,7 +1482,7 @@ function Studio({
     const switchDatabase = (next: string) => {
         if (next === database) return;
         setActive(null);
-        setFilter(null);
+        setFilters(NO_FILTERS);
         setSort(null);
         setDiagramSubset(null);
         setSelected(next);
@@ -1325,8 +1510,8 @@ function Studio({
         if (action === 'drop' && active && relations.some((object) => same(active, object))) {
             setActive(null);
             stageChanges(table, () => NO_CHANGES);
-        } else if (browseQuery) {
-            void browser.execute(browseQuery, true, selected);
+        } else {
+            reread();
         }
     };
     const tableDefinition = async (item: StudioItem) => {
@@ -1360,26 +1545,10 @@ function Studio({
     const onTreeQuery = useStableCallback(toQuery);
     const onTreeChanged = useStableCallback(objectChanged);
     const onTreeDefinition = useStableCallback(tableDefinition);
-    const unlock = useCallback(() => setReadOnly(false), []);
 
     const expand = (
         <ToolButton label={expanded ? 'Restore (Esc)' : 'Expand'} onClick={() => setExpanded(!expanded)}>
             {expanded ? <Minimize2 /> : <Maximize2 />}
-        </ToolButton>
-    );
-    const lock = (
-        <ToolButton
-            role="switch"
-            aria-checked={readOnly}
-            aria-label="Read-only"
-            label={readOnly ? 'Read-only: click to allow writes' : 'Writes enabled: click for read-only'}
-            className={cn(
-                !readOnly &&
-                    'bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 hover:text-amber-700 dark:text-amber-300 dark:hover:bg-amber-500/25 dark:hover:text-amber-300',
-            )}
-            onClick={() => setReadOnly(!readOnly)}
-        >
-            {readOnly ? <Lock /> : <LockOpen />}
         </ToolButton>
     );
     const actions = active && (
@@ -1434,8 +1603,6 @@ function Studio({
                             ? {
                                   api: objects,
                                   version: schema?.items,
-                                  locked: readOnly,
-                                  onUnlock: unlock,
                                   onPick: onTreePick,
                                   onOpen: onTreeOpen,
                                   onRefresh: onTreeRefresh,
@@ -1463,35 +1630,6 @@ function Studio({
                                 show={view === 'data'}
                                 actions={
                                     <>
-                                        {sql && active && (
-                                            <>
-                                                {(uneditable ?? (readOnly ? 'Unlock writes to edit rows.' : null)) && (
-                                                    <span
-                                                        role="img"
-                                                        tabIndex={0}
-                                                        aria-label={uneditable ?? 'Unlock writes to edit rows.'}
-                                                        title={uneditable ?? 'Unlock writes to edit rows.'}
-                                                        className="grid size-7 place-items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                                                    >
-                                                        <Info className="size-3.5" />
-                                                    </span>
-                                                )}
-                                                {lock}
-                                                <ToolButton
-                                                    label="Add row"
-                                                    disabled={!editable || !data || saving}
-                                                    onClick={() => {
-                                                        const id = nextInsert.current++;
-                                                        stage((current) => ({
-                                                            ...current,
-                                                            inserts: [...current.inserts, { id, values: {} }],
-                                                        }));
-                                                    }}
-                                                >
-                                                    <Plus />
-                                                </ToolButton>
-                                            </>
-                                        )}
                                         {active && (
                                             <DropdownMenu>
                                                 <DropdownMenuTrigger
@@ -1514,7 +1652,6 @@ function Studio({
                                                 </DropdownMenuContent>
                                             </DropdownMenu>
                                         )}
-                                        {actions}
                                     </>
                                 }
                             >
@@ -1527,12 +1664,57 @@ function Studio({
                             </ViewToolbar>
                             {active && data?.notice && <Notice text={data.notice} />}
                             {sql && active && (
-                                <FilterBar
-                                    key={table}
-                                    columns={meta?.columns.map((column) => column.name) ?? data?.columns ?? NO_COLUMNS}
-                                    applied={filter}
-                                    onApply={(next) => browse(next, sort)}
+                                <DataToolbar
+                                    slotRef={setSlot}
+                                    grid={data !== null && data.columns.length > 0}
+                                    editing={{
+                                        count: pending,
+                                        saving,
+                                        blocked: saveBlocked,
+                                        onPreview: () => setPreviewing(true),
+                                        onDiscard: () => {
+                                            if (pending > 1) setConfirm('discard');
+                                            else stage(() => NO_CHANGES);
+                                        },
+                                        onSave: requestSave,
+                                    }}
+                                >
+                                    <FilterBar
+                                        key={table}
+                                        columns={
+                                            meta?.columns ??
+                                            data?.columns.map((name) => ({ name, type: '' })) ??
+                                            NO_META_COLUMNS
+                                        }
+                                        applied={filters}
+                                        invalid={
+                                            !browser.running &&
+                                            browser.error !== null &&
+                                            requested?.from.view !== data?.view
+                                        }
+                                        focused={focusedColumn}
+                                        onApply={(next) => browse(next, sort)}
+                                    />
+                                </DataToolbar>
+                            )}
+                            {failure && (
+                                <ErrorStrip
+                                    message={failure.message}
+                                    onJump={
+                                        failure.row === null
+                                            ? undefined
+                                            : () =>
+                                                  setJump({
+                                                      row: failure.row as string,
+                                                      column: failure.column,
+                                                      at: Date.now(),
+                                                  })
+                                    }
+                                    onDismiss={() => setFailed(null)}
                                 />
+                            )}
+                            {active && data && browser.error && (
+                                <ErrorStrip message={browser.error} onDismiss={browser.dismiss} />
                             )}
                             <div className={cn('flex min-h-0 flex-1 flex-col', reveal)}>
                                 {active ? (
@@ -1540,27 +1722,34 @@ function Studio({
                                         result={data}
                                         error={browser.error}
                                         running={browser.running}
-                                        run={browser.run}
+                                        gridKey={table}
                                         empty={null}
                                         grid={(result) => (
                                             <DataGrid
                                                 name={active.name}
                                                 columns={result.columns}
-                                                rows={result.rows.slice(0, ROW_LIMIT)}
+                                                rows={dataRows}
+                                                view={data?.view ?? ''}
                                                 sql={sql}
                                                 sort={sort}
                                                 onSort={sql ? sortBy : undefined}
+                                                uneditable={uneditable}
                                                 editing={
-                                                    meta && uneditable === null && (editable || pending > 0)
+                                                    meta && uneditable === null
                                                         ? {
                                                               meta,
                                                               changes,
                                                               stage,
-                                                              frozen: !editable || saving,
+                                                              frozen: saving || browser.running,
                                                               numericBooleans: family !== 'postgres',
                                                           }
                                                         : null
                                                 }
+                                                actionsSlot={sql ? slot : undefined}
+                                                failure={failure}
+                                                jump={jump}
+                                                onFilter={sql ? (next) => browse([...filters, next], sort) : undefined}
+                                                onFocusColumn={(column) => (focusedColumn.current = column)}
                                                 insert={
                                                     sql
                                                         ? (columns, values) =>
@@ -1582,17 +1771,32 @@ function Studio({
                                     nothingPicked(`No ${noun} selected`)
                                 )}
                             </div>
-                            {script && (
-                                <ChangesBar
-                                    count={pending}
-                                    sql={script}
-                                    saving={saving}
-                                    blocked={readOnly ? 'Unlock writes to save' : null}
-                                    error={failed?.table === table ? failed.message : null}
-                                    onDiscard={() => stage(() => NO_CHANGES)}
-                                    onSave={() => void save()}
-                                />
-                            )}
+                            <SqlPreview
+                                open={previewing && !!script}
+                                onClose={() => setPreviewing(false)}
+                                count={pending}
+                                sql={script || ''}
+                            />
+                            <ConfirmDialog
+                                open={confirm === 'discard'}
+                                onClose={() => setConfirm(null)}
+                                onConfirm={() => stage(() => NO_CHANGES)}
+                                title={`Discard ${pending} changes?`}
+                                description="The staged edits to this table are dropped."
+                                confirmLabel="Discard"
+                            />
+                            <ConfirmDialog
+                                open={confirm === 'save'}
+                                onClose={() => setConfirm(null)}
+                                onConfirm={() => void save()}
+                                title={`Delete ${deletes} ${deletes === 1 ? 'row' : 'rows'}${
+                                    pending > deletes
+                                        ? ` and save ${pending - deletes} other ${pending - deletes === 1 ? 'change' : 'changes'}`
+                                        : ''
+                                }?`}
+                                description="Deleted rows cannot be brought back."
+                                confirmLabel={pending > deletes ? 'Delete and save' : 'Delete'}
+                            />
                         </div>
                         <div className={view === 'query' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
                             <div onKeyDownCapture={runShortcut} className="contents">
@@ -1600,20 +1804,14 @@ function Studio({
                                     show={view === 'query'}
                                     actions={
                                         <>
-                                            {lock}
-                                            <Button
-                                                size="sm"
-                                                className="h-7"
-                                                title="Run (Ctrl/⌘ + Enter)"
+                                            <ToolButton
+                                                label="Run (Ctrl/⌘ + Enter)"
+                                                aria-label="Run query"
                                                 disabled={runner.running || !query.trim()}
                                                 onClick={execute}
                                             >
                                                 {runner.running ? <Loader2 className="animate-spin" /> : <Play />}
-                                                Run
-                                                <kbd className="font-sans text-[10px] font-normal opacity-60 @max-4xl/bar:hidden">
-                                                    Ctrl/⌘ ↵
-                                                </kbd>
-                                            </Button>
+                                            </ToolButton>
                                         </>
                                     }
                                 >
@@ -1652,7 +1850,7 @@ function Studio({
                                     result={runner.result}
                                     error={runner.error}
                                     running={runner.running}
-                                    run={runner.run}
+                                    gridKey={runner.run}
                                     grid={(result) => <ResultTable result={result} sql={sql} />}
                                     empty={
                                         <TableEmpty

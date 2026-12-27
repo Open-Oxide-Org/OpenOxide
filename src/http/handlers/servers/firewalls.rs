@@ -1,7 +1,4 @@
-use std::time::Duration;
-
 use laravel::auth::Authenticated;
-use laravel::cache;
 use laravel::http::{Json, StatusCode};
 use laravel::prelude::*;
 use laravel::task;
@@ -10,11 +7,13 @@ use serde::Serialize;
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::firewall::{UpdateFirewall, refusal_code};
+use crate::http::dto::snapshot::Reread;
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::firewall_control::{self, Operation};
-use crate::services::server_inspection::{self, FirewallReport, Inspected};
-
-const SAMPLE_TTL: Duration = Duration::from_secs(30);
+use crate::services::firewall;
+use crate::services::firewall::control::Operation;
+use crate::services::server;
+use crate::services::server::inspection::FirewallReport;
+use crate::services::server::snapshot::{self, Kind, Snapshot};
 
 #[derive(Serialize)]
 pub struct FirewallChanged {
@@ -24,15 +23,14 @@ pub struct FirewallChanged {
 pub async fn show(
     Authenticated(user): Authenticated<User>,
     server: Server,
-) -> laravel::Result<Json<Inspected<FirewallReport>>> {
+    Query(reread): Query<Reread>,
+) -> laravel::Result<Json<Snapshot<FirewallReport>>> {
     user.authorize(ServerPolicy::view, &server).await?;
 
-    // Shared by every tab: each look is an SSH round trip.
-    let inspected = cache::remember(
-        &server_inspection::firewall_cache_key(server.id),
-        SAMPLE_TTL,
-        async || Ok(server_inspection::firewall(&server).await),
-    )
+    let inspected = snapshot::read(server.id, Kind::Firewall, reread.forced(), move || {
+        let server = server.clone();
+        async move { server::inspection::firewall(&server).await }
+    })
     .await?;
 
     Ok(Json(inspected))
@@ -68,7 +66,7 @@ pub(super) async fn change(
 ) -> laravel::Result<Json<FirewallChanged>> {
     // Spawned so leaving the page does not abandon a change between arming and disarming.
     let target = server.clone();
-    let applying = task::spawn(async move { firewall_control::apply(&target, operation, acknowledged).await });
+    let applying = task::spawn(async move { firewall::control::apply(&target, operation, acknowledged).await });
     let applied = applying.await??.map_err(|refused| {
         let (status, code) = refusal_code(&refused);
         ApiError::response(status, code, refused.to_string())

@@ -1,8 +1,6 @@
 use std::collections::HashSet;
-use std::time::Duration;
 
 use laravel::auth::Authenticated;
-use laravel::cache;
 use laravel::db;
 use laravel::http::StatusCode;
 use laravel::http::{Json, Query};
@@ -10,10 +8,13 @@ use laravel::inertia::{self, Page, props};
 use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::validation::{Sometimes, invalid};
-use os::exec::ExecError;
 
 use crate::actions;
-use crate::actions::deployments::operation_lock;
+use crate::actions::services::{
+    CONTAINER_TIMEOUT, NewService, authorized_server, ensure_references_owned, executor_for, host_unavailable,
+    remote_failed, stack,
+};
+pub(crate) use crate::actions::services::{ContainerOperation, operate_container};
 use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope};
 use crate::http::dto::deployments::ClearDeploymentsQuery;
 use crate::http::dto::errors::ApiError;
@@ -24,33 +25,25 @@ use crate::http::dto::services::{
     RotateWebhookResponse, ServiceDependency, ServiceSecrets, ServiceView, StoreService, UpdateService,
 };
 use crate::http::handlers::{projects, servers};
-use crate::jobs::deploy_service::{ComposePlan, compose_plan, compose_service_names, container_name};
+use crate::jobs::deploy_service::{ComposePlan, compose_service_names, container_name};
 use crate::models::{
-    AuditChange, DeployMode, Deployment, DeploymentStatus, Destination, Environment, GitProvider, Project,
-    ProjectPolicy, Registry, Schedule, Server, ServerPolicy, Service, ServiceBackup, ServiceBackupRun, ServiceDomain,
-    ServiceKind, ServiceMount, ServicePolicy, ServicePort, ServiceRedirect, ServiceSecurity, ServiceStatus, SshKey,
-    SwarmTarget, User, Workspace,
+    AuditChange, Deployment, DeploymentStatus, Destination, Environment, GitProvider, Project, ProjectPolicy, Registry,
+    Schedule, Server, ServerPolicy, Service, ServiceBackup, ServiceBackupRun, ServiceDomain, ServiceKind, ServiceMount,
+    ServicePolicy, ServicePort, ServiceRedirect, ServiceSecurity, ServiceStatus, SshKey, User, Workspace,
 };
-use crate::services::deploy::swarm::settings::{DATABASE_REPLICAS, MAX_DATABASE_REPLICAS, ModeKind};
 use crate::services::deploy::swarm::task_location::{LocationError, runs_tasks, task_location};
 use crate::services::deploy::{
-    LOG_DRIVERS, RESTART_POLICIES, compose_error, compose_includes, memory_limit, parse_labels, parse_networks,
-    replica_lines, restart_stack, retire_from_host, service_logs, sqld_error, stack_logs, stack_services,
+    compose_error, compose_includes, replica_lines, service_logs, stack_logs, stack_services,
 };
-use crate::services::git;
 use crate::services::log_files;
-use crate::services::public_ip;
-use crate::services::server_executor::ServerExecutor;
-use crate::services::studio_targets;
-use crate::services::swarm;
+use crate::services::server;
+use crate::services::server::executor::ServerExecutor;
+use crate::services::studio;
 use crate::services::templates::{self, ResolveOptions, TemplateDefaults};
 use crate::services::terminal;
 use crate::services::topology;
-use crate::services::vault;
 use os::docker::DockerCli;
 use os::docker::query::filter::ContainerFilter;
-
-const CONTAINER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Authorizes, then resolves the executor for the service's server. Never the panel host itself.
 pub(crate) async fn load_authorized_service(
@@ -63,364 +56,14 @@ pub(crate) async fn load_authorized_service(
         .find_or_fail(service_id)
         .await?;
     user.authorize(ability, &service).await?;
-
-    let server = service
-        .server
-        .try_loaded()
-        .and_then(|server| server.as_ref())
-        .ok_or_else(|| host_unavailable("Service has no server assigned."))?;
-    // Cluster workloads are operated from a manager, which may not be the server the service names.
-    let control;
-    let server = if service.runs_on_cluster() {
-        control = swarm::resolve(server)
-            .await
-            .map_err(|error| host_unavailable(&error))?
-            .control;
-        &control
-    } else {
-        server
-    };
-    let executor = ServerExecutor::new(server).map_err(|error| host_unavailable(&error))?;
+    let executor = executor_for(&service).await?;
 
     Ok((service, executor))
 }
 
-fn host_unavailable(message: &str) -> laravel::Error {
-    ApiError::response(StatusCode::CONFLICT, "host_unavailable", message)
-}
-
-fn remote_failed(action: &str, error: ExecError) -> laravel::Error {
-    ApiError::response(
-        StatusCode::BAD_GATEWAY,
-        "remote_failed",
-        format!("docker {action} failed: {error}"),
-    )
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ContainerOperation {
-    Start,
-    Stop,
-    Restart,
-}
-
-impl ContainerOperation {
-    /// A compose stack is addressed as its project; everything else is one named container.
-    async fn run(self, executor: &ServerExecutor, service: &Service) -> laravel::Result<()> {
-        let docker = executor.docker(CONTAINER_TIMEOUT);
-        let action = match self {
-            Self::Start => "start",
-            Self::Stop => "stop",
-            Self::Restart => "restart",
-        };
-        if service.on_swarm() && service.kind != ServiceKind::Compose {
-            let stack = crate::services::deploy::swarm::stack_name(service.id as i64);
-            return match self {
-                Self::Start => {
-                    let replicas = u32::try_from(service.desired_replicas().max(1)).unwrap_or(u32::MAX);
-                    scale_swarm(&docker, service, &stack, replicas, action).await
-                }
-                // Scaling to none keeps the spec, networks and volumes, and `services.replicas` keeps the count.
-                Self::Stop => scale_swarm(&docker, service, &stack, 0, action).await,
-                Self::Restart => restart_stack(&docker, &stack)
-                    .await
-                    .map_err(|error| remote_failed(action, error)),
-            };
-        }
-        let result = if service.kind == ServiceKind::Compose {
-            let stack = stack(service)?;
-            // Swarm has no stop: removing the stack is how it stops, and a deploy brings it back.
-            if stack.stack {
-                return match self {
-                    Self::Start => Err(deploy_to_start()),
-                    Self::Stop => docker
-                        .stacks()
-                        .remove(&stack.project)
-                        .run()
-                        .await
-                        .map(drop)
-                        .map_err(|error| remote_failed(action, error)),
-                    Self::Restart => restart_stack(&docker, &stack.project)
-                        .await
-                        .map_err(|error| remote_failed(action, error)),
-                };
-            }
-            let compose = docker.compose();
-            match self {
-                Self::Start => {
-                    let start = compose.start().project(stack.project);
-                    start.file(stack.file).env_file(stack.env_path).run().await
-                }
-                Self::Stop => {
-                    let stop = compose.stop().project(stack.project);
-                    stop.file(stack.file).env_file(stack.env_path).run().await
-                }
-                Self::Restart => {
-                    let restart = compose.restart(Vec::<String>::new()).project(stack.project);
-                    restart.file(stack.file).env_file(stack.env_path).run().await
-                }
-            }
-        } else {
-            let container = docker.container(container_name(service.id));
-            match self {
-                Self::Start => container.start().run().await,
-                Self::Stop => container.stop().run().await,
-                Self::Restart => container.restart().run().await,
-            }
-        };
-        result.map(drop).map_err(|error| remote_failed(action, error))
-    }
-}
-
-/// Changes a deployed Swarm service's task count without touching the replica count it has saved.
-async fn scale_swarm(
-    docker: &DockerCli,
-    service: &Service,
-    stack: &str,
-    replicas: u32,
-    action: &str,
-) -> laravel::Result<()> {
-    let settings = service
-        .swarm()
-        .map_err(|error| ApiError::response(StatusCode::CONFLICT, "invalid_swarm_settings", error))?;
-    if settings.mode_kind() != ModeKind::Replicated {
-        return Err(ApiError::response(
-            StatusCode::CONFLICT,
-            "not_replicated",
-            "Global and job services cannot be stopped or started; they run one task per node or per completion.",
-        ));
-    }
-
-    let name = format!("{stack}_app");
-    let deployed = stack_services(docker, stack)
-        .await
-        .map_err(|error| remote_failed(action, error))?;
-    if !deployed.contains(&name) {
-        return Err(ApiError::response(
-            StatusCode::CONFLICT,
-            "deploy_to_start",
-            "This service is not deployed on Swarm yet. Deploy it first.",
-        ));
-    }
-
-    docker
-        .services()
-        .scale()
-        .service(&name, replicas)
-        .detach()
-        .run()
-        .await
-        .map(drop)
-        .map_err(|error| remote_failed(action, error))
-}
-
-/// A Swarm stack stops by being removed, so only a deployment brings it back.
-fn deploy_to_start() -> laravel::Error {
-    ApiError::response(
-        StatusCode::CONFLICT,
-        "deploy_to_start",
-        "A Swarm stack is started by deploying it.",
-    )
-}
-
-fn stack(service: &Service) -> laravel::Result<ComposePlan> {
-    compose_plan(service, "").map_err(|error| ApiError::response(StatusCode::CONFLICT, "invalid_compose_source", error))
-}
-
-/// Stops or restarts the container while holding the service's operation lock, so a deployment
-/// cannot start underneath it.
-pub(crate) async fn operate_container(
-    service: &mut Service,
-    executor: &ServerExecutor,
-    operation: ContainerOperation,
-    status: ServiceStatus,
-) -> laravel::Result<()> {
-    let busy = || {
-        ApiError::response(
-            StatusCode::CONFLICT,
-            "deployment_in_progress",
-            "Another operation on this service is in progress.",
-        )
-    };
-
-    cache::lock(&actions::deployments::operation_lock(service.id), 2.minutes())?
-        .get(async || {
-            let deploying = Deployment::query()
-                .filter(Deployment::service_id.eq(service.id) & Deployment::status.is_in(DeploymentStatus::ACTIVE))
-                .exists()
-                .await?;
-            if deploying {
-                return Err(busy());
-            }
-            operation.run(executor, service).await?;
-            update!(service { status: status }).await?;
-            Ok(())
-        })
-        .await?
-        .ok_or_else(busy)
-}
-
-async fn authorized_server(user: &User, server_id: Option<u64>) -> laravel::Result<Option<Server>> {
-    let Some(id) = server_id else {
-        return Ok(None);
-    };
-    let server = Server::query().find_or_fail(id).await?;
-    user.authorize(ServerPolicy::view, &server).await?;
-
-    Ok(Some(server))
-}
-
-/// New services land on Swarm when their server is in one: managers, and workers with a manager the
-/// panel knows. The cached state is refreshed first because the periodic sync skips servers that
-/// never opted in. Compose keeps its own stack flow, and libSQL stays standalone as in Dokploy.
-async fn default_deploy_mode(server: Option<&mut Server>, kind: ServiceKind, libsql: bool) -> DeployMode {
-    let Some(server) = server.filter(|_| kind != ServiceKind::Compose && !libsql) else {
-        return DeployMode::Standalone;
-    };
-    let fresh = server
-        .swarm_checked_at
-        .is_some_and(|at| laravel::now().timestamp().as_second() - at.as_second() < 60);
-    if !server.swarm_manager() && !fresh {
-        let refresh = swarm::sync(server);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), refresh).await;
-    }
-
-    if server.swarm_manager() || (server.swarm_worker() && server.control_server().await.is_ok()) {
-        DeployMode::Swarm
-    } else {
-        DeployMode::Standalone
-    }
-}
-
-/// The mode a new service gets, refusing a requested mode or target that could never deploy.
-async fn new_deploy_mode(form: &StoreService, mut server: Option<Server>) -> laravel::Result<DeployMode> {
-    let libsql = is_libsql(form.db_kind.as_deref(), form.image.as_deref());
-    check_swarm_choice(form.kind, libsql, form.deploy_mode, form.swarm_target)?;
-    let mode = match form.deploy_mode {
-        Some(mode) => mode,
-        None => default_deploy_mode(server.as_mut(), form.kind, libsql).await,
-    };
-    if form.deploy_mode == Some(DeployMode::Swarm) || form.swarm_target.is_some() {
-        let Some(server) = &server else {
-            invalid!(deploy_mode => "Pick a server before choosing Swarm.");
-        };
-        if mode != DeployMode::Swarm && form.deploy_mode.is_some() {
-            invalid!(swarm_target => "A target only applies to Swarm services.");
-        }
-        ensure_swarm(server).await?;
-        if let Some(target) = form.swarm_target {
-            check_target(target, server)?;
-        }
-        return Ok(DeployMode::Swarm);
-    }
-    Ok(mode)
-}
-
-/// Compose and libSQL have no Swarm mode of their own. A libSQL replica follows its primary's
-/// address, which only holds while both stay standalone.
-fn check_swarm_choice(
-    kind: ServiceKind,
-    libsql: bool,
-    mode: Option<DeployMode>,
-    target: Option<SwarmTarget>,
-) -> laravel::Result<()> {
-    let wanted = mode == Some(DeployMode::Swarm);
-    if kind == ServiceKind::Compose {
-        if wanted {
-            invalid!(deploy_mode => "Compose services reach Swarm through the STACK type.");
-        }
-        if target.is_some() {
-            invalid!(swarm_target => "A compose stack is placed by its own compose file.");
-        }
-    }
-    if kind == ServiceKind::Database && libsql {
-        if wanted {
-            invalid!(deploy_mode => "libSQL runs standalone only.");
-        }
-        if target.is_some() {
-            invalid!(swarm_target => "libSQL runs standalone only, so it has no Swarm target.");
-        }
-    }
-    Ok(())
-}
-
-fn swarm_unavailable(message: String) -> laravel::Error {
-    ApiError::response(StatusCode::CONFLICT, "swarm_unavailable", message)
-}
-
-/// Swarm needs a server in a Swarm whose manager the panel can reach.
-async fn ensure_swarm(server: &Server) -> laravel::Result<()> {
-    if server.swarm_role.is_none() {
-        return Err(swarm_unavailable(format!(
-            "{} is not in a Swarm. Initialise or join one from Infrastructure first.",
-            server.name
-        )));
-    }
-    swarm::resolve(server).await.map(drop).map_err(swarm_unavailable)
-}
-
-fn check_target(target: SwarmTarget, server: &Server) -> laravel::Result<()> {
-    target.placement(server).map(drop).map_err(swarm_unavailable)
-}
-
-/// The environment must be in the service's project; the integrations must be the user's own.
-async fn ensure_references_owned(
-    user: &User,
-    project_id: u64,
-    environment_id: Option<u64>,
-    git_provider_id: Option<u64>,
-    ssh_key_id: Option<u64>,
-    registry_id: Option<u64>,
-) -> laravel::Result<()> {
-    let scope = Workspace::active(user).await?.scope();
-    if let Some(id) = environment_id
-        && !Environment::query()
-            .filter(Environment::id.eq(id) & Environment::project_id.eq(project_id))
-            .exists()
-            .await?
-    {
-        invalid!(environment_id => "Selected environment was not found.");
-    }
-    if let Some(id) = git_provider_id
-        && !GitProvider::query()
-            .filter(GitProvider::id.eq(id) & crate::in_workspace!(GitProvider, scope))
-            .exists()
-            .await?
-    {
-        invalid!(git_provider_id => "Selected Git provider was not found.");
-    }
-    if let Some(id) = ssh_key_id
-        && !SshKey::query()
-            .filter(SshKey::id.eq(id) & crate::in_workspace!(SshKey, scope) & SshKey::is_local.is_null())
-            .exists()
-            .await?
-    {
-        invalid!(ssh_key_id => "Selected SSH key was not found.");
-    }
-    if let Some(id) = registry_id
-        && !Registry::query()
-            .filter(Registry::id.eq(id) & crate::in_workspace!(Registry, scope))
-            .exists()
-            .await?
-    {
-        invalid!(registry_id => "Selected registry was not found.");
-    }
-
-    Ok(())
-}
-
-/// Applies to a newly chosen source only, so a service saved earlier can still be edited.
-async fn ensure_source_enabled(git_provider_id: Option<u64>, source_type: Option<&str>) -> laravel::Result<()> {
-    if source_type.is_some_and(git::is_disabled) {
-        invalid!(source_type => git::BITBUCKET_DISABLED);
-    }
-    if let Some(id) = git_provider_id
-        && let Some(provider) = GitProvider::find(id).await?
-        && git::is_disabled(&provider.provider_type)
-    {
-        invalid!(git_provider_id => git::BITBUCKET_DISABLED);
-    }
-    Ok(())
+async fn authorize_operation(user: &User, service_id: u64) -> laravel::Result<()> {
+    let service = Service::query().with(Service::project).find_or_fail(service_id).await?;
+    user.authorize(ServicePolicy::update, &service).await
 }
 
 pub async fn show(Authenticated(user): Authenticated<User>, service: Service) -> laravel::Result<Page> {
@@ -520,12 +163,12 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
     let dependencies = service_dependencies(&service, &project, &environments, &servers).await?;
     // `None` asks the page to discover them from the running containers.
     let studio_targets = match service.kind {
-        ServiceKind::Compose => studio_targets::pasted_compose(&service).map(|yaml| {
+        ServiceKind::Compose => studio::targets::pasted_compose(&service).map(|yaml| {
             let env = service.env_vars_encrypted.as_ref().map(|vars| vars.as_str());
-            studio_targets::compose_targets(yaml, env.unwrap_or_default())
+            studio::targets::compose_targets(yaml, env.unwrap_or_default())
         }),
         _ => Some(
-            studio_targets::linked_databases(&service, &project, &environments, &servers)
+            studio::targets::linked_databases(&service, &project, &environments, &servers)
                 .await?
                 .into_iter()
                 .map(|link| link.target)
@@ -546,7 +189,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
         .into_iter()
         .map(|server| {
             let mut value = serde_json::to_value(&server).unwrap_or_default();
-            value["public_ip"] = serde_json::json!(public_ip::server_public_ip(&server));
+            value["public_ip"] = serde_json::json!(server::public_ip::server_public_ip(&server));
             value
         })
         .collect::<Vec<_>>();
@@ -653,99 +296,12 @@ pub async fn store(
 ) -> laravel::Result<Redirect> {
     user.authorize(ProjectPolicy::update, &project).await?;
 
-    let server = authorized_server(&user, form.server_id).await?;
-    let server_id = server.as_ref().map(|server| server.id);
-    let deploy_mode = new_deploy_mode(&form, server).await?;
-    ensure_references_owned(
-        &user,
-        project.id,
-        form.environment_id,
-        form.git_provider_id,
-        form.ssh_key_id,
-        form.registry_id,
-    )
-    .await?;
-    ensure_source_enabled(form.git_provider_id, None).await?;
-    // New services stay on the chosen server; `Anywhere` has to be asked for.
-    let swarm_target = form
-        .swarm_target
-        .or((deploy_mode == DeployMode::Swarm).then_some(SwarmTarget::Pinned));
-
-    if let Err(error) = memory_limit(form.memory_limit.as_deref()) {
-        invalid!(memory_limit => error);
-    }
-    if let Some(error) = form.compose_yaml.as_deref().and_then(compose_error) {
-        invalid!(compose_yaml => error);
-    }
-    let sqld_node = form.sqld_node.as_deref().unwrap_or("primary");
-    if form.kind == ServiceKind::Database && is_libsql(form.db_kind.as_deref(), form.image.as_deref()) {
-        check_sqld(sqld_node, form.sqld_primary_url.as_deref())?;
-    }
-    if let Some(env_vars) = form.env_vars.as_deref()
-        && let Err(error) = vault::check_references(user.id, env_vars).await
-    {
-        invalid!(env_vars => error);
-    }
-
-    let branch = form.branch.as_deref().unwrap_or("main");
-    let build_type = form
-        .build_type
-        .as_deref()
-        .or((form.kind == ServiceKind::App).then_some("RAILPACK"));
-    let compose_type = form
-        .compose_type
-        .as_deref()
-        .or((form.kind == ServiceKind::Compose).then_some("DOCKER-COMPOSE"));
-
-    let service = create!(Service {
-        project_id: project.id,
-        environment_id: form.environment_id,
-        server_id: server_id,
-        deploy_mode: deploy_mode,
-        swarm_target: swarm_target,
-        name: &form.name,
-        description: form.description.as_deref(),
-        kind: form.kind,
-        image: form.image.as_deref(),
-        repo_url: form.repo_url.as_deref(),
-        branch: branch,
-        dockerfile_path: form.dockerfile_path.as_deref(),
-        build_type: build_type,
-        runtime: form.runtime.as_deref(),
-        compose_yaml: form.compose_yaml.as_deref(),
-        compose_type: compose_type,
-        cpu_limit: form.cpu_limit.as_deref(),
-        memory_limit: form.memory_limit.as_deref(),
-        db_kind: form.db_kind.as_deref(),
-        db_name: form.db_name.as_deref(),
-        db_user: form.db_user.as_deref(),
-        db_password_encrypted: form.db_password.as_deref(),
-        git_provider_id: form.git_provider_id,
-        ssh_key_id: form.ssh_key_id,
-        registry_id: form.registry_id,
-        install_command: form.install_command.as_deref(),
-        build_command: form.build_command.as_deref(),
-        start_command: form.start_command.as_deref(),
-        auto_deploy: form.auto_deploy,
-        port: form.port,
-        domain: form.domain.as_deref(),
-        env_vars_encrypted: form.env_vars.as_deref(),
-        sqld_node: sqld_node,
-        sqld_primary_url: form.sqld_primary_url.as_deref().filter(|url| !url.trim().is_empty()),
-        enable_namespaces: form.enable_namespaces,
-        status: ServiceStatus::Idle,
-    })
-    .await?;
-
-    AuditRecorded::emit(
-        &user,
-        "service.created",
-        "deployments",
-        "service",
-        Some(&form.name),
-        None,
-    )
-    .await;
+    let new = NewService {
+        definition: form,
+        settings: None,
+        request_id: None,
+    };
+    let service = actions::services::create(&user, &project, new).await?;
 
     // Apps and compose stacks are created empty and configured on the service page.
     let redirect = match service.kind {
@@ -767,7 +323,7 @@ pub async fn install_template(
     let server_id = server.as_ref().map(|server| server.id);
     let server_ip = server
         .as_ref()
-        .and_then(public_ip::server_public_ip)
+        .and_then(server::public_ip::server_public_ip)
         .map(|ip| ip.to_string());
     ensure_references_owned(&user, project.id, form.environment_id, None, None, None).await?;
 
@@ -908,41 +464,12 @@ pub async fn update(
     service: Service,
     Valid(mut form): Valid<UpdateService>,
 ) -> laravel::Result<Redirect> {
-    let mut service = Service::query().with(Service::project).find_or_fail(service.id).await?;
+    let service = Service::query().with(Service::project).find_or_fail(service.id).await?;
     user.authorize(ServicePolicy::update, &service).await?;
 
-    authorized_server(&user, form.server_id.present().copied().flatten()).await?;
-    ensure_references_owned(
-        &user,
-        service.project_id,
-        form.environment_id.present().copied().flatten(),
-        form.git_provider_id.present().copied().flatten(),
-        form.ssh_key_id.present().copied().flatten(),
-        form.registry_id.present().copied().flatten(),
-    )
-    .await?;
-    ensure_source_enabled(
-        form.git_provider_id
-            .present()
-            .copied()
-            .flatten()
-            .filter(|id| Some(*id) != service.git_provider_id),
-        form.source_type
-            .present()
-            .and_then(Option::as_deref)
-            .filter(|source| Some(*source) != service.source_type.as_deref()),
-    )
-    .await?;
-
+    // The settings form keeps its numbers in range rather than rejecting the whole save.
+    let ceiling = actions::services::replica_ceiling(&service, &form);
     if let Sometimes::Present(replicas) = &mut form.replicas {
-        if service.kind == ServiceKind::Database && u64::try_from(*replicas).is_ok_and(|n| n > MAX_DATABASE_REPLICAS) {
-            invalid!(replicas => DATABASE_REPLICAS);
-        }
-        let ceiling = if service.on_swarm() || form.deploy_mode.present() == Some(&DeployMode::Swarm) {
-            1000
-        } else {
-            10
-        };
         *replicas = (*replicas).clamp(1, ceiling);
     }
     for value in [
@@ -954,346 +481,25 @@ pub async fn update(
             *value = (*value).max(1);
         }
     }
-    validate_runtime(&form)?;
-    validate_placement(&service, &form).await?;
-    if let Some(env_vars) = form.env_vars.present().and_then(|value| value.as_deref())
-        && let Err(error) = vault::check_references(user.id, env_vars).await
-    {
-        invalid!(env_vars => error);
-    }
-    validate_definition(&service, &form)?;
-    validate_sqld(&service, &form)?;
-    if form.clear_external_port == Some(true) {
-        form.external_port = Sometimes::Present(None);
-    }
+    let saved = actions::services::update(&user, service, form).await?;
 
-    let branch = match form.branch.present() {
-        Some(branch) => branch.clone().unwrap_or_else(|| "main".to_string()),
-        None => service.branch.clone(),
-    };
-
-    let swarm_settings = match form.server_id.present() {
-        Some(server_id) => settings_on(&service, *server_id).await?,
-        None => service.swarm_settings.clone(),
-    };
-
-    let before = service.clone();
-    let leaving = old_host(&before, &form).await?;
-    if leaving.is_some() {
-        ensure_idle(before.id).await?;
-    }
-    update!(service {
-        branch: branch,
-        swarm_settings: swarm_settings,
-        ..&form
-    })
-    .await?;
-    let cleanup = match &leaving {
-        Some(server) => Some(retire(&before, &mut service, server).await?),
-        None => None,
-    };
-    if let Some(previous) = before.server_id.filter(|id| Some(*id) != service.server_id) {
-        actions::services::forget_routes(service.id, previous).await?;
-    }
-
-    if let Some(password) = form.db_password.as_deref() {
-        update!(service {
-            db_password_encrypted: Some(password),
-        })
-        .await?;
-    }
-
-    AuditRecorded::emit_changed(
-        &user,
-        "service.updated",
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-        AuditChange::between(&before, &service).await,
-    )
-    .await;
-
-    let status = match cleanup {
+    let status = match saved.note {
         Some(note) => format!("Service updated. {note}"),
         None => "Service updated.".to_string(),
     };
-    Ok(redirect!(show, &service).with("status", status))
-}
-
-/// The server whose container or stack would be orphaned by this change of mode or server. A stack
-/// moving within one cluster keeps its name, so the next deploy updates it in place.
-async fn old_host(before: &Service, form: &UpdateService) -> laravel::Result<Option<Server>> {
-    let mode = form.deploy_mode.present().copied().unwrap_or(before.deploy_mode);
-    let server_id = form.server_id.present().copied().unwrap_or(before.server_id);
-    let mode_changed = mode != before.deploy_mode && before.kind != ServiceKind::Compose;
-    let moved = server_id != before.server_id;
-    let Some(previous) = before.server_id.filter(|_| mode_changed || moved) else {
-        return Ok(None);
-    };
-    let deployed = before.status != ServiceStatus::Idle
-        || before.last_deployed_at.is_some()
-        || Deployment::query()
-            .filter(Deployment::service_id.eq(before.id))
-            .exists()
-            .await?;
-    if !deployed {
-        return Ok(None);
-    }
-    let Some(server) = Server::find(previous).await? else {
-        return Ok(None);
-    };
-    if !mode_changed && before.runs_on_cluster() {
-        let next = match server_id {
-            Some(id) => Server::find(id).await?,
-            None => None,
-        };
-        let same_cluster = server.swarm_cluster_id.is_some()
-            && next.is_some_and(|next| next.swarm_cluster_id == server.swarm_cluster_id);
-        if same_cluster {
-            return Ok(None);
-        }
-    }
-    Ok(Some(server))
-}
-
-async fn ensure_idle(service_id: u64) -> laravel::Result<()> {
-    let active = Deployment::query()
-        .filter(Deployment::service_id.eq(service_id))
-        .filter(Deployment::status.is_in(DeploymentStatus::ACTIVE))
-        .exists()
-        .await?;
-    if active {
-        return Err(ApiError::response(
-            StatusCode::CONFLICT,
-            "deployment_active",
-            "A deployment is in progress. Cancel it or wait before changing the server or deploy mode.",
-        ));
-    }
-    Ok(())
-}
-
-/// Takes the workload off the old host and reports what happened. The change is saved either way,
-/// so a lost server does not trap its services.
-async fn retire(before: &Service, service: &mut Service, server: &Server) -> laravel::Result<String> {
-    let name = &server.name;
-    let removed = cache::lock(&operation_lock(before.id), 10.minutes())?
-        .get(async || Ok(retire_from_host(before, server).await))
-        .await?
-        .unwrap_or_else(|| Err("another operation is in progress".to_string()));
-    match removed {
-        Ok(()) => {
-            update!(service {
-                status: ServiceStatus::Idle,
-            })
-            .await?;
-            Ok(format!(
-                "The old deployment on {name} was removed and its data kept there. Deploy to start it again."
-            ))
-        }
-        Err(error) => Ok(format!(
-            "Warning: the old deployment on {name} could not be removed and may still be running: {error}"
-        )),
-    }
-}
-
-/// The Swarm settings for a service moving to `server_id`: a pin names a node of one cluster, so it
-/// would leave the service unschedulable in another.
-async fn settings_on(service: &Service, server_id: Option<u64>) -> laravel::Result<Option<String>> {
-    let unchanged = service.swarm_settings.clone();
-    let (Some(from), Some(to)) = (service.server_id, server_id) else {
-        return Ok(unchanged);
-    };
-    let Ok(mut settings) = service.swarm() else {
-        return Ok(unchanged);
-    };
-    if from == to || settings.pinned_node.is_none() {
-        return Ok(unchanged);
-    }
-    let from = Server::find(from).await?.and_then(|server| server.swarm_cluster_id);
-    let to = Server::find(to).await?.and_then(|server| server.swarm_cluster_id);
-    if from.is_some() && from == to {
-        return Ok(unchanged);
-    }
-    settings.pinned_node = None;
-    Ok(Some(settings.to_json()))
-}
-
-/// Judges only a changed mode, target or server, so an older combination does not block other
-/// saves. Refused here rather than at the first deploy.
-async fn validate_placement(service: &Service, form: &UpdateService) -> laravel::Result<()> {
-    let mode = form.deploy_mode.present().copied().unwrap_or(service.deploy_mode);
-    let target = form.swarm_target.present().copied().unwrap_or(service.swarm_target);
-    let server_id = form.server_id.present().copied().unwrap_or(service.server_id);
-    let kind = form.kind.present().copied().unwrap_or(service.kind);
-    let libsql = |kind: &Option<String>, image: &Option<String>| is_libsql(kind.as_deref(), image.as_deref());
-    let now_libsql = libsql(
-        form.db_kind.present().unwrap_or(&service.db_kind),
-        form.image.present().unwrap_or(&service.image),
-    );
-
-    let to_swarm = mode == DeployMode::Swarm && !service.on_swarm();
-    let new_target = target.filter(|_| target != service.swarm_target);
-    let became_libsql = now_libsql && !libsql(&service.db_kind, &service.image);
-    let moved = server_id != service.server_id;
-    check_swarm_choice(
-        kind,
-        now_libsql,
-        (to_swarm || (became_libsql && mode == DeployMode::Swarm)).then_some(DeployMode::Swarm),
-        new_target,
-    )?;
-    if new_target.is_some() && mode != DeployMode::Swarm {
-        invalid!(swarm_target => "A target only applies to Swarm services.");
-    }
-    if !(to_swarm || moved || mode != service.deploy_mode || target != service.swarm_target) {
-        return Ok(());
-    }
-
-    let Some(server_id) = server_id else {
-        if to_swarm || new_target.is_some() {
-            invalid!(deploy_mode => "Pick a server before choosing Swarm.");
-        }
-        return Ok(());
-    };
-    let server = Server::find_or_fail(server_id).await?;
-    if to_swarm || new_target.is_some() {
-        ensure_swarm(&server).await?;
-    }
-    if let Some(target) = new_target {
-        check_target(target, &server)?;
-    }
-    if let Some(message) = service.stranded_data(mode, target, &server).await? {
-        return Err(ApiError::response(StatusCode::CONFLICT, "data_elsewhere", message));
-    }
-    Ok(())
-}
-
-/// Only what the request changes, so an old bad value does not block unrelated saves.
-fn validate_definition(service: &Service, form: &UpdateService) -> laravel::Result<()> {
-    let changed = |sent: &Sometimes<Option<String>>, stored: &Option<String>| {
-        sent.present()
-            .cloned()
-            .flatten()
-            .filter(|value| Some(value) != stored.as_ref())
-    };
-    if let Err(error) = memory_limit(changed(&form.memory_limit, &service.memory_limit).as_deref()) {
-        invalid!(memory_limit => error);
-    }
-    if let Err(error) = memory_limit(changed(&form.memory_reservation, &service.memory_reservation).as_deref()) {
-        invalid!(memory_reservation => error);
-    }
-    if let Some(error) = changed(&form.compose_yaml, &service.compose_yaml)
-        .as_deref()
-        .and_then(compose_error)
-    {
-        invalid!(compose_yaml => error);
-    }
-    Ok(())
-}
-
-/// A replica needs its primary and nothing else follows one, judged on the values after the save.
-fn validate_sqld(service: &Service, form: &UpdateService) -> laravel::Result<()> {
-    let kind = match form.db_kind.present() {
-        Some(kind) => kind.as_deref(),
-        None => service.db_kind.as_deref(),
-    };
-    let image = match form.image.present() {
-        Some(image) => image.as_deref(),
-        None => service.image.as_deref(),
-    };
-    if service.kind != ServiceKind::Database || !is_libsql(kind, image) {
-        return Ok(());
-    }
-    let node = form.sqld_node.present().unwrap_or(&service.sqld_node);
-    let primary_url = match form.sqld_primary_url.present() {
-        Some(url) => url.as_deref(),
-        None => service.sqld_primary_url.as_deref(),
-    };
-    check_sqld(node, primary_url)
-}
-
-fn check_sqld(node: &str, primary_url: Option<&str>) -> laravel::Result<()> {
-    match sqld_error(node, primary_url) {
-        Some(("sqld_node", error)) => invalid!(sqld_node => error),
-        Some((_, error)) => invalid!(sqld_primary_url => error),
-        None => Ok(()),
-    }
-}
-
-fn is_libsql(db_kind: Option<&str>, image: Option<&str>) -> bool {
-    db_kind
-        .filter(|kind| !kind.is_empty())
-        .or(image)
-        .is_some_and(|kind| kind.to_ascii_lowercase().contains("libsql"))
-}
-
-/// Refused here rather than at the next deploy.
-fn validate_runtime(form: &UpdateService) -> laravel::Result<()> {
-    let text = |value: &Sometimes<Option<String>>| value.present().cloned().flatten().unwrap_or_default();
-    let policy = text(&form.restart_policy);
-    if !policy.is_empty() && !RESTART_POLICIES.contains(&policy.as_str()) {
-        invalid!(restart_policy => "Unknown restart policy.");
-    }
-    let driver = text(&form.log_driver);
-    if !driver.is_empty() && !LOG_DRIVERS.contains(&driver.as_str()) {
-        invalid!(log_driver => "Unknown log driver.");
-    }
-    if let Some(Some(seconds)) = form.stop_grace_period.present()
-        && !(0..=3600).contains(seconds)
-    {
-        invalid!(stop_grace_period => "Stop grace period must be between 0 and 3600 seconds.");
-    }
-    if let Err(error) = parse_labels(&text(&form.container_labels)) {
-        invalid!(container_labels => error);
-    }
-    if let Err(error) = parse_networks(&text(&form.custom_networks)) {
-        invalid!(custom_networks => error);
-    }
-    Ok(())
+    Ok(redirect!(show, &saved.service).with("status", status))
 }
 
 pub async fn stop(Authenticated(user): Authenticated<User>, service: Service) -> laravel::Result<Redirect> {
-    let (mut service, executor) = load_authorized_service(&user, service.id, ServicePolicy::update).await?;
-    operate_container(
-        &mut service,
-        &executor,
-        ContainerOperation::Stop,
-        ServiceStatus::Stopped,
-    )
-    .await?;
-
-    AuditRecorded::emit(
-        &user,
-        "service.stopped",
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-    )
-    .await;
+    authorize_operation(&user, service.id).await?;
+    let service = actions::services::stop(&user, service.id).await?;
 
     Ok(redirect!(show, &service).with("status", "Service stopped."))
 }
 
 pub async fn restart(Authenticated(user): Authenticated<User>, service: Service) -> laravel::Result<Redirect> {
-    let (mut service, executor) = load_authorized_service(&user, service.id, ServicePolicy::update).await?;
-    operate_container(
-        &mut service,
-        &executor,
-        ContainerOperation::Restart,
-        ServiceStatus::Running,
-    )
-    .await?;
-
-    AuditRecorded::emit(
-        &user,
-        "service.restarted",
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-    )
-    .await;
+    authorize_operation(&user, service.id).await?;
+    actions::services::restart(&user, service.id).await?;
 
     Ok(Redirect::back().with("status", "Service restarted."))
 }
@@ -1500,7 +706,7 @@ pub(crate) async fn container_logs(
 }
 
 /// `target` is a compose service already checked against the stack's compose file.
-async fn resolve_terminal_container(
+pub(super) async fn resolve_terminal_container(
     service: &Service,
     target: Option<&str>,
     executor: &ServerExecutor,
@@ -1691,22 +897,12 @@ pub async fn destroy(
     let service = Service::query().with(Service::project).find_or_fail(service.id).await?;
     user.authorize(ServicePolicy::delete, &service).await?;
     let project_id = service.project_id;
-    let svc_name = service.name.clone();
 
-    let warnings = match actions::services::delete(service, query.remove_volumes.unwrap_or(false)).await? {
+    let remove_volumes = query.remove_volumes.unwrap_or(false);
+    let warnings = match actions::services::destroy(&user, service, remove_volumes).await? {
         Ok(warnings) => warnings,
         Err(reason) => return Ok(Redirect::back().with("status", format!("Delete failed: {reason}"))),
     };
-
-    AuditRecorded::emit(
-        &user,
-        "service.deleted",
-        "deployments",
-        "service",
-        Some(&svc_name),
-        None,
-    )
-    .await;
 
     let status = if warnings.is_empty() {
         "Service deleted.".to_string()

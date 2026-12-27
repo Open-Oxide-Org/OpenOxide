@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::http::dto::deployments::DeploymentSummary;
 use crate::models::{
-    AgentStatus, DeployMode, Deployment, DeploymentStatus, Project, Server, ServerStatus, Service, ServiceKind,
-    ServiceStatus,
+    AgentStatus, DeployMode, Deployment, DeploymentStatus, Project, ScheduleStatus, Server, ServerMetric, ServerStatus,
+    Service, ServiceBackup, ServiceKind, ServiceStatus,
 };
+use crate::services::swarm::SwarmNode;
+use os::docker::core::types::{NodeAvailability, NodeRole, NodeState};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +64,173 @@ pub struct ServiceLogsInput {
 pub struct DeployServiceInput {
     pub service_id: u64,
     pub request_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectInput {
+    pub project_id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListBackupsInput {
+    pub service_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerInput {
+    pub server_id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerInput {
+    pub server_id: u64,
+    pub container: String,
+}
+
+/// No `Debug`: the values are secrets.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetVariablesInput {
+    pub service_id: u64,
+    pub variables: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddDomainInput {
+    pub service_id: u64,
+    pub host: String,
+    pub path: Option<String>,
+    pub port: Option<i32>,
+    pub https: Option<bool>,
+    pub service_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateImageServiceInput {
+    pub project_id: u64,
+    pub name: String,
+    pub image: String,
+    pub server_id: Option<u64>,
+    pub environment_id: Option<u64>,
+    pub port: Option<i32>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScaleServiceInput {
+    pub service_id: u64,
+    pub replicas: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupInput {
+    pub backup_id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteServiceInput {
+    pub service_id: u64,
+    pub confirm_name: String,
+}
+
+#[derive(Serialize)]
+pub struct EnvironmentView {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub struct ProjectDetailView {
+    pub id: u64,
+    pub name: String,
+    pub description: Option<String>,
+    pub environments: Vec<EnvironmentView>,
+    pub services: Vec<ServiceView>,
+}
+
+/// Leaves out the run output and object keys, which may quote credentials or bucket layout.
+#[derive(Serialize)]
+pub struct BackupView {
+    pub id: u64,
+    pub service_id: u64,
+    pub name: String,
+    pub enabled: bool,
+    pub cron_expression: String,
+    pub keep_latest: i32,
+    pub last_status: Option<ScheduleStatus>,
+    pub last_run_at: Option<laravel::time::Timestamp>,
+}
+
+impl From<ServiceBackup> for BackupView {
+    fn from(backup: ServiceBackup) -> Self {
+        Self {
+            id: backup.id,
+            service_id: backup.service_id,
+            name: backup.name,
+            enabled: backup.enabled,
+            cron_expression: backup.cron_expression,
+            keep_latest: backup.keep_latest,
+            last_status: backup.last_status,
+            last_run_at: backup.last_run_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct UsageView {
+    pub cpu_percent: f64,
+    pub mem_used: i64,
+    pub mem_total: i64,
+    pub disk_used: i64,
+    pub disk_total: i64,
+    pub load1: f64,
+    pub containers_running: i32,
+    pub recorded_at: laravel::time::Timestamp,
+}
+
+impl From<ServerMetric> for UsageView {
+    fn from(metric: ServerMetric) -> Self {
+        Self {
+            cpu_percent: metric.cpu_percent,
+            mem_used: metric.mem_used,
+            mem_total: metric.mem_total,
+            disk_used: metric.disk_used,
+            disk_total: metric.disk_total,
+            load1: metric.load1,
+            containers_running: metric.containers_running,
+            recorded_at: metric.recorded_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct SwarmNodeView {
+    pub hostname: String,
+    pub role: NodeRole,
+    pub availability: NodeAvailability,
+    pub status: NodeState,
+    pub leader: bool,
+}
+
+impl From<SwarmNode> for SwarmNodeView {
+    fn from(node: SwarmNode) -> Self {
+        Self {
+            hostname: node.hostname,
+            role: node.role,
+            availability: node.availability,
+            status: node.status,
+            leader: node.leader,
+        }
+    }
 }
 
 /// What an AI client sees of a server: no credentials, fingerprints or agent internals.

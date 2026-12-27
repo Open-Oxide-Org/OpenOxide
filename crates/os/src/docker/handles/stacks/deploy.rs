@@ -9,6 +9,7 @@ pub struct StackDeployBuilder<'a> {
     args: ArgBuilder,
     stack_name: String,
     env: Vec<(String, String)>,
+    stdin: Option<Vec<u8>>,
 }
 
 impl<'a> StackDeployBuilder<'a> {
@@ -18,6 +19,7 @@ impl<'a> StackDeployBuilder<'a> {
             args: ArgBuilder::cmd(&["stack", "deploy"]),
             stack_name: stack_name.into(),
             env: Vec::new(),
+            stdin: None,
         }
     }
 
@@ -63,20 +65,16 @@ impl<'a> StackDeployBuilder<'a> {
         a.build()
     }
 
-    // Internal helper for stdin injection
-    fn stdin(mut self, _data: Vec<u8>) -> Self {
-        self.args.pair_opt("--__internal_stdin", None as Option<&str>); // marker
-        // Not perfectly clean inside ArgBuilder but we can use executor's run_with_stdin
+    fn stdin(mut self, data: Vec<u8>) -> Self {
+        self.stdin = Some(data);
         self
     }
 
     pub async fn run(mut self) -> DockerResult<DockerOutput> {
         self.args.push(&self.stack_name);
-        if self.env.is_empty() {
-            self.cli.execute(&self.args).await
-        } else {
-            self.cli.run_with_env(&self.env, self.args.build()).await
-        }
+        self.cli
+            .execute_process(&self.args, &self.env, self.stdin.as_deref())
+            .await
     }
 }
 crate::impl_cli_builder_opts!(StackDeployBuilder);
@@ -85,6 +83,13 @@ impl crate::exec::script::IntoCommand for StackDeployBuilder<'_> {
     fn build_str(&self) -> String {
         let mut a = self.args.clone();
         a.push(&self.stack_name);
-        a.preview()
+        match &self.stdin {
+            Some(content) => format!(
+                "printf '%s' {} | {}",
+                crate::exec::script::shell_single_quote(&String::from_utf8_lossy(content)),
+                a.preview()
+            ),
+            None => a.preview(),
+        }
     }
 }

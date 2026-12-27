@@ -38,8 +38,8 @@ use super::types::{ContainerStat, Metrics, compose_project, parse_size};
 use crate::config::agent::Agent;
 use crate::config::timeouts::Timeouts;
 use crate::models::{AgentCommand, AgentCommandStatus, AgentModule, AgentStatus, Server};
-use crate::services::containers;
-use crate::services::server_executor::{SCRIPTS_UNSUPPORTED, is_link_error};
+use crate::services::server;
+use crate::services::server::executor::{SCRIPTS_UNSUPPORTED, is_link_error};
 use wasm_monitor::docker_stats::ContainerHealth;
 
 pub const KIND_INVOKE: &str = "invoke";
@@ -265,8 +265,8 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
     spawn_heartbeat(client.clone(), events_tx.clone());
     // Their own tasks: a half-polled future here could hold a database connection that another
     // branch of the session loop is waiting for.
-    let live_containers =
-        Context::current().map(|context| tokio::spawn(context.scope(containers::publish(session.server().clone()))));
+    let live_containers = Context::current()
+        .map(|context| tokio::spawn(context.scope(server::containers::publish(session.server().clone()))));
 
     // While someone watches, the host streams a point every second and the poll below only
     // feeds the container count.
@@ -426,7 +426,7 @@ fn spawn_collectors(client: Client, events: mpsc::Sender<Event>, with_metrics: b
 /// each point to the session. `streaming` tells the session the background poll can rest.
 async fn follow_metrics(mut client: Client, server_id: u64, streaming: Arc<AtomicBool>, events: mpsc::Sender<Event>) {
     loop {
-        if !containers::has_viewers(server_id).await {
+        if !server::containers::has_viewers(server_id).await {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
@@ -458,7 +458,7 @@ async fn stream_metrics(client: &mut Client, server_id: u64, events: &mpsc::Send
                     return Ok(());
                 }
             }
-            _ = check.tick() => if !containers::has_viewers(server_id).await {
+            _ = check.tick() => if !server::containers::has_viewers(server_id).await {
                 return Ok(());
             },
         }
@@ -565,7 +565,14 @@ async fn adopt_detached(session: &mut Session, client: &Client, events: &mpsc::S
     if !session.detaches() {
         return;
     }
-    for command in session.detached_commands().await {
+    let detached = match session.detached_commands().await {
+        Ok(detached) => detached,
+        Err(error) => {
+            tracing::warn!(server_id = session.server_id(), %error, "Could not read detached commands");
+            return;
+        }
+    };
+    for command in detached {
         let id = command.id;
         let (Some(command_id), Some(after_seq)) = (host_command_id(&command), session.adopt(&command).await) else {
             continue;

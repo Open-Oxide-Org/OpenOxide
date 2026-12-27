@@ -1,5 +1,6 @@
 use super::{
     DirCopyBuilder, DirCreateBuilder, DirDeleteBuilder, DirExistsBuilder, DirRemoveEmptyBuilder, DirWalkBuilder,
+    PinnedDir,
 };
 use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
@@ -15,6 +16,11 @@ impl<'a> DirBuilder<'a> {
             executor,
             path: path.build_str(),
         }
+    }
+    /// Symlink-safe operations on the names inside this directory, given by its canonical path.
+    /// `path` is taken as it is, not as shell.
+    pub fn pinned(self) -> PinnedDir<'a> {
+        PinnedDir::new(self.executor, self.path)
     }
     pub fn create(self) -> DirCreateBuilder<'a> {
         DirCreateBuilder::new(self.executor, self.path)

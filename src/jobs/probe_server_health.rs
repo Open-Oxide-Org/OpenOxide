@@ -33,13 +33,10 @@ impl ProbeServerHealth {
             return Ok(());
         };
 
-        let probe = ssh::probe_raw_ssh(
-            &server.host,
-            server.port,
-            &server.username,
-            &key,
-            server.host_fingerprint.as_deref(),
-        );
+        let probe = async {
+            let fingerprint = ssh::trusted_host_key(&server).await?;
+            ssh::probe_raw_ssh(&server.host, server.port, &server.username, &key, Some(&fingerprint)).await
+        };
         let outcome = match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
             Ok(result) => result.map(drop),
             Err(_) => Err("SSH health check timed out.".to_string()),

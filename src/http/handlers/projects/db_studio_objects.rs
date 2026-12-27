@@ -12,7 +12,8 @@ use crate::http::dto::db_studio::{
 };
 use crate::http::dto::errors::ApiError;
 use crate::models::{Service, User};
-use crate::services::studio_objects::{self, ObjectKind, ObjectRef, StudioObject};
+use crate::services::studio;
+use crate::services::studio::objects::{ObjectKind, ObjectRef, StudioObject};
 
 pub async fn index(
     Authenticated(user): Authenticated<User>,
@@ -24,7 +25,7 @@ pub async fn index(
     let table = query.table.as_deref().map(|table| (table, query.schema.as_deref()));
     let kinds = match table {
         Some(_) => &[ObjectKind::Column][..],
-        None => studio_objects::tree_kinds(engine),
+        None => studio::objects::tree_kinds(engine),
     };
     let mut found = StudioObjects {
         objects: Vec::new(),
@@ -32,14 +33,14 @@ pub async fn index(
         warnings: Vec::new(),
     };
     for &kind in kinds {
-        let Some(statement) = studio_objects::listing(engine, kind, None, table) else {
+        let Some(statement) = studio::objects::listing(engine, kind, None, table) else {
             continue;
         };
         // One refused catalog must not hide the others.
         match session.run(&read(statement)).await {
             Ok(result) => {
                 found.truncated |= result.truncated;
-                found.objects.extend(studio_objects::objects(kind, &result.rows));
+                found.objects.extend(studio::objects::objects(kind, &result.rows));
             }
             Err(error) if table.is_some() => return Err(error),
             Err(error) => found.warnings.push(error.to_string()),
@@ -56,7 +57,7 @@ pub async fn show(
     let wanted = query.object().ok_or_else(unknown_kind)?;
     let mut session = Session::open(&user, service.id, query.target.as_deref(), query.database.as_deref()).await?;
     let object = lookup(&mut session, &wanted).await?;
-    let lookup = studio_objects::definition(session.target.engine, &object)
+    let lookup = studio::objects::definition(session.target.engine, &object)
         .ok_or_else(|| unsupported("This engine keeps no definition for this object."))?;
     let result = session.run(&read(lookup.statement)).await?;
     let definition = match result.rows.first().and_then(|row| row.get(lookup.column)) {
@@ -78,7 +79,7 @@ pub async fn destroy(
     let wanted = form.object().ok_or_else(unknown_kind)?;
     let mut session = Session::open(&user, service.id, form.target.as_deref(), form.database.as_deref()).await?;
     let object = lookup(&mut session, &wanted).await?;
-    let statement = studio_objects::drop_statement(session.target.engine, &object)
+    let statement = studio::objects::drop_statement(session.target.engine, &object)
         .ok_or_else(|| unsupported("This object cannot be dropped on its own; it belongs to a constraint."))?;
     session.record_write(&user).await;
     session.run(&write(statement)).await?;
@@ -87,10 +88,10 @@ pub async fn destroy(
 
 /// The object as the catalog has it now, so no statement is built from the client's words.
 pub(super) async fn lookup(session: &mut Session, wanted: &ObjectRef) -> laravel::Result<StudioObject> {
-    let statement = studio_objects::listing(session.target.engine, wanted.kind, Some(&wanted.name), None)
+    let statement = studio::objects::listing(session.target.engine, wanted.kind, Some(&wanted.name), None)
         .ok_or_else(|| unsupported("This engine has no such objects."))?;
     let result = session.run(&read(statement)).await?;
-    studio_objects::find(studio_objects::objects(wanted.kind, &result.rows), wanted).ok_or_else(|| {
+    studio::objects::find(studio::objects::objects(wanted.kind, &result.rows), wanted).ok_or_else(|| {
         ApiError::response(
             StatusCode::NOT_FOUND,
             "object_not_found",

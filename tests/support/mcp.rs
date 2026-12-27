@@ -2,8 +2,8 @@
 #![allow(dead_code)]
 
 use app::models::{
-    AgentCommand, AgentCommandStatus, AgentStatus, ApiToken, Deployment, DeploymentStatus, McpScope, Project, Server,
-    Service, User, Workspace,
+    AgentCommand, AgentCommandStatus, AgentStatus, ApiToken, Deployment, DeploymentStatus, Project, Server, Service,
+    TokenKind, TokenScope, User, Workspace,
 };
 use app::services::log_files::{self, LogKind};
 use laravel::db::Json;
@@ -12,12 +12,12 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 
-pub const ALL: [McpScope; 5] = [
-    McpScope::Read,
-    McpScope::Logs,
-    McpScope::Deploy,
-    McpScope::Write,
-    McpScope::Dangerous,
+pub const ALL: [TokenScope; 5] = [
+    TokenScope::Read,
+    TokenScope::Logs,
+    TokenScope::Deploy,
+    TokenScope::Write,
+    TokenScope::Dangerous,
 ];
 
 pub async fn user(email: &str) -> laravel::Result<User> {
@@ -33,7 +33,7 @@ pub async fn token(
     owner: &User,
     workspace: &Workspace,
     plaintext: &str,
-    scopes: &[McpScope],
+    scopes: &[TokenScope],
 ) -> laravel::Result<ApiToken> {
     create!(ApiToken {
         user_id: owner.id,
@@ -41,6 +41,7 @@ pub async fn token(
         name: "agent",
         prefix: &plaintext[..8],
         token_hash: ApiToken::hash(plaintext),
+        kind: TokenKind::Mcp,
         scopes: Some(Json(scopes.to_vec())),
     })
     .await
@@ -161,5 +162,11 @@ pub async fn agent<T>(output: &'static str, work: impl Future<Output = T>) -> la
         }
     };
     let commands = AgentCommand::query().order_by(AgentCommand::id.asc()).get().await?;
-    Ok((result, commands.into_iter().map(|command| command.payload).collect()))
+    Ok((
+        result,
+        commands
+            .into_iter()
+            .map(|command| command.payload.into_inner())
+            .collect(),
+    ))
 }

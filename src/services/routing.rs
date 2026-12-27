@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use builder::utils::builder::shared::traefik::to_punycode;
-use os::exec::ExecError;
+use os::docker::error::is_already_exists;
 use platform::utils::traefik::dynamic::{DynamicConfig, DynamicRouter, RouterTls};
 use platform::utils::traefik::entrypoint::{Entrypoint, Scheme};
 use platform::utils::traefik::middleware::Middleware;
@@ -17,7 +17,7 @@ use crate::models::{
 use crate::services::agent::types::{SWARM_NETWORK, TRAEFIK_CONTAINER, TRAEFIK_NETWORK};
 use crate::services::deploy::{compose_plan, container_name, stack_containers, stack_services};
 use crate::services::proxy;
-use crate::services::server_executor::ServerExecutor;
+use crate::services::server::executor::ServerExecutor;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -175,7 +175,7 @@ async fn connect(executor: &ServerExecutor, network: &str, container: &str) -> R
     let docker = executor.docker(TIMEOUT);
     match docker.networks().connect(network, container).run().await {
         Ok(_) => Ok(()),
-        Err(ExecError::CommandFailed { stderr, .. }) if stderr.contains("already exists") => Ok(()),
+        Err(error) if is_already_exists(&error) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
 }

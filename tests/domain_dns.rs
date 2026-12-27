@@ -7,8 +7,8 @@ use app::models::{
     AuditLog, DnsProvider, DnsRecord, DnsZone, Project, Server, Service, ServiceDomain, ServiceKind, User, Workspace,
 };
 use app::services::dns::Dns;
-use app::services::domain_diagnostics::probe_address;
-use app::services::domain_dns::{DnsState, ZoneOption, assess, longest_zones, zone_covers};
+use app::services::domains::diagnostics::probe_address;
+use app::services::domains::dns::{DnsState, ZoneOption, assess, longest_zones, zone_covers};
 use laravel::model::create;
 use laravel::queue;
 use laravel::testing::prelude::*;

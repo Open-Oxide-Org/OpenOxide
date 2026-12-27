@@ -3,7 +3,7 @@ use laravel::prelude::*;
 
 use crate::http::dto::infra::SwarmPageQuery;
 use crate::models::{Server, User, Workspace};
-use crate::services::{swarm, swarm_snapshots};
+use crate::services::swarm;
 
 pub async fn index(
     Authenticated(user): Authenticated<User>,
@@ -32,7 +32,7 @@ pub async fn index(
         selected_id.into_iter().collect()
     };
     for server_id in &scope {
-        swarm_snapshots::request(*server_id, false).await?;
+        swarm::snapshots::request(*server_id, false).await?;
     }
     let hidden: Vec<Server> = Server::query()
         .filter(Server::user_id.eq(user.id))
@@ -41,10 +41,10 @@ pub async fn index(
         .into_iter()
         .filter(|owned| !servers.iter().any(|server| server.id == owned.id))
         .collect();
-    let initial_snapshots: Vec<_> = swarm_snapshots::cached(&scope)
+    let initial_snapshots: Vec<_> = swarm::snapshots::cached(&scope)
         .await?
         .into_iter()
-        .map(|snapshot| swarm_snapshots::annotate(swarm_snapshots::conceal_nodes(snapshot, &hidden), &servers))
+        .map(|snapshot| swarm::snapshots::annotate(swarm::snapshots::conceal_nodes(snapshot, &hidden), &servers))
         .collect();
 
     Ok(inertia::render(

@@ -1,6 +1,6 @@
 use crate::docker::{
-    DockerCli, DockerDiskUsage, DockerError, DockerResult, core::ArgBuilder, macros::shell_preview,
-    parse_disk_usage_json, parse_disk_usage_table,
+    DockerCli, DockerDiskUsage, DockerDiskUsageDetail, DockerError, DockerResult, core::ArgBuilder,
+    macros::shell_preview, parse_disk_usage_json, parse_disk_usage_table, parse_json_lines,
 };
 
 pub struct DockerSystemDfBuilder<'a> {
@@ -14,6 +14,12 @@ impl<'a> DockerSystemDfBuilder<'a> {
             cli,
             args: ArgBuilder::cmd(&["system", "df"]),
         }
+    }
+
+    /// Per-object sizes. Slow on a busy daemon, since it measures every volume.
+    pub fn verbose(mut self) -> DockerSystemDfVerboseBuilder<'a> {
+        self.args.flag("--verbose");
+        DockerSystemDfVerboseBuilder(self)
     }
 
     fn json_command(&self) -> ArgBuilder {
@@ -48,6 +54,35 @@ fn is_unsupported_format(message: &str) -> bool {
 crate::impl_cli_builder_opts!(DockerSystemDfBuilder);
 
 impl crate::exec::script::IntoCommand for DockerSystemDfBuilder<'_> {
+    fn build_str(&self) -> String {
+        self.print()
+    }
+}
+
+pub struct DockerSystemDfVerboseBuilder<'a>(DockerSystemDfBuilder<'a>);
+
+impl DockerSystemDfVerboseBuilder<'_> {
+    pub fn print(&self) -> String {
+        self.0.print()
+    }
+
+    pub async fn run(self) -> DockerResult<DockerDiskUsageDetail> {
+        let stdout = self.0.cli.execute(&self.0.json_command()).await?.stdout;
+        parse_json_lines(&stdout)?
+            .pop()
+            .ok_or_else(|| DockerError::Docker("docker system df --verbose printed nothing".into()))
+    }
+
+    pub fn retry(self, max_retries: u32) -> Self {
+        Self(self.0.retry(max_retries))
+    }
+
+    pub fn cancel_with(self, token: tokio_util::sync::CancellationToken) -> Self {
+        Self(self.0.cancel_with(token))
+    }
+}
+
+impl crate::exec::script::IntoCommand for DockerSystemDfVerboseBuilder<'_> {
     fn build_str(&self) -> String {
         self.print()
     }

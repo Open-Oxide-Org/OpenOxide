@@ -2,7 +2,7 @@
 
 use app::jobs::SetupServer;
 use app::models::{Server, ServerSetup, ServerSetupStatus, SshKey, User};
-use app::services::{agent::releases, local_server, ssh};
+use app::services::{agent::releases, server, ssh};
 use laravel::model::{create, update};
 use laravel::queue;
 use laravel::testing::prelude::*;
@@ -106,17 +106,17 @@ async fn the_installer_sets_up_the_owners_host_and_retries_until_it_connects(_ap
     let queue = queue::fake();
 
     // The first run creates the server, which queues its setup on the way.
-    local_server::provision().await?;
+    server::local::provision().await?;
     let mut server = Server::query().first_or_fail().await?;
     queue.assert_pushed_times::<SetupServer>(1);
-    assert_eq!(local_server::provision().await?, 0, "a setup is already queued");
+    assert_eq!(server::local::provision().await?, 0, "a setup is already queued");
 
     let mut setup = ServerSetup::query().first_or_fail().await?;
     update!(setup {
         status: ServerSetupStatus::Succeeded,
     })
     .await?;
-    assert_eq!(local_server::provision().await?, 1, "the host never connected");
+    assert_eq!(server::local::provision().await?, 1, "the host never connected");
     queue.assert_pushed_times::<SetupServer>(2);
 
     update!(ServerSetup::query().filter(ServerSetup::server_id.eq(server.id)) {
@@ -127,15 +127,15 @@ async fn the_installer_sets_up_the_owners_host_and_retries_until_it_connects(_ap
         agent_connected_at: Some(laravel::now()),
     })
     .await?;
-    assert_eq!(local_server::provision().await?, 0);
+    assert_eq!(server::local::provision().await?, 0);
     Ok(())
 }
 
 #[laravel::test(app = app_as_installed)]
 async fn the_first_account_takes_over_the_host_set_up_at_install(app: Application) -> laravel::Result<()> {
     let queue = queue::fake();
-    local_server::provision().await?;
-    assert_eq!(local_server::pending_setups().await?.len(), 1);
+    server::local::provision().await?;
+    assert_eq!(server::local::pending_setups().await?.len(), 1);
     app.get("/register").await.assert_ok();
 
     let registered = app
@@ -175,7 +175,7 @@ async fn provisioning_an_existing_panel_reserves_no_owner(_app: Application) -> 
     let _queue = queue::fake();
     User::factory().create().await?;
 
-    local_server::provision().await?;
+    server::local::provision().await?;
 
     assert_eq!(User::query().count().await?, 1);
     Ok(())
@@ -245,7 +245,7 @@ async fn an_enrolled_local_host_follows_the_installers_login_user(_app: Applicat
     })
     .await?;
 
-    local_server::provision().await?;
+    server::local::provision().await?;
 
     let saved = Server::find_or_fail(server.id).await?;
     assert_eq!(saved.username, "ubuntu");

@@ -23,6 +23,6 @@ impl<'a> TasksHandle<'a> {
             return Ok(Vec::new());
         }
         let out = self.cli.run(Self::inspect_args(task_ids)).await?;
-        Ok(serde_json::from_str(&out.stdout)?)
+        crate::docker::decode(&out.stdout)
     }
 }

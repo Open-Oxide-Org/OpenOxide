@@ -1,5 +1,8 @@
 use crate::docker::{
-    DockerCli, DockerOutput, DockerResult, core::ArgBuilder, macros::impl_prune_builder, query::filter::VolumeFilter,
+    DockerCli,
+    core::ArgBuilder,
+    macros::{docker_cmd, impl_prune_builder},
+    query::filter::VolumeFilter,
 };
 
 pub struct DockerVolumePruneBuilder<'a> {
@@ -26,24 +29,6 @@ impl<'a> DockerVolumePruneBuilder<'a> {
 }
 impl_prune_builder!(DockerVolumePruneBuilder);
 
-pub struct VolumeRmBuilder<'a> {
-    pub(crate) cli: &'a DockerCli,
-    pub(crate) name: String,
-    pub(crate) args: ArgBuilder,
+docker_cmd! {
+    pub struct VolumeRmBuilder(name) = ["volume", "rm"], api, [run] {}
 }
-
-impl<'a> VolumeRmBuilder<'a> {
-    pub(crate) fn new(cli: &'a DockerCli, name: impl Into<String>) -> Self {
-        Self {
-            cli,
-            name: name.into(),
-            args: ArgBuilder::cmd(&["volume", "rm"]),
-        }
-    }
-    pub async fn run(self) -> DockerResult<DockerOutput> {
-        let mut a = self.args;
-        a.push(&self.name);
-        self.cli.execute(&a).await
-    }
-}
-crate::impl_builder_opts!(VolumeRmBuilder);

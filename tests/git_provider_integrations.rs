@@ -310,7 +310,7 @@ async fn gitlab_and_gitea_sign_in_with_oauth(app: Application) -> laravel::Resul
         assert!(location.contains("client_id=app-id"));
         if kind == "gitlab" {
             assert!(
-                location.contains("&scope=read_user%20read_api%20read_repository&"),
+                location.contains("&scope=read_user+read_api+read_repository&"),
                 "{location}"
             );
         }

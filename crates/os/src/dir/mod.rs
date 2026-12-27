@@ -7,6 +7,7 @@ pub mod copy;
 pub mod create;
 pub mod delete;
 pub mod exists;
+pub mod pinned;
 pub mod remove_empty;
 pub mod temp;
 pub mod walk;
@@ -17,6 +18,9 @@ pub use copy::DirCopyBuilder;
 pub use create::DirCreateBuilder;
 pub use delete::DirDeleteBuilder;
 pub use exists::DirExistsBuilder;
+pub use pinned::{
+    DirEntry, DirListing, EntryKind, FileContent, PinnedDir, PinnedError, PinnedFailure, Resolved, parse_listing,
+};
 pub use remove_empty::DirRemoveEmptyBuilder;
 pub use temp::DirTempBuilder;
 pub use walk::{DirWalkBuilder, DirWalkOutput};

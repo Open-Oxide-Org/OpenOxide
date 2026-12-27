@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
 use builder::{Build, BuildStrategy};
+use os::docker::core::types::ImageRef;
 use os::docker::core::{Cpu, Memory, Port};
 use serde_yaml_ng::{Mapping, Value as Yaml};
+use sha2::{Digest, Sha256};
 
 use super::archive::{self, ArchiveKind};
 use super::engine::{Engine, Sqld};
@@ -90,6 +92,8 @@ pub enum DeployPlan {
     },
     Database {
         data_dir: String,
+        /// Its data mount is settled from the pulled image, see [`with_postgres_data`](super::engine::with_postgres_data).
+        postgres: bool,
         container: Box<ContainerPlan>,
     },
     /// A rollback: starts an image already on the server, without fetching or building.
@@ -100,7 +104,7 @@ pub enum DeployPlan {
 
 /// How a service runs on a Swarm instead of as one container: rendered into a stack file and
 /// deployed from the cluster's manager.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SwarmPlan {
     pub stack: String,
     pub stack_file: String,
@@ -123,7 +127,7 @@ impl SwarmPlan {
     pub fn new(service_id: u64, settings: SwarmSettings, replicas: u64, is_database: bool) -> Self {
         let stack = stack_name(service_id as i64);
         Self {
-            stack_file: crate::services::swarm_stacks::stack_file(&stack),
+            stack_file: crate::services::swarm::stacks::stack_file(&stack),
             service: format!("{stack}_app"),
             stack,
             settings,
@@ -296,6 +300,20 @@ pub fn stack_build(compose: &str, repo: &str, release: u64) -> Result<Option<Sta
     };
     let built = |service: &Yaml| service.get("build").is_some_and(|build| !build.is_null());
 
+    let slug = |name: &str| {
+        name.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+    };
+    let mut slugs = BTreeMap::<String, usize>::new();
+    for (name, service) in services {
+        if let Some(name) = name.as_str().filter(|_| built(service)) {
+            *slugs.entry(slug(name)).or_default() += 1;
+        }
+    }
+
     let mut images = Vec::new();
     // Other services may run an image one service builds, by the name the file gave it.
     let mut renamed = BTreeMap::new();
@@ -303,12 +321,13 @@ pub fn stack_build(compose: &str, repo: &str, release: u64) -> Result<Option<Sta
         let Some(name) = name.as_str().filter(|_| built(service)) else {
             continue;
         };
-        let slug = name
-            .to_ascii_lowercase()
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
+        let mut slug = slug(name);
+        // `my_app` and `my-app` would otherwise build over each other's image.
+        if slugs.get(&slug).is_some_and(|count| *count > 1) && slug != name {
+            let hash = Sha256::digest(name.as_bytes());
+            let short: String = hash.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
+            slug = format!("{slug}-{short}");
+        }
         let image = format!("{repo}-{slug}:{release}");
         if let Some(declared) = service.get("image").and_then(Yaml::as_str) {
             renamed.insert(declared, image.clone());
@@ -355,7 +374,7 @@ pub enum ComposeSource {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ContainerPlan {
     pub name: String,
     pub service_id: u64,
@@ -376,7 +395,7 @@ pub struct ContainerPlan {
     pub swarm: Option<SwarmPlan>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publish {
     /// `None` listens on every interface.
     pub host_ip: Option<&'static str>,
@@ -396,23 +415,10 @@ pub fn memory_limit(limit: Option<&str>) -> Result<Option<Memory>, String> {
     let Some(limit) = limit.map(str::trim).filter(|limit| !limit.is_empty()) else {
         return Ok(None);
     };
-    let lower = limit.to_ascii_lowercase();
-    let digits = lower.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let factor: u64 = match &lower[digits.len()..] {
-        "" | "b" => 1,
-        "k" | "kb" | "ki" | "kib" => 1 << 10,
-        "m" | "mb" | "mi" | "mib" => 1 << 20,
-        "g" | "gb" | "gi" | "gib" => 1 << 30,
-        _ => 0,
-    };
-    digits
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .map(|value| (value * factor as f64) as u64)
-        .filter(|bytes| *bytes > 0)
-        .map(|bytes| Some(Memory::bytes(bytes)))
-        .ok_or_else(|| format!("Invalid memory limit \"{limit}\". Use a value such as 512m or 1g."))
+    limit
+        .parse()
+        .map(Some)
+        .map_err(|_| format!("Invalid memory limit \"{limit}\". Use a value such as 512m or 1g."))
 }
 
 fn cpu_limit(limit: Option<&str>) -> Result<Option<Cpu>, String> {
@@ -420,11 +426,16 @@ fn cpu_limit(limit: Option<&str>) -> Result<Option<Cpu>, String> {
         return Ok(None);
     };
     limit
-        .parse::<f64>()
-        .ok()
-        .filter(|cores| cores.is_finite() && *cores > 0.0)
-        .map(|cores| Some(Cpu::cores(cores)))
-        .ok_or_else(|| format!("Invalid CPU limit \"{limit}\". Use a number of cores such as 0.5 or 2."))
+        .parse()
+        .map(Some)
+        .map_err(|_| format!("Invalid CPU limit \"{limit}\". Use a number of cores such as 0.5 or 2."))
+}
+
+fn check_image(image: &str) -> Result<(), String> {
+    image
+        .parse::<ImageRef>()
+        .map(drop)
+        .map_err(|error| format!("Invalid Docker image reference: {error}."))
 }
 
 pub(super) fn non_blank(value: &Option<String>) -> Option<&str> {
@@ -625,9 +636,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
     Ok(match service.kind {
         ServiceKind::App if uses_image(service) => {
             let image = non_blank(&service.image).ok_or("Service has no Docker image.")?;
-            if image.starts_with('-') || image.contains(char::is_whitespace) {
-                return Err("Invalid Docker image reference.".to_string());
-            }
+            check_image(image)?;
             let port = port_number(service.port)?;
             let start = non_blank(&service.start_command);
             let mut command = start.map(command_words).transpose()?.unwrap_or_default();
@@ -778,10 +787,8 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
         }
         ServiceKind::Database => {
             let engine = Engine::of(service.db_kind.as_deref(), service.image.as_deref())?;
-            let image = service
-                .image
-                .clone()
-                .unwrap_or_else(|| engine.default_image().to_string());
+            let image = non_blank(&service.image).map_or_else(|| engine.default_image().to_string(), str::to_string);
+            check_image(&image)?;
             let password = service.db_password_encrypted.as_ref().map(|password| password.as_str());
             let password = password.filter(|password| !password.is_empty());
             let user = service.db_user.as_deref().filter(|user| !user.is_empty());
@@ -834,13 +841,14 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
             };
 
             DeployPlan::Database {
+                postgres: matches!(engine, Engine::Postgres),
                 container: Box::new(ContainerPlan {
                     name,
                     service_id: id,
                     env,
                     publish,
                     network: Some(TRAEFIK_NETWORK),
-                    mount: Some((data_dir.clone(), engine.data_path(&image).to_string())),
+                    mount: Some((data_dir.clone(), engine.data_path().to_string())),
                     entrypoint,
                     command,
                     memory: memory_limit(service.memory_limit.as_deref())?,

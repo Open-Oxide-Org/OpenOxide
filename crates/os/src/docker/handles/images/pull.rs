@@ -1,3 +1,4 @@
+use crate::docker::macros::docker_cmd;
 use crate::docker::{
     DockerCli, DockerExitStatus, DockerOutput, DockerResult, DockerStreamEvent,
     core::{ArgBuilder, Platform},
@@ -18,14 +19,6 @@ impl<'a> PullBuilder<'a> {
             args: ArgBuilder::default(),
         }
     }
-    pub fn platform(mut self, p: Platform) -> Self {
-        self.args.pair("--platform", p.to_string());
-        self
-    }
-    pub fn all_tags(mut self) -> Self {
-        self.args.flag("--all-tags");
-        self
-    }
     pub fn print(&self) -> String {
         let mut a = ArgBuilder::cmd(&["image", "pull"]);
         a.push_all(self.args.clone().build());
@@ -34,18 +27,27 @@ impl<'a> PullBuilder<'a> {
     }
     pub async fn pull(self) -> DockerResult<DockerOutput> {
         let mut a = ArgBuilder::cmd(&["image", "pull"]);
+        a.inherit_meta(&self.args);
         a.push_all(self.args.build());
         a.push(&self.image);
         self.cli.execute(&a).await
     }
     pub async fn stream(self, sender: mpsc::Sender<DockerStreamEvent>) -> DockerResult<DockerExitStatus> {
         let mut a = ArgBuilder::cmd(&["image", "pull"]);
+        a.inherit_meta(&self.args);
         a.push_all(self.args.build());
         a.push(&self.image);
         self.cli.execute_stream(&a, sender).await
     }
 }
 crate::impl_builder_opts!(PullBuilder);
+
+docker_cmd! {
+    impl PullBuilder {
+        display platform(Platform) = "--platform";
+        flag all_tags = "--all-tags";
+    }
+}
 
 impl crate::exec::script::IntoCommand for PullBuilder<'_> {
     fn build_str(&self) -> String {

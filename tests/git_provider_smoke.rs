@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use app::models::{GitProvider, User};
+use app::services::git::listing::repositories;
 use app::services::git::probe_provider;
-use app::services::git_listing::repositories;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 

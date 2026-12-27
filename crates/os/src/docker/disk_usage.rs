@@ -1,6 +1,7 @@
 //! Typed `docker system df` report and Docker human-size parsing.
 
-use serde::{Deserialize, Serialize};
+use crate::docker::{BuildCacheSummary, ContainerSummary, ImageSummary, VolumeSummary};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -18,6 +19,25 @@ pub struct DockerDiskUsage {
     pub containers: DiskUsageCategory,
     pub volumes: DiskUsageCategory,
     pub build_cache: DiskUsageCategory,
+}
+
+/// `docker system df --verbose`: every object with its size. All four keys must be present,
+/// so that other output is an error rather than an empty report.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DockerDiskUsageDetail {
+    #[serde(deserialize_with = "null_as_empty")]
+    pub images: Vec<ImageSummary>,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub containers: Vec<ContainerSummary>,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub volumes: Vec<VolumeSummary>,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub build_cache: Vec<BuildCacheSummary>,
+}
+
+fn null_as_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Clone, Copy)]

@@ -1,5 +1,6 @@
 use app::services::deploy::swarm::converge::*;
 use app::services::deploy::swarm::settings::UpdateConfig;
+use os::docker::TaskState;
 use serde_json::json;
 
 const SEC: u64 = 1_000_000_000;
@@ -184,7 +185,7 @@ fn task(
     TaskInfo {
         version_index: version,
         force_update: Some(force),
-        state: state.into(),
+        state: TaskState::parse(state),
         err: err.map(str::to_owned),
         message: message.map(str::to_owned),
         exit_code: exit,
@@ -266,10 +267,10 @@ fn snapshots_parse_from_docker_inspect_json() {
         (
             parsed.version_index,
             parsed.force_update,
-            parsed.state.as_str(),
+            parsed.state,
             parsed.exit_code
         ),
-        (8, Some(3), "failed", Some(2))
+        (8, Some(3), TaskState::Failed, Some(2))
     );
 }
 

@@ -1,3 +1,4 @@
+use crate::docker::parse_docker_size;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -39,6 +40,45 @@ docker_row!(ContainerSummary {
     mounts: "Mounts",
     networks: "Networks",
     state: "State"
+});
+docker_row!(ContainerStats {
+    id: "ID",
+    container: "Container",
+    name: "Name",
+    cpu_perc: "CPUPerc",
+    mem_usage: "MemUsage",
+    mem_perc: "MemPerc",
+    net_io: "NetIO",
+    block_io: "BlockIO",
+    pids: "PIDs"
+});
+
+/// Docker prints `--` for a value it has no reading of.
+impl ContainerStats {
+    /// Percent of one CPU, so a busy multi-core container exceeds 100.
+    pub fn cpu_percent(&self) -> Option<f64> {
+        self.cpu_perc.trim().strip_suffix('%')?.parse().ok()
+    }
+
+    pub fn memory_used_bytes(&self) -> Option<u64> {
+        parse_docker_size(self.mem_usage.split_once('/')?.0)
+    }
+
+    pub fn memory_limit_bytes(&self) -> Option<u64> {
+        parse_docker_size(self.mem_usage.split_once('/')?.1)
+    }
+}
+
+docker_row!(BuildCacheSummary {
+    id: "ID",
+    cache_type: "CacheType",
+    description: "Description",
+    size: "Size",
+    created_since: "CreatedSince",
+    last_used_since: "LastUsedSince",
+    usage_count: "UsageCount",
+    in_use: "InUse",
+    shared: "Shared"
 });
 docker_row!(ImageSummary {
     id: "ID",
@@ -105,6 +145,61 @@ docker_row!(TaskSummary {
     error: "Error",
     ports: "Ports"
 });
+/// The state word that opens a `docker service ps` `CurrentState`, such as `Running 2 minutes ago`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskState {
+    New,
+    Pending,
+    Assigned,
+    Accepted,
+    Preparing,
+    Ready,
+    Starting,
+    Running,
+    Complete,
+    Shutdown,
+    Failed,
+    Rejected,
+    Remove,
+    Orphaned,
+    #[default]
+    Unknown,
+}
+
+impl TaskState {
+    pub fn parse(current_state: &str) -> Self {
+        let word = current_state.split_whitespace().next().unwrap_or_default();
+        match word.to_ascii_lowercase().as_str() {
+            "new" => Self::New,
+            "pending" => Self::Pending,
+            "assigned" => Self::Assigned,
+            "accepted" => Self::Accepted,
+            "preparing" => Self::Preparing,
+            "ready" => Self::Ready,
+            "starting" => Self::Starting,
+            "running" => Self::Running,
+            "complete" => Self::Complete,
+            "shutdown" => Self::Shutdown,
+            "failed" => Self::Failed,
+            "rejected" => Self::Rejected,
+            "remove" => Self::Remove,
+            "orphaned" => Self::Orphaned,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl TaskSummary {
+    pub fn state(&self) -> TaskState {
+        TaskState::parse(&self.current_state)
+    }
+
+    /// A task is named `<service>.<slot>`, or `<service>.<node id>` for a global service.
+    pub fn service_name(&self) -> Option<&str> {
+        self.name.rsplit_once('.').map(|(service, _)| service)
+    }
+}
+
 docker_row!(SecretSummary {
     id: "ID",
     name: "Name",

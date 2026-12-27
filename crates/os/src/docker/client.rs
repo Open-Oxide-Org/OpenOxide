@@ -4,6 +4,7 @@ use crate::exec::{CommandExecutor, LocalExecutor, RemoteExecutor, SshAuth, SshHo
 use serde::de::DeserializeOwned;
 use std::{
     ffi::OsStr,
+    future::Future,
     path::PathBuf,
     sync::{Arc, RwLock},
 };
@@ -19,6 +20,7 @@ pub struct DockerCli {
     executable: String,
     global_args: Vec<String>,
     registry_auth: Arc<RwLock<Option<String>>>,
+    api_socket: Option<String>,
 }
 impl Default for DockerCli {
     fn default() -> Self {
@@ -32,8 +34,14 @@ impl DockerCli {
         }
     }
     pub(crate) fn api_socket_path(&self) -> DockerResult<&str> {
+        // `--host` and `--context` select a daemon the local socket is not.
+        if !self.global_args.is_empty() {
+            return Err(DockerError::Docker(
+                "with_host() / with_context() only apply to the docker CLI; remove .api()".into(),
+            ));
+        }
         match &self.executor {
-            crate::exec::CommandExecutor::Local(_) => Ok("/var/run/docker.sock"),
+            crate::exec::CommandExecutor::Local(_) => Ok(self.api_socket.as_deref().unwrap_or("/var/run/docker.sock")),
             crate::exec::CommandExecutor::Remote(_) => Err(DockerError::Docker(
                 "remote Docker API tunneling was removed; use an Agent executor".into(),
             )),
@@ -68,7 +76,7 @@ impl DockerCli {
     }
     pub(crate) async fn api_get_json(&self, path: &str) -> DockerResult<serde_json::Value> {
         let bytes = self.api_bytes_request("GET", path, None, "application/json").await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        super::decode(bytes)
     }
     pub fn new() -> Self {
         Self::new_local()
@@ -84,6 +92,7 @@ impl DockerCli {
             executable: "docker".into(),
             global_args: vec![],
             registry_auth: Default::default(),
+            api_socket: None,
         }
     }
     pub fn from_executor(executor: CommandExecutor) -> Self {
@@ -92,6 +101,7 @@ impl DockerCli {
             executable: "docker".into(),
             global_args: vec![],
             registry_auth: Default::default(),
+            api_socket: None,
         }
     }
     pub fn from_optional_executor(executor: Option<CommandExecutor>) -> Self {
@@ -107,6 +117,7 @@ impl DockerCli {
             executable: executable.into().to_string_lossy().into_owned(),
             global_args: vec![],
             registry_auth: Default::default(),
+            api_socket: None,
         }
     }
     pub fn new_remote(
@@ -124,6 +135,7 @@ impl DockerCli {
             executable: "docker".into(),
             global_args: vec![],
             registry_auth: Default::default(),
+            api_socket: None,
         }
     }
     pub fn with_remote_sudo(mut self) -> Self {
@@ -136,6 +148,11 @@ impl DockerCli {
         if let CommandExecutor::Remote(remote) = self.executor {
             self.executor = CommandExecutor::Remote(Box::new(remote.with_sudo_password(password)));
         }
+        self
+    }
+    /// The Unix socket `.api()` talks to, when it is not `/var/run/docker.sock` (rootless Docker).
+    pub fn with_api_socket(mut self, path: impl Into<String>) -> Self {
+        self.api_socket = Some(path.into());
         self
     }
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
@@ -188,13 +205,6 @@ impl DockerCli {
         let args = self.arguments(args);
         self.executor.run_with_stdin(&self.executable, args, stdin).await
     }
-    /// `env KEY=value … docker …`, for subcommands that only read variables from their process.
-    pub(crate) async fn run_with_env(&self, env: &[(String, String)], args: Vec<String>) -> DockerResult<DockerOutput> {
-        let mut full: Vec<String> = env.iter().map(|(key, value)| format!("{key}={value}")).collect();
-        full.push(self.executable.clone());
-        full.extend(self.arguments(args));
-        self.executor.run("env", full).await
-    }
     pub async fn run_bytes<I, S>(&self, args: I) -> DockerResult<crate::exec::ExecBytesOutput>
     where
         I: IntoIterator<Item = S>,
@@ -242,214 +252,79 @@ impl DockerCli {
             .collect()
     }
     pub(crate) async fn json<T: DeserializeOwned>(&self, args: &[&str]) -> DockerResult<T> {
-        Ok(serde_json::from_str(&self.run(args).await?.stdout)?)
+        super::decode(self.run(args).await?.stdout)
     }
     pub(crate) async fn json_cancelled<T: DeserializeOwned>(
         &self,
         args: &[&str],
         cancel: &CancellationToken,
     ) -> DockerResult<T> {
-        Ok(serde_json::from_str(&self.run_cancelled(args, cancel).await?.stdout)?)
+        super::decode(self.run_cancelled(args, cancel).await?.stdout)
     }
     pub(crate) async fn json_lines<T: DeserializeOwned>(&self, args: &[&str]) -> DockerResult<Vec<T>> {
-        let stdout = self.run(args).await?.stdout;
-        let trimmed = stdout.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        if trimmed.starts_with('[')
-            && let Ok(vec) = serde_json::from_str::<Vec<T>>(trimmed)
-        {
-            return Ok(vec);
-        }
-        if trimmed.starts_with('{')
-            && let Ok(item) = serde_json::from_str::<T>(trimmed)
-        {
-            return Ok(vec![item]);
-        }
-        let mut items = Vec::new();
-        for line in trimmed.lines().filter(|l| !l.trim().is_empty()) {
-            if let Ok(item) = serde_json::from_str::<T>(line) {
-                items.push(item);
-            }
-        }
-        Ok(items)
+        parse_json_lines(&self.run(args).await?.stdout)
     }
 
     pub async fn execute(&self, builder: &crate::exec::ArgBuilder) -> DockerResult<DockerOutput> {
-        let mut attempts = 0;
         let args = builder.clone().build();
         if builder.api {
-            return self.execute_api(&args).await;
+            return self.execute_api(builder, &args).await;
         }
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        tracing::debug!(command = ?refs, "running docker command");
-        loop {
-            attempts += 1;
-            if let Some(cancel) = &builder.cancel_token {
-                if cancel.is_cancelled() {
-                    return Err(crate::exec::ExecError::StreamCancelled);
-                }
-                match self.run_cancelled(&refs, cancel).await {
-                    Ok(out) => return Ok(out),
-                    Err(e)
-                        if attempts <= builder.retry_limit.unwrap_or(0)
-                            && crate::docker::error::is_transient_docker_error(&e.to_string()) =>
-                    {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(2 * attempts as u64)).await;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                match self.run(&refs).await {
-                    Ok(out) => return Ok(out),
-                    Err(e)
-                        if attempts <= builder.retry_limit.unwrap_or(0)
-                            && crate::docker::error::is_transient_docker_error(&e.to_string()) =>
-                    {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(2 * attempts as u64)).await;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
+        tracing::debug!(command = ?args, "running docker command");
+        with_retry(builder, builder.retry_limit, || async {
+            match &builder.cancel_token {
+                Some(cancel) => self.run_cancelled(&args, cancel).await,
+                None => self.run(&args).await,
             }
-        }
+        })
+        .await
     }
 
-    async fn execute_api(&self, args: &[String]) -> DockerResult<DockerOutput> {
-        if !super::api::supports_command(args) {
-            return Err(crate::docker::DockerError::Docker(format!(
-                "Docker Engine API v1.52 does not support: docker {} (use the default CLI mode)",
-                args.join(" ")
-            )));
-        }
-        let api = super::DockerApi::new(self.api_socket_path()?);
-        if args.first().map(String::as_str) == Some("container") && args.get(1).map(String::as_str) == Some("exec") {
-            return super::api::exec::execute(&api, args).await;
-        }
-        if args.first().map(String::as_str) == Some("image") && args.get(1).map(String::as_str) == Some("build") {
-            return self.execute_api_build(&api, args).await;
-        }
-        if super::api::mutations::handles(args) {
-            return super::api::mutations::execute(&api, args).await;
-        }
-        let request = super::api::map_cli_args(args).ok_or_else(|| {
-            crate::docker::DockerError::Docker(format!("no Docker API v1.52 mapping for: docker {}", args.join(" ")))
-        })?;
-        let mut body = request.body;
-        if let Some(value) = body.as_mut()
-            && let Some(files) = value
-                .get("__openoxide_env_files")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-        {
-            if let Some(env) = value.get_mut("Env").and_then(serde_json::Value::as_array_mut) {
-                for file in files {
-                    let path = file
-                        .as_str()
-                        .ok_or_else(|| crate::docker::DockerError::Docker("invalid env file path".into()))?;
-                    let content = tokio::fs::read_to_string(path)
-                        .await
-                        .map_err(crate::docker::DockerError::Io)?;
-                    for line in content
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                    {
-                        env.push(serde_json::json!(line));
-                    }
-                }
-            }
-            if let Some(object) = value.as_object_mut() {
-                object.remove("__openoxide_env_files");
-            }
-        }
-        let registry_request = request.path.starts_with("/images/create")
-            || request.path.contains("/push")
-            || request.path.starts_with("/build");
-        let auth = self.registry_auth.read().ok().and_then(|value| value.clone());
-        let payload = api
-            .request_with_auth(
-                request.method,
-                &request.path,
-                body.map(|body| serde_json::to_vec(&body).unwrap().into()),
-                if registry_request { auth.as_deref() } else { None },
-            )
-            .await?;
-        if request.start_created {
-            let created: serde_json::Value = serde_json::from_slice(&payload)
-                .map_err(|e| crate::docker::DockerError::Docker(format!("Docker create returned invalid JSON: {e}")))?;
-            let id = created.get("Id").and_then(serde_json::Value::as_str).ok_or_else(|| {
-                crate::docker::DockerError::Docker("Docker create response did not include container Id".into())
-            })?;
-            api.request("POST", &format!("/containers/{id}/start"), None).await?;
-        }
-        let stdout = match request.response_shape {
-            super::api::ResponseShape::Array => format!("[{}]", String::from_utf8_lossy(&payload)),
-            super::api::ResponseShape::Raw => String::from_utf8_lossy(&payload).into_owned(),
-            super::api::ResponseShape::CreatedId => {
-                let value: serde_json::Value = serde_json::from_slice(&payload).map_err(|e| {
-                    crate::docker::DockerError::Docker(format!("Docker create returned invalid JSON: {e}"))
-                })?;
-                value
-                    .get("Id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
-            }
+    /// [`Self::execute`] with bytes piped to the command and variables set on its process.
+    pub(crate) async fn execute_process(
+        &self,
+        builder: &crate::exec::ArgBuilder,
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
+    ) -> DockerResult<DockerOutput> {
+        let mut args = self.arguments(builder.clone().build());
+        let program = if env.is_empty() {
+            self.executable.clone()
+        } else {
+            let mut full: Vec<String> = env.iter().map(|(key, value)| format!("{key}={value}")).collect();
+            full.push(self.executable.clone());
+            full.append(&mut args);
+            args = full;
+            "env".to_owned()
         };
-        Ok(DockerOutput {
-            status: crate::exec::ExecExitStatus::Api(200),
-            stdout,
-            stderr: String::new(),
+        with_retry(builder, builder.retry_limit, || async {
+            match (stdin, &builder.cancel_token) {
+                (Some(stdin), Some(cancel)) => {
+                    self.executor
+                        .run_with_stdin_cancelled(&program, args.clone(), stdin, cancel)
+                        .await
+                }
+                (Some(stdin), None) => self.executor.run_with_stdin(&program, args.clone(), stdin).await,
+                (None, Some(cancel)) => self.executor.run_cancelled(&program, args.clone(), cancel).await,
+                (None, None) => self.executor.run(&program, args.clone()).await,
+            }
         })
+        .await
     }
 
-    async fn execute_api_build(&self, api: &super::DockerApi, args: &[String]) -> DockerResult<DockerOutput> {
-        let context = args
-            .last()
-            .ok_or_else(|| crate::docker::DockerError::Docker("image build requires context".into()))?;
-        let mut query = Vec::new();
-        for pair in args.windows(2) {
-            match pair[0].as_str() {
-                "--tag" | "-t" => query.push(format!("t={}", super::api::encode_query_public(&pair[1]))),
-                "--file" | "-f" => query.push(format!("dockerfile={}", super::api::encode_query_public(&pair[1]))),
-                "--target" => query.push(format!("target={}", super::api::encode_query_public(&pair[1]))),
-                "--platform" => query.push(format!("platform={}", super::api::encode_query_public(&pair[1]))),
-                "--build-arg" => query.push(format!(
-                    "buildargs={}",
-                    super::api::encode_query_public(&format!(
-                        "{{\"{}\":\"{}\"}}",
-                        pair[1].split_once('=').map(|p| p.0).unwrap_or(&pair[1]),
-                        pair[1].split_once('=').map(|p| p.1).unwrap_or("")
-                    ))
-                )),
-                _ => {}
-            }
-        }
-        query.push(format!("nocache={}", args.iter().any(|arg| arg == "--no-cache")));
-        query.push(format!("pull={}", args.iter().any(|arg| arg == "--pull")));
-        query.push("forcerm=true".into());
-        let path = format!("/build?{}", query.join("&"));
-        let archive = tokio::process::Command::new("tar")
-            .args(["-C", context, "-cf", "-", "."])
-            .output()
-            .await
-            .map_err(crate::docker::DockerError::Io)?;
-        if !archive.status.success() {
-            return Err(crate::docker::DockerError::Docker(
-                "failed to archive image build context".into(),
-            ));
-        }
-        let payload = api
-            .request_with_type("POST", &path, Some(archive.stdout.into()), "application/x-tar")
-            .await?;
-        Ok(DockerOutput {
-            status: crate::exec::ExecExitStatus::Api(200),
-            stdout: String::from_utf8_lossy(&payload).into_owned(),
-            stderr: String::from_utf8_lossy(&archive.stderr).into_owned(),
+    fn registry_auth(&self) -> Option<String> {
+        self.registry_auth.read().ok().and_then(|value| value.clone())
+    }
+
+    async fn execute_api(&self, builder: &crate::exec::ArgBuilder, args: &[String]) -> DockerResult<DockerOutput> {
+        let api = super::DockerApi::new(self.api_socket_path()?);
+        let auth = self.registry_auth();
+        // Creating or changing something twice is worse than reporting the first failure.
+        let retries = builder.retry_limit.filter(|_| super::api::run::is_repeatable(args));
+        with_retry(builder, retries, || async {
+            unless_cancelled(builder, super::api::run::execute(&api, args, auth.as_deref())).await
         })
+        .await
     }
 
     pub async fn execute_stream(
@@ -457,91 +332,27 @@ impl DockerCli {
         builder: &crate::exec::ArgBuilder,
         sender: mpsc::Sender<DockerStreamEvent>,
     ) -> DockerResult<DockerExitStatus> {
-        if builder.api {
-            let args = builder.clone().build();
-            if !super::api::supports_command(&args) {
-                return Err(crate::docker::DockerError::Docker(format!(
-                    "Docker Engine API v1.52 does not support: docker {} (use the default CLI mode)",
-                    args.join(" ")
-                )));
-            }
-            let api = super::DockerApi::new(self.api_socket_path()?);
-            if args.first().map(String::as_str) == Some("container") && args.get(1).map(String::as_str) == Some("exec")
-            {
-                return super::api::exec::execute_stream(&api, &args, sender).await;
-            }
-            if args.first().map(String::as_str) == Some("image") && args.get(1).map(String::as_str) == Some("build") {
-                return super::api::build::execute_stream(&api, &args, sender).await;
-            }
-            let request = super::api::map_cli_args(&args).ok_or_else(|| {
-                crate::docker::DockerError::Docker(format!(
-                    "no Docker API v1.52 stream mapping for: docker {}",
-                    args.join(" ")
-                ))
-            })?;
-            let body = request.body.map(|body| serde_json::to_vec(&body).unwrap().into());
-            let stream = api.request_stream(request.method, &request.path, body, sender);
-            let status = if let Some(cancel) = &builder.cancel_token {
-                tokio::select! { result = stream => result?, _ = cancel.cancelled() => return Err(crate::exec::ExecError::StreamCancelled) }
-            } else {
-                stream.await?
-            };
-            return Ok(crate::exec::ExecExitStatus::Api(status));
-        }
-        let mut attempts = 0;
         let args = builder.clone().build();
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        loop {
-            attempts += 1;
-            if let Some(cancel) = &builder.cancel_token
-                && cancel.is_cancelled()
-            {
-                return Err(crate::exec::ExecError::StreamCancelled);
-            }
-            let streamed = match &builder.cancel_token {
-                Some(cancel) => self.run_stream_cancelled(&refs, sender.clone(), cancel).await,
-                None => self.run_stream(&refs, sender.clone()).await,
-            };
-            match streamed {
-                Ok(out) => return Ok(out),
-                Err(e)
-                    if attempts <= builder.retry_limit.unwrap_or(0)
-                        && crate::docker::error::is_transient_docker_error(&e.to_string()) =>
-                {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(2 * attempts as u64)).await;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
+        if builder.api {
+            let api = super::DockerApi::new(self.api_socket_path()?);
+            let auth = self.registry_auth();
+            let stream = super::api::run::execute_stream(&api, &args, auth.as_deref(), sender);
+            return unless_cancelled(builder, stream).await;
         }
+        with_retry(builder, builder.retry_limit, || async {
+            match &builder.cancel_token {
+                Some(cancel) => self.run_stream_cancelled(&args, sender.clone(), cancel).await,
+                None => self.run_stream(&args, sender.clone()).await,
+            }
+        })
+        .await
     }
 
     pub(crate) async fn execute_json_lines<T: DeserializeOwned>(
         &self,
         builder: &crate::exec::ArgBuilder,
     ) -> DockerResult<Vec<T>> {
-        let stdout = self.execute(builder).await?.stdout;
-        let trimmed = stdout.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        if trimmed.starts_with('[')
-            && let Ok(vec) = serde_json::from_str::<Vec<T>>(trimmed)
-        {
-            return Ok(vec);
-        }
-        if trimmed.starts_with('{')
-            && let Ok(item) = serde_json::from_str::<T>(trimmed)
-        {
-            return Ok(vec![item]);
-        }
-        let mut items = Vec::new();
-        for line in trimmed.lines().filter(|l| !l.trim().is_empty()) {
-            if let Ok(item) = serde_json::from_str::<T>(line) {
-                items.push(item);
-            }
-        }
-        Ok(items)
+        parse_json_lines(&self.execute(builder).await?.stdout)
     }
 
     /// Return a typesafe fluent query / command builder backed by this client.
@@ -642,4 +453,102 @@ impl DockerCli {
     pub fn compose(&self) -> crate::docker::handles::ComposeHandle<'_> {
         crate::docker::handles::ComposeHandle(self)
     }
+}
+
+async fn cancelled(builder: &crate::exec::ArgBuilder) {
+    match &builder.cancel_token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Drops an Engine API request when the builder's token fires. The CLI instead hands the token to
+/// its executor, which has a process to kill.
+async fn unless_cancelled<T>(
+    builder: &crate::exec::ArgBuilder,
+    work: impl Future<Output = DockerResult<T>>,
+) -> DockerResult<T> {
+    tokio::select! {
+        biased;
+        _ = cancelled(builder) => Err(crate::exec::ExecError::StreamCancelled),
+        result = work => result,
+    }
+}
+
+/// Runs `attempt`, again after a growing wait while the failure is transient. Cancelling ends the
+/// wait as well as the work.
+async fn with_retry<T, Fut>(
+    builder: &crate::exec::ArgBuilder,
+    retries: Option<u32>,
+    mut attempt: impl FnMut() -> Fut,
+) -> DockerResult<T>
+where
+    Fut: Future<Output = DockerResult<T>>,
+{
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        if builder
+            .cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(crate::exec::ExecError::StreamCancelled);
+        }
+        match attempt().await {
+            Err(error)
+                if attempts <= retries.unwrap_or(0)
+                    && crate::docker::error::is_transient_docker_error(&error.to_string()) =>
+            {
+                let wait = std::time::Duration::from_secs(2 * u64::from(attempts));
+                unless_cancelled(builder, async {
+                    tokio::time::sleep(wait).await;
+                    Ok(())
+                })
+                .await?;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Longest part of a bad row quoted back in the error.
+const QUOTED_LINE_CHARS: usize = 200;
+
+/// Decodes `--format json` output: one object per line, a single object, or an array.
+/// A row that does not decode fails the whole listing, so it is never mistaken for an empty one.
+pub fn parse_json_lines<T: DeserializeOwned>(stdout: &str) -> DockerResult<Vec<T>> {
+    let kept = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !is_cli_diagnostic(line))
+        .collect::<Vec<_>>();
+    let text = kept.join("\n");
+    let text = text.trim();
+    if text.starts_with('[')
+        && let Ok(items) = serde_json::from_str::<Vec<T>>(text)
+    {
+        return Ok(items);
+    }
+    if text.starts_with('{')
+        && let Ok(item) = serde_json::from_str::<T>(text)
+    {
+        return Ok(vec![item]);
+    }
+    kept.iter()
+        .map(|line| {
+            super::decode::<T>(line).map_err(|error| {
+                let quoted = line.chars().take(QUOTED_LINE_CHARS).collect::<String>();
+                crate::exec::ExecError::InvalidData(format!("unreadable docker output row ({error}): {quoted}"))
+            })
+        })
+        .collect()
+}
+
+/// Notices the docker CLI writes to stderr, which some transports deliver together with stdout.
+fn is_cli_diagnostic(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("WARNING:")
+        || line.starts_with("WARN[")
+        || (line.starts_with("time=\"") && line.contains("level=warning"))
+        || line.starts_with("Nothing found in stack:")
 }

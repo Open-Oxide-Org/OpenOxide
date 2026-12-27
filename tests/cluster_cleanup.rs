@@ -1,7 +1,9 @@
 //! Cleanup across a Swarm, over a manager and workers answered by fake agents. No Docker runs.
 
 use app::models::server_cleanup::ServerCleanupRun;
-use app::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerStatus, ServerTransport, User};
+use app::models::{
+    AgentCommand, AgentCommandStatus, AgentStatus, AuditLog, Server, ServerStatus, ServerTransport, User,
+};
 use app::services::log_files::{self, LogKind};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
@@ -149,6 +151,18 @@ async fn a_node_whose_prune_fails_does_not_stop_the_others(app: Application) -> 
         .assert_json_path("nodes.1.server_id", worker.id)
         .assert_json_path("nodes.1.run.status", "succeeded")
         .assert_json_path("reclaimed_bytes", 2000);
+
+    let details: Vec<String> = AuditLog::query()
+        .filter(AuditLog::action.eq("server.cleanup_run"))
+        .order_by(AuditLog::id.asc())
+        .get()
+        .await?
+        .into_iter()
+        .filter_map(|log| log.metadata)
+        .collect();
+    assert_eq!(details.len(), 2);
+    assert!(details[0].contains("volumes (failed: "), "{}", details[0]);
+    assert!(details[1].contains("volumes (succeeded)"), "{}", details[1]);
     Ok(())
 }
 

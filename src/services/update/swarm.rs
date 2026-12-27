@@ -11,7 +11,7 @@ use os::docker::DockerCli;
 use super::database;
 use super::journal::Store;
 use super::runner::Host;
-use crate::services::swarm_stacks::PANEL_SERVICE;
+use crate::services::swarm::stacks::PANEL_SERVICE;
 
 pub struct SwarmHost {
     pub docker: DockerCli,
