@@ -44,6 +44,11 @@ fn webhook_limit() -> Throttle {
     Throttle::per_minute(120).bucket("webhook")
 }
 
+// Per address for the unauthenticated exchange, per user for issuing.
+fn pairing_limit() -> Throttle {
+    Throttle::per_minute(10).bucket("pairing")
+}
+
 // Per address: the join token is the only credential.
 fn enrollment_limit() -> Throttle {
     Throttle::per_minute(10).bucket("agent-enrollment")

@@ -11,8 +11,10 @@ use rustls::crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::models::{CertificateType, Server};
@@ -33,6 +35,8 @@ pub enum CheckKind {
     Cloudflare,
     Ports,
     Certificate,
+    WwwPort,
+    Upstream,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -393,24 +397,137 @@ async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
         .map_err(|error| format!("Port {} unreachable: {error}", address.port()))
 }
 
+/// The other half of a `www` pair: `www.example.com` for `example.com`, and the reverse.
+pub fn www_twin(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    match host.strip_prefix("www.") {
+        Some(apex) => apex.to_string(),
+        None => format!("www.{host}"),
+    }
+}
+
+pub fn www_port_check(host: &str, port: i32, twin: &str, twin_port: i32) -> Option<DomainCheck> {
+    (port != twin_port).then(|| {
+        DomainCheck::new(
+            CheckKind::WwwPort,
+            CheckStatus::Warning,
+            format!(
+                "{host} uses container port {port} but {twin} uses {twin_port}. Use the same port unless they are different apps."
+            ),
+        )
+    })
+}
+
+/// The live route still forwards to the saved port, so another one cannot be tested yet.
+pub fn unsaved_port_check(port: i32, saved_port: i32) -> DomainCheck {
+    DomainCheck::new(
+        CheckKind::Upstream,
+        CheckStatus::Warning,
+        format!("Save to test container port {port}: the live route still uses {saved_port}."),
+    )
+}
+
+/// Judges what the route answered for a domain forwarding to `port`.
+pub fn upstream_check(answer: Result<u16, String>, port: i32) -> DomainCheck {
+    let (status, message) = match answer {
+        Ok(code @ (502 | 504)) => (
+            CheckStatus::Failed,
+            format!("Traefik answered {code}: nothing is responding on container port {port}."),
+        ),
+        Ok(503) => (
+            CheckStatus::Warning,
+            format!("HTTP 503: no healthy app behind container port {port}, or the app is unavailable."),
+        ),
+        Ok(code) => (
+            CheckStatus::Ok,
+            format!("HTTP {code} from the route to container port {port}."),
+        ),
+        Err(error) => (CheckStatus::Warning, format!("Could not request the route: {error}")),
+    };
+    DomainCheck::new(CheckKind::Upstream, status, message)
+}
+
+/// The status the proxy at `address` answers with for a `GET` of the domain's path.
+pub async fn request_status(address: SocketAddr, host: &str, path: &str, tls: bool) -> Result<u16, String> {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    tokio::time::timeout(PROXY_TIMEOUT, async {
+        if tls {
+            read_status(handshake(address, host).await?, &request).await
+        } else {
+            read_status(connect(address).await?, &request).await
+        }
+    })
+    .await
+    .map_err(|_| "The app did not answer in time.".to_string())?
+}
+
+async fn read_status(mut stream: impl AsyncRead + AsyncWrite + Unpin, request: &str) -> Result<u16, String> {
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .await
+        .map_err(|error| error.to_string())?;
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| "The server did not send an HTTP response.".to_string())
+}
+
+/// How a saved HTTPS domain's certificate reads in the domain list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SslState {
+    Issued,
+    Pending,
+    /// Served, but by an authority browsers do not know, such as a CDN's origin CA.
+    Untrusted,
+    Error,
+    Unknown,
+}
+
+/// `fresh` marks a domain saved moments ago, whose Let's Encrypt certificate may still be on its way.
+pub fn ssl_state(
+    served: &Result<Certificate, String>,
+    certificate_type: CertificateType,
+    fresh: bool,
+) -> (SslState, String) {
+    let lets_encrypt = certificate_type == CertificateType::LetsEncrypt;
+    match served {
+        Ok(Certificate::Trusted { issuer, expires_on, .. }) => (
+            SslState::Issued,
+            format!("Certificate from {issuer}, valid until {expires_on}."),
+        ),
+        _ if lets_encrypt && fresh => (
+            SslState::Pending,
+            "Let's Encrypt is issuing the certificate automatically. Nothing to upload.".to_string(),
+        ),
+        // An unreachable port says nothing about the certificate.
+        Err(error) => (SslState::Unknown, format!("Could not check the certificate. {error}")),
+        Ok(Certificate::Untrusted { issuer }) if !lets_encrypt => (
+            SslState::Untrusted,
+            format!("Certificate from {issuer} is not trusted by browsers on its own."),
+        ),
+        Ok(certificate) => {
+            let hint = if lets_encrypt {
+                "Run Validate to check DNS and ports 80 and 443."
+            } else {
+                "Switch to Let's Encrypt (Automatic), or check your certificate."
+            };
+            (
+                SslState::Error,
+                certificate_check(certificate, "this host", hint).message,
+            )
+        }
+    }
+}
+
 /// Reads the certificate served for `host` at `address`. Nothing is sent after the handshake.
 pub async fn probe(address: SocketAddr, host: &str) -> Result<Certificate, String> {
-    let server_name = ServerName::try_from(host.to_string()).map_err(|error| error.to_string())?;
-    let config = ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider())))
-        .with_no_client_auth();
-    let stream = connect(address).await?;
-    let session = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TlsConnector::from(Arc::new(config)).connect(server_name, stream),
-    )
-    .await
-    .map_err(|_| "TLS handshake timed out.".to_string())?
-    .map_err(|error| format!("TLS handshake failed: {error}"))?;
-
+    let session = handshake(address, host).await?;
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -420,6 +537,24 @@ pub async fn probe(address: SocketAddr, host: &str) -> Result<Certificate, Strin
         Arc::new(roots),
         UnixTime::now(),
     )
+}
+
+async fn handshake(address: SocketAddr, host: &str) -> Result<TlsStream<TcpStream>, String> {
+    let server_name = ServerName::try_from(host.to_string()).map_err(|error| error.to_string())?;
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider())))
+        .with_no_client_auth();
+    let stream = connect(address).await?;
+    tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        TlsConnector::from(Arc::new(config)).connect(server_name, stream),
+    )
+    .await
+    .map_err(|_| "TLS handshake timed out.".to_string())?
+    .map_err(|error| format!("TLS handshake failed: {error}"))
 }
 
 #[expect(deprecated, reason = "the app links ring, as the rest of the codebase does")]

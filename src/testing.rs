@@ -30,6 +30,8 @@ pub fn configure() -> ApplicationBuilder {
             ("OPENOXIDE_LOG_DIR", log_dir.to_str().unwrap_or("storage/app/logs")),
             ("OTEL_SDK_DISABLED", "true"),
             ("QUEUE_CONNECTION", "sync"),
+            // A developer's relay must never hear from the tests...
+            ("PUSH_RELAY_URL", ""),
             ("SEARCH_ENGINE", "database"),
             ("SESSION_DRIVER", "memory"),
             ("SMS_SENDER", "log"),

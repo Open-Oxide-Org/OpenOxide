@@ -3,10 +3,10 @@ use laravel::prelude::*;
 use serde_json::{Value, json};
 
 use crate::http::dto::errors::ApiError;
-use crate::http::guards::{ApiGuard, require_scope};
+use crate::http::guards::{ApiGuard, require_either_scope, require_scope};
 use crate::http::handlers::{agent_binaries, agent_enrollments, api, deployments, schedules, webhooks};
 use crate::models::TokenScope;
-use crate::routes::{deploy_limit, enrollment_limit, webhook_limit};
+use crate::routes::{deploy_limit, enrollment_limit, pairing_limit, webhook_limit};
 use crate::services::update;
 
 const API_VERSION: &str = "v1";
@@ -36,6 +36,11 @@ pub fn routes(route: &mut Router) {
     route
         .get("/v1/agent/binary", agent_binaries::show)
         .middleware(enrollment_limit());
+
+    // A phone being paired has no token yet: the one-time code is the credential.
+    route
+        .post("/v1/pairing-tokens/exchange", api::pairing_exchanges::store)
+        .middleware(pairing_limit());
 
     // Every route behind a token names the scope it needs, except `/me`. Log text in a
     // response additionally needs `logs`.
@@ -67,6 +72,7 @@ pub fn routes(route: &mut Router) {
     });
     route.middleware(Authenticate::via::<ApiGuard>()).group(resource_routes);
     route.middleware(Authenticate::via::<ApiGuard>()).group(infra_routes);
+    route.middleware(Authenticate::via::<ApiGuard>()).group(mobile_routes);
 
     route.fallback(async || Err::<(), _>(ApiError::not_found()));
 }
@@ -153,6 +159,9 @@ fn resource_routes(route: &mut Router) {
     route
         .post("/v1/services/{service}/restart", api::service_restarts::store)
         .middleware(require_scope(Write));
+    route
+        .post("/v1/services/{service}/start", api::service_starts::store)
+        .middleware(require_either_scope(Write, Deploy));
     route
         .post("/v1/services/{service}/stop", api::service_stops::store)
         .middleware(require_scope(Dangerous));
@@ -324,6 +333,43 @@ fn infra_routes(route: &mut Router) {
         .post("/v1/backups/{backup}/run", api::backup_runs::store)
         .middleware(require_scope(Deploy))
         .middleware(deploy_limit());
+}
+
+/// What the mobile app needs beyond the resources.
+fn mobile_routes(route: &mut Router) {
+    use TokenScope::{Read, Write};
+
+    route
+        .get("/v1/workspace/avatar", api::workspace_avatars::show)
+        .middleware(require_scope(Read));
+    route
+        .get("/v1/events", api::events::index)
+        .middleware(require_scope(Read));
+    route
+        .get("/v1/servers/{server}/metrics", api::server_metrics::show)
+        .middleware(require_scope(Read));
+    route
+        .get("/v1/notifications", api::notifications::index)
+        .middleware(require_scope(Read));
+    route
+        .post("/v1/notifications/read-all", api::notification_reads::store_all)
+        .middleware(require_scope(Read));
+    route
+        .post("/v1/notifications/{notification}/read", api::notification_reads::store)
+        .middleware(require_scope(Read));
+    route
+        .get("/v1/devices", api::devices::index)
+        .middleware(require_scope(Read));
+    route
+        .post("/v1/devices", api::devices::store)
+        .middleware(require_scope(Read));
+    route
+        .delete("/v1/devices/{device}", api::devices::destroy)
+        .middleware(require_scope(Read));
+    route
+        .post("/v1/pairing-tokens", api::pairing_tokens::store)
+        .middleware(require_scope(Write))
+        .middleware(pairing_limit());
 }
 
 async fn version() -> Json<Value> {

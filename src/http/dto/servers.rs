@@ -1,3 +1,4 @@
+use laravel::time::Timestamp;
 use serde::Serialize;
 
 use crate::models::{MetricRange, Server, ServerMetric, Service, ServiceKind, ServiceStatus};
@@ -30,6 +31,8 @@ pub struct ServerListing {
     /// Bytes per second.
     pub net_rx_rate: Option<f64>,
     pub net_tx_rate: Option<f64>,
+    #[serde(skip)]
+    pub sampled_at: Option<Timestamp>,
 }
 
 /// A server's newest usage reading.
@@ -41,6 +44,7 @@ pub struct LatestUsage {
     disk_used: i64,
     disk_total: i64,
     net_rates: Option<(f64, f64)>,
+    sampled_at: Timestamp,
 }
 
 impl From<Metrics> for LatestUsage {
@@ -53,6 +57,7 @@ impl From<Metrics> for LatestUsage {
             disk_used: bytes(live.disk_used),
             disk_total: bytes(live.disk_total),
             net_rates: None,
+            sampled_at: laravel::now().into(),
         }
     }
 }
@@ -66,6 +71,7 @@ impl From<ServerMetric> for LatestUsage {
             disk_used: row.disk_used,
             disk_total: row.disk_total,
             net_rates: Some((row.net_rx_rate, row.net_tx_rate)),
+            sampled_at: row.recorded_at,
         }
     }
 }
@@ -93,6 +99,7 @@ impl ServerListing {
                 .map(|usage| usage.disk_used as f64 / usage.disk_total as f64 * 100.0),
             net_rx_rate: usage.and_then(|usage| usage.net_rates).map(|(rx, _)| rx),
             net_tx_rate: usage.and_then(|usage| usage.net_rates).map(|(_, tx)| tx),
+            sampled_at: usage.map(|usage| usage.sampled_at),
             server,
         }
     }

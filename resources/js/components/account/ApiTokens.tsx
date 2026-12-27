@@ -1,18 +1,23 @@
-import { Check, CheckCircle2, CircleDashed, Copy, Layers, Trash2, TriangleAlert } from 'lucide-react';
+import { Check, CheckCircle2, CircleDashed, Copy, Layers, QrCode, Trash2, TriangleAlert } from 'lucide-react';
 import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
+import { toIsoDay } from '../../lib/calendarDate';
 import { csrfToken } from '../../lib/csrfToken';
 import { formatWhen, fullDate } from '../../lib/deployment-format';
+import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import { ConfirmDialog, FilterMenu, ListRegion, Toolbar, ToolbarSearch } from '../ListKit';
+import { BulkAction, BulkBar, useSelection } from '../servers/show/docker/bulk';
 import { McpIssuedToken } from '../settings/McpConnection';
 import { Button } from '../ui/button';
 import { Checkbox } from '../ui/checkbox';
+import { DatePicker } from '../ui/date-picker';
 import { Input } from '../ui/input';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
 import { Field } from './AccountForms';
 import { formatDate } from './formatDate';
+import { PairPhone } from './PairPhone';
 import { RowsLoading } from './RowsLoading';
 
 type TokenScope = 'read' | 'logs' | 'deploy' | 'write' | 'dangerous' | 'secrets';
@@ -139,6 +144,9 @@ export function ApiTokens({
     const [pending, setPending] = useState(false);
     const [revoking, setRevoking] = useState<ApiToken | null>(null);
     const revokingIds = useRef(new Set<number>());
+    const [bulkAsking, setBulkAsking] = useState(false);
+    const [bulkRunning, setBulkRunning] = useState(false);
+    const [pairing, setPairing] = useState(false);
     const [search, setSearch] = useState('');
     const [usage, setUsage] = useState<UsageFilter>('all');
     const nameId = useId();
@@ -151,6 +159,7 @@ export function ApiTokens({
             `${token.name} ${token.prefix}`.toLowerCase().includes(needle),
     );
     const pagination = usePagination(matches, `${kind}-tokens`);
+    const selection = useSelection(matches, pagination.paged, (token) => String(token.id));
 
     const closeCreate = () => {
         onCreateClose();
@@ -207,21 +216,42 @@ export function ApiTokens({
         }
     }
 
+    /** Takes the token off the list once the panel no longer has it; false leaves it there. */
     async function revoke(token: ApiToken) {
-        setRevoking(null);
-        if (revokingIds.current.has(token.id)) return;
+        if (revokingIds.current.has(token.id)) return true;
         revokingIds.current.add(token.id);
-        setError('');
         try {
             const response = await fetch(`${endpoint}/${token.id}`, { method: 'DELETE', headers: headers() });
-            if (!response.ok && response.status !== 404) throw new Error();
+            if (!response.ok && response.status !== 404) return false;
         } catch {
-            setError('Could not revoke the token.');
-            return;
+            return false;
         } finally {
             revokingIds.current.delete(token.id);
         }
         setTokens((current) => current?.filter((item) => item.id !== token.id));
+        return true;
+    }
+
+    async function revokeOne(token: ApiToken) {
+        setRevoking(null);
+        setError('');
+        if (!(await revoke(token))) setError('Could not revoke the token.');
+    }
+
+    async function revokeSelected() {
+        const chosen = selection.picked;
+        setBulkAsking(false);
+        setBulkRunning(true);
+        setError('');
+        let revoked = 0;
+        for (const token of chosen) {
+            if (await revoke(token)) revoked += 1;
+        }
+        setBulkRunning(false);
+        selection.clear();
+        const failed = chosen.length - revoked;
+        if (failed > 0) toast.error(`${revoked} revoked, ${failed} failed`);
+        else toast.success(`${revoked} revoked`);
     }
 
     return (
@@ -231,6 +261,19 @@ export function ApiTokens({
                     <ToolbarSearch value={search} onChange={setSearch} placeholder="Search tokens" />
                 </div>
                 <FilterMenu title="Usage" value={usage} options={USAGE_FILTERS} onChange={setUsage} />
+                {!mcp && (
+                    <Button
+                        type="button"
+                        variant="outline"
+                        className="h-9 gap-1.5"
+                        aria-label="Connect phone"
+                        title="Connect phone"
+                        onClick={() => setPairing(true)}
+                    >
+                        <QrCode className="size-3.5" />
+                        <span className="max-sm:hidden">Connect phone</span>
+                    </Button>
+                )}
             </Toolbar>
             <ListRegion>
                 {error && !creating && (
@@ -253,11 +296,30 @@ export function ApiTokens({
                 )}
                 {matches.length > 0 && (
                     <DataTable
-                        minWidth={1000}
-                        footer={<PaginationFooter pagination={pagination} noun="token" />}
+                        minWidth={1056}
+                        footer={
+                            <>
+                                <BulkBar
+                                    count={selection.picked.length}
+                                    running={bulkRunning}
+                                    onClear={selection.clear}
+                                >
+                                    <BulkAction
+                                        label="Revoke selected"
+                                        icon={<Trash2 />}
+                                        eligible={selection.picked.length}
+                                        running={bulkRunning}
+                                        danger
+                                        onClick={() => setBulkAsking(true)}
+                                    />
+                                </BulkBar>
+                                <PaginationFooter pagination={pagination} noun="token" />
+                            </>
+                        }
                         head={
                             <>
-                                <Th first>Name</Th>
+                                {selection.head}
+                                <Th>Name</Th>
                                 <Th width={170}>Token</Th>
                                 <Th width={190}>Scopes</Th>
                                 <Th width={130}>Expires</Th>
@@ -268,8 +330,9 @@ export function ApiTokens({
                         }
                     >
                         {pagination.paged.map((token) => (
-                            <Tr key={token.id}>
-                                <Td first height={48}>
+                            <Tr key={token.id} selected={selection.picked.includes(token)}>
+                                {selection.cell(token, token.name)}
+                                <Td height={48}>
                                     <span title={token.name} className="truncate font-medium text-foreground">
                                         {token.name}
                                     </span>
@@ -389,13 +452,13 @@ export function ApiTokens({
                                     />
                                 </Field>
                                 <div className="mt-6">
-                                    <Field label="Expires" htmlFor={expiresId} hint="Leave empty to never expire.">
-                                        <Input
+                                    <Field label="Expires" htmlFor={expiresId}>
+                                        <DatePicker
                                             id={expiresId}
-                                            type="date"
-                                            min={new Date().toLocaleDateString('en-CA')}
+                                            min={toIsoDay(new Date())}
                                             value={expires}
-                                            onChange={(e) => setExpires(e.target.value)}
+                                            onValueChange={setExpires}
+                                            placeholder="Never expires"
                                         />
                                     </Field>
                                 </div>
@@ -441,10 +504,31 @@ export function ApiTokens({
                     )}
                 </SheetContent>
             </Sheet>
+            <Sheet open={pairing} onOpenChange={(open) => !open && setPairing(false)}>
+                <SheetContent className="p-0 data-[side=right]:max-w-[calc(100%-1.5rem)] sm:data-[side=right]:w-[480px]">
+                    <SheetHeader className="px-4 py-5 pr-14 sm:px-6 sm:pr-14">
+                        <SheetTitle>Connect phone</SheetTitle>
+                        <SheetDescription className="text-xs">
+                            Sign in the mobile app by scanning a code.
+                        </SheetDescription>
+                    </SheetHeader>
+                    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+                        <PairPhone />
+                    </div>
+                </SheetContent>
+            </Sheet>
+            <ConfirmDialog
+                open={bulkAsking}
+                onClose={() => setBulkAsking(false)}
+                onConfirm={() => void revokeSelected()}
+                title={`Revoke ${selection.picked.length} ${selection.picked.length === 1 ? 'token' : 'tokens'}?`}
+                description="Clients using them stop working immediately."
+                confirmLabel="Revoke"
+            />
             <ConfirmDialog
                 open={!!revoking}
                 onClose={() => setRevoking(null)}
-                onConfirm={() => revoking && void revoke(revoking)}
+                onConfirm={() => revoking && void revokeOne(revoking)}
                 title={`Revoke "${revoking?.name}"?`}
                 description="Clients using this token stop working immediately."
                 confirmLabel="Revoke"

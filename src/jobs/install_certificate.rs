@@ -79,6 +79,7 @@ async fn fail(mut certificate: Certificate, error: &str) -> laravel::Result<()> 
     let title = format!("Certificate {} was not installed", certificate.name);
     InAppNotification::push(
         certificate.user_id,
+        certificate.workspace_id,
         NotificationLevel::Error,
         &title,
         &error,

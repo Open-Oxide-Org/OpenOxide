@@ -20,6 +20,9 @@ const PALETTES: PaletteOption[] = [
     { id: 'raycast', name: 'Coral', accent: '#ff6363' },
 ];
 
+// Also set on <html> in views/app.html so the first paint matches.
+const DEFAULT_PALETTE = PALETTES.find((p) => p.id === 'supabase')!;
+
 const PALETTE_KEY = 'theme-palette';
 const MODE_KEY = 'theme-mode';
 
@@ -41,11 +44,11 @@ function write(key: string, value: string) {
 
 const server = typeof window === 'undefined';
 function resolveInitialPalette(): PaletteOption {
-    if (server) return PALETTES[0];
+    if (server) return DEFAULT_PALETTE;
     const stored = read(PALETTE_KEY);
     const matched = stored ? PALETTES.find((p) => p.id === stored) : undefined;
-    if (stored && !matched) write(PALETTE_KEY, PALETTES[0].id);
-    return matched ?? PALETTES[0];
+    if (stored && !matched) write(PALETTE_KEY, DEFAULT_PALETTE.id);
+    return matched ?? DEFAULT_PALETTE;
 }
 
 let theme = {
@@ -65,7 +68,7 @@ function apply() {
     root.classList.toggle('dark', effectiveMode(theme) === 'dark');
 }
 
-// Applied at import so a reload doesn't flash the default theme.
+// Applied at import so a reload doesn't flash the wrong theme.
 if (!server) apply();
 
 function update(change: Partial<typeof theme>) {

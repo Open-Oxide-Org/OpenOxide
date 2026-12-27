@@ -626,3 +626,25 @@ async fn the_refresh_job_caches_the_providers_records(app: Application) -> larav
 
     Ok(())
 }
+
+#[laravel::test]
+async fn certificate_status_is_for_members_and_skips_hosts_no_authority_issues_for(
+    app: Application,
+) -> laravel::Result<()> {
+    let owner = fixture("certificates@example.com").await?;
+    let stranger = user("certificates-stranger@example.com").await?;
+    create!(ServiceDomain {
+        service_id: owner.service.id,
+        host: "shop.localhost",
+        https: true,
+    })
+    .await?;
+    let url = format!("/services/{}/domains/certificates", owner.service.id);
+
+    let response = app.get(&url).acting_as(&owner.user).await;
+    response.assert_ok();
+    assert_eq!(response.json(), json!({ "certificates": [] }));
+    app.get(&url).acting_as(&stranger).await.assert_forbidden();
+
+    Ok(())
+}

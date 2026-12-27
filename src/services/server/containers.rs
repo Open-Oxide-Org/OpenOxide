@@ -572,7 +572,7 @@ async fn ask_reverb<T: serde::de::DeserializeOwned>(path: &str, filter: Option<(
 }
 
 /// The Pusher protocol's request signature: HMAC-SHA256 as lowercase hex.
-fn sign(secret: &str, message: &str) -> String {
+pub(crate) fn sign(secret: &str, message: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
     mac.update(message.as_bytes());
     mac.finalize()

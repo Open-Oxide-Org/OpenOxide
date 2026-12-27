@@ -64,6 +64,26 @@ pub async fn require_scope(
     Ok(next.run(request).await)
 }
 
+/// Like [`require_scope`], for a route that either of two scopes opens.
+#[middleware]
+pub async fn require_either_scope(
+    Extension(access): Extension<ApiAccess>,
+    request: Request,
+    next: Next,
+    first: TokenScope,
+    second: TokenScope,
+) -> laravel::Result<Response> {
+    if !access.allows(first) && !access.allows(second) {
+        return Err(ApiError::response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            format!("This token needs the `{}` or `{}` scope.", first.name(), second.name()),
+        ));
+    }
+
+    Ok(next.run(request).await)
+}
+
 /// What the MCP token behind this request may do, and where.
 #[derive(Clone, Debug)]
 pub struct McpAccess {

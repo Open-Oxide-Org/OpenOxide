@@ -1,9 +1,49 @@
-import { Coffee, Heart } from 'lucide-react';
+import { Coffee, Heart, X } from 'lucide-react';
+import { useSyncExternalStore } from 'react';
 import { SPONSOR_URL } from '../lib/helpLinks';
 import { BuyMeACoffeeLogo } from './BuyMeACoffeeLogo';
+import { Button } from './ui/button';
 import { Tooltip } from './ui/tooltip';
 
+const DISMISSED_KEY = 'openoxide:donate-card-dismissed';
+const listeners = new Set<() => void>();
+// Keeps the card hidden for this visit when storage is blocked.
+let dismissedThisVisit = false;
+
+function isDismissed() {
+    try {
+        return dismissedThisVisit || localStorage.getItem(DISMISSED_KEY) === '1';
+    } catch {
+        return dismissedThisVisit;
+    }
+}
+
+function dismiss() {
+    dismissedThisVisit = true;
+    try {
+        localStorage.setItem(DISMISSED_KEY, '1');
+    } catch {
+        // Private browsing: the in-memory flag still applies.
+    }
+    listeners.forEach((listener) => listener());
+}
+
+function subscribe(listener: () => void) {
+    listeners.add(listener);
+    window.addEventListener('storage', listener);
+    return () => {
+        listeners.delete(listener);
+        window.removeEventListener('storage', listener);
+    };
+}
+
 export function SidebarDonateCard({ collapsed }: { collapsed?: boolean }) {
+    // Hidden on the server so a dismissed card never flashes before hydration.
+    const dismissed = useSyncExternalStore(subscribe, isDismissed, () => true);
+
+    if (dismissed) {
+        return null;
+    }
     if (collapsed) {
         return (
             <div className="shrink-0 px-2 pb-3">
@@ -23,8 +63,18 @@ export function SidebarDonateCard({ collapsed }: { collapsed?: boolean }) {
     }
     return (
         <div className="shrink-0 px-3 pt-1 pb-3">
-            <div className="group/support rounded-lg border border-sidebar-border bg-card px-3 pt-2.5 pb-3 text-card-foreground">
-                <p className="flex items-center gap-2 text-[13px] leading-5 font-medium">
+            <div className="group/support relative rounded-lg border border-sidebar-border bg-card px-3 pt-2.5 pb-3 text-card-foreground">
+                <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="Dismiss support card"
+                    title="Dismiss"
+                    onClick={dismiss}
+                    className="absolute top-1.5 right-1.5 size-5 text-muted-foreground"
+                >
+                    <X aria-hidden="true" />
+                </Button>
+                <p className="flex items-center gap-2 pr-5 text-[13px] leading-5 font-medium">
                     <Heart
                         aria-hidden="true"
                         className="size-3.5 text-yellow-500 transition-transform duration-200 ease-out group-hover/support:scale-110 dark:text-yellow-400"

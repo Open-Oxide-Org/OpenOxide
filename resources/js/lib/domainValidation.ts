@@ -1,7 +1,16 @@
 import { csrfToken } from './csrfToken';
 
 export interface DomainCheck {
-    kind: 'public_host' | 'https_entrypoint' | 'acme_email' | 'proxy' | 'cloudflare' | 'ports' | 'certificate';
+    kind:
+        | 'public_host'
+        | 'https_entrypoint'
+        | 'acme_email'
+        | 'proxy'
+        | 'cloudflare'
+        | 'ports'
+        | 'certificate'
+        | 'www_port'
+        | 'upstream';
     status: 'ok' | 'warning' | 'failed';
     message: string;
 }
@@ -55,6 +64,9 @@ export interface DomainValidationRequest {
     certificate_type: string;
     custom_entrypoint: string | null | undefined;
     dns_zone_id?: number | null;
+    port?: number | null;
+    path?: string;
+    service_name?: string | null;
 }
 
 export function failedCheck(validation: DomainValidation): DomainCheck | undefined {

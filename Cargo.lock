@@ -5982,6 +5982,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "push_relay"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "futures-util",
+ "jsonwebtoken",
+ "rcgen 0.14.12",
+ "reqwest",
+ "rsa 0.9.10",
+ "rustls",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

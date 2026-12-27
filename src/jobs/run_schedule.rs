@@ -9,6 +9,7 @@ use os::exec::script::IntoCommand;
 use os::exec::{CommandExecutor, ExecError, ExecOutput, ExecResult};
 use tokio_util::sync::CancellationToken;
 
+use crate::actions::recovery;
 use crate::actions::schedules::{self, target_server};
 use crate::events::AuditRecorded;
 use crate::models::{
@@ -132,7 +133,11 @@ impl RunSchedule {
         .await?;
         let schedule = Schedule::query().find_or_fail(self.schedule_id).await?;
 
-        let Some(finished) = run(&schedule, &self.run_id).await? else {
+        let outcome = tokio::select! {
+            outcome = Box::pin(run(&schedule, &self.run_id)) => outcome?,
+            never = recovery::run_heartbeat(&self.run_id) => match never {},
+        };
+        let Some(finished) = outcome else {
             return Ok(());
         };
         if !record(&self, &finished).await? {
@@ -169,14 +174,22 @@ impl RunSchedule {
     }
 }
 
-async fn announce_failure(schedule: &Schedule, output: &str) {
+pub(crate) async fn announce_failure(schedule: &Schedule, output: &str) {
     let url = match (schedule.scope, schedule.service_id) {
         (ScheduleScope::Service, Some(id)) => format!("/services/{id}"),
         (ScheduleScope::Server, _) => "/servers".to_string(),
         _ => "/schedules".to_string(),
     };
     let title = format!("Schedule {} failed", schedule.name);
-    InAppNotification::push(schedule.user_id, NotificationLevel::Error, &title, output, Some(&url)).await;
+    InAppNotification::push(
+        schedule.user_id,
+        schedule.workspace_id,
+        NotificationLevel::Error,
+        &title,
+        output,
+        Some(&url),
+    )
+    .await;
     notifications::dispatch_alert(
         schedule.user_id,
         NotificationEvent::ScheduleFailure,

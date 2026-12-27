@@ -145,7 +145,7 @@ pub async fn check(server_id: u64) -> laravel::Result<QuorumAlert> {
     };
 
     let url = format!("/servers/{}/swarm", server.id);
-    InAppNotification::push(server.user_id, level, &subject, &body, Some(&url)).await;
+    InAppNotification::push(server.user_id, server.workspace_id, level, &subject, &body, Some(&url)).await;
     notifications::dispatch_alert(
         server.user_id,
         NotificationEvent::ServerStatus,

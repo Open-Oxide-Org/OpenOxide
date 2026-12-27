@@ -64,13 +64,15 @@ pub async fn renew_due() -> laravel::Result<()> {
         let certificate_id = certificate.id;
         let expiring = certificate.expires_at.is_some_and(|at| at <= soon);
         let result = if expiring && certificate.auto_renew && certificate.is_self_signed() {
-            let (user_id, name) = (certificate.user_id, certificate.name.clone());
+            let (user_id, workspace_id, name) =
+                (certificate.user_id, certificate.workspace_id, certificate.name.clone());
             match regenerate(certificate).await {
                 Ok(()) => {
                     let title = format!("Certificate {name} renewed");
                     let detail = "A new self-signed certificate was generated.";
                     InAppNotification::push(
                         user_id,
+                        workspace_id,
                         NotificationLevel::Success,
                         &title,
                         detail,
@@ -112,6 +114,7 @@ async fn warn_expiring(mut certificate: Certificate) -> laravel::Result<()> {
     };
     InAppNotification::push(
         certificate.user_id,
+        certificate.workspace_id,
         NotificationLevel::Warning,
         &title,
         detail,

@@ -130,6 +130,10 @@ async fn projects_and_environments_live_a_full_cycle(app: Application) -> larave
         .json();
     assert_eq!(patched["name"], "Shop");
     assert_eq!(patched["tags"][0]["name"], "web");
+    assert_eq!(
+        patched["tags"][0]["color"].as_str().map(|color| color.starts_with('#')),
+        Some(true)
+    );
     api.get(&path)
         .await
         .assert_ok()

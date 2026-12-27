@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { type ReactNode, useMemo, useRef, useState } from 'react';
 import { cleanHost, isLocalOrPreviewHost, zoneFor } from '../../lib/domainHost';
+import { suggestedPort, twinDomain } from '../../lib/domainPort';
 import {
     type DomainCheck,
     type DomainValidation,
@@ -123,6 +124,8 @@ function Disclosure({ title, defaultOpen, children }: { title: string; defaultOp
 interface DomainFormProps {
     service: ServiceDetail;
     servers: ServerItem[];
+    /** The service's saved domains, which a new one takes its port from. */
+    domains: ServiceDomainItem[];
     domain: ServiceDomainItem | null;
     defaultServiceName?: string;
     onClose: () => void;
@@ -146,7 +149,7 @@ export function DomainSheet({
 }
 
 // Mounted only while the sheet is shown, so every opening starts from the saved values.
-function DomainForm({ service, servers, domain, defaultServiceName, onClose }: DomainFormProps) {
+function DomainForm({ service, servers, domains, domain, defaultServiceName, onClose }: DomainFormProps) {
     const composeYaml = pastedCompose(service);
     const composeServices = useMemo(
         () => (service.kind === 'compose' ? parseComposeServiceNames(composeYaml) : []),
@@ -157,11 +160,11 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
         ? domain.service_name || ''
         : (composeServices.find((s) => s.name === defaultServiceName)?.name ??
           (composeServices.length === 1 ? composeServices[0].name : ''));
-    const preset = domain ? undefined : composeServices.find((s) => s.name === initialService);
 
     const [host, setHost] = useState(domain?.host ?? '');
     const [path, setPath] = useState(domain?.path || '/');
-    const [port, setPort] = useState(() => String(domain?.port || preset?.containerPorts[0] || service.port || 3000));
+    /** Null until the user picks a port, so a new domain keeps following the suggestion. */
+    const [portChoice, setPort] = useState<string | null>(domain ? String(domain.port) : null);
     const [httpsChoice, setHttpsChoice] = useState<boolean | null>(domain?.https ?? null);
     const [certType, setCertType] = useState(domain?.certificate_type || 'letsencrypt');
     const [stripPath, setStripPath] = useState(domain?.strip_path ?? false);
@@ -200,6 +203,20 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
 
     const composeService = composeServices.find((s) => s.name === serviceName);
     const ports = composeService?.containerPorts ?? [];
+    const suggestion = suggestedPort({
+        domains,
+        host: cleanHost(host),
+        serviceName: serviceName.trim(),
+        composePort: ports[0],
+        servicePort: service.port,
+    });
+    const port = portChoice ?? String(suggestion.port);
+    const twin = twinDomain(
+        domains.filter((d) => d.id !== domain?.id),
+        cleanHost(host),
+        serviceName.trim(),
+    );
+    const twinMismatch = !!twin && Number(port) !== twin.port;
     const pickService = !customService && composeServices.length > 0;
     const pickPort = !customPort && ports.includes(Number(port));
     const serverIp = serverPublicIp(servers.find((s) => s.id === service.server_id));
@@ -221,8 +238,7 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
         }
         setServiceName(name);
         setCustomPort(false);
-        const first = composeServices.find((s) => s.name === name)?.containerPorts[0];
-        if (first) setPort(String(first));
+        setPort(null);
     };
 
     const clearValidation = () => {
@@ -249,6 +265,19 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
     const runValidation = (changes: Partial<DomainValidationRequest> = {}, force = false) => {
         const name = changes.host ?? cleanHost(host);
         const request: DomainValidationRequest = {
+            // The suggestion follows the host, which may not be applied yet.
+            port: Number(
+                portChoice ??
+                    suggestedPort({
+                        domains,
+                        host: name,
+                        serviceName: serviceName.trim(),
+                        composePort: ports[0],
+                        servicePort: service.port,
+                    }).port,
+            ),
+            path: path.trim() || '/',
+            service_name: serviceName.trim() || null,
             server_id: service.server_id,
             https: httpsChoice ?? !isLocalOrPreviewHost(name),
             certificate_type: certType,
@@ -285,6 +314,10 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
             toast.error('Host is required');
             return;
         }
+        if (!Number(port)) {
+            toast.error('Container port is required');
+            return;
+        }
         if (https && certType === 'custom' && !resolver.trim()) {
             toast.error('Resolver name is required for a custom certificate');
             return;
@@ -301,7 +334,7 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
             dns_zone_id: zoneId,
             host: name,
             path: path.trim() || '/',
-            port: Number(port) || 3000,
+            port: Number(port),
             https,
             certificate_type: certType,
             strip_path: stripPath && canStrip,
@@ -430,14 +463,34 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                     }
                 />
                 <div className="grid grid-cols-2 gap-3">
-                    <Field label="Container Port">
+                    <Field
+                        label="Container Port"
+                        hint={
+                            twinMismatch ? (
+                                <span className="text-amber-600">
+                                    {twin.host} uses port {twin.port}. Use the same unless it is another app.
+                                </span>
+                            ) : portChoice === null && suggestion.from ? (
+                                `Same port as ${suggestion.from}.`
+                            ) : (
+                                'The port your app listens on.'
+                            )
+                        }
+                    >
                         {pickPort ? (
                             <SearchSelect
                                 searchable
                                 aria-label="Container port"
                                 searchPlaceholder="Search ports…"
                                 value={port}
-                                onValueChange={(v) => (v === CUSTOM ? setCustomPort(true) : setPort(v))}
+                                onValueChange={(v) => {
+                                    if (v === CUSTOM) {
+                                        setCustomPort(true);
+                                        return;
+                                    }
+                                    setPort(v);
+                                    if (validation) void runValidation({ port: Number(v) });
+                                }}
                                 options={[
                                     ...ports.map((p) => ({
                                         value: String(p),
@@ -462,6 +515,7 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                                     setCustomPort(true);
                                     setPort(e.target.value);
                                 }}
+                                onBlur={() => validation && void runValidation()}
                                 className={cn(INPUT_CLS, 'font-mono')}
                             />
                         )}
@@ -490,11 +544,11 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                     <Field
                         label="Certificate Type"
                         hint={
-                            certType === 'none'
-                                ? 'Traefik picks an uploaded certificate that matches this host.'
-                                : certType === 'letsencrypt'
-                                  ? 'A certificate is issued automatically for this host.'
-                                  : undefined
+                            certType === 'letsencrypt'
+                                ? 'Issued and renewed automatically, usually within a minute of saving. You never need to upload a certificate.'
+                                : certType === 'none'
+                                  ? 'Only for your own certificate: Traefik picks an uploaded one that matches this host.'
+                                  : 'Only for your own ACME resolver from the Traefik configuration.'
                         }
                     >
                         <SearchSelect
@@ -506,19 +560,20 @@ function DomainForm({ service, servers, domain, defaultServiceName, onClose }: D
                             }}
                             options={[
                                 {
-                                    value: 'none',
-                                    label: 'None',
-                                    icon: <LockOpen className="size-4 shrink-0 text-muted-foreground" />,
-                                },
-                                {
                                     value: 'letsencrypt',
-                                    label: "Let's Encrypt",
+                                    label: "Let's Encrypt (Automatic)",
+                                    detail: 'Default',
                                     icon: <ShieldCheck className="size-4 shrink-0 text-emerald-600" />,
                                 },
                                 {
                                     value: 'custom',
-                                    label: 'Custom',
+                                    label: 'Custom resolver (optional)',
                                     icon: <KeyRound className="size-4 shrink-0 text-muted-foreground" />,
+                                },
+                                {
+                                    value: 'none',
+                                    label: 'Uploaded certificate (optional)',
+                                    icon: <LockOpen className="size-4 shrink-0 text-muted-foreground" />,
                                 },
                             ]}
                         />

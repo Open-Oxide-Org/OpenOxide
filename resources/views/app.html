@@ -1,9 +1,19 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-palette="supabase">
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="csrf-token" content="{{ csrf_token() }}">
+        <script>
+            // Restores a saved theme before first paint; keys match components/ThemeMenu.tsx.
+            try {
+                const root = document.documentElement;
+                const palette = localStorage.getItem('theme-palette');
+                if (palette === 'default') delete root.dataset.palette;
+                else if (palette) root.dataset.palette = palette;
+                if (localStorage.getItem('theme-mode') === 'light') root.classList.remove('dark');
+            } catch {}
+        </script>
 
         {{ vite_react_refresh() }}
         {{ vite("resources/js/app.tsx", "resources/js/pages/" ~ page.component ~ ".tsx") }}

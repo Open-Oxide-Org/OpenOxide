@@ -6,17 +6,18 @@ use laravel::testing::prelude::*;
 async fn the_inbox_lists_only_my_notifications_and_marks_them_read(app: Application) -> laravel::Result<()> {
     let owner = user("inbox@example.com").await?;
     let other = user("other-inbox@example.com").await?;
-    InAppNotification::push(owner.id, NotificationLevel::Success, "first", "ok", None).await;
-    InAppNotification::push(owner.id, NotificationLevel::Success, "first", "ok", None).await;
+    InAppNotification::push(owner.id, None, NotificationLevel::Success, "first", "ok", None).await;
+    InAppNotification::push(owner.id, None, NotificationLevel::Success, "first", "ok", None).await;
     InAppNotification::push(
         owner.id,
+        None,
         NotificationLevel::Error,
         "second",
         "broke",
         Some("/schedules"),
     )
     .await;
-    InAppNotification::push(other.id, NotificationLevel::Success, "theirs", "ok", None).await;
+    InAppNotification::push(other.id, None, NotificationLevel::Success, "theirs", "ok", None).await;
 
     app.get("/notifications")
         .acting_as(&owner)

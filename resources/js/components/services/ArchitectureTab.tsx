@@ -250,6 +250,7 @@ export function ArchitectureTab({
             <DomainSheet
                 service={service}
                 servers={servers}
+                domains={domains}
                 domain={shown.domain?.domain ?? null}
                 defaultServiceName={shown.domain?.composeService}
                 open={panel?.type === 'domain'}

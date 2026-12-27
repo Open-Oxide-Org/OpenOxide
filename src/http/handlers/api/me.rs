@@ -22,6 +22,7 @@ pub async fn show(
         },
         workspace: TokenWorkspace {
             id: workspace.id(),
+            avatar_url: workspace.workspace.api_avatar_url(),
             name: workspace.workspace.name,
         },
         token,

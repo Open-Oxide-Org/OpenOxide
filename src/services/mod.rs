@@ -11,6 +11,8 @@ pub mod log_files;
 pub mod notifications;
 pub mod panel_backup;
 pub mod proxy;
+pub mod push;
+pub mod realtime;
 pub mod registry;
 pub mod routing;
 pub mod s3;

@@ -1,13 +1,15 @@
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
+use app::models::CertificateType;
 use app::services::domains::diagnostics::{
-    Certificate, CheckStatus, acme_email_check, certificate_check, inspect_certificate, local_host, probe, proxy_check,
-    public_host_check,
+    Certificate, CheckStatus, SslState, acme_email_check, certificate_check, inspect_certificate, local_host, probe,
+    proxy_check, public_host_check, request_status, ssl_state, upstream_check, www_port_check, www_twin,
 };
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, date_time_ymd};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
@@ -142,4 +144,51 @@ async fn the_probe_detects_the_traefik_default_certificate() {
     let check = certificate_check(&found, "app.example.com", "Start the proxy.");
     assert_eq!(check.status, CheckStatus::Failed);
     assert!(check.message.contains("TRAEFIK DEFAULT CERT"));
+}
+
+#[test]
+fn www_and_apex_pair_up_and_only_differing_ports_warn() {
+    assert_eq!(www_twin("WWW.example.com"), "example.com");
+    assert_eq!(www_twin("example.com"), "www.example.com");
+    assert!(www_port_check("www.example.com", 5000, "example.com", 5000).is_none());
+    let check = www_port_check("www.example.com", 3001, "example.com", 5000).unwrap();
+    assert_eq!(check.status, CheckStatus::Warning);
+    assert!(check.message.contains("3001") && check.message.contains("5000"));
+}
+
+#[tokio::test]
+async fn a_bad_gateway_fails_and_an_app_response_passes() {
+    for (response, expected) in [
+        ("HTTP/1.1 502 Bad Gateway", CheckStatus::Failed),
+        ("HTTP/1.1 404 Not Found", CheckStatus::Ok),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 512];
+            let _read = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(format!("{response}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let answer = request_status(address, "app.example.com", "/", false).await;
+        assert_eq!(upstream_check(answer, 3001).status, expected, "{response}");
+    }
+}
+
+#[test]
+fn a_missing_certificate_is_pending_only_right_after_saving() {
+    let default = Ok(Certificate::TraefikDefault);
+    let state = |fresh| ssl_state(&default, CertificateType::LetsEncrypt, fresh).0;
+    assert_eq!(state(true), SslState::Pending);
+    assert_eq!(state(false), SslState::Error);
+
+    let unreachable = Err("Port 443 timed out.".to_string());
+    assert_eq!(
+        ssl_state(&unreachable, CertificateType::LetsEncrypt, false).0,
+        SslState::Unknown
+    );
 }

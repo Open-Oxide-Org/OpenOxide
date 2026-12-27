@@ -154,6 +154,10 @@ pub fn routes(route: &mut Router) {
         projects::service_domain_validations::store,
     );
     route.get(
+        "/services/{service}/domains/certificates",
+        projects::service_domain_certificates::index,
+    );
+    route.get(
         "/services/{service}/domain-zones",
         projects::service_domain_zones::index,
     );

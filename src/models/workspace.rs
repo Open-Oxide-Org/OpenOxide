@@ -206,6 +206,14 @@ impl Workspace {
         Some(format!("/workspaces/{}/photo?v={version}", self.id))
     }
 
+    /// Like [`Self::photo_url`], for a bearer token rather than a browser session.
+    pub fn api_avatar_url(&self) -> Option<String> {
+        let path = self.photo_path.as_deref()?;
+        let version = path.rsplit('/').next().unwrap_or(path);
+
+        Some(format!("/api/v1/workspace/avatar?v={version}"))
+    }
+
     /// The user's workspaces, starred ones first, each group in creation order.
     pub async fn for_user(user_id: u64) -> laravel::Result<Vec<(Workspace, WorkspaceRole, bool)>> {
         let memberships = WorkspaceMember::query()

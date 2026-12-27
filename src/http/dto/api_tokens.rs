@@ -44,4 +44,6 @@ pub struct TokenUser {
 pub struct TokenWorkspace {
     pub id: u64,
     pub name: String,
+    /// Loaded with the same bearer token; `null` without an uploaded photo.
+    pub avatar_url: Option<String>,
 }

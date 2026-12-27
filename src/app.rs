@@ -4,7 +4,7 @@ use laravel::http::middleware::TrimStrings;
 use laravel::prelude::*;
 use laravel::{Application, inertia, model};
 
-use crate::actions::system_update;
+use crate::actions::{recovery, system_update};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::files::UNTRIMMED;
 use crate::http::middleware::{
@@ -35,6 +35,11 @@ pub fn configure() -> ApplicationBuilder {
             ticks
                 .every(30.seconds(), agent::record_panel_start)
                 .name("agent-panel-started")
+                .immediately()
+                .when(|host| host.is_server());
+            ticks
+                .every(1.minutes(), recover_stale_work)
+                .name("stale-work-recovery")
                 .immediately()
                 .when(|host| host.is_server());
             ticks
@@ -106,6 +111,14 @@ async fn maintain_agent_links() -> laravel::Result<()> {
         return Ok(());
     }
     agent::grpc::maintain().await
+}
+
+/// Waits out an unproven update, like everything else that writes.
+async fn recover_stale_work() -> laravel::Result<()> {
+    if update::store().is_held() {
+        return Ok(());
+    }
+    recovery::recover_stale().await
 }
 
 /// Skipped without a signing key, since nothing fetched could be trusted.

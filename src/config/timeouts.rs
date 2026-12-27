@@ -8,6 +8,10 @@ pub struct Timeouts {
     #[env("DEPLOY_JOB_TIMEOUT_SECS", default = 1800)]
     pub deploy_secs: u32,
 
+    /// How long a deployment may wait for a worker before it is failed.
+    #[env("DEPLOY_QUEUE_TIMEOUT_SECS", default = 3600)]
+    pub deploy_queue_secs: u32,
+
     /// How long putting the previous container back may take.
     #[env("DEPLOY_RESTORE_TIMEOUT_SECS", default = 60)]
     pub restore_secs: u32,

@@ -17,6 +17,7 @@ pub mod service_analytics;
 pub mod service_bulk_actions;
 pub mod service_database_metrics;
 pub mod service_database_queries;
+pub mod service_domain_certificates;
 pub mod service_domain_validations;
 pub mod service_domain_zone_syncs;
 pub mod service_domain_zones;

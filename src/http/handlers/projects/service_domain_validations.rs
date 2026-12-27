@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use laravel::auth::Authenticated;
@@ -8,7 +8,9 @@ use serde::Serialize;
 
 use crate::actions;
 use crate::http::dto::services::ValidateServiceDomain;
-use crate::models::{DnsProvider, DnsRecord, DnsZone, Server, ServerPolicy, Service, ServicePolicy, User};
+use crate::models::{
+    DnsProvider, DnsRecord, DnsZone, Server, ServerPolicy, Service, ServiceDomain, ServicePolicy, User,
+};
 use crate::services::dns::Dns;
 use crate::services::domains;
 use crate::services::domains::diagnostics::{DomainCheck, Target};
@@ -81,6 +83,8 @@ pub async fn store(
     } else if let Some(server) = server.as_ref() {
         validation.checks = vec![domains::diagnostics::server_proxy_check(server).await];
     }
+    let route = route_checks(&service, &form, server.is_some(), expected, &resolved).await?;
+    validation.checks.extend(route);
     match zone_records(&providers, &gateway, &form.host, form.dns_zone_id, expected).await? {
         Some(Ok(dns)) => validation.dns = Some(dns),
         Some(Err(error)) => validation.dns_error = Some(error),
@@ -88,6 +92,58 @@ pub async fn store(
     }
 
     Ok(Json(validation))
+}
+
+/// Compares the port with the host's `www` pair, and asks the saved route whether an app answers.
+async fn route_checks(
+    service: &Service,
+    form: &ValidateServiceDomain,
+    has_server: bool,
+    expected: Option<Ipv4Addr>,
+    resolved: &[IpAddr],
+) -> laravel::Result<Vec<DomainCheck>> {
+    let Some(port) = form.port else {
+        return Ok(Vec::new());
+    };
+    let path = form.path.as_deref().map(str::trim).filter(|path| !path.is_empty());
+    let path = path.unwrap_or("/");
+    let service_name = form.service_name.as_deref().filter(|name| !name.is_empty());
+    let domains = ServiceDomain::query()
+        .filter(ServiceDomain::service_id.eq(service.id))
+        .get()
+        .await?;
+    let find = |host: &str| {
+        domains
+            .iter()
+            .find(|domain| domain.host.eq_ignore_ascii_case(host) && domain.path == path)
+    };
+
+    let mut checks = Vec::new();
+    let twin = find(&domains::diagnostics::www_twin(&form.host))
+        .filter(|twin| twin.service_name.as_deref().filter(|name| !name.is_empty()) == service_name);
+    if let Some(twin) = twin {
+        checks.extend(domains::diagnostics::www_port_check(
+            &form.host, port, &twin.host, twin.port,
+        ));
+    }
+
+    let Some(saved) = find(&form.host) else {
+        return Ok(checks);
+    };
+    if saved.port != port {
+        checks.push(domains::diagnostics::unsaved_port_check(port, saved.port));
+        return Ok(checks);
+    }
+    let address = domains::diagnostics::probe_address(has_server, expected, resolved);
+    if let Some(ip) = address
+        && saved.custom_entrypoint.is_none()
+        && !domains::diagnostics::local_host(&saved.host)
+    {
+        let address = SocketAddr::new(ip, if saved.https { 443 } else { 80 });
+        let answer = domains::diagnostics::request_status(address, &saved.host, &saved.path, saved.https).await;
+        checks.push(domains::diagnostics::upstream_check(answer, saved.port));
+    }
+    Ok(checks)
 }
 
 /// Judges the host against the picked zone, or the only one that holds it, re-reading records that

@@ -32,6 +32,7 @@ pub mod notification_channels;
 pub mod notification_reads;
 pub mod notifications;
 pub mod overview;
+pub mod pairing_tokens;
 pub mod panel_backup_runs;
 pub mod panel_backups;
 pub mod panel_swarm;

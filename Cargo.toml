@@ -11,6 +11,7 @@ members = [
     "crates/workflow",
     "crates/wasm_monitor",
     "crates/cli",
+    "crates/push_relay",
 ]
 # Guests are built for wasm explicitly; plain `cargo build/test` skips them.
 default-members = [

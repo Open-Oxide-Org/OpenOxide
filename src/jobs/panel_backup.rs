@@ -92,7 +92,15 @@ impl RunPanelBackup {
             ScheduleStatus::Succeeded => (NotificationLevel::Success, "Panel backup succeeded"),
             _ => (NotificationLevel::Error, "Panel backup failed"),
         };
-        InAppNotification::push(backup.user_id, level, title, &output, Some("/settings/panel-backup")).await;
+        InAppNotification::push(
+            backup.user_id,
+            None,
+            level,
+            title,
+            &output,
+            Some("/settings/panel-backup"),
+        )
+        .await;
         notifications::dispatch_alert(
             backup.user_id,
             NotificationEvent::DatabaseBackup,

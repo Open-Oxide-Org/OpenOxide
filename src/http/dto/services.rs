@@ -286,6 +286,10 @@ pub struct ValidateServiceDomain {
     pub custom_entrypoint: Option<String>,
     /// The zone picked in the form, needed when two providers hold the same name.
     pub dns_zone_id: Option<u64>,
+    /// With the port set, the route is compared with its `www` pair and requested.
+    pub port: Option<i32>,
+    pub path: Option<String>,
+    pub service_name: Option<String>,
 }
 
 #[laravel::input]

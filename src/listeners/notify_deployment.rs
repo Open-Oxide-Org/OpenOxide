@@ -1,7 +1,7 @@
 use laravel::event::{Event, listener};
 
 use crate::events::DeploymentFinished;
-use crate::models::{InAppNotification, NotificationLevel};
+use crate::models::{InAppNotification, NotificationLevel, Project, Service};
 use crate::services::notifications::{self, NotificationEvent};
 
 #[listener]
@@ -17,6 +17,7 @@ pub async fn send_deployment_notifications(event: Event<DeploymentFinished>) {
     };
     InAppNotification::push(
         event.user_id,
+        workspace_of(event.service_id).await,
         level,
         &format!(
             "Deployment #{} {} ({})",
@@ -37,4 +38,9 @@ pub async fn send_deployment_notifications(event: Event<DeploymentFinished>) {
         notifications::deployment_alert_body(&event.summary, event.deployment_id)
     };
     notifications::dispatch_alert(event.user_id, kind, &subject, &body).await;
+}
+
+async fn workspace_of(service_id: u64) -> Option<u64> {
+    let service = Service::find(service_id).await.ok().flatten()?;
+    Project::find(service.project_id).await.ok().flatten()?.workspace_id
 }

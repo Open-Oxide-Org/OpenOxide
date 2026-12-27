@@ -218,6 +218,10 @@ pub(crate) async fn executor_for(service: &Service) -> laravel::Result<ServerExe
     ServerExecutor::new(server).map_err(|error| host_unavailable(&error))
 }
 
+pub async fn start(user: &User, service_id: u64) -> laravel::Result<Service> {
+    operate(user, service_id, ContainerOperation::Start, ServiceStatus::Running).await
+}
+
 pub async fn restart(user: &User, service_id: u64) -> laravel::Result<Service> {
     operate(user, service_id, ContainerOperation::Restart, ServiceStatus::Running).await
 }
@@ -236,9 +240,10 @@ pub(crate) async fn operate(
     let executor = executor_for(&service).await?;
     operate_container(&mut service, &executor, operation, status).await?;
 
-    let action = match status {
-        ServiceStatus::Stopped => "service.stopped",
-        _ => "service.restarted",
+    let action = match operation {
+        ContainerOperation::Start => "service.started",
+        ContainerOperation::Stop => "service.stopped",
+        ContainerOperation::Restart => "service.restarted",
     };
     AuditRecorded::emit(user, action, "deployments", "service", Some(&service.name), None).await;
     Ok(service)

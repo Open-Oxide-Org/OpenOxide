@@ -36,6 +36,7 @@ pub struct ProjectResource {
 pub struct TagResource {
     pub id: u64,
     pub name: String,
+    pub color: String,
 }
 
 #[derive(Serialize)]
@@ -57,6 +58,7 @@ impl ProjectResource {
                 .map(|tag| TagResource {
                     id: tag.id,
                     name: tag.name,
+                    color: tag.color,
                 })
                 .collect(),
             created_at: project.created_at,

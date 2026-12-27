@@ -509,6 +509,7 @@ impl RunServiceBackup {
         let title = format!("{noun} {} {verb} ({})", backup.name, service.name);
         InAppNotification::push(
             project.user_id,
+            project.workspace_id,
             level,
             &title,
             output,

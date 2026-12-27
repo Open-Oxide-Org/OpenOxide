@@ -237,7 +237,15 @@ async fn announce_failure(workflow: &Workflow, run_id: u64) {
     let title = format!("Workflow {} failed", workflow.name);
     let body = format!("Run #{run_id} failed.");
     let url = format!("/workflows/{}", workflow.id);
-    InAppNotification::push(workflow.user_id, NotificationLevel::Error, &title, &body, Some(&url)).await;
+    InAppNotification::push(
+        workflow.user_id,
+        workflow.workspace_id,
+        NotificationLevel::Error,
+        &title,
+        &body,
+        Some(&url),
+    )
+    .await;
     notifications::dispatch_alert(
         workflow.user_id,
         NotificationEvent::ScheduleFailure,
@@ -781,7 +789,15 @@ impl Executor {
     async fn notify(&self, channel_id: Option<u64>, title: &str, message: &str) -> StepResult {
         let Some(channel_id) = channel_id else {
             let url = format!("/workflows/{}", self.workflow.id);
-            InAppNotification::push(self.user.id, NotificationLevel::Success, title, message, Some(&url)).await;
+            InAppNotification::push(
+                self.user.id,
+                self.workflow.workspace_id,
+                NotificationLevel::Success,
+                title,
+                message,
+                Some(&url),
+            )
+            .await;
             return StepResult::succeeded("Sent to the inbox.");
         };
         let channel = NotificationChannel::find(channel_id)

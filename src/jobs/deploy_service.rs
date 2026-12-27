@@ -7,6 +7,7 @@ use os::OsCli;
 use tokio::time::Instant;
 
 use crate::actions::deployments::{lock_in, start_pending};
+use crate::actions::recovery;
 use crate::config::timeouts::Timeouts;
 use crate::events::{DeploymentFinished, ServiceDown};
 use crate::jobs::deploy_log::{self, DeployLog};
@@ -30,6 +31,7 @@ use crate::services::swarm::{ClusterRoute, PlacementTarget};
 use crate::services::{log_files, routing, swarm, vault};
 
 const CANCEL_POLL: Duration = Duration::from_secs(1);
+const SERVING_CHECK: Duration = Duration::from_secs(20);
 pub const NO_SERVER: &str = "Service has no server assigned. Pick a server before deploying.";
 
 #[derive(Queueable)]
@@ -177,7 +179,7 @@ async fn deploy(
         },
         None => None,
     };
-    let prepared = async {
+    let preparing = async {
         let (env_text, vault_secrets) = vault::resolve_references(owner, env_text).await?;
         let mut plan = plan_deploy(service, &env_text, deployment_id)?;
         let registry = registry_login(service, owner).await?;
@@ -201,8 +203,10 @@ async fn deploy(
         secrets.extend(vault_secrets.into_iter().filter(|secret| secret.len() >= 3));
         secrets.extend(registry.iter().map(|registry| registry.password.expose().to_string()));
         Ok::<_, String>((plan, auth, registry, control, via, secrets))
-    }
-    .await;
+    };
+    let prepared = tokio::time::timeout_at(deadline, preparing)
+        .await
+        .unwrap_or_else(|_| Err("Deployment timed out while connecting to the server.".to_string()));
     let (plan, auth, registry, control, via, mut secrets) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return Ok(Some(refused(error))),
@@ -390,7 +394,11 @@ impl DeployService {
             return Ok(());
         };
         let service_id = queued.service_id;
-        self.run(queued).await?;
+        // Boxed: the deploy future is large enough to matter on a worker's stack.
+        tokio::select! {
+            ran = Box::pin(self.run(queued)) => ran?,
+            never = recovery::deployment_heartbeat(self.deployment_id) => match never {},
+        }
         promote_pending(service_id).await;
 
         Ok(())
@@ -432,7 +440,14 @@ impl DeployService {
             .await?;
         }
 
-        let outcome = deploy(&service, &env_text, deployment_id, queued.rollback_of_id, deadline).await?;
+        let outcome = Box::pin(deploy(
+            &service,
+            &env_text,
+            deployment_id,
+            queued.rollback_of_id,
+            deadline,
+        ))
+        .await?;
         let Some(Outcome { released, logs, error }) = outcome else {
             return Ok(());
         };
@@ -446,7 +461,7 @@ impl DeployService {
             Some(error) => (DeploymentStatus::Failed, "failed", error),
         };
         let serving = status == DeploymentStatus::Failed && still_serving(&service).await;
-        if !finish(deployment_id, status, &logs, serving).await? {
+        if !finish(deployment_id, &DeploymentStatus::ACTIVE, status, &logs, serving).await? {
             return Ok(());
         }
         if status == DeploymentStatus::Succeeded {
@@ -464,37 +479,40 @@ impl DeployService {
 
     // A job that dies mid-way would otherwise leave an active deployment that blocks every later one...
     pub async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
-        let progress = match Deployment::find(self.deployment_id).await? {
-            Some(deployment) => Some(log_files::read(deployment.log_path.as_deref()).await),
-            None => None,
-        };
-        let detail = failure_detail(error);
-        let logs = match progress.as_deref().map(str::trim_end).filter(|s| !s.is_empty()) {
-            Some(progress) => format!("{progress}\n{detail}"),
-            None => detail.clone(),
-        };
-        let Some(deployment) = Deployment::find(self.deployment_id).await? else {
-            return Ok(());
-        };
-        let Some(service) = Service::find(deployment.service_id).await? else {
-            return Ok(());
-        };
-        let serving = still_serving(&service).await;
-        if finish(self.deployment_id, DeploymentStatus::Failed, &logs, serving).await? {
-            announce(&service, self.deployment_id, "failed", detail, serving).await;
-        }
-        promote_pending(service.id).await;
-
-        Ok(())
+        fail(self.deployment_id, &DeploymentStatus::ACTIVE, failure_detail(error)).await
     }
+}
+
+/// Fails a deployment still in one of `from`, keeping its log, and queues any held push.
+pub async fn fail(deployment_id: u64, from: &[DeploymentStatus], detail: String) -> laravel::Result<()> {
+    let Some(deployment) = Deployment::find(deployment_id).await? else {
+        return Ok(());
+    };
+    let progress = log_files::read(deployment.log_path.as_deref()).await;
+    let logs = match progress.trim_end() {
+        "" => detail.clone(),
+        progress => format!("{progress}\n{detail}"),
+    };
+    let Some(service) = Service::find(deployment.service_id).await? else {
+        return Ok(());
+    };
+    // Bounded: an unreachable host must not stall the recovery of other deployments.
+    let serving = tokio::time::timeout(SERVING_CHECK, still_serving(&service))
+        .await
+        .unwrap_or(false);
+    if finish(deployment_id, from, DeploymentStatus::Failed, &logs, serving).await? {
+        announce(&service, deployment_id, "failed", detail, serving).await;
+    }
+    promote_pending(service.id).await;
+
+    Ok(())
 }
 
 fn failure_detail(error: &laravel::Error) -> String {
     let message = error.to_string();
     if message.contains("has been attempted more than its") {
-        format!(
-            "Deployment failed: the worker stopped or lost its lease before the previous step finished ({message})."
-        )
+        "Deployment failed: the worker stopped or lost its lease before the previous step finished. Deploy again."
+            .to_string()
     } else {
         message
     }
@@ -592,9 +610,15 @@ async fn keep_release(deployment_id: u64, kind: ServiceKind, released: Released)
 }
 
 /// Records the outcome unless the deployment was cancelled or removed in the meantime.
-async fn finish(deployment_id: u64, status: DeploymentStatus, logs: &str, serving: bool) -> laravel::Result<bool> {
+async fn finish(
+    deployment_id: u64,
+    from: &[DeploymentStatus],
+    status: DeploymentStatus,
+    logs: &str,
+    serving: bool,
+) -> laravel::Result<bool> {
     db::transaction_with_attempts(3, async |_| {
-        let Some(mut deployment) = lock_in(deployment_id, &DeploymentStatus::ACTIVE).await? else {
+        let Some(mut deployment) = lock_in(deployment_id, from).await? else {
             return Ok(false);
         };
         deploy_log::store(&mut deployment, logs).await?;

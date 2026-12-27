@@ -8,7 +8,7 @@ pub mod variables;
 
 pub(crate) use containers::{CONTAINER_TIMEOUT, ContainerOperation, executor_for, operate, operate_container};
 pub(crate) use containers::{host_unavailable, remote_failed, stack};
-pub use containers::{restart, stop};
+pub use containers::{restart, start, stop};
 pub use create::{NewService, create};
 pub(crate) use definition::{authorized_server, ensure_references_owned};
 pub use update::{UpdatedService, replica_ceiling, update};

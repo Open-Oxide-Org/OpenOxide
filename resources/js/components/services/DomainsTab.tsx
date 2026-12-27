@@ -33,7 +33,6 @@ import {
 } from '../ListKit';
 import { deleteDomain, DomainSheet } from './DomainSheet';
 import { type DomainValidation, failedCheck, validateDomain as requestValidation } from '../../lib/domainValidation';
-import { cn } from '../../lib/utils';
 import { ListEmpty } from './SettingsSheet';
 import { Button } from '../ui/button';
 import { DotLabel } from '../ui/dot-label';
@@ -45,6 +44,7 @@ import {
     DropdownMenuTrigger,
 } from '../ui/dropdown';
 import { type ServerItem, type ServiceDetail, type ServiceDomainItem } from './types';
+import { type DomainCertificate, SSL_STATUS, useDomainCertificates } from './useDomainCertificates';
 import { copyText } from '../../lib/clipboard';
 import { DataTable, PaginationFooter, Th, Tr, Td, usePagination, CellTitle, CellIcon } from '../ui/table';
 
@@ -57,7 +57,7 @@ function buildDomainUrl(d: ServiceDomainItem): string {
 
 function certLabel({ certificate_type, custom_cert_resolver }: ServiceDomainItem): string {
     const c = (certificate_type || 'none').toUpperCase();
-    if (c === 'LETSENCRYPT') return "Let's Encrypt";
+    if (c === 'LETSENCRYPT') return "Let's Encrypt (Automatic)";
     if (c === 'CUSTOM') return custom_cert_resolver ? `Resolver: ${custom_cert_resolver}` : 'Custom resolver';
     return 'Manual/default TLS';
 }
@@ -89,18 +89,45 @@ function DomainChips({ domain }: { domain: ServiceDomainItem }) {
     );
 }
 
+function SslStatus({
+    domain,
+    certificate,
+    loading,
+}: {
+    domain: ServiceDomainItem;
+    certificate?: DomainCertificate;
+    loading: boolean;
+}) {
+    if (!domain.https) return <DotLabel tone="muted">HTTP</DotLabel>;
+    if (!certificate) return <DotLabel tone="muted">{loading ? 'Checking SSL…' : 'HTTPS'}</DotLabel>;
+    const { tone, label } = SSL_STATUS[certificate.state];
+    return (
+        <span role="status" className="inline-flex min-w-0">
+            <DotLabel tone={tone} pulse={certificate.state === 'pending'} title={certificate.message}>
+                {label}
+            </DotLabel>
+        </span>
+    );
+}
+
+const appCheck = (v: DomainValidation) => v.checks?.find((c) => c.kind === 'upstream' && c.status === 'failed');
+const portWarning = (v: DomainValidation) => v.checks?.find((c) => c.kind === 'www_port');
+
 function validationLabel(v: DomainValidation): string {
+    if (appCheck(v)) return 'App unreachable';
+    if (v.valid && !failedCheck(v) && portWarning(v)) return 'Port mismatch';
     if (v.valid) return failedCheck(v) ? 'TLS problem' : 'Valid';
     return v.resolved_ips.length === 0 ? 'Unresolved' : 'DNS mismatch';
 }
 
 function ValidationBadge({ validation }: { validation: DomainValidation }) {
     const failed = failedCheck(validation);
-    const healthy = validation.valid && !failed;
+    const port = portWarning(validation);
+    const healthy = validation.valid && !failed && !port;
     const summary = validation.resolved_ips.length
         ? `${validation.message} Resolved: ${validation.resolved_ips.join(', ')}${validation.expected_ip ? ` · Expected: ${validation.expected_ip}` : ''}`
         : validation.message;
-    const detail = failed ? `${failed.message} ${summary}` : summary;
+    const detail = [failed?.message, port?.message, summary].filter(Boolean).join(' ');
     return (
         <span role="status" title={detail} className="inline-flex min-w-0">
             <DotLabel tone={healthy ? 'success' : 'warning'}>{validationLabel(validation)}</DotLabel>
@@ -112,10 +139,14 @@ function DomainCardItem({
     domain,
     validation,
     validating,
+    certificate,
+    checkingSsl,
     onValidate,
     onEdit,
     onDelete,
 }: {
+    certificate?: DomainCertificate;
+    checkingSsl: boolean;
     domain: ServiceDomainItem;
     validation?: DomainValidation;
     validating: boolean;
@@ -192,7 +223,7 @@ function DomainCardItem({
                             ) : (
                                 <ShieldCheck className="size-3.5" />
                             )}
-                            {validating ? 'Validating…' : 'Validate DNS'}
+                            {validating ? 'Validating…' : 'Validate'}
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
@@ -211,15 +242,8 @@ function DomainCardItem({
             </CardBody>
 
             <CardFooter at={domain.updated_at ?? domain.created_at}>
-                <span className="flex shrink-0 items-center gap-1.5">
-                    <span
-                        aria-hidden
-                        className={cn(
-                            'size-1.5 rounded-full',
-                            domain.https ? 'bg-emerald-500' : 'bg-muted-foreground/40',
-                        )}
-                    />
-                    <span className="font-medium text-foreground">{domain.https ? 'HTTPS' : 'HTTP'}</span>
+                <span className="shrink-0 font-medium text-foreground">
+                    <SslStatus domain={domain} certificate={certificate} loading={checkingSsl} />
                 </span>
                 <span aria-hidden className="text-muted-foreground/40">
                     ·
@@ -250,6 +274,8 @@ export function DomainsTab({
     const [validating, setValidating] = useState<Record<number, boolean>>({});
     const [validations, setValidations] = useState<Record<number, DomainValidation>>({});
 
+    const ssl = useDomainCertificates(service.id, domains);
+
     const validateDomain = async (d: ServiceDomainItem) => {
         setValidating((m) => ({ ...m, [d.id]: true }));
         try {
@@ -259,16 +285,22 @@ export function DomainsTab({
                 https: d.https,
                 certificate_type: d.certificate_type || 'letsencrypt',
                 custom_entrypoint: d.custom_entrypoint,
+                port: d.port,
+                path: d.path,
+                service_name: d.service_name,
             });
             setValidations((m) => ({ ...m, [d.id]: result }));
             const detail = result.resolved_ips.length
                 ? ` Resolved: ${result.resolved_ips.join(', ')}${result.expected_ip ? ` · Expected: ${result.expected_ip}` : ''}`
                 : '';
-            const failed = failedCheck(result);
+            const failed = appCheck(result) ?? failedCheck(result);
+            const port = portWarning(result);
+            if (port) toast.error(port.message);
             if (failed) toast.error(`${d.host}: ${failed.message}`);
             else if (result.warning) toast.error(`${d.host}: ${result.warning}`);
-            else if (result.valid) toast.success(`${d.host}: DNS is valid.${detail}`);
-            else toast.error(`${result.message}${detail}`);
+            else if (result.valid && !port) toast.success(`${d.host}: DNS is valid.${detail}`);
+            else if (!result.valid) toast.error(`${result.message}${detail}`);
+            ssl.refresh();
         } catch {
             toast.error('Could not validate the domain');
         } finally {
@@ -321,7 +353,10 @@ export function DomainsTab({
                             type="button"
                             variant="ghost"
                             size="icon"
-                            onClick={() => router.reload({ only: ['domains'] })}
+                            onClick={() => {
+                                router.reload({ only: ['domains'] });
+                                ssl.refresh();
+                            }}
                             aria-label="Refresh domains"
                             title="Refresh"
                             className="size-9 text-muted-foreground hover:text-foreground"
@@ -397,6 +432,8 @@ export function DomainsTab({
                                 domain={d}
                                 validation={validations[d.id]}
                                 validating={!!validating[d.id]}
+                                certificate={ssl.certificates[d.id]}
+                                checkingSsl={ssl.loading}
                                 onValidate={() => void validateDomain(d)}
                                 onEdit={() => openEdit(d)}
                                 onDelete={() => deleteDomain(d.id)}
@@ -414,6 +451,7 @@ export function DomainsTab({
                                     Port
                                 </Th>
                                 <Th>Routing</Th>
+                                <Th width={140}>SSL</Th>
                                 <Th width={150}>DNS</Th>
                                 <Th align="right" width={64}>
                                     Actions
@@ -455,6 +493,9 @@ export function DomainsTab({
                                         <DomainChips domain={d} />
                                     </div>
                                 </Td>
+                                <Td>
+                                    <SslStatus domain={d} certificate={ssl.certificates[d.id]} loading={ssl.loading} />
+                                </Td>
                                 <Td muted>
                                     {validations[d.id] ? (
                                         <ValidationBadge validation={validations[d.id]} />
@@ -478,7 +519,7 @@ export function DomainsTab({
                                             ) : (
                                                 <ShieldCheck className="size-3.5" />
                                             )}
-                                            {validating[d.id] ? 'Validating…' : 'Validate DNS'}
+                                            {validating[d.id] ? 'Validating…' : 'Validate'}
                                         </DropdownMenuItem>
                                         <DropdownMenuItem
                                             onClick={() =>
@@ -499,6 +540,7 @@ export function DomainsTab({
             <DomainSheet
                 service={service}
                 servers={servers}
+                domains={domains}
                 domain={editing}
                 open={sheetOpen}
                 onOpenChange={setSheetOpen}

@@ -2,11 +2,11 @@ use laravel::prelude::*;
 
 use crate::http::handlers::{
     account_sessions, active_workspaces, api_tokens, invitation_accepts, invitation_renewals, invitation_sessions,
-    notification_reads, notifications, panel_backup_runs, panel_backups, panel_swarm, settings, system_update_checks,
-    system_updates, workspace_accounts, workspace_invitations, workspace_members, workspace_photos, workspace_stars,
-    workspaces,
+    notification_reads, notifications, pairing_tokens, panel_backup_runs, panel_backups, panel_swarm, settings,
+    system_update_checks, system_updates, workspace_accounts, workspace_invitations, workspace_members,
+    workspace_photos, workspace_stars, workspaces,
 };
-use crate::routes::{backup_limit, new_member_limit};
+use crate::routes::{backup_limit, new_member_limit, pairing_limit};
 
 pub fn routes(route: &mut Router) {
     route.get("/settings", settings::index);
@@ -31,6 +31,9 @@ pub fn routes(route: &mut Router) {
     route.get("/settings/api-tokens", api_tokens::index);
     route.post("/settings/api-tokens", api_tokens::store);
     route.delete("/settings/api-tokens/{id}", api_tokens::destroy);
+    route
+        .post("/settings/pairing-tokens", pairing_tokens::store)
+        .middleware(pairing_limit());
     route.get("/settings/panel-swarm", panel_swarm::show);
     route.get("/system/updates", system_updates::index);
     route.post("/system/updates", system_updates::store);
