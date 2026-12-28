@@ -4,6 +4,7 @@
 //! host reached by gRPC or SSH behaves the same. A server that is not in a Swarm stays a plain
 //! standalone Docker host; nothing here is required for it to deploy.
 
+pub mod address;
 pub mod admin;
 pub mod alerts;
 pub mod drain;

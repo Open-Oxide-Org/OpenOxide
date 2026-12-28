@@ -15,6 +15,7 @@ use crate::actions::services::{
     remote_failed, stack,
 };
 pub(crate) use crate::actions::services::{ContainerOperation, operate_container};
+use crate::actions::terminal_audit::{self, TerminalTarget};
 use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope};
 use crate::http::dto::deployments::ClearDeploymentsQuery;
 use crate::http::dto::errors::ApiError;
@@ -29,7 +30,7 @@ use crate::jobs::deploy_service::{ComposePlan, compose_service_names, container_
 use crate::models::{
     AuditChange, Deployment, DeploymentStatus, Destination, Environment, GitProvider, Project, ProjectPolicy, Registry,
     Schedule, Server, ServerPolicy, Service, ServiceBackup, ServiceBackupRun, ServiceDomain, ServiceKind, ServiceMount,
-    ServicePolicy, ServicePort, ServiceRedirect, ServiceSecurity, ServiceStatus, SshKey, User, Workspace,
+    ServicePatch, ServicePolicy, ServicePort, ServiceRedirect, ServiceSecurity, ServiceStatus, SshKey, User, Workspace,
 };
 use crate::services::deploy::swarm::task_location::{LocationError, runs_tasks, task_location};
 use crate::services::deploy::{
@@ -91,6 +92,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
         domains,
         ports,
         mounts,
+        patches,
         redirects,
         securities,
         backups,
@@ -129,6 +131,10 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
         ServiceMount::query()
             .filter(ServiceMount::service_id.eq(service.id))
             .order_by(ServiceMount::id.desc())
+            .get(),
+        ServicePatch::query()
+            .filter(ServicePatch::service_id.eq(service.id))
+            .order_by(ServicePatch::path.asc())
             .get(),
         ServiceRedirect::query()
             .filter(ServiceRedirect::service_id.eq(service.id))
@@ -184,6 +190,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
         .filter(|sibling| runs_tasks(sibling))
         .map(|sibling| sibling.id)
         .collect();
+    let takes_patches = service.takes_patches();
     let service_view = ServiceView::new(service, &servers);
     let servers = servers
         .into_iter()
@@ -213,6 +220,8 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
             domains => domains,
             ports => ports,
             mounts => mounts,
+            patches => patches,
+            takesPatches => takes_patches,
             redirects => redirects,
             securities => securities,
             backups => backups,
@@ -499,9 +508,12 @@ pub async fn stop(Authenticated(user): Authenticated<User>, service: Service) ->
 
 pub async fn restart(Authenticated(user): Authenticated<User>, service: Service) -> laravel::Result<Redirect> {
     authorize_operation(&user, service.id).await?;
-    actions::services::restart(&user, service.id).await?;
+    let status = match actions::services::restart(&user, service.id).await? {
+        Some(notice) => format!("Service restarted. {notice}"),
+        None => "Service restarted.".to_string(),
+    };
 
-    Ok(Redirect::back().with("status", "Service restarted."))
+    Ok(Redirect::back().with("status", status))
 }
 
 pub async fn rotate_webhook(
@@ -880,7 +892,12 @@ pub async fn terminal_open(
     let cols = form.cols.unwrap_or(100);
     let rows = form.rows.unwrap_or(28);
 
-    match terminal::open_container_session(server, &container, user.id, cols, rows, form.shell.as_deref()).await {
+    let opened = terminal::open_container_session(server, &container, user.id, cols, rows, form.shell.as_deref()).await;
+    let error = opened.as_ref().err().map(String::as_str);
+    let target = TerminalTarget::ServiceContainer(&service, &container);
+    terminal_audit::record(&user, server, target, error).await;
+
+    match opened {
         Ok((ticket, ws_port)) => Ok((
             StatusCode::OK,
             Json(serde_json::json!({ "ticket": ticket, "ws_port": ws_port })),

@@ -11,6 +11,7 @@ use os::exec::CommandExecutor;
 use super::compose_health::{ComposeState, compose_state};
 use super::execute::{compose_up, ensure_dir, git_auth, read_remote_file, write_env_file, write_remote_file};
 use super::health_wait::{HEALTHCHECK_FORMAT, ready_limit};
+use super::patches;
 use super::plan::{ComposePlan, ComposeSource};
 use super::rollout::{Swap, bounded, checkout_commit};
 use super::source::RepositoryAuth;
@@ -206,7 +207,9 @@ impl Snapshot {
                     true => git_auth(cli, access.executor, access.auth, access.swap).await?,
                     false => None,
                 };
+                patches::clear(cli, checkout, &compose.patches.owned(), log).await?;
                 checkout_commit(cli, checkout, branch, commit, *submodules, auth.as_ref(), log).await?;
+                patches::reapply(cli, checkout, &compose.previous_patches, log).await?;
             }
             (Source::Commit(_), ComposeSource::Raw { .. }) => {}
         }

@@ -14,11 +14,13 @@ use crate::http::handlers::servers::{
 use crate::http::handlers::servers::{
     file_contents, file_directories, file_downloads, file_renames, file_uploads, files,
 };
+use crate::http::handlers::servers::{networks as server_networks, swarm_addresses};
 use crate::http::handlers::{
     certificate_installations, certificate_regenerations, certificates, infra, proxy_modes, schedule_cancellations,
     schedule_runs, schedules, servers, ssh_keys, swarm_overview, swarm_syncs, tags, workflow_exports, workflow_imports,
     workflow_runs, workflow_templates, workflow_webhook_rotations, workflows,
 };
+use crate::http::handlers::{network_peer_configs, network_peers, network_preflights, network_syncs, networks};
 use crate::http::middleware::terminal_proxy;
 use crate::routes::{connection_test_limit, reboot_limit, server_control_limit, setup_limit};
 
@@ -51,8 +53,11 @@ pub fn routes(route: &mut Router) {
         .post("/servers/{server}/setup", setup::store)
         .middleware(setup_limit());
     route.get("/servers/{server}/setup/stream", setup::show);
+    route.get("/servers/{server}/setups", setup::index);
     route.post("/servers/{server}/terminal", servers::terminal_open);
     route.get("/ws/terminal", terminal_proxy);
+
+    network_routes(route);
 
     route.get("/swarm", swarm_overview::index);
     route.post("/swarm/syncs", swarm_syncs::store);
@@ -166,6 +171,46 @@ pub fn routes(route: &mut Router) {
     route.post("/infra/servers/{server}/stop", infra::stop);
     route.post("/infra/servers/{server}/restart", infra::restart);
     route.get("/infra/servers/{server}/logs", infra::logs);
+}
+
+/// The private mesh. Preflight asks a host several things, so it gets longer than a page.
+fn network_routes(route: &mut Router) {
+    let inspecting = || Timeout::after(2.minutes());
+
+    route.get("/networks", networks::index);
+    route
+        .post("/networks", networks::store)
+        .middleware(server_control_limit());
+    route
+        .patch("/networks/{network}", networks::update)
+        .middleware(server_control_limit());
+    route
+        .delete("/networks/{network}", networks::destroy)
+        .middleware(server_control_limit());
+    route
+        .post("/networks/{network}/preflights", network_preflights::store)
+        .middleware(server_control_limit())
+        .middleware(inspecting());
+    route
+        .post("/networks/{network}/peers", network_peers::store)
+        .middleware(server_control_limit())
+        .middleware(inspecting());
+    route
+        .patch("/networks/{network}/peers/{peer}", network_peers::update)
+        .middleware(server_control_limit());
+    route
+        .delete("/networks/{network}/peers/{peer}", network_peers::destroy)
+        .middleware(server_control_limit());
+    route.get("/networks/{network}/peers/{peer}/config", network_peer_configs::show);
+    route
+        .post("/networks/{network}/syncs", network_syncs::store)
+        .middleware(server_control_limit());
+    route.get("/servers/{server}/network", server_networks::show);
+    // Moving a cluster to another address recreates it, which outlasts the default timeout.
+    route
+        .post("/servers/{server}/swarm/address", swarm_addresses::store)
+        .middleware(server_control_limit())
+        .middleware(Timeout::after(2.minutes()));
 }
 
 fn file_routes(route: &mut Router) {

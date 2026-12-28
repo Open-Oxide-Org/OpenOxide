@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use laravel::auth::{Auth, Authenticated};
 use laravel::http::Download;
 use laravel::inertia::{self, Page, props};
@@ -5,9 +7,9 @@ use laravel::model::update;
 use laravel::prelude::*;
 
 use crate::events::AuditRecorded;
-use crate::http::dto::settings::{UpdatePassword, UpdateProfile};
+use crate::http::dto::settings::{AuditedService, UpdatePassword, UpdateProfile};
 use crate::http::handlers::workspaces::WorkspaceSettings;
-use crate::models::{AuditChange, AuditLog, Project, Service, User, Workspace};
+use crate::models::{AVATAR_PATH, AuditChange, AuditLog, Project, Service, User, Workspace};
 
 async fn recent_audit_logs(user: &User) -> laravel::Result<Vec<AuditLog>> {
     let scope = Workspace::active(user).await?.scope();
@@ -20,7 +22,7 @@ async fn recent_audit_logs(user: &User) -> laravel::Result<Vec<AuditLog>> {
 }
 
 /// The services named in the audit log, newest first, so their icons can be shown.
-async fn audited_services(user: &User, logs: &[AuditLog]) -> laravel::Result<Vec<Service>> {
+async fn audited_services(user: &User, logs: &[AuditLog]) -> laravel::Result<Vec<AuditedService>> {
     let scope = Workspace::active(user).await?.scope();
     let names: Vec<String> = logs
         .iter()
@@ -28,12 +30,20 @@ async fn audited_services(user: &User, logs: &[AuditLog]) -> laravel::Result<Vec
         .filter_map(|log| log.resource_name.clone())
         .collect();
 
-    Service::query()
+    let services = Service::query()
         .filter(Service::project.exists_where(crate::in_workspace!(Project, scope)))
         .filter(Service::name.is_in(names))
         .order_by(Service::id.desc())
         .get()
-        .await
+        .await?;
+
+    // The page takes the first service of each name, so older namesakes are never shown.
+    let mut seen = HashSet::new();
+    Ok(services
+        .into_iter()
+        .filter(|service| seen.insert(service.name.clone()))
+        .map(AuditedService::from)
+        .collect())
 }
 
 /// `/settings` itself has no content; it opens on the first of its pages.
@@ -69,7 +79,6 @@ pub async fn audit_logs(Authenticated(user): Authenticated<User>) -> laravel::Re
     Ok(inertia::render(
         "AuditLogs",
         props! {
-            user => user,
             auditLogs => audit_logs,
             auditServices => audit_services,
         },
@@ -81,10 +90,15 @@ pub async fn update_profile(
     Valid(form): Valid<UpdateProfile>,
 ) -> laravel::Result<Redirect> {
     let before = user.clone();
+    // The form sends the avatar's own URL back when the image was not changed.
+    let avatar = match form.avatar {
+        Some(avatar) if avatar.starts_with(AVATAR_PATH) => user.avatar.clone(),
+        avatar => avatar,
+    };
     update!(user {
         name: &form.name,
         email: &form.email,
-        avatar: form.avatar.as_deref(),
+        avatar: avatar,
     })
     .await?;
 

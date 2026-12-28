@@ -4,7 +4,8 @@ use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::types::Metrics;
-use tokio::sync::oneshot;
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 pub struct GrpcConn {
     pub client: Client,
@@ -29,6 +30,7 @@ pub struct AgentRegistry {
     resume: DashMap<u64, u64>,
     /// Whether each linked host takes `ApplyUpdate`.
     updatable: DashMap<u64, bool>,
+    transitions: DashMap<u64, Arc<Mutex<()>>>,
 }
 
 impl AgentRegistry {
@@ -50,6 +52,13 @@ impl AgentRegistry {
             let _ = replaced.send(());
         }
         link
+    }
+
+    /// Held from changing a server's live link until the row and the broadcast say so, so a link that
+    /// is closing cannot write `Disconnected` over the one that just replaced it.
+    pub async fn transition(&self, server_id: u64) -> OwnedMutexGuard<()> {
+        let lock = self.transitions.entry(server_id).or_default().clone();
+        lock.lock_owned().await
     }
 
     pub fn track_link(&self, server_id: u64, cut: LinkCut) {

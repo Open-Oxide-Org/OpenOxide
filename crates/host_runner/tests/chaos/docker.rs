@@ -153,42 +153,13 @@ fn d3_docker_drips() {
 fn d4_docker_bombs() {
     scenario(async {
         const BOMB: usize = 100 << 20;
-        for (route, toolbox) in [
-            (Route::List, false),
-            (Route::Inspect, false),
-            (Route::Stats, false),
-            (Route::Events, false),
-            (Route::Pull, true),
-            (Route::ExecStart, true),
-        ] {
+        for route in [Route::List, Route::Inspect, Route::Stats, Route::Events] {
             let fake = FakeDocker::start(2);
-            let env = if toolbox {
-                vec![("OPENOXIDE_TOOLBOX_CONTAINER".into(), "chaos-tb".into())]
-            } else {
-                Vec::new()
-            };
-            let mut daemon = Daemon::start(Options {
-                env,
-                ..Default::default()
-            })
-            .await;
+            let mut daemon = Daemon::start(Options::default()).await;
             let mut client = daemon.client().await;
             fake.fault(route, Fault::Bomb(BOMB));
-            if route == Route::Pull {
-                // Creation answers 404 so that the image is pulled.
-                fake.fault(Route::Inspect, Fault::Cut(0));
-            }
             let before = daemon.vitals().rss_kb;
-            let outcome = if route == Route::Pull {
-                fake.clear();
-                drop(fake);
-                let missing = missing_toolbox(BOMB);
-                let out = run(&mut client, exec("docker ps", 15)).await;
-                missing.abort();
-                format!("{out:?}")
-            } else if toolbox {
-                format!("{:?}", run(&mut client, exec("docker ps", 15)).await)
-            } else if matches!(route, Route::Stats | Route::Events) {
+            let outcome = if matches!(route, Route::Stats | Route::Events) {
                 let view = viewer(daemon.client().await, Arc::default());
                 tokio::time::sleep(Duration::from_secs(8)).await;
                 view.abort();
@@ -214,34 +185,6 @@ fn d4_docker_bombs() {
     });
 }
 
-/// An Engine whose toolbox does not exist and whose image pull is one endless line.
-fn missing_toolbox(bytes: usize) -> tokio::task::JoinHandle<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _ = std::fs::remove_file(SOCKET);
-    let listener = tokio::net::UnixListener::bind(SOCKET).unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                if text.contains("/images/create") {
-                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
-                    let block = vec![b'a'; 64 * 1024];
-                    let mut sent = 0;
-                    while sent < bytes && stream.write_all(&block).await.is_ok() {
-                        sent += block.len();
-                    }
-                } else {
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}")
-                        .await;
-                }
-            });
-        }
-    })
-}
-
 #[test]
 #[ignore = "chaos: run through scripts/host-chaos.sh"]
 fn d5_docker_cuts_replies() {
@@ -256,96 +199,9 @@ fn d5_docker_cuts_replies() {
                 "[D5] list cut at {cut} read as success"
             );
         }
-        drop(daemon);
-        fake.clear();
-
-        let env = vec![("OPENOXIDE_TOOLBOX_CONTAINER".into(), "chaos-tb".into())];
-        daemon = Daemon::start(Options {
-            env,
-            ..Default::default()
-        })
-        .await;
-        client = daemon.client().await;
-        // Inside the 8-byte frame header, and inside its payload.
-        for extra in [4, 9] {
-            let head = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".len();
-            fake.fault(Route::ExecStart, Fault::Cut(head + extra));
-            let (out, _, exit, error) = run(&mut client, exec("docker ps", 5)).await.unwrap();
-            note(
-                "D5",
-                format!(
-                    "exec frame cut at +{extra}: out={} exit={exit} error={error:?}",
-                    out.len()
-                ),
-            );
-            assert!(
-                !error.is_empty() || exit != 0,
-                "[D5] a cut exec frame became a clean exit"
-            );
-        }
         fake.clear();
         daemon.quiesce("D5").await;
     });
-}
-
-#[test]
-#[ignore = "chaos: run through scripts/host-chaos.sh"]
-fn d5b_exec_inspect_stuck_running() {
-    scenario(async {
-        let fake = FakeDocker::start(1);
-        let env = vec![("OPENOXIDE_TOOLBOX_CONTAINER".into(), "chaos-tb".into())];
-        let mut daemon = Daemon::start(Options {
-            env,
-            ..Default::default()
-        })
-        .await;
-        let mut client = daemon.client().await;
-        // The stream ends but Docker keeps reporting the exec as running.
-        drop(fake);
-        let running = running_exec();
-        let counter = running.1.clone();
-        let out = run(&mut client, exec("docker ps", 3)).await.unwrap();
-        let rate = counter.load(Ordering::SeqCst) as f64 / 3.0;
-        note(
-            "D5b",
-            format!("exit={} error={:?} inspect connections/s={rate:.0}", out.2, out.3),
-        );
-        running.0.abort();
-        daemon.healthy("D5b");
-        assert!(rate < 25.0, "[D5b] exit status polled {rate:.0} times a second");
-    });
-}
-
-fn running_exec() -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _ = std::fs::remove_file(SOCKET);
-    let listener = tokio::net::UnixListener::bind(SOCKET).unwrap();
-    let inspections = Arc::new(AtomicUsize::new(0));
-    let count = inspections.clone();
-    let task = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let count = count.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let (status, body) = if text.starts_with("POST /exec/e1/start") {
-                    let _ = stream.write_all(b"HTTP/1.1 101 UPGRADED\r\n\r\n").await;
-                    return;
-                } else if text.starts_with("GET /exec/") {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    ("200 OK", r#"{"Running":true,"Pid":0}"#)
-                } else if text.contains("/exec ") {
-                    ("201 Created", r#"{"Id":"e1"}"#)
-                } else {
-                    ("200 OK", r#"{"State":{"Running":true}}"#)
-                };
-                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-                let _ = stream.write_all(reply.as_bytes()).await;
-            });
-        }
-    });
-    (task, inspections)
 }
 
 #[test]

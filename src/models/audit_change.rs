@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use crate::models::server_cleanup::ServerCleanupSettings;
 use crate::models::{
     Certificate, Destination, DnsProvider, DnsRecord, Environment, GitProvider, MailProvider, NotificationChannel,
-    PanelBackup, Project, Registry, Schedule, Server, Service, ServiceBackup, ServiceDomain, ServiceMount, ServicePort,
-    ServiceRedirect, ServiceSecurity, SshKey, Tag, User, VaultProvider, Workflow, Workspace, WorkspaceInvitation,
-    WorkspaceMember,
+    PanelBackup, Project, Registry, Schedule, Server, Service, ServiceBackup, ServiceDomain, ServiceMount,
+    ServicePatch, ServicePort, ServiceRedirect, ServiceSecurity, SshKey, Tag, User, VaultProvider, Workflow, Workspace,
+    WorkspaceInvitation, WorkspaceMember,
 };
 use crate::services::deploy::named_env_values;
 use crate::services::deploy::swarm::SwarmSettings;
@@ -351,6 +351,11 @@ audited!(ServicePort {
 
 audited!(ServiceMount {
     shown: [mount_type, source, target, read_only],
+    withheld: [content],
+});
+
+audited!(ServicePatch {
+    shown: [operation, path, enabled],
     withheld: [content],
 });
 

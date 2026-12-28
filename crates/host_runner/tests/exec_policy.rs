@@ -225,13 +225,9 @@ fn buildpack_tools_may_only_build() {
     assert!(reaches_lookup("railpack", &["prepare", "/src", "--plan-out", &plan]));
 }
 
-fn toolbox_policy(root: &std::path::Path) -> host_runner::capabilities::exec::Policy {
+fn staging_policy(root: &std::path::Path) -> host_runner::capabilities::exec::Policy {
     host_runner::capabilities::exec::Policy {
         tee_prefixes: vec![root.to_path_buf()],
-        toolbox: Some(host_runner::capabilities::toolbox::Toolbox {
-            image: "openoxide-toolbox:latest".into(),
-            container: "openoxide-toolbox".into(),
-        }),
         ..Default::default()
     }
 }
@@ -239,7 +235,7 @@ fn toolbox_policy(root: &std::path::Path) -> host_runner::capabilities::exec::Po
 #[test]
 fn rclone_reaches_only_the_panel_remotes_and_staged_files() {
     let tmp = tempfile::tempdir().unwrap();
-    let policy = toolbox_policy(tmp.path());
+    let policy = staging_policy(tmp.path());
     let staged = format!("{}/volume.tar", tmp.path().display());
     let allowed = |args: &[&str]| !is_denied(&policy, "rclone", args);
 
@@ -273,7 +269,7 @@ fn rclone_reaches_only_the_panel_remotes_and_staged_files() {
 
 #[test]
 fn a_database_dump_is_staged_inside_the_data_roots_and_exec_ed_in_the_container() {
-    let policy = toolbox_policy(std::path::Path::new("/opt/openoxide"));
+    let policy = staging_policy(std::path::Path::new("/opt/openoxide"));
     let staged = "/opt/openoxide/db/1/data/.openoxide-dump-1f";
 
     assert!(!is_denied(
@@ -315,7 +311,7 @@ fn a_database_dump_is_staged_inside_the_data_roots_and_exec_ed_in_the_container(
 #[test]
 fn rclone_remotes_are_defined_only_through_safe_environment_variables() {
     let tmp = tempfile::tempdir().unwrap();
-    let policy = toolbox_policy(tmp.path());
+    let policy = staging_policy(tmp.path());
     let run = |vars: &[&str]| {
         let mut args: Vec<&str> = vars.to_vec();
         args.extend(["rclone", "lsf", "dest_s3:bucket"]);
@@ -343,7 +339,7 @@ fn rclone_remotes_are_defined_only_through_safe_environment_variables() {
 #[test]
 fn openssl_only_inspects_pem_from_stdin() {
     let tmp = tempfile::tempdir().unwrap();
-    let policy = toolbox_policy(tmp.path());
+    let policy = staging_policy(tmp.path());
 
     assert!(!is_denied(&policy, "openssl", &["x509", "-noout", "-enddate"]));
     assert!(!is_denied(&policy, "openssl", &["x509", "-pubkey", "-noout"]));

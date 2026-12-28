@@ -630,6 +630,32 @@ html.dark:not([data-palette]) {
     animation: node-shake 300ms ease-in-out;
 }
 
+/* A ring that draws the eye to a workflow step that was just added. */
+.react-flow__node.workflow-node-new::after {
+    content: '';
+    position: absolute;
+    inset: -5px;
+    border: 2px solid var(--primary);
+    border-radius: 23px;
+    pointer-events: none;
+    animation: node-arrive 1.6s ease-out forwards;
+}
+
+@keyframes node-arrive {
+    0% {
+        opacity: 0;
+        scale: 1.12;
+    }
+    25%,
+    70% {
+        opacity: 1;
+        scale: 1;
+    }
+    100% {
+        opacity: 0;
+    }
+}
+
 .swarm-flow-animated .react-flow__node:not(.dragging) {
     transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
@@ -642,7 +668,8 @@ html.dark:not([data-palette]) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .animate-node-shake {
+    .animate-node-shake,
+    .react-flow__node.workflow-node-new::after {
         animation: none;
     }
 
@@ -650,4 +677,10 @@ html.dark:not([data-palette]) {
     .swarm-flow-animated .react-flow__edge-path {
         transition: none;
     }
+}
+
+/* CodeMirror styles the collapsed-lines bar for a light page only. */
+.patch-diff .cm-collapsedLines {
+    background: var(--muted);
+    color: var(--muted-foreground);
 }

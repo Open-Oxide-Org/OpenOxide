@@ -5,15 +5,12 @@
 //! running the image belong to the caller.
 
 use crate::lines::LineSplitter;
-use os::OsCli;
 use os::docker::BuildProgress;
 use os::exec::{ArgBuilder, CommandExecutor, ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent};
+use platform::utils::setup::{HostTool, RAILPACK_VERSION};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const NIXPACKS_VERSION: &str = "1.41.0";
-const RAILPACK_VERSION: &str = "0.15.4";
-const PACK_VERSION: &str = "0.39.1";
 const HEROKU_VERSION: &str = "22";
 const PAKETO_BUILDER: &str = "paketobuildpacks/builder-jammy-full";
 const SPA_NGINX: &str = include_str!("utils/builder/application/assets/spa.nginx.conf");
@@ -282,9 +279,9 @@ impl Plan {
     }
 
     async fn prepare(&self, executor: &CommandExecutor, cancel: &CancellationToken) -> ExecResult<()> {
-        // The gRPC host runs the tools from its toolbox and has no shell to install them with.
+        // The gRPC host has no shell here; the panel installs a tool the host reports missing.
         if let Some(tool) = self.tool.filter(|_| !matches!(executor, CommandExecutor::Agent(_))) {
-            tokio_util::future::FutureExt::with_cancellation_token(tool.ensure(executor), cancel)
+            tokio_util::future::FutureExt::with_cancellation_token(tool.host().ensure(executor), cancel)
                 .await
                 .ok_or(ExecError::StreamCancelled)??;
         }
@@ -338,40 +335,11 @@ impl Command {
 const ERROR_TAIL_LINES: usize = 20;
 
 impl Tool {
-    fn program(self) -> &'static str {
+    fn host(self) -> HostTool {
         match self {
-            Self::Nixpacks => "nixpacks",
-            Self::Railpack => "railpack",
-            Self::Pack => "pack",
-        }
-    }
-
-    async fn ensure(self, executor: &CommandExecutor) -> ExecResult<()> {
-        let os = OsCli::new(executor);
-        if os
-            .has_command(self.program())
-            .run()
-            .await
-            .is_ok_and(|out| out.success())
-        {
-            return Ok(());
-        }
-        match self {
-            Self::Nixpacks => {
-                os.shell_installer("https://nixpacks.com/install.sh")
-                    .shell("bash")
-                    .env("NIXPACKS_VERSION", NIXPACKS_VERSION)
-                    .run()
-                    .await
-            }
-            Self::Railpack => {
-                os.shell_installer("https://railpack.com/install.sh")
-                    .shell("bash")
-                    .env("RAILPACK_VERSION", RAILPACK_VERSION)
-                    .run()
-                    .await
-            }
-            Self::Pack => os.pack_installer(PACK_VERSION).run().await.map(|_| ()),
+            Self::Nixpacks => HostTool::Nixpacks,
+            Self::Railpack => HostTool::Railpack,
+            Self::Pack => HostTool::Pack,
         }
     }
 }

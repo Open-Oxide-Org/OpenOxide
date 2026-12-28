@@ -494,7 +494,8 @@ async fn a_terminal_that_cannot_open_is_recorded(app: Application) -> laravel::R
     response.assert_status(502).assert_json_path("code", "terminal_failed");
     let audits = audits().await?;
     assert_eq!(audits[0].0, "server.docker_terminal_opened");
-    assert!(audits[0].1.contains("web") && audits[0].1.contains("failed"));
+    assert!(audits[0].1.contains(r#""mode":"container""#), "{}", audits[0].1);
+    assert!(audits[0].1.contains(r#""container":"web""#) && audits[0].1.contains(r#""error""#));
 
     Ok(())
 }

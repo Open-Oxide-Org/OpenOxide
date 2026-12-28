@@ -37,6 +37,8 @@ function ServiceStack({ href, services }: { href: string; services: ProjectServi
 
     return (
         <Link
+            prefetch
+            cacheFor="5s"
             href={href}
             tabIndex={-1}
             aria-label={services.map(serviceSummary).join(', ')}
@@ -75,6 +77,8 @@ export function ProjectCard({
     return (
         <div className={CARD_SURFACE}>
             <Link
+                prefetch
+                cacheFor="5s"
                 href={href}
                 className="absolute inset-0 rounded-xl focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
                 aria-label={`Open ${project.name}`}

@@ -12,6 +12,7 @@ use os::exec::CommandExecutor;
 use platform::utils::backup::database::{BackupRunner, DatabaseDumper, ENCRYPTED_SUFFIX, S3Destination};
 use platform::utils::backup::retention::{self, StoredObject};
 use platform::utils::backup::volume::{VolumeBackup, VolumeBackupRunner, VolumeServiceTarget, VolumeSource};
+use platform::utils::setup::HostTool;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -688,14 +689,14 @@ pub async fn transfer<'a>(
     } = hosts.into();
     let source = volume_source(service_id, volume)?;
     let cli = OsCli::new(executor);
-    // The gRPC host runs rclone from its toolbox and has no shell for `command -v`.
-    let installed = match executor {
-        CommandExecutor::Agent(_) => executor.run("rclone", ["version"]).await,
-        _ => cli.has_command("rclone").run().await,
+    // The gRPC host has no shell here; its transport installs rclone when the host lacks it.
+    let available = match executor {
+        CommandExecutor::Agent(_) => executor.run("rclone", ["version"]).await.map(|out| out.success()),
+        _ => HostTool::Rclone.ensure(executor).await.map(|()| true),
     };
-    if !installed.is_ok_and(|out| out.success()) {
+    if !matches!(available, Ok(true)) {
         return Err(
-            "rclone is not available on this server. Rebuild the toolbox image or run server setup again.".to_string(),
+            "rclone is not available on this server and could not be installed. Run server setup again.".to_string(),
         );
     }
     // Mounting a missing source would create an empty one and report an empty backup as a success.

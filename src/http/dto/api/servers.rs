@@ -68,6 +68,7 @@ pub struct ServerRuntime {
 
 impl From<Server> for ServerResource {
     fn from(server: Server) -> Self {
+        let status = server.shown_status();
         Self {
             id: server.id,
             config: ServerConfig {
@@ -78,7 +79,7 @@ impl From<Server> for ServerResource {
                 ssh_key_id: server.ssh_key_id,
             },
             runtime: ServerRuntime {
-                status: server.status,
+                status,
                 is_local: server.is_local == Some(true),
                 public_ip: server.public_ip,
                 host_fingerprint: server.host_fingerprint,

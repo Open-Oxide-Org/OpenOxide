@@ -76,10 +76,13 @@ pub async fn record_panel_start() -> laravel::Result<()> {
 }
 
 pub async fn panel_is_booting() -> bool {
-    let grace = laravel::config().section::<Agent>().boot_grace.as_secs();
+    panel_started_within(laravel::config().section::<Agent>().boot_grace.as_secs()).await
+}
+
+pub async fn panel_started_within(seconds: u64) -> bool {
     let started: Option<i64> = laravel::cache::get(PANEL_STARTED_KEY).await.ok().flatten();
 
-    started.is_some_and(|at| laravel::now().timestamp().as_second() < at + i64::try_from(grace).unwrap_or(60))
+    started.is_some_and(|at| laravel::now().timestamp().as_second() < at + i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
 pub async fn wait_until_connected(server_id: u64, timeout: Duration) -> bool {

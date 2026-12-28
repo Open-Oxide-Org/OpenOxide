@@ -28,7 +28,6 @@ OpenOxide uses [Semantic Versioning](https://semver.org/) and is currently in **
 3. **Signed release manifest:** `dist/openoxide-release.jwt` (Ed25519-signed JWT verified against `deploy/release.pub`)
 4. **Container images (Docker Hub):**
    - `dubeyanand/openoxide:<version>` and `:latest`
-   - `dubeyanand/openoxide-toolbox:<version>` and `:latest` (retagged when `docker/toolbox/` is unchanged)
 
 > **Architecture limitation:** `scripts/release.sh` currently builds artifacts only for the host architecture it runs on (published Docker Hub images are `x86_64`). Multi-architecture CI builds (`linux/amd64` + `linux/arm64`) are planned.
 
@@ -53,7 +52,6 @@ OPENOXIDE_RELEASE_NOTES=notes.md \
 # Optional flags:
 #   --no-docker     GitHub Release only
 #   --no-gh         Docker Hub only (still builds dist/ tarball + .sha256)
-#   --with-toolbox  Force rebuild of dubeyanand/openoxide-toolbox
 #   OPENOXIDE_RELEASE_MIN_VERSION=vA.B.C   Oldest version allowed to self-update directly
 ```
 

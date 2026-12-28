@@ -49,6 +49,11 @@ fn pairing_limit() -> Throttle {
     Throttle::per_minute(10).bucket("pairing")
 }
 
+// Per address: a claiming phone asks every couple of seconds while its owner decides.
+fn pairing_poll_limit() -> Throttle {
+    Throttle::per_minute(90).bucket("pairing-poll")
+}
+
 // Per address: the join token is the only credential.
 fn enrollment_limit() -> Throttle {
     Throttle::per_minute(10).bucket("agent-enrollment")

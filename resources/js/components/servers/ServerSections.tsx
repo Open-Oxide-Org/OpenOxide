@@ -43,9 +43,14 @@ export type Inspected<T> = ({ state: 'ready'; report: T } | { state: 'unavailabl
 
 /**
  * Loads an inspection once it is first shown; `reload` asks the host again. A `cached` one may be
- * answered from the panel's cache at first.
+ * answered from the panel's cache at first. `preload` loads it before it is shown, and `revalidate`
+ * asks again in the background each time it is shown, keeping the last answer on screen meanwhile.
  */
-export function useInspection<T>(url: string, active: boolean, { cached = false } = {}) {
+export function useInspection<T>(
+    url: string,
+    active: boolean,
+    { cached = false, preload = false, revalidate = false } = {},
+) {
     const http = useHttp<Record<string, never>, Inspected<T>>({});
     const [result, setResult] = useState<Inspected<T> | null>(null);
     const [loading, setLoading] = useState(false);
@@ -78,9 +83,10 @@ export function useInspection<T>(url: string, active: boolean, { cached = false 
     useStaleFollowUp(result, loading, () => load(url));
 
     useEffect(() => {
-        if (active && result === null && !loading) load(url);
+        if (loading) return;
+        if (result === null ? active || preload : active && revalidate) load(url);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [active]);
+    }, [active, preload]);
 
     return { result, loading, reload };
 }

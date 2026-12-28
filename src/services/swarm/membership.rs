@@ -3,6 +3,7 @@
 use super::NodeChange;
 use super::SwarmNode;
 use super::SwarmStatus;
+use super::address;
 use super::docker;
 use super::failure;
 use super::guards::MoveBlock;
@@ -89,11 +90,7 @@ pub async fn ensure_cluster(server: &Server) -> Result<String, String> {
     let current = status(&docker).await?;
     let mut notes = Vec::new();
     if !current.active {
-        init(
-            &docker,
-            advertise_addr(&server.host, server.public_ip.as_deref()).as_deref(),
-        )
-        .await?;
+        init(&docker, address::address_for(server).await?.as_deref()).await?;
         notes.push("Swarm initialized");
     } else if !current.manager {
         return Ok("Swarm joined as a worker; cluster setup is left to its managers".to_string());
@@ -803,6 +800,10 @@ async fn join_as_worker(target: &Server, manager: &Server) -> Result<Vec<String>
         .clone()
         .or_else(|| advertise_addr(&manager.host, manager.public_ip.as_deref()))
         .unwrap_or_else(|| manager.host.clone());
+    // The cluster decides the kind of address; mixing them leaves nodes that cannot reach each other.
+    let advertise = address::join_address(target, manager, &manager_addr)
+        .await
+        .map_err(JoinError::Rejected)?;
 
     let warnings = preflight(target, &manager_addr).await.map_err(JoinError::Rejected)?;
     let target_docker = docker(target).map_err(JoinError::Rejected)?;
@@ -812,7 +813,7 @@ async fn join_as_worker(target: &Server, manager: &Server) -> Result<Vec<String>
         .token(&token)
         .listen_addr(format!("0.0.0.0:{MANAGER_PORT}"))
         .remote(join_target(&manager_addr));
-    if let Some(addr) = advertise_addr(&target.host, target.public_ip.as_deref()) {
+    if let Some(addr) = &advertise.address {
         join = join.advertise_addr(addr);
     }
     // The token is a credential, so a failure message must not repeat it.
@@ -820,6 +821,9 @@ async fn join_as_worker(target: &Server, manager: &Server) -> Result<Vec<String>
         .await
         .map(drop)
         .map_err(|error| JoinError::Remote(failure(&error).replace(&token, "[token]")))?;
+    address::remember(target.id, advertise.source)
+        .await
+        .map_err(|error| JoinError::Remote(error.to_string()))?;
 
     Ok(warnings)
 }

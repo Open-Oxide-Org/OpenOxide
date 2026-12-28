@@ -47,7 +47,7 @@ type Person =
     | { member: WorkspaceMemberView; invitation?: undefined }
     | { member?: undefined; invitation: WorkspaceInvitationView };
 
-type SelfAvatarProps = { auth: { user: { avatar?: string | null } } };
+type SelfAvatarProps = { auth: { user: { avatar_url?: string | null } } };
 
 function MemberAvatar({ name, avatar }: { name: string; avatar?: string | null }) {
     if (avatar) return <UserAvatar avatar={avatar} size="md" />;
@@ -200,7 +200,7 @@ export function WorkspaceMembers({
                                 <MemberRow
                                     key={`member-${member.id}`}
                                     member={member}
-                                    avatar={member.user_id === selfId ? user.avatar : null}
+                                    avatar={member.user_id === selfId ? user.avatar_url : null}
                                     isSelf={member.user_id === selfId}
                                     canChangeRole={owner && canActOn(member)}
                                     canRemove={canActOn(member)}

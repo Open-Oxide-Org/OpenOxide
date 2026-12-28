@@ -7,6 +7,7 @@ use os::exec::script::dsl::OutputTarget;
 use os::exec::{CommandExecutor, ExecStreamEvent, LocalExecutor, RemoteExecutor, SshAuth, SshHostKey};
 use os::file::FileMode;
 use os::ssh::{capture_host_key, connect_russh, execute_russh_cmd, execute_russh_cmd_stream};
+use platform::utils::setup::HostTool;
 use sh_macros::sh;
 use tokio::sync::mpsc;
 
@@ -287,31 +288,13 @@ pub async fn setup_server_stream(
     let dummy_exec = CommandExecutor::Local(LocalExecutor::new());
     let cli = OsCli::new(&dummy_exec);
 
+    let prerequisites = HostTool::REQUIRED
+        .into_iter()
+        .flat_map(|tool| tool.install_steps(&cli))
+        .collect::<Vec<_>>();
     let steps = sh! {
-        echo("==> Checking prerequisites (curl, ca-certificates, git, ssh)...");
-        if !raw!(cli.has_command("curl")) {
-            ir!(cli.package("ca-certificates").install().update(true).yes(true));
-            ir!(cli.package("curl").install().yes(true));
-        }
-        if !raw!(cli.has_command("git")) {
-            ir!(cli.package("git").install().update(true).yes(true));
-        }
-        if !raw!(cli.has_command("ssh")) {
-            if raw!(cli.has_command("dnf")) {
-                ir!(cli.package("openssh-clients").install().yes(true));
-            } else if raw!(cli.has_command("yum")) {
-                ir!(cli.package("openssh-clients").install().yes(true));
-            } else {
-                ir!(cli.package("openssh-client").install().update(true).yes(true));
-            }
-        }
-
-        if !raw!(cli.has_command("rclone")) {
-            echo("==> Installing rclone for backups...");
-            if !raw!(cli.package("rclone").install().update(true).yes(true)) {
-                echo("==> Warning: rclone could not be installed; backups will not run on this server.");
-            }
-        }
+        echo("==> Checking prerequisites (curl, git, ssh, openssl, tar, unzip)...");
+        ir!(prerequisites);
 
         echo("==> Checking Docker installation...");
         if !raw!(cli.has_command("docker")) {
@@ -353,6 +336,26 @@ pub async fn setup_server_stream(
     if exit_code != 0 {
         let err = String::from_utf8_lossy(&stderr);
         return Err(format!("Setup exited with {exit_code}: {err}"));
+    }
+
+    // One script each, so a failed download costs only that tool.
+    for tool in HostTool::OPTIONAL {
+        let script = shell_command(
+            &format!("set -e\n{}", tool.install_steps(&cli).build_str()),
+            server.needs_sudo(),
+        );
+        let installed = tokio::time::timeout(
+            limit,
+            execute_russh_cmd_stream(&session, &script, b"", stream_tx.as_ref()),
+        )
+        .await;
+        if !matches!(installed, Ok(Ok((0, _, _)))) {
+            let warning = format!(
+                "==> Warning: {} could not be installed on this server.\n",
+                tool.program()
+            );
+            emit_log(stream_tx.as_ref(), &warning).await;
+        }
     }
 
     let agent_version = install_agent_or_log(&session, server, stream_tx.as_ref()).await;

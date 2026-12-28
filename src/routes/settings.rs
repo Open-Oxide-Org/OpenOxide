@@ -1,16 +1,17 @@
 use laravel::prelude::*;
 
 use crate::http::handlers::{
-    account_sessions, active_workspaces, api_tokens, invitation_accepts, invitation_renewals, invitation_sessions,
-    notification_reads, notifications, pairing_tokens, panel_backup_runs, panel_backups, panel_swarm, settings,
-    system_update_checks, system_updates, workspace_accounts, workspace_invitations, workspace_members,
-    workspace_photos, workspace_stars, workspaces,
+    account_avatars, account_sessions, active_workspaces, api_tokens, invitation_accepts, invitation_renewals,
+    invitation_sessions, notification_reads, notifications, pairing_approvals, pairing_denials, pairing_statuses,
+    pairing_tokens, panel_backup_runs, panel_backups, panel_swarm, settings, system_update_checks, system_updates,
+    workspace_accounts, workspace_invitations, workspace_members, workspace_photos, workspace_stars, workspaces,
 };
 use crate::routes::{backup_limit, new_member_limit, pairing_limit};
 
 pub fn routes(route: &mut Router) {
     route.get("/settings", settings::index);
     route.get("/account", settings::index);
+    route.get("/account/avatar", account_avatars::show);
     route.get("/settings/sessions", settings::sessions);
     route.get("/settings/tokens", settings::tokens);
     route.get("/settings/mcp", settings::mcp);
@@ -34,6 +35,9 @@ pub fn routes(route: &mut Router) {
     route
         .post("/settings/pairing-tokens", pairing_tokens::store)
         .middleware(pairing_limit());
+    route.get("/settings/pairing-tokens/{id}/status", pairing_statuses::show);
+    route.post("/settings/pairing-tokens/{id}/approve", pairing_approvals::store);
+    route.post("/settings/pairing-tokens/{id}/deny", pairing_denials::store);
     route.get("/settings/panel-swarm", panel_swarm::show);
     route.get("/system/updates", system_updates::index);
     route.post("/system/updates", system_updates::store);

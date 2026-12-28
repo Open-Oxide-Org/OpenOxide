@@ -163,6 +163,57 @@ impl ServiceRedirectPolicy {
     }
 }
 
+/// What a patchfile does to its file in the checkout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "lowercase")]
+pub enum PatchOperation {
+    Create,
+    #[default]
+    Update,
+    Delete,
+}
+
+/// A full-file change applied to the service's checkout on every deployment.
+#[model(table = "service_patches")]
+pub struct ServicePatch {
+    pub id: u64,
+    pub service_id: u64,
+    #[default]
+    pub operation: PatchOperation,
+    pub path: String,
+    #[serde(skip)]
+    pub content: Option<Encrypted<String>>,
+    /// Bytes of `content`, so lists never have to decrypt it.
+    #[default]
+    pub size: i32,
+    #[default]
+    pub enabled: bool,
+    #[serde(skip)]
+    pub base_blob: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[belongs_to]
+    pub service: BelongsTo<Service>,
+}
+
+pub struct ServicePatchPolicy;
+
+#[policy]
+impl ServicePatchPolicy {
+    pub fn update(user: &User, patch: &ServicePatch) -> bool {
+        patch
+            .service
+            .try_loaded()
+            .and_then(|s| s.project.try_loaded())
+            .is_some_and(|p| can_use(user, p.user_id, p.workspace_id))
+    }
+
+    pub fn delete(user: &User, patch: &ServicePatch) -> bool {
+        Self::update(user, patch)
+    }
+}
+
 /// An HTTP basic auth user the proxy asks for on every domain of the service.
 #[model(table = "service_securities")]
 pub struct ServiceSecurity {

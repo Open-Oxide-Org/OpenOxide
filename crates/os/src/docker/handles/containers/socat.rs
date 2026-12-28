@@ -2,6 +2,7 @@
 
 use crate::OsCli;
 use crate::docker::{DockerApi, DockerCli, DockerError, DockerResult, DockerSocket};
+use crate::env::locale::{DEFAULT_LOCALE, LocaleVar, has_utf8_locale};
 use crate::exec::CommandExecutor;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
@@ -28,6 +29,7 @@ pub struct ContainerSocketStreamBuilder<'a> {
     pub(crate) rows: u16,
     pub(crate) cols: u16,
     pub(crate) socket: Option<DockerSocket>,
+    pub(crate) default_utf8_locale: bool,
 }
 
 impl<'a> ContainerSocketStreamBuilder<'a> {
@@ -47,6 +49,7 @@ impl<'a> ContainerSocketStreamBuilder<'a> {
             rows: 24,
             cols: 80,
             socket: None,
+            default_utf8_locale: false,
         }
     }
 
@@ -96,6 +99,13 @@ impl<'a> ContainerSocketStreamBuilder<'a> {
         self
     }
 
+    /// Sets `LANG=C.UTF-8` unless the container or [`env`](Self::env) already selects a UTF-8
+    /// locale.
+    pub fn default_utf8_locale(mut self) -> Self {
+        self.default_utf8_locale = true;
+        self
+    }
+
     pub fn socket_path(self, path: impl Into<String>) -> Self {
         self.socket(DockerSocket::Unix(path.into()))
     }
@@ -125,7 +135,20 @@ impl<'a> ContainerSocketStreamBuilder<'a> {
             None => DockerApi::new(self.cli.api_socket_path()?),
         };
 
-        let env: Vec<String> = self.envs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let mut env: Vec<String> = self.envs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        if self.default_utf8_locale {
+            // An unreadable container must not cost the user their terminal.
+            let configured = container_env(&api, &self.container_id).await.unwrap_or_default();
+            let lookup = |name: &str| {
+                env.iter()
+                    .rev()
+                    .chain(&configured)
+                    .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=').map(str::to_owned))
+            };
+            if !has_utf8_locale(lookup) {
+                env.push(format!("{}={DEFAULT_LOCALE}", LocaleVar::Lang.name()));
+            }
+        }
         let mut create = serde_json::json!({
             "AttachStdin": self.attach_stdin,
             "AttachStdout": self.attach_stdout,
@@ -165,6 +188,17 @@ impl<'a> ContainerSocketStreamBuilder<'a> {
         let (reader, writer) = tokio::io::split(stream);
         Ok(ContainerSocketExecStream { reader, writer, exec })
     }
+}
+
+/// The `NAME=value` environment the container was created with.
+async fn container_env(api: &DockerApi, container: &str) -> DockerResult<Vec<String>> {
+    let inspect: serde_json::Value = api.get_json(&format!("/containers/{container}/json")).await?;
+    let env = inspect["Config"]["Env"].as_array();
+    Ok(env
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| pair.as_str().map(str::to_owned))
+        .collect())
 }
 
 /// What a terminal sends to its exec.

@@ -4,7 +4,8 @@ use laravel::http::{Json, StatusCode};
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
-use super::{administered, record};
+use super::administered;
+use crate::actions::terminal_audit::{self, TerminalTarget};
 use crate::http::dto::docker::docker_error;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::servers::OpenTerminalInput;
@@ -34,8 +35,8 @@ pub async fn store(
         terminal::open_container_session(&server, target.id.as_str(), user.id, cols, rows, form.shell.as_deref()).await
     }
     .await;
-    let error = opened.as_ref().err().cloned();
-    record(&user, &server, "server.docker_terminal_opened", &name, error).await;
+    let error = opened.as_ref().err().map(String::as_str);
+    terminal_audit::record(&user, &server, TerminalTarget::Container(&name), error).await;
 
     let (ticket, ws_port) =
         opened.map_err(|error| ApiError::response(StatusCode::BAD_GATEWAY, "terminal_failed", error))?;

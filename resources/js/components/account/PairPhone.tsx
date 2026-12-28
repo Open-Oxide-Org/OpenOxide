@@ -1,11 +1,14 @@
-import { RefreshCw } from 'lucide-react';
+import { CircleCheck, CircleX, RefreshCw } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { csrfToken } from '../../lib/csrfToken';
 import { errorMessage } from '../../lib/errorMessage';
 import { Button } from '../ui/button';
+import { PairingApproval, type PairingPhone } from './PairingApproval';
+import type { TokenScope } from './tokenScopes';
 
 interface Pairing {
+    id: number;
     code: string;
     qr_payload: string;
     panel_url: string;
@@ -19,13 +22,16 @@ const secondsUntil = (time: string) => Math.max(0, Math.ceil((new Date(time).get
 
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
-/** A one-use sign-in code for the phone app, asked for as soon as this is shown. */
-export function PairPhone() {
+const POLL_MS = 1000;
+
+/** A one-use sign-in code for the phone app, then the approval of whichever phone scans it. */
+export function PairPhone({ onConnected, onDone }: { onConnected: () => void; onDone: () => void }) {
     const [pairing, setPairing] = useState<Pairing>();
     const [left, setLeft] = useState(0);
     const [error, setError] = useState('');
     const [pending, setPending] = useState(false);
     const asked = useRef(false);
+    const [phone, setPhone] = useState<PairingPhone>();
 
     const generate = useCallback(async () => {
         setPending(true);
@@ -49,6 +55,7 @@ export function PairPhone() {
                 return;
             }
             const next: Pairing = await response.json();
+            setPhone(undefined);
             setPairing(next);
             setLeft(secondsUntil(next.expires_at));
         } catch {
@@ -65,13 +72,122 @@ export function PairPhone() {
         void generate();
     }, [generate]);
 
-    useEffect(() => {
-        if (!pairing) return;
-        const timer = setInterval(() => setLeft(secondsUntil(pairing.expires_at)), 1000);
-        return () => clearInterval(timer);
-    }, [pairing]);
+    // A claim restarts the clock, so the phone's deadline replaces the code's.
+    const deadline = phone?.expires_at ?? pairing?.expires_at;
 
-    const expired = !!pairing && left === 0;
+    useEffect(() => {
+        if (!deadline) return;
+        setLeft(secondsUntil(deadline));
+        const timer = setInterval(() => setLeft(secondsUntil(deadline)), 1000);
+        return () => clearInterval(timer);
+    }, [deadline]);
+
+    const id = pairing?.id;
+    const status = phone?.status ?? 'waiting';
+    const open = status === 'waiting' || status === 'claimed';
+    const connected = status === 'approved' || status === 'consumed';
+
+    useEffect(() => {
+        if (!id || !open) return;
+        let stopped = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const poll = async () => {
+            try {
+                const response = await fetch(`/settings/pairing-tokens/${id}/status`, {
+                    headers: { Accept: 'application/json' },
+                    cache: 'no-store',
+                });
+                if (response.ok) {
+                    const next: PairingPhone = await response.json();
+                    if (!stopped) setPhone(next);
+                }
+            } catch {
+                // The next poll tries again.
+            }
+            if (!stopped) timer = setTimeout(poll, POLL_MS);
+        };
+        timer = setTimeout(poll, POLL_MS);
+        return () => {
+            stopped = true;
+            clearTimeout(timer);
+        };
+    }, [id, open]);
+
+    useEffect(() => {
+        if (connected) onConnected();
+    }, [connected, onConnected]);
+
+    async function decide(action: 'approve' | 'deny', scopes?: TokenScope[]) {
+        setPending(true);
+        setError('');
+        try {
+            const response = await fetch(`/settings/pairing-tokens/${id}/${action}`, {
+                method: 'POST',
+                headers: {
+                    Accept: 'application/json',
+                    'Content-Type': 'application/json',
+                    'X-XSRF-TOKEN': csrfToken(),
+                },
+                body: JSON.stringify({ scopes }),
+            });
+            if (!response.ok) {
+                setError(errorMessage(await response.text()) ?? 'Could not answer the phone.');
+                return;
+            }
+            setPhone(await response.json());
+        } catch {
+            setError('Could not answer the phone.');
+        } finally {
+            setPending(false);
+        }
+    }
+
+    const expired = status === 'expired' || (!!pairing && open && left === 0);
+
+    const alert = error && (
+        <p role="alert" className="text-destructive">
+            {error}
+        </p>
+    );
+
+    if (phone && connected) {
+        return (
+            <Outcome icon={<CircleCheck className="size-10 text-success" />} title={`Connected: ${phone.device_name}`}>
+                <Button type="button" onClick={onDone}>
+                    Done
+                </Button>
+            </Outcome>
+        );
+    }
+
+    if (status === 'denied') {
+        return (
+            <Outcome
+                icon={<CircleX className="size-10 text-destructive" />}
+                title="Denied — phone was not granted access"
+            >
+                <Button type="button" variant="outline" disabled={pending} onClick={() => void generate()}>
+                    <RefreshCw /> New code
+                </Button>
+                {alert}
+            </Outcome>
+        );
+    }
+
+    if (phone && status === 'claimed' && !expired) {
+        return (
+            <div data-testid="pair-phone" className="flex flex-col items-center gap-3 text-xs leading-5">
+                <PairingApproval
+                    phone={phone}
+                    countdown={clock(left)}
+                    pending={pending}
+                    onAllow={(scopes) => void decide('approve', scopes)}
+                    onDeny={() => void decide('deny')}
+                />
+                {alert}
+            </div>
+        );
+    }
 
     return (
         <div data-testid="pair-phone" className="flex flex-col items-center gap-3 text-xs leading-5">
@@ -115,17 +231,12 @@ export function PairPhone() {
                 </Button>
             </div>
 
-            {error && (
-                <p role="alert" className="text-destructive">
-                    {error}
-                </p>
-            )}
+            {alert}
 
             {pairing && (
                 <>
                     <p className="text-center text-muted-foreground">
-                        In the OpenOxide app, tap Scan QR code. The phone signs itself in with{' '}
-                        <span className="text-foreground">{pairing.scopes.join(', ')}</span> access. Nothing to copy.
+                        In the OpenOxide app, tap Scan QR code. You then allow the phone here before it gets any access.
                     </p>
                     <p className="max-w-full text-center break-all text-muted-foreground">
                         Panel: <span className="font-mono">{pairing.panel_url}</span>
@@ -137,6 +248,21 @@ export function PairPhone() {
                     )}
                 </>
             )}
+        </div>
+    );
+}
+
+function Outcome({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
+    return (
+        <div
+            data-testid="pair-outcome"
+            className="flex animate-in flex-col items-center gap-3 py-8 text-center text-xs leading-5 duration-300 fade-in zoom-in-95"
+        >
+            {icon}
+            <p role="status" className="text-sm font-medium text-foreground">
+                {title}
+            </p>
+            {children}
         </div>
     );
 }

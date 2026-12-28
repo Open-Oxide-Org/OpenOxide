@@ -73,11 +73,15 @@ export function ServerCard({
     settingUp,
     onOpen,
     onContextMenu,
+    onPointerEnter,
+    onPointerLeave,
 }: {
     server: ServerCardData;
     settingUp: boolean;
     onOpen: () => void;
     onContextMenu: (e: MouseEvent) => void;
+    onPointerEnter?: () => void;
+    onPointerLeave?: () => void;
 }) {
     const address = `${server.username}@${server.host}:${server.port}`;
     const system =
@@ -87,7 +91,13 @@ export function ServerCard({
     const checkedAt = server.agent_status === 'connected' ? null : server.last_checked_at;
 
     return (
-        <div onClick={onOpen} onContextMenu={onContextMenu} className={cn(CARD_SURFACE, 'cursor-pointer')}>
+        <div
+            onClick={onOpen}
+            onContextMenu={onContextMenu}
+            onPointerEnter={onPointerEnter}
+            onPointerLeave={onPointerLeave}
+            className={cn(CARD_SURFACE, 'cursor-pointer')}
+        >
             <CardHeader
                 icon={
                     /* OsLogo is boxed for the table and detail sheet; the card shows it bare, like ServiceIcon. */

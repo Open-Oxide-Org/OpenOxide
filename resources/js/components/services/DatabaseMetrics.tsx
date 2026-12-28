@@ -19,7 +19,7 @@ import {
     ENGINES,
     useDatabaseSource,
 } from './databaseSource';
-import type { StudioTargetState } from './DatabaseStudioTab';
+import type { StudioTargetState } from './studio/target';
 import { EmptyState } from './ServiceMonitoringTab';
 import type { ServiceDetail } from './types';
 

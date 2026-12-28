@@ -147,6 +147,74 @@ impl Engine {
         }
         command
     }
+
+    /// Adds the flags that make the database record slow queries. Anything the user set stays
+    /// as written, and only images known to take these flags are touched.
+    pub(super) fn with_query_insights(self, image: &str, mut command: Vec<String>) -> Vec<String> {
+        let (program, images, flags): (_, &[&str], &[InsightFlag]) = match self {
+            // A preload list on the command line replaces the image's own, which TimescaleDB,
+            // Supabase and the like depend on.
+            Self::Postgres => (
+                "postgres",
+                &["postgres", "pgvector/pgvector", "postgis/postgis"],
+                &[InsightFlag::PreloadStatements],
+            ),
+            Self::Mongo => ("mongod", &["mongo"], &[InsightFlag::Profile, InsightFlag::SlowMs]),
+            _ => return command,
+        };
+        let takes_flags = command
+            .first()
+            .is_none_or(|word| word == program || word.starts_with('-'));
+        // A configuration file of the user's own may hold these settings, and flags would override it.
+        let configured = command.iter().any(|word| {
+            word == "-f" || word.starts_with("--config") || word.contains("config_file=") || word.starts_with("-D")
+        });
+        if !takes_flags || configured || !images.contains(&repository(image)) {
+            return command;
+        }
+        let missing: Vec<_> = flags.iter().filter(|flag| !flag.is_set(&command)).collect();
+        command.extend(missing.into_iter().flat_map(|flag| flag.args()).map(String::from));
+        command
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InsightFlag {
+    PreloadStatements,
+    Profile,
+    SlowMs,
+}
+
+impl InsightFlag {
+    fn args(self) -> [&'static str; 2] {
+        match self {
+            Self::PreloadStatements => ["-c", "shared_preload_libraries=pg_stat_statements"],
+            Self::Profile => ["--profile", "1"],
+            Self::SlowMs => ["--slowms", "100"],
+        }
+    }
+
+    fn is_set(self, command: &[String]) -> bool {
+        command.iter().any(|word| match self {
+            // `-c name=`, `-cname=`, `--name=` and `--with-dashes=` all set it.
+            Self::PreloadStatements => word
+                .to_ascii_lowercase()
+                .replace('-', "_")
+                .contains("shared_preload_libraries"),
+            Self::Profile | Self::SlowMs => word.split('=').next() == Some(self.args()[0]),
+        })
+    }
+}
+
+/// `image` without its registry host, `library/` namespace, tag and digest.
+fn repository(image: &str) -> &str {
+    let name = image.split('@').next().unwrap_or(image);
+    let name = match name.split_once('/') {
+        Some((host, rest)) if host.contains(['.', ':']) || host == "localhost" => rest,
+        _ => name,
+    };
+    let name = name.split(':').next().unwrap_or(name);
+    name.strip_prefix("library/").unwrap_or(name)
 }
 
 const PG_PARENT: &str = "/var/lib/postgresql";

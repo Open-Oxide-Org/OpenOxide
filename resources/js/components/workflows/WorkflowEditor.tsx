@@ -44,6 +44,7 @@ import {
     type WorkflowRun,
     type WorkflowTrigger,
 } from './types';
+import { useRevealNewNode } from './useRevealNewNode';
 
 const nodeTypes = { workflow: WorkflowNodeCard };
 
@@ -349,6 +350,7 @@ function EditorInner({
     const menuOpen = useRef(false);
     const openIdRef = useRef<string | null>(null);
     openIdRef.current = openId;
+    const { reveal, highlightedId } = useRevealNewNode(nodes, openId);
 
     // Re-fit once the container has resized so nodes and edges fill the new canvas.
     const firstExpand = useRef(true);
@@ -392,6 +394,7 @@ function EditorInner({
         () =>
             nodes.map((node) => ({
                 ...node,
+                className: node.id === highlightedId ? 'workflow-node-new' : undefined,
                 data: {
                     ...node.data,
                     title: node.data.config.kind === 'trigger' ? TRIGGER_META[trigger.kind].label : undefined,
@@ -404,7 +407,7 @@ function EditorInner({
                     status: statuses[node.id],
                 },
             })),
-        [nodes, statuses, trigger.kind],
+        [nodes, statuses, trigger.kind, highlightedId],
     );
 
     // An edge into the node a run is on flows, so the path the run takes is visible.
@@ -456,8 +459,14 @@ function EditorInner({
             0,
             lookups,
         );
-        setNodes((current) => [...current, node]);
+        // Only the new step stays selected, so Delete cannot take an earlier selection with it.
+        setNodes((current) => [
+            ...current.map((other) => ({ ...other, selected: false })),
+            { ...node, selected: true },
+        ]);
+        setEdges((current) => current.map((edge) => ({ ...edge, selected: false })));
         setOpenId(id);
+        reveal(id);
     };
 
     const updateConfig = (config: NodeConfig) =>

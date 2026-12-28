@@ -13,14 +13,14 @@ use crate::events::{DeploymentFinished, ServiceDown};
 use crate::jobs::deploy_log::{self, DeployLog};
 use crate::models::{
     Deployment, DeploymentStatus, Environment, Project, Registry, Server, Service, ServiceKind, ServiceMount,
-    ServicePort, ServiceStatus,
+    ServicePatch, ServicePort, ServiceStatus,
 };
 use crate::services::deploy::swarm::distribute::attach_registry;
 use crate::services::deploy::swarm::execute::{Host, SwarmDeploy, dropped_out};
 use crate::services::deploy::{
-    Access, RepositoryAuth, Swap, abandon_compose, abandon_rollout, abandon_swarm, apply_options, execute,
-    execute_swarm, generate_password, is_serving, needs_password, registry_sign_in, released, resolve_auth,
-    secret_values,
+    Access, PatchPath, PatchSet, PlannedPatch, RepositoryAuth, Swap, abandon_compose, abandon_rollout, abandon_swarm,
+    apply_options, execute, execute_swarm, generate_password, is_serving, needs_password, registry_sign_in, released,
+    resolve_auth, secret_values,
 };
 pub use crate::services::deploy::{
     ComposePlan, ComposeSource, ContainerPlan, DeployPlan, Publish, Readiness, RegistryLogin, Released, compose_plan,
@@ -55,6 +55,17 @@ struct Outcome {
     released: Released,
     logs: String,
     error: Option<String>,
+    patches: Option<Patched>,
+}
+
+/// What a successful deployment keeps about its patches.
+struct Patched {
+    /// Files now in the checkout; `None` when this deployment did not touch it.
+    written: Option<Vec<String>>,
+    snapshot: Option<String>,
+    count: i32,
+    /// Repository blobs to remember on patches that had none.
+    seen: Vec<(u64, String)>,
 }
 
 enum Stopped {
@@ -63,7 +74,7 @@ enum Stopped {
 }
 
 /// The manager that runs the service's cluster commands and where its tasks may run.
-async fn cluster_route(service: &Service, server: &Server) -> Result<ClusterRoute, String> {
+pub(crate) async fn cluster_route(service: &Service, server: &Server) -> Result<ClusterRoute, String> {
     let mut route = match swarm::resolve(server).await {
         Ok(route) => route,
         // A manager that left its cluster is otherwise reported as a lost quorum.
@@ -131,6 +142,7 @@ async fn deploy(
         released: Released::default(),
         logs: error.clone(),
         error: Some(error),
+        patches: None,
     };
     let Some(server_id) = service.server_id else {
         return Ok(Some(refused(NO_SERVER.to_string())));
@@ -162,15 +174,9 @@ async fn deploy(
         .get()
         .await?;
     let owner = Project::query().find_or_fail(service.project_id).await?.user_id;
-    let rollback = match rollback_of {
+    let source = match rollback_of {
         Some(id) => match Deployment::find(id).await? {
-            Some(source) if source.service_id == service.id => Some(Released {
-                image_ref: source.image_ref,
-                compose_snapshot: source.compose_snapshot,
-                commit_sha: source.commit_sha,
-                runtime: None,
-                swarm: None,
-            }),
+            Some(source) if source.service_id == service.id => Some(source),
             _ => {
                 return Ok(Some(refused(
                     "The deployment to roll back to no longer exists.".to_string(),
@@ -178,6 +184,17 @@ async fn deploy(
             }
         },
         None => None,
+    };
+    let rollback = source.as_ref().map(|source| Released {
+        image_ref: source.image_ref.clone(),
+        compose_snapshot: source.compose_snapshot.clone(),
+        commit_sha: source.commit_sha.clone(),
+        runtime: None,
+        swarm: None,
+    });
+    let patches = match load_patches(service, source.as_ref()).await? {
+        Ok(patches) => patches,
+        Err(error) => return Ok(Some(refused(error))),
     };
     let preparing = async {
         let (env_text, vault_secrets) = vault::resolve_references(owner, env_text).await?;
@@ -193,6 +210,15 @@ async fn deploy(
         if let Some(release) = &rollback {
             plan = plan.rolled_back(release)?;
         }
+        let mut patch_secrets = Vec::new();
+        if let Some(set) = plan.patches_mut() {
+            patch_secrets.extend(patches.apply.iter().flat_map(PlannedPatch::secrets));
+            *set = PatchSet::new(patches.apply, patches.written_before);
+        }
+        if let DeployPlan::Compose(compose) = &mut plan {
+            patch_secrets.extend(patches.previous.iter().flat_map(PlannedPatch::secrets));
+            compose.previous_patches = patches.previous;
+        }
         let auth = resolve_auth(service, &plan).await?;
         let control = Host::connect(route.control.clone()).await?;
         let via = match control.link.route() {
@@ -202,6 +228,7 @@ async fn deploy(
         let mut secrets = secret_values(service, &env_text);
         secrets.extend(vault_secrets.into_iter().filter(|secret| secret.len() >= 3));
         secrets.extend(registry.iter().map(|registry| registry.password.expose().to_string()));
+        secrets.extend(patch_secrets);
         Ok::<_, String>((plan, auth, registry, control, via, secrets))
     };
     let prepared = tokio::time::timeout_at(deadline, preparing)
@@ -217,6 +244,17 @@ async fn deploy(
     secrets.extend(auth.iter().flat_map(RepositoryAuth::secrets));
     let mut log = DeployLog::new(deployment_id, secrets).for_user(owner);
     log.step(format!("Deploying via {via}")).await;
+    if let Some(note) = patches.note {
+        log.step(note).await;
+    }
+    // Recorded before anything is written, so a crash cannot lose track of a file.
+    if let Some(set) = plan.patches() {
+        remember_paths(
+            service.id,
+            set.owned().iter().map(|path| path.as_str().to_string()).collect(),
+        )
+        .await?;
+    }
     let swap = Swap::default();
     // Dropping the deploy future stops further steps and kills the local command or SSH client...
     let result = tokio::select! {
@@ -356,6 +394,24 @@ async fn deploy(
             Ok(released) => (released, None),
             Err(error) => (Released::default(), Some(log.redact(&error))),
         };
+        let patched = match (&error, plan.patches(), &source) {
+            (Some(_), ..) => None,
+            (None, Some(set), _) => Some(Patched {
+                written: Some(set.writes().iter().map(|path| path.as_str().to_string()).collect()),
+                snapshot: PlannedPatch::snapshot(&set.apply, matches!(plan, DeployPlan::Compose(_))),
+                count: i32::try_from(set.apply.len()).unwrap_or(i32::MAX),
+                // A rollback runs an older commit, whose blobs are not what a patch was written for.
+                seen: if source.is_none() { set.seen_blobs() } else { Vec::new() },
+            }),
+            // An image rollback runs what was already patched.
+            (None, None, Some(source)) if matches!(plan, DeployPlan::Release { .. }) => Some(Patched {
+                written: None,
+                snapshot: source.patches_snapshot.as_ref().map(|kept| kept.as_str().to_string()),
+                count: source.patch_count,
+                seen: Vec::new(),
+            }),
+            (None, None, _) => None,
+        };
         match &error {
             Some(error) => log.output(error),
             None => log.replace_heading("==> Deploying via", "==> Deployed via"),
@@ -364,8 +420,100 @@ async fn deploy(
             released,
             logs: log.contents(),
             error,
+            patches: patched,
         }
     }))
+}
+
+struct LoadedPatches {
+    apply: Vec<PlannedPatch>,
+    written_before: Vec<PatchPath>,
+    previous: Vec<PlannedPatch>,
+    note: Option<String>,
+}
+
+/// The patches this deployment applies: the saved ones, or for a rollback the ones its source ran
+/// with. The inner error fails the deployment with a message.
+async fn load_patches(
+    service: &Service,
+    source: Option<&Deployment>,
+) -> laravel::Result<Result<LoadedPatches, String>> {
+    let mut loaded = LoadedPatches {
+        apply: Vec::new(),
+        written_before: service
+            .patched_paths
+            .iter()
+            .flat_map(|paths| paths.iter())
+            .filter_map(|path| PatchPath::parse(path).ok())
+            .collect(),
+        previous: Vec::new(),
+        note: None,
+    };
+    if !service.takes_patches() {
+        return Ok(Ok(loaded));
+    }
+    let apply = match source {
+        Some(source) => match (&source.patches_snapshot, service.kind) {
+            (Some(kept), ServiceKind::Compose) => PlannedPatch::from_snapshot(kept.as_str()),
+            _ => Ok(Vec::new()),
+        },
+        None => ServicePatch::query()
+            .filter(ServicePatch::service_id.eq(service.id) & ServicePatch::enabled.eq(true))
+            .order_by(ServicePatch::path.asc())
+            .get()
+            .await?
+            .iter()
+            .map(PlannedPatch::of)
+            .collect(),
+    };
+    loaded.apply = match apply {
+        Ok(apply) => apply,
+        Err(error) => return Ok(Err(error)),
+    };
+    if service.kind == ServiceKind::Compose {
+        let running = Deployment::query()
+            .filter(Deployment::service_id.eq(service.id) & Deployment::status.eq(DeploymentStatus::Succeeded))
+            .order_by(Deployment::id.desc())
+            .first()
+            .await?;
+        if let Some(kept) = running.and_then(|running| running.patches_snapshot) {
+            match PlannedPatch::from_snapshot(kept.as_str()) {
+                Ok(previous) => loaded.previous = previous,
+                Err(error) => loaded.note = Some(format!("Warning: {error} A restore would be unpatched.")),
+            }
+        }
+    }
+    Ok(Ok(loaded))
+}
+
+async fn remember_paths(service_id: u64, paths: Vec<String>) -> laravel::Result<()> {
+    let mut service = Service::query().find_or_fail(service_id).await?;
+    let paths = (!paths.is_empty()).then_some(paths);
+    if service.patched_paths.as_deref() != paths.as_ref() {
+        update!(service { patched_paths: paths }).await?;
+    }
+    Ok(())
+}
+
+async fn keep_patches(service_id: u64, deployment_id: u64, patched: Patched) -> laravel::Result<()> {
+    if let Some(written) = patched.written {
+        remember_paths(service_id, written).await?;
+    }
+    for (id, blob) in patched.seen {
+        if let Some(mut patch) = ServicePatch::find(id).await?
+            && patch.base_blob.is_none()
+        {
+            update!(patch { base_blob: Some(blob) }).await?;
+        }
+    }
+    if let Some(mut deployment) = Deployment::find(deployment_id).await? {
+        update!(deployment {
+            patches_snapshot: patched.snapshot.as_deref(),
+            patch_count: patched.count,
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// The credentials of the registry chosen for the service, which only its owner may use.
@@ -448,7 +596,13 @@ impl DeployService {
             deadline,
         ))
         .await?;
-        let Some(Outcome { released, logs, error }) = outcome else {
+        let Some(Outcome {
+            released,
+            logs,
+            error,
+            patches,
+        }) = outcome
+        else {
             return Ok(());
         };
 
@@ -471,6 +625,9 @@ impl DeployService {
             }
             keep_swarm_record(&service, deployment_id, &released).await?;
             keep_release(deployment_id, service.kind, released).await?;
+            if let Some(patched) = patches {
+                keep_patches(service.id, deployment_id, patched).await?;
+            }
         }
         announce(&service, deployment_id, final_status, summary, serving).await;
 

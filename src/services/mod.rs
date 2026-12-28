@@ -28,3 +28,4 @@ pub mod topology;
 pub mod update;
 pub mod urls;
 pub mod vault;
+pub mod wireguard;

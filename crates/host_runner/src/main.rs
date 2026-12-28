@@ -1,6 +1,5 @@
 use agent_grpc::AgentServiceServer;
 use host_runner::capabilities::exec::Policy;
-use host_runner::capabilities::toolbox::Toolbox;
 use host_runner::listen::{paced, require_auth};
 use host_runner::metrics_recorder;
 use host_runner::metrics_store::MetricsStore;
@@ -40,15 +39,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(sock) = std::env::var("OPENOXIDE_DOCKER_SOCKET") {
         policy.unix_sockets.insert(0, sock.into());
     }
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == update::SWAP_COMMAND) {
         let outcome = update::run_swap(&args[1..]).await?;
         tracing::info!(?outcome, "update finished");
         return Ok(());
-    }
-    policy.toolbox = Toolbox::from_settings(&mut args, |key| std::env::var(key).ok())?;
-    if let Some(toolbox) = &policy.toolbox {
-        tracing::info!(container = %toolbox.container, image = %toolbox.image, "toolbox mode");
     }
     let config = HostConfig {
         allow_shell: env("OPENOXIDE_ALLOW_SHELL", "0") == "1",
@@ -60,9 +55,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Hashes this binary once, before any RPC needs it on the async thread.
     tokio::task::spawn_blocking(build_version).await?;
     let history = record_metrics(policy.clone());
-    let toolbox = policy.toolbox.is_some();
     let mut host = HostService::new(policy, config).with_history(history);
-    if let Some(layout) = updatable(toolbox) {
+    if let Some(layout) = updatable() {
         host = host.with_updater(layout, Arc::new(Systemd));
     }
     let svc = Arc::new(host);
@@ -153,12 +147,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Self-update needs the systemd install this binary is run from: a container or a build run by
 /// hand has nothing to restart it.
-fn updatable(toolbox: bool) -> Option<Layout> {
+fn updatable() -> Option<Layout> {
     let installed = Path::new("/usr/local/bin/openoxide-host");
     let running = std::env::current_exe().ok()?;
     // Only a tunnel dialed by the new build confirms it, so a host without one would always roll back.
     let dials = !env("OPENOXIDE_TUNNEL_URL", "").is_empty();
-    (dials && !toolbox && running == installed && Path::new("/run/systemd/system").is_dir()).then(|| Layout {
+    (dials && running == installed && Path::new("/run/systemd/system").is_dir()).then(|| Layout {
         binary: installed.into(),
         marker: Path::new(&env("OPENOXIDE_DATA_DIR", "/var/lib/openoxide")).join("update.confirmed"),
     })

@@ -10,6 +10,7 @@ pub mod exists;
 pub mod move_to;
 pub mod read;
 pub mod replace;
+pub mod symlink;
 #[cfg(test)]
 mod tests;
 pub mod verify;
@@ -25,6 +26,7 @@ pub use exists::FileExistsBuilder;
 pub use move_to::FileMoveBuilder;
 pub use read::FileReadBuilder;
 pub use replace::FileReplaceBuilder;
+pub use symlink::FileSymlinkBuilder;
 pub use verify::{FileContainsLineBuilder, FileSha256Builder};
 pub use write::FileWriteBuilder;
 pub use write_stdin::FileStdinWriteBuilder;

@@ -295,11 +295,55 @@ trap '[ -n "$err_cmd" ] || { err_line=$LINENO; err_cmd=$BASH_COMMAND; }' ERR
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required: $2"; }
 random() { openssl rand -hex "$1" 2>/dev/null || head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
+# Keep in step with `HostTool` in crates/platform/src/utils/setup/tools.rs.
+nixpacks_version=1.41.0
+railpack_version=0.15.4
+pack_version=0.39.1
+
+# Unpacks the one binary "$2" of the release archive "$1" into /usr/local/bin.
+download_tool() {
+    command -v "$2" >/dev/null 2>&1 && return 0
+    local archive="$tmp_dir/$2.tgz"
+    curl -fsSL "$1" -o "$archive" && $sudo tar -xzf "$archive" -C /usr/local/bin --no-same-owner "$2" \
+        || warn "could not install $2; the panel installs it when a command needs it"
+}
+
+# Installs whatever the host agent runs that this machine lacks. A failure here does not stop enrollment.
+install_host_tools() {
+    local tool package pm="" missing=()
+    for tool in git ssh openssl tar unzip rclone; do
+        command -v "$tool" >/dev/null 2>&1 && continue
+        package="$tool"
+        [ "$tool" != ssh ] || { command -v apt-get >/dev/null 2>&1 && package=openssh-client || package=openssh-clients; }
+        missing+=("$package")
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        if command -v apt-get >/dev/null 2>&1; then
+            pm="env DEBIAN_FRONTEND=noninteractive apt-get"
+            $sudo $pm update || true
+        elif command -v dnf >/dev/null 2>&1; then pm=dnf
+        fi
+        for package in "${missing[@]}"; do
+            if [ -z "$pm" ]; then warn "install $package yourself"; continue; fi
+            # RHEL and its rebuilds only carry rclone in EPEL.
+            $sudo $pm install -y "$package" \
+                || { [ "$package" = rclone ] && $sudo $pm install -y epel-release && $sudo $pm install -y rclone; } \
+                || warn "could not install $package"
+        done
+    fi
+    local musl="$arch-unknown-linux-musl" rail="$arch" suffix=""
+    if [ "$arch" = aarch64 ]; then rail=arm64; suffix=-arm64; fi
+    local github=https://github.com
+    download_tool "$github/railwayapp/nixpacks/releases/download/v$nixpacks_version/nixpacks-v$nixpacks_version-$musl.tar.gz" nixpacks
+    download_tool "$github/railwayapp/railpack/releases/download/v$railpack_version/railpack-v$railpack_version-$rail-unknown-linux-musl.tar.gz" railpack
+    download_tool "$github/buildpacks/pack/releases/download/v$pack_version/pack-v$pack_version-linux$suffix.tgz" pack
+}
+
 # Enrolls this machine as a server of an existing panel. DESTDIR stages the files under another root
 # and leaves systemd alone, for packaging and tests.
 install_agent() {
     local dest="${DESTDIR:-}" sudo="" arch
-    step_total=5
+    step_total=6
     [ -z "$dest" ] || step_total=4
     step "Checking system requirements"
     [ "$(uname -s)" = Linux ] || die "the host agent supports Linux only"
@@ -347,6 +391,12 @@ install_agent() {
         || die "could not download openoxide-host; create a new join token and retry"
     echo "$(bundle_value SHA256)  $tmp/openoxide-host" | sha256sum -c - >/dev/null || die "sha256 verification failed"
     step_done "sha256 verified"
+
+    if [ -z "$dest" ]; then
+        step "Installing host tools"
+        install_host_tools
+        step_done
+    fi
 
     step "Installing openoxide-host"
     $sudo mkdir -p "$dest/usr/local/bin" "$dest/etc/openoxide/certs" "$dest/etc/systemd/system" \

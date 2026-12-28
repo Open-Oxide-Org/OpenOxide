@@ -238,6 +238,7 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
     // Taken before the server row is updated; a revocation during the handshake differs from it.
     let credential = super::bearer_token(&server);
     let (replaced_tx, mut replaced) = oneshot::channel();
+    let transition = registry.transition(server.id).await;
     let link = registry.register_grpc(
         server.id,
         GrpcConn {
@@ -260,6 +261,7 @@ pub async fn run_session(server: Server, mut client: Client, instance_hint: Stri
     if let Err(error) = session.mark_connected().await {
         tracing::warn!(%error, "Could not record host_runner connection");
     }
+    drop(transition);
 
     let (events_tx, mut events) = mpsc::channel::<Event>(64);
     spawn_heartbeat(client.clone(), events_tx.clone());

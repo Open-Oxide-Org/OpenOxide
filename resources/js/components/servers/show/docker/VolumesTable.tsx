@@ -61,6 +61,7 @@ function volumeDetail(volume: DockerVolume | undefined, id: string): string {
 export function VolumesTable({
     server,
     active,
+    preload,
     toolbar,
     header,
     titleSlot,
@@ -71,6 +72,7 @@ export function VolumesTable({
     const { result, loading, reload } = useInspection<DockerList<DockerVolume>>(
         `/servers/${server.id}/docker/volumes`,
         active,
+        { preload, revalidate: true },
     );
     const sizes = useVolumeSizes(server.id, active, reload);
     const changes = useDockerChanges(server.id, reload);

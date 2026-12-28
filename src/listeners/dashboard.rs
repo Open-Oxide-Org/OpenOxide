@@ -5,7 +5,7 @@ use crate::events::{DashboardInvalidated, DashboardScope};
 use crate::models::{
     AuditLog, Certificate, CertificateRenewal, Deployment, Destination, Environment, GitProvider, MailProvider,
     NotificationChannel, Project, Registry, Schedule, Server, Service, ServiceBackup, ServiceDomain, ServiceMount,
-    ServicePort, ServiceRedirect, ServiceSecurity, SshKey, Tag, User, VaultProvider,
+    ServicePatch, ServicePort, ServiceRedirect, ServiceSecurity, SshKey, Tag, User, VaultProvider, WireguardNetwork,
 };
 
 macro_rules! invalidate_on {
@@ -34,6 +34,7 @@ macro_rules! invalidate_owned {
 
 invalidate_writes!(Project, [Created => project_created, Deleted => project_deleted], |row| DashboardInvalidated::new(row.user_id, DashboardScope::Projects, Some(row.id)).for_project(row.id).after_commit());
 invalidate_owned!(Server, Servers, Created => server_created, Deleted => server_deleted);
+invalidate_owned!(WireguardNetwork, Networks, Created => wireguard_network_created, Updated => wireguard_network_updated, Deleted => wireguard_network_deleted);
 invalidate_owned!(Certificate, Certificates, Created => certificate_created, Updated => certificate_updated, Deleted => certificate_deleted);
 invalidate_owned!(Tag, Tags, Created => tag_created, Updated => tag_updated, Deleted => tag_deleted);
 invalidate_owned!(SshKey, SshKeys, Created => ssh_key_created, Updated => ssh_key_updated, Deleted => ssh_key_deleted);
@@ -49,6 +50,7 @@ invalidate_writes!(Deployment, [Created => deployment_created, Deleted => deploy
 invalidate_writes!(ServiceBackup, [Created => service_backup_created, Updated => service_backup_updated, Deleted => service_backup_deleted], |row| invalidate_service_resource(row.service_id, DashboardScope::Backups, row.id));
 invalidate_writes!(ServiceDomain, [Created => service_domain_created, Updated => service_domain_updated, Deleted => service_domain_deleted], |row| invalidate_service_resource(row.service_id, DashboardScope::Services, row.service_id));
 invalidate_writes!(ServiceMount, [Created => service_mount_created, Updated => service_mount_updated, Deleted => service_mount_deleted], |row| invalidate_service_resource(row.service_id, DashboardScope::Services, row.service_id));
+invalidate_writes!(ServicePatch, [Created => service_patch_created, Updated => service_patch_updated, Deleted => service_patch_deleted], |row| invalidate_service_resource(row.service_id, DashboardScope::Services, row.service_id));
 invalidate_writes!(ServicePort, [Created => service_port_created, Updated => service_port_updated, Deleted => service_port_deleted], |row| invalidate_service_resource(row.service_id, DashboardScope::Services, row.service_id));
 invalidate_writes!(ServiceRedirect, [Created => service_redirect_created, Updated => service_redirect_updated, Deleted => service_redirect_deleted], |row| invalidate_service_resource(row.service_id, DashboardScope::Services, row.service_id));
 invalidate_writes!(ServiceSecurity, [Created => service_security_created, Updated => service_security_updated, Deleted => service_security_deleted], |row| invalidate_service_resource(row.service_id, DashboardScope::Services, row.service_id));

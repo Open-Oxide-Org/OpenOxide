@@ -172,7 +172,6 @@ impl EnvFile {
     /// What must be masked in a log: each value under a sensitive or non-trivial name, and every
     /// line of a value that spans several, since logs are printed line by line.
     pub fn secrets(&self) -> Vec<String> {
-        let unquote = |value: &str| value.trim().trim_matches(['"', '\'']).to_string();
         let mut secrets = Vec::new();
         for entry in &self.entries {
             // An overridden line is still in the file, which a build or compose may print.
@@ -353,20 +352,26 @@ fn is_sensitive(key: &str) -> bool {
     .any(|marker| key.contains(marker))
 }
 
-/// Every value that must never reach a deployment log.
-pub(crate) fn secret_values(service: &Service, env_text: &str) -> Vec<String> {
-    let unquote = |value: &str| value.trim().trim_matches(['"', '\'']).to_string();
-    // Compose files may spell values inline, as `KEY: value` or `- KEY=value`.
-    let inline = service
-        .compose_yaml
-        .iter()
-        .flat_map(|yaml| yaml.lines())
+/// Sensitive values written inline in a file, as `KEY: value` or `- KEY=value`.
+pub(crate) fn inline_secrets(text: &str) -> impl Iterator<Item = String> {
+    text.lines()
         .filter_map(|line| {
             let line = line.trim().trim_start_matches("- ").trim_matches(['"', '\'']);
             line.split_once(['=', ':'])
         })
         .filter(|(key, _)| is_sensitive(key))
-        .map(|(_, value)| unquote(value));
+        .map(|(_, value)| unquote(value))
+        .filter(|value| value.len() >= 3)
+}
+
+fn unquote(value: &str) -> String {
+    value.trim().trim_matches(['"', '\'']).to_string()
+}
+
+/// Every value that must never reach a deployment log.
+pub(crate) fn secret_values(service: &Service, env_text: &str) -> Vec<String> {
+    // Compose files may spell values inline, as `KEY: value` or `- KEY=value`.
+    let inline = service.compose_yaml.iter().flat_map(|yaml| inline_secrets(yaml));
     let env = EnvFile::parse(env_text).secrets().into_iter();
     let password = service
         .db_password_encrypted

@@ -15,11 +15,20 @@ use crate::http::dto::errors::ApiError;
 use crate::jobs::deploy_service::{ComposePlan, compose_plan, container_name};
 use crate::models::{Deployment, DeploymentStatus, Service, ServiceKind, ServiceStatus, User};
 use crate::services::deploy::swarm::settings::ModeKind;
-use crate::services::deploy::{restart_stack, stack_services};
+use crate::services::deploy::{
+    has_stale_network_container, is_stale_network_error, recreate_on_current_network, restart_stack, stack_services,
+};
 use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
 
 pub(crate) const CONTAINER_TIMEOUT: Duration = Duration::from_secs(60);
+/// `up` waits for `depends_on` health checks; this stays inside the two minute operation lock.
+const RECREATE_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// What an operation did beyond what was asked, for the person who asked.
+pub(crate) type Notice = Option<&'static str>;
+
+const RECREATED: &str = "Containers were attached to a deleted Docker network, so they were recreated on the current one. Volumes were kept.";
 
 pub(crate) fn host_unavailable(message: &str) -> laravel::Error {
     ApiError::response(StatusCode::CONFLICT, "host_unavailable", message)
@@ -42,7 +51,7 @@ pub(crate) enum ContainerOperation {
 
 impl ContainerOperation {
     /// A compose stack is addressed as its project; everything else is one named container.
-    async fn run(self, executor: &ServerExecutor, service: &Service) -> laravel::Result<()> {
+    async fn run(self, executor: &ServerExecutor, service: &Service) -> laravel::Result<Notice> {
         let docker = executor.docker(CONTAINER_TIMEOUT);
         let action = match self {
             Self::Start => "start",
@@ -51,7 +60,7 @@ impl ContainerOperation {
         };
         if service.on_swarm() && service.kind != ServiceKind::Compose {
             let stack = crate::services::deploy::swarm::stack_name(service.id as i64);
-            return match self {
+            let done = match self {
                 Self::Start => {
                     let replicas = u32::try_from(service.desired_replicas().max(1)).unwrap_or(u32::MAX);
                     scale_swarm(&docker, service, &stack, replicas, action).await
@@ -62,12 +71,13 @@ impl ContainerOperation {
                     .await
                     .map_err(|error| remote_failed(action, error)),
             };
+            return done.map(|()| None);
         }
         let result = if service.kind == ServiceKind::Compose {
             let stack = stack(service)?;
             // Swarm has no stop: removing the stack is how it stops, and a deploy brings it back.
             if stack.stack {
-                return match self {
+                let done = match self {
                     Self::Start => Err(deploy_to_start()),
                     Self::Stop => docker
                         .stacks()
@@ -80,22 +90,14 @@ impl ContainerOperation {
                         .await
                         .map_err(|error| remote_failed(action, error)),
                 };
+                return done.map(|()| None);
+            }
+            if !matches!(self, Self::Stop) {
+                return self.run_compose(executor, &stack, action).await;
             }
             let compose = docker.compose();
-            match self {
-                Self::Start => {
-                    let start = compose.start().project(stack.project);
-                    start.file(stack.file).env_file(stack.env_path).run().await
-                }
-                Self::Stop => {
-                    let stop = compose.stop().project(stack.project);
-                    stop.file(stack.file).env_file(stack.env_path).run().await
-                }
-                Self::Restart => {
-                    let restart = compose.restart(Vec::<String>::new()).project(stack.project);
-                    restart.file(stack.file).env_file(stack.env_path).run().await
-                }
-            }
+            let stop = compose.stop().project(stack.project);
+            stop.file(stack.file).env_file(stack.env_path).run().await
         } else {
             let container = docker.container(container_name(service.id));
             match self {
@@ -104,7 +106,56 @@ impl ContainerOperation {
                 Self::Restart => container.restart().run().await,
             }
         };
-        result.map(drop).map_err(|error| remote_failed(action, error))
+        result.map(|_| None).map_err(|error| remote_failed(action, error))
+    }
+
+    /// Starts or restarts a compose project, recreating it when Docker cannot because its network is gone.
+    async fn run_compose(self, executor: &ServerExecutor, plan: &ComposePlan, action: &str) -> laravel::Result<Notice> {
+        let docker = executor.docker(CONTAINER_TIMEOUT);
+        let attempt = async || {
+            let compose = docker.compose();
+            if let Self::Start = self {
+                let start = compose.start().project(&plan.project);
+                start.file(&plan.file).env_file(&plan.env_path).run().await
+            } else {
+                let restart = compose.restart(Vec::<String>::new()).project(&plan.project);
+                restart.file(&plan.file).env_file(&plan.env_path).run().await
+            }
+        };
+
+        if !has_stale_network_container(&docker, plan).await {
+            match attempt().await {
+                Ok(_) => return Ok(None),
+                // Compose may report a dependency failure instead of the daemon's network error.
+                Err(error)
+                    if !is_stale_network_error(&error.to_string())
+                        && !has_stale_network_container(&docker, plan).await =>
+                {
+                    return Err(remote_failed(action, error));
+                }
+                Err(_) => {}
+            }
+        }
+
+        tracing::warn!(project = %plan.project, "recreating compose containers attached to a deleted Docker network");
+        let failed = |error: ExecError| {
+            ApiError::response(
+                StatusCode::BAD_GATEWAY,
+                "remote_failed",
+                format!(
+                    "docker {action} failed: containers are attached to a deleted Docker network, \
+                     and recreating them with docker compose up failed: {error}"
+                ),
+            )
+        };
+        recreate_on_current_network(&executor.docker(RECREATE_TIMEOUT), plan)
+            .await
+            .map_err(failed)?;
+        // `up` leaves healthy containers running, which a restart was asked to cycle.
+        if let Self::Restart = self {
+            attempt().await.map_err(failed)?;
+        }
+        Ok(Some(RECREATED))
     }
 }
 
@@ -170,7 +221,7 @@ pub(crate) async fn operate_container(
     executor: &ServerExecutor,
     operation: ContainerOperation,
     status: ServiceStatus,
-) -> laravel::Result<()> {
+) -> laravel::Result<Notice> {
     let busy = || {
         ApiError::response(
             StatusCode::CONFLICT,
@@ -188,9 +239,9 @@ pub(crate) async fn operate_container(
             if deploying {
                 return Err(busy());
             }
-            operation.run(executor, service).await?;
+            let notice = operation.run(executor, service).await?;
             update!(service { status: status }).await?;
-            Ok(())
+            Ok(notice)
         })
         .await?
         .ok_or_else(busy)
@@ -222,8 +273,10 @@ pub async fn start(user: &User, service_id: u64) -> laravel::Result<Service> {
     operate(user, service_id, ContainerOperation::Start, ServiceStatus::Running).await
 }
 
-pub async fn restart(user: &User, service_id: u64) -> laravel::Result<Service> {
-    operate(user, service_id, ContainerOperation::Restart, ServiceStatus::Running).await
+pub async fn restart(user: &User, service_id: u64) -> laravel::Result<Notice> {
+    operate_noting(user, service_id, ContainerOperation::Restart, ServiceStatus::Running)
+        .await
+        .map(|(_, notice)| notice)
 }
 
 pub async fn stop(user: &User, service_id: u64) -> laravel::Result<Service> {
@@ -236,15 +289,26 @@ pub(crate) async fn operate(
     operation: ContainerOperation,
     status: ServiceStatus,
 ) -> laravel::Result<Service> {
+    operate_noting(user, service_id, operation, status)
+        .await
+        .map(|(service, _)| service)
+}
+
+async fn operate_noting(
+    user: &User,
+    service_id: u64,
+    operation: ContainerOperation,
+    status: ServiceStatus,
+) -> laravel::Result<(Service, Notice)> {
     let mut service = Service::query().with(Service::server).find_or_fail(service_id).await?;
     let executor = executor_for(&service).await?;
-    operate_container(&mut service, &executor, operation, status).await?;
+    let notice = operate_container(&mut service, &executor, operation, status).await?;
 
     let action = match operation {
         ContainerOperation::Start => "service.started",
         ContainerOperation::Stop => "service.stopped",
         ContainerOperation::Restart => "service.restarted",
     };
-    AuditRecorded::emit(user, action, "deployments", "service", Some(&service.name), None).await;
-    Ok(service)
+    AuditRecorded::emit(user, action, "deployments", "service", Some(&service.name), notice).await;
+    Ok((service, notice))
 }

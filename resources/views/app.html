@@ -5,13 +5,19 @@
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="csrf-token" content="{{ csrf_token() }}">
         <script>
-            // Restores a saved theme before first paint; keys match components/ThemeMenu.tsx.
+            // Restores a saved theme before first paint; keys match lib/appearance.ts.
             try {
                 const root = document.documentElement;
                 const palette = localStorage.getItem('theme-palette');
                 if (palette === 'default') delete root.dataset.palette;
                 else if (palette) root.dataset.palette = palette;
-                if (localStorage.getItem('theme-mode') === 'light') root.classList.remove('dark');
+                const mode = localStorage.getItem('theme-mode');
+                if (mode === 'light' || (mode === 'system' && !matchMedia('(prefers-color-scheme: dark)').matches))
+                    root.classList.remove('dark');
+                for (const name of ['font', 'heading', 'radius', 'content']) {
+                    const value = localStorage.getItem(`theme-${name}`);
+                    if (value) root.setAttribute(`data-${name}`, value);
+                }
             } catch {}
         </script>
 

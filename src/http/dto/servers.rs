@@ -1,7 +1,9 @@
 use laravel::time::Timestamp;
 use serde::Serialize;
 
-use crate::models::{MetricRange, Server, ServerMetric, Service, ServiceKind, ServiceStatus};
+use crate::models::{
+    MetricRange, Server, ServerMetric, ServerSetup, ServerSetupStatus, Service, ServiceKind, ServiceStatus,
+};
 use crate::services::agent::history::ContainerSample;
 use crate::services::agent::types::Metrics;
 
@@ -19,6 +21,32 @@ pub struct DeleteServer {
     pub remove_node: bool,
 }
 
+/// Which run `GET /servers/{server}/setup/stream` replays.
+#[laravel::query]
+pub struct SetupRun {
+    pub setup: Option<u64>,
+}
+
+/// What a server card needs to know about its newest setup run; the log is streamed separately.
+#[derive(Serialize)]
+pub struct SetupSummary {
+    pub id: u64,
+    pub status: ServerSetupStatus,
+    pub created_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
+}
+
+impl From<ServerSetup> for SetupSummary {
+    fn from(setup: ServerSetup) -> Self {
+        Self {
+            id: setup.id,
+            status: setup.status,
+            created_at: setup.created_at,
+            finished_at: setup.finished_at,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct ServerListing {
     #[serde(flatten)]
@@ -33,6 +61,9 @@ pub struct ServerListing {
     pub net_tx_rate: Option<f64>,
     #[serde(skip)]
     pub sampled_at: Option<Timestamp>,
+    /// Filled by the server list only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_setup: Option<SetupSummary>,
 }
 
 /// A server's newest usage reading.
@@ -100,6 +131,7 @@ impl ServerListing {
             net_rx_rate: usage.and_then(|usage| usage.net_rates).map(|(rx, _)| rx),
             net_tx_rate: usage.and_then(|usage| usage.net_rates).map(|(_, tx)| tx),
             sampled_at: usage.map(|usage| usage.sampled_at),
+            latest_setup: None,
             server,
         }
     }

@@ -18,7 +18,7 @@ const POSTGRES: &str = "postgres:16-alpine";
 const MINIO: &str = "cgr.dev/chainguard/minio:latest";
 const SERVICE: &str = "openoxide-svc-910001";
 
-/// Runs the agent's programs directly on this machine, like `openoxide-host` does without a toolbox.
+/// Runs the agent's programs directly on this machine, like `openoxide-host` does.
 #[derive(Debug)]
 struct LocalProcesses;
 

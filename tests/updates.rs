@@ -661,3 +661,25 @@ fn release_versions_are_three_numbers_with_an_optional_v() {
         assert_eq!(release::parse_version(version), None, "{version}");
     }
 }
+
+#[laravel::test(app = update_app)]
+async fn requesting_a_panel_update_is_recorded(app: Application) -> laravel::Result<()> {
+    let (admin, _member) = admin_and_member().await?;
+    let _http = client::fake().with("updates.test/*", signed(&manifest("v99.0.0")));
+
+    // The release has no build, so the updater is never launched.
+    app.post("/system/updates")
+        .acting_as(&admin)
+        .json(serde_json::json!({ "version": "v99.0.0" }))
+        .await
+        .assert_status(500);
+
+    let log = app::models::AuditLog::query()
+        .filter(app::models::AuditLog::action.eq("panel.update_requested"))
+        .first_or_fail()
+        .await?;
+    assert_eq!((log.user_id, log.category.as_str()), (Some(admin.id), "settings"));
+    let metadata = log.metadata.unwrap_or_default();
+    assert!(metadata.contains(r#""to":"v99.0.0""#), "{metadata}");
+    Ok(())
+}

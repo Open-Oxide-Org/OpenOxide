@@ -93,7 +93,16 @@ impl Session {
         }
     }
 
+    /// `update!` writes only what differs from the model in hand, and other processes change the row.
+    async fn refresh(&mut self) -> laravel::Result<()> {
+        if let Some(server) = Server::find(self.server.id).await? {
+            self.server = server;
+        }
+        Ok(())
+    }
+
     pub(super) async fn mark_connected(&mut self) -> laravel::Result<()> {
+        self.refresh().await?;
         let was_alerted = self.server.stale_alerted_at.is_some();
         let server = &mut self.server;
 
@@ -114,14 +123,7 @@ impl Session {
         })
         .await?;
 
-        let _ = AgentStatusChanged {
-            server_id: self.server.id,
-            user_id: self.server.user_id,
-            status: "connected".into(),
-            version: self.server.agent_version.clone(),
-        }
-        .dispatch()
-        .await;
+        self.announce("connected").await;
 
         if was_alerted {
             let _ = AgentRecovered {
@@ -148,17 +150,43 @@ impl Session {
 
         if self.heartbeat_written.elapsed() >= write_every {
             self.heartbeat_written = Instant::now();
-            let server = &mut self.server;
-            let result = update!(server {
-                last_heartbeat_at: Some(laravel::now()),
-                agent_status: AgentStatus::Connected,
-                status: ServerStatus::Online,
-            })
-            .await;
-            if let Err(error) = result {
+            if let Err(error) = self.record_heartbeat().await {
                 tracing::warn!(%error, "Could not record agent heartbeat");
             }
         }
+    }
+
+    async fn record_heartbeat(&mut self) -> laravel::Result<()> {
+        self.refresh().await?;
+        let was = self.server.agent_status;
+        let server = &mut self.server;
+        update!(server {
+            last_heartbeat_at: Some(laravel::now()),
+            agent_status: if was == AgentStatus::Updating {
+                AgentStatus::Updating
+            } else {
+                AgentStatus::Connected
+            },
+            status: ServerStatus::Online,
+        })
+        .await?;
+
+        // The heartbeat check gave up on a link that turned out to be alive.
+        if was == AgentStatus::Unreachable {
+            self.announce("connected").await;
+        }
+        Ok(())
+    }
+
+    async fn announce(&self, status: &str) {
+        let _ = AgentStatusChanged {
+            server_id: self.server.id,
+            user_id: self.server.user_id,
+            status: status.into(),
+            version: self.server.agent_version.clone(),
+        }
+        .dispatch()
+        .await;
     }
 
     async fn record_metric_row(&mut self, metrics: &Metrics) {
@@ -430,8 +458,12 @@ impl Session {
         // A replaced link must also settle its own commands; nothing else will receive their results...
         self.settle_in_flight_commands(revoked).await;
 
+        let _transition = self.registry.transition(self.server.id).await;
         if !self.registry.remove_grpc(self.server.id, self.connection.link) {
             return;
+        }
+        if let Err(error) = self.refresh().await {
+            tracing::warn!(server_id = self.server.id, %error, "Could not reread the server");
         }
 
         let server = &mut self.server;
@@ -449,14 +481,7 @@ impl Session {
             tracing::error!(server_id = self.server.id, %error, "Could not mark the agent disconnected");
         }
 
-        let _ = AgentStatusChanged {
-            server_id: self.server.id,
-            user_id: self.server.user_id,
-            status: "disconnected".into(),
-            version: self.server.agent_version.clone(),
-        }
-        .dispatch()
-        .await;
+        self.announce("disconnected").await;
     }
 
     async fn settle_in_flight_commands(&mut self, revoked: bool) {

@@ -1,6 +1,7 @@
 use super::{
     FileChmodBuilder, FileChownBuilder, FileContainsLineBuilder, FileCopyBuilder, FileDeleteBuilder, FileExistsBuilder,
-    FileMoveBuilder, FileReadBuilder, FileReplaceBuilder, FileSha256Builder, FileStdinWriteBuilder, FileWriteBuilder,
+    FileMoveBuilder, FileReadBuilder, FileReplaceBuilder, FileSha256Builder, FileStdinWriteBuilder, FileSymlinkBuilder,
+    FileWriteBuilder,
 };
 use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
@@ -37,6 +38,9 @@ impl<'a> FileBuilder<'a> {
     }
     pub fn exists(self) -> FileExistsBuilder<'a> {
         FileExistsBuilder::new(self.executor, self.path)
+    }
+    pub fn is_symlink(self) -> FileSymlinkBuilder<'a> {
+        FileSymlinkBuilder::new(self.executor, self.path)
     }
     pub fn copy(self, target: impl IntoCommand) -> FileCopyBuilder<'a> {
         FileCopyBuilder::new(self.executor, self.path, target)

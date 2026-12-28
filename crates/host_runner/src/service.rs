@@ -773,8 +773,8 @@ impl AgentService for HostService {
         let Some(resolved) = resolved else {
             return Err(Status::unavailable(format!("`{shell}` not found")));
         };
-        let (pty, mut events) = Pty::spawn(&resolved.to_string_lossy(), &[], cols, rows)
-            .map_err(|e| Status::unavailable(format!("pty: {e}")))?;
+        let (pty, mut events) =
+            Pty::login_shell(&resolved, cols, rows).map_err(|e| Status::unavailable(format!("pty: {e}")))?;
         let pty = Arc::new(pty);
         let (tx, rx) = mpsc::channel::<Result<ShellMessage, Status>>(64);
 
@@ -895,9 +895,6 @@ impl AgentService for HostService {
     async fn run_script(&self, request: Request<RunScriptRequest>) -> Result<Response<Self::RunScriptStream>, Status> {
         if !self.config.allow_shell {
             return Err(Status::permission_denied("shell capability is disabled on this host"));
-        }
-        if self.policy.toolbox.is_some() {
-            return Err(Status::failed_precondition("scripts do not run in toolbox mode"));
         }
         let r = request.into_inner();
         if r.script.is_empty() {

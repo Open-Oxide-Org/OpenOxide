@@ -38,7 +38,7 @@ async fn connected_server(email: &str, heartbeat_age_seconds: i64) -> laravel::R
 
 #[laravel::test]
 async fn stale_agents_are_marked_unreachable_and_recovery_is_queued(app: Application) -> laravel::Result<()> {
-    let stale = connected_server("monitor-stale@example.com", 120).await?;
+    let stale = connected_server("monitor-stale@example.com", 600).await?;
     let fresh = connected_server("monitor-fresh@example.com", 5).await?;
     let queue = queue::fake();
 

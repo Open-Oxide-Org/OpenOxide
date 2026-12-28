@@ -4,7 +4,9 @@ use crate::exec::script::IntoCommand;
 pub mod all;
 pub mod exists;
 pub mod get;
+pub mod locale;
 pub mod set;
+pub mod terminal;
 pub mod unset;
 
 pub use all::EnvAllBuilder;

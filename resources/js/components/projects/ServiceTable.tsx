@@ -93,7 +93,12 @@ export function ServiceTable<T extends ServiceCardItem>({
                             <CellTitle
                                 icon={<ServiceIcon service={service} className="size-4 shrink-0" />}
                                 title={
-                                    <Link href={`/services/${service.id}`} onClick={(e) => e.stopPropagation()}>
+                                    <Link
+                                        prefetch
+                                        cacheFor="5s"
+                                        href={`/services/${service.id}`}
+                                        onClick={(e) => e.stopPropagation()}
+                                    >
                                         {service.name}
                                     </Link>
                                 }

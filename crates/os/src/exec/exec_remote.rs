@@ -1,4 +1,5 @@
 use super::{ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent, SshAuth, SshHostKey};
+use crate::env::locale::{TerminalProgram, default_lang_command};
 use crate::exec::script::shell_single_quote;
 use std::ffi::OsStr;
 use std::sync::Arc;
@@ -220,7 +221,10 @@ impl RemoteExecutor {
         .tty(crate::ssh::TtyMode::ForceTty);
 
         let ssh_cmd = builder
-            .build_command("sh", &[])
+            .build_command(
+                "sh",
+                &["-c".into(), default_lang_command(TerminalProgram::Command("exec sh"))],
+            )
             .await
             .map_err(|e| ExecError::Ssh(e.to_string()))?;
 

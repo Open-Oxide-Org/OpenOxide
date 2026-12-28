@@ -1,4 +1,4 @@
-use super::{ServerAudit, SetupConfig, validation};
+use super::{HostTool, ServerAudit, SetupConfig, validation};
 use crate::utils::os::file::FileMode;
 use crate::utils::{
     docker::{
@@ -464,9 +464,6 @@ impl ServerSetup {
 
         if install_dependencies {
             self.append_dependency_steps(&mut steps, &os);
-            if self.config.build_server {
-                self.append_build_tool_steps(&mut steps, &os);
-            }
         }
 
         self.append_directory_steps(&mut steps, &os);
@@ -574,14 +571,17 @@ impl ServerSetup {
     }
 
     fn append_dependency_steps(&self, steps: &mut Vec<ShellIR>, os: &OsCli<'_>) {
+        steps.extend(sh!(if os.has_command("fuser") {
+            while cmd("fuser", "/var/lib/dpkg/lock-frontend") {
+                info!("Waiting for package manager lock to be released...");
+                sleep(2);
+            }
+        }));
+        for tool in HostTool::REQUIRED {
+            steps.extend(tool.install_steps(os));
+        }
         steps.extend(sh!(
             info!("Checking Docker installation");
-            if os.has_command("fuser") {
-                while cmd("fuser", "/var/lib/dpkg/lock-frontend") {
-                    info!("Waiting for package manager lock to be released...");
-                    sleep(2);
-                }
-            }
             if !os.has_command("docker") {
                 info!("Installing Docker");
                 os.shell_installer("https://get.docker.com").shell("sh");
@@ -593,15 +593,10 @@ impl ServerSetup {
             }
             cmd("docker", "info");
         ));
-        if !self.config.toolbox {
-            steps.extend(sh!(if !os.has_command("rclone") {
-                info!("Installing rclone");
-                os.package("rclone").install().update(true).yes(true);
-            }));
+        for tool in HostTool::OPTIONAL {
+            steps.extend(tool.install_steps(os));
         }
     }
-
-    fn append_build_tool_steps(&self, _steps: &mut Vec<ShellIR>, _os: &OsCli<'_>) {}
 
     fn append_directory_steps(&self, steps: &mut Vec<ShellIR>, os: &OsCli<'_>) {
         steps.extend(sh!(info!("Creating OpenOxide directories");));

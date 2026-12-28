@@ -33,7 +33,10 @@ export interface DockerHeader {
 /** What every segment is handed. */
 export interface DockerViewProps {
     server: DockerServer;
+    /** This segment is the one on screen. */
     active: boolean;
+    /** The Docker tab is open, so the list is worth having before its segment is picked. */
+    preload: boolean;
     /** Puts the segment's search and filters after the switch, and its bulk actions on the right. */
     toolbar: (filters: ReactNode, actions?: ReactNode) => ReactNode;
     /** Puts Refresh, Cleanup and the primary button into the page header. */
@@ -84,45 +87,66 @@ export function DockerSection({
 
     if (!canAdminister) return <ContainersSection containers={containers} applications={applications} />;
 
-    const toolbar = (filters: ReactNode, actions?: ReactNode) => (
-        <>
-            {filterSlot && createPortal(filters, filterSlot)}
-            {actionSlot && createPortal(actions, actionSlot)}
-        </>
-    );
-    const header = ({ loading = false, onRefresh, primary }: DockerHeader) =>
-        headerSlot &&
-        drilled === null &&
-        createPortal(
-            <>
-                {onRefresh && (
+    /** Every segment stays mounted, so only the one on screen fills the shared toolbar and header. */
+    const segment = (name: DockerView, Segment: (props: DockerViewProps) => ReactNode) => {
+        const shown = view === name;
+        const toolbar = (filters: ReactNode, actions?: ReactNode) =>
+            shown && (
+                <>
+                    {filterSlot && createPortal(filters, filterSlot)}
+                    {actionSlot && createPortal(actions, actionSlot)}
+                </>
+            );
+        const header = ({ loading = false, onRefresh, primary }: DockerHeader) =>
+            shown &&
+            headerSlot &&
+            drilled === null &&
+            createPortal(
+                <>
+                    {onRefresh && (
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="icon"
+                            aria-label="Refresh"
+                            title="Refresh"
+                            disabled={loading}
+                            onClick={onRefresh}
+                        >
+                            <RefreshCw className={cn('size-4', loading && 'animate-spin')} />
+                        </Button>
+                    )}
                     <Button
                         type="button"
                         variant="outline"
                         size="icon"
-                        aria-label="Refresh"
-                        title="Refresh"
-                        disabled={loading}
-                        onClick={onRefresh}
+                        aria-label="Docker Cleanup"
+                        title="Docker Cleanup"
+                        onClick={onCleanup}
                     >
-                        <RefreshCw className={cn('size-4', loading && 'animate-spin')} />
+                        <BrushCleaning className="size-4" />
                     </Button>
-                )}
-                <Button
-                    type="button"
-                    variant="outline"
-                    size="icon"
-                    aria-label="Docker Cleanup"
-                    title="Docker Cleanup"
-                    onClick={onCleanup}
-                >
-                    <BrushCleaning className="size-4" />
-                </Button>
-                {primary}
-            </>,
-            headerSlot,
+                    {primary}
+                </>,
+                headerSlot,
+            );
+
+        return (
+            <div className={shown ? 'contents' : 'hidden'}>
+                <Segment
+                    server={server}
+                    active={active && shown}
+                    preload={active}
+                    toolbar={toolbar}
+                    header={header}
+                    titleSlot={titleSlot}
+                    drilled={shown ? drilled : null}
+                    onDrill={open}
+                    onBack={back}
+                />
+            </div>
         );
-    const props: DockerViewProps = { server, active, toolbar, header, titleSlot, drilled, onDrill: open, onBack: back };
+    };
 
     return (
         // The negative margin leaves room for focus rings.
@@ -147,11 +171,11 @@ export function DockerSection({
                 </div>
                 <div ref={setActionSlot} className="flex shrink-0 flex-wrap items-center gap-2 empty:hidden" />
             </div>
-            {view === 'containers' && <ContainersTable {...props} />}
-            {view === 'images' && <ImagesTable {...props} />}
-            {view === 'volumes' && <VolumesTable {...props} />}
-            {view === 'networks' && <NetworksTable {...props} />}
-            {view === 'swarm' && <SwarmTab {...props} />}
+            {segment('containers', ContainersTable)}
+            {segment('images', ImagesTable)}
+            {segment('volumes', VolumesTable)}
+            {segment('networks', NetworksTable)}
+            {segment('swarm', SwarmTab)}
         </div>
     );
 }

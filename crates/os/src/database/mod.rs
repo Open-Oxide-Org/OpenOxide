@@ -18,7 +18,7 @@ pub mod redis;
 pub use mariadb::{MariadbAdminBuilder, MariadbClientBuilder, MariadbDumpBuilder};
 pub use mongo::{MongodumpBuilder, MongorestoreBuilder, MongoshBuilder};
 pub use mysql::{MysqlAdminBuilder, MysqlClientBuilder, MysqldumpBuilder};
-pub use postgres::{PgDumpBuilder, PgIsReadyBuilder, PgRestoreBuilder};
+pub use postgres::{PgDumpBuilder, PgIsReadyBuilder, PgRestoreBuilder, PsqlBuilder};
 pub use redis::RedisCliBuilder;
 
 use crate::exec::script::shell_single_quote;

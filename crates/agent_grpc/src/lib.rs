@@ -28,6 +28,9 @@ pub const MAX_UPDATE_BYTES: u64 = 128 << 20;
 /// enough for a busy link (module pushes), tight enough to notice a silently dropped NAT mapping.
 pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 pub const KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The panel's shorter wait for that answer: it shows a silent host as offline within
+/// `KEEPALIVE_INTERVAL` plus this.
+pub const PANEL_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Idle time before the kernel starts TCP keepalive probes; keeps NAT/conntrack entries warm.
 pub const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 

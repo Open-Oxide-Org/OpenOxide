@@ -1,16 +1,18 @@
 use laravel::auth::policy;
 use laravel::crypt::Encrypted;
+use laravel::db::Json;
 use laravel::model::{BelongsTo, HasMany, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    Deployment, Project, Schedule, Server, ServiceBackup, ServiceDomain, ServiceMount, ServicePort, ServiceRedirect,
-    SwarmSnapshot, User, can_use,
+    Deployment, Project, Schedule, Server, ServiceBackup, ServiceDomain, ServiceMount, ServicePatch, ServicePort,
+    ServiceRedirect, SwarmSnapshot, User, can_use,
 };
 use crate::services::deploy::swarm::SwarmSettings;
 use crate::services::deploy::swarm::settings::MAX_DATABASE_REPLICAS;
+use crate::services::deploy::takes_patches;
 use crate::services::swarm::PlacementTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
@@ -197,6 +199,9 @@ pub struct Service {
     pub analytics_enabled: bool,
     /// Requests logged before this are never counted, however far behind the log reader is.
     pub analytics_enabled_at: Option<Timestamp>,
+    /// Files patches wrote in the checkout, removed before the next checkout.
+    #[serde(skip)]
+    pub patched_paths: Option<Json<Vec<String>>>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 
@@ -213,6 +218,8 @@ pub struct Service {
     #[has_many]
     pub mounts: HasMany<ServiceMount>,
     #[has_many]
+    pub patches: HasMany<ServicePatch>,
+    #[has_many]
     pub redirects: HasMany<ServiceRedirect>,
     #[has_many]
     pub backups: HasMany<ServiceBackup>,
@@ -227,6 +234,11 @@ impl Service {
     /// Runs on the host's Swarm rather than as a container of its own.
     pub fn on_swarm(&self) -> bool {
         self.deploy_mode == DeployMode::Swarm
+    }
+
+    /// Builds from a Git checkout, which patchfiles can change.
+    pub fn takes_patches(&self) -> bool {
+        takes_patches(self)
     }
 
     /// A compose service deployed with `docker stack deploy`, so its services run as Swarm tasks.

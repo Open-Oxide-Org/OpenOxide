@@ -25,6 +25,8 @@ import type { WorkspaceSharedProps } from '../components/workspace/settings-shar
 import { deploymentTone, formatDuration, formatWhen, fullDate, TONE_STYLE } from '../lib/deployment-format';
 import { revealScrollbar } from '../lib/revealScrollbar';
 import { cn } from '../lib/utils';
+import { shownStatus } from '../lib/servers';
+import type { AgentStatus } from '../types/agent';
 
 interface OverviewServer {
     id: number;
@@ -36,6 +38,9 @@ interface OverviewServer {
     mem_used: number | null;
     mem_total: number | null;
     disk_percent: number | null;
+    transport?: 'auto' | 'agent' | 'ssh';
+    agent_version?: string | null;
+    agent_status?: AgentStatus;
 }
 
 interface OverviewProject {
@@ -568,7 +573,7 @@ function Timeline({ deployments }: { deployments: OverviewDeployment[] }) {
 }
 
 export default function Overview({
-    servers,
+    servers: listed,
     selectedServer,
     history,
     projects,
@@ -580,6 +585,7 @@ export default function Overview({
     const workspace = usePage<WorkspaceSharedProps>().props.auth.workspaces.active;
     usePoll(POLL_MS, { only: LIVE_PROPS });
 
+    const servers = listed.map((server) => ({ ...server, status: shownStatus(server) }));
     const offline = servers.filter((server) => server.status === 'offline');
     const online = servers.filter((server) => server.status === 'online').length;
     const failed = services.filter((service) => service.status === 'failed');

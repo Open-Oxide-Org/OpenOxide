@@ -4829,6 +4829,100 @@
                     "422": {
                         "$ref": "#/components/responses/E422"
                     }
+                },
+                "description": "One step, without the owner's approval. Kept for app versions that predate `claim`."
+            }
+        },
+        "/api/v1/pairing-tokens/claim": {
+            "post": {
+                "operationId": "claimPairingToken",
+                "tags": ["Pairing"],
+                "summary": "Claim a pairing code and wait for approval",
+                "description": "Spends the code and shows the phone to its owner, who allows or denies it in the panel. No token is returned here.",
+                "security": [],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/PairingClaimCreate"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/PairingClaim"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "The code is invalid, expired or already used.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "$ref": "#/components/responses/E422"
+                    }
+                }
+            }
+        },
+        "/api/v1/pairing-tokens/claim/{claim_id}": {
+            "get": {
+                "operationId": "showPairingClaim",
+                "tags": ["Pairing"],
+                "summary": "Poll a claim for the owner's answer",
+                "description": "Poll every couple of seconds. The first answer after approval carries the token, once; later answers are `consumed`.",
+                "security": [],
+                "parameters": [
+                    {
+                        "name": "claim_id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    {
+                        "name": "X-Poll-Secret",
+                        "in": "header",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/PairingClaimStatus"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "The claim is unknown or the secret is wrong.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Error"
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -8579,7 +8673,7 @@
             },
             "PairingToken": {
                 "type": "object",
-                "required": ["code", "qr_payload", "panel_url", "scopes", "expires_at"],
+                "required": ["id", "code", "qr_payload", "panel_url", "scopes", "expires_at"],
                 "properties": {
                     "code": {
                         "type": "string"
@@ -8599,6 +8693,10 @@
                     "expires_at": {
                         "type": "string",
                         "format": "date-time"
+                    },
+                    "id": {
+                        "type": "integer",
+                        "format": "int64"
                     }
                 }
             },
@@ -8620,6 +8718,110 @@
                 "type": "object",
                 "required": ["token", "scopes", "expires_at", "user", "workspace"],
                 "properties": {
+                    "token": {
+                        "type": "string"
+                    },
+                    "scopes": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/TokenScope"
+                        }
+                    },
+                    "expires_at": {
+                        "type": ["string", "null"],
+                        "format": "date-time"
+                    },
+                    "user": {
+                        "type": "object",
+                        "required": ["id", "name", "email"],
+                        "properties": {
+                            "id": {
+                                "type": "integer",
+                                "format": "int64"
+                            },
+                            "name": {
+                                "type": "string"
+                            },
+                            "email": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "workspace": {
+                        "type": "object",
+                        "required": ["id", "name", "avatar_url"],
+                        "properties": {
+                            "id": {
+                                "type": "integer",
+                                "format": "int64"
+                            },
+                            "name": {
+                                "type": "string"
+                            },
+                            "avatar_url": {
+                                "type": ["string", "null"],
+                                "description": "Path on this panel of the workspace photo, fetched with the same token. `null` without one."
+                            }
+                        }
+                    }
+                }
+            },
+            "PairingStatus": {
+                "type": "string",
+                "enum": ["waiting", "claimed", "approved", "denied", "expired", "consumed"]
+            },
+            "PairingClaimCreate": {
+                "type": "object",
+                "required": ["code", "device_name"],
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "maxLength": 128
+                    },
+                    "device_name": {
+                        "type": "string",
+                        "maxLength": 80
+                    },
+                    "platform": {
+                        "$ref": "#/components/schemas/DevicePlatform"
+                    },
+                    "os_version": {
+                        "type": "string",
+                        "maxLength": 40
+                    },
+                    "app_version": {
+                        "type": "string",
+                        "maxLength": 40
+                    }
+                }
+            },
+            "PairingClaim": {
+                "type": "object",
+                "required": ["claim_id", "status", "poll_secret", "expires_at"],
+                "properties": {
+                    "claim_id": {
+                        "type": "string"
+                    },
+                    "status": {
+                        "$ref": "#/components/schemas/PairingStatus"
+                    },
+                    "poll_secret": {
+                        "type": "string"
+                    },
+                    "expires_at": {
+                        "type": "string",
+                        "format": "date-time"
+                    }
+                }
+            },
+            "PairingClaimStatus": {
+                "type": "object",
+                "required": ["status"],
+                "description": "`token` and the fields beside it are present only on the `approved` answer.",
+                "properties": {
+                    "status": {
+                        "$ref": "#/components/schemas/PairingStatus"
+                    },
                     "token": {
                         "type": "string"
                     },

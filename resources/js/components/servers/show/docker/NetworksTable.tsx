@@ -24,10 +24,11 @@ import type { DockerContainer, DockerList, DockerNetwork } from './types';
 import { useDockerChanges } from './useDockerChanges';
 import { BulkAction, BulkBar, useBulkRun, useSelection } from './bulk';
 
-export function NetworksTable({ server, active, toolbar, header }: DockerViewProps) {
+export function NetworksTable({ server, active, preload, toolbar, header }: DockerViewProps) {
     const { result, loading, reload } = useInspection<DockerList<DockerNetwork>>(
         `/servers/${server.id}/docker/networks`,
         active,
+        { preload, revalidate: true },
     );
     const changes = useDockerChanges(server.id, reload);
     const [search, setSearch] = useState('');

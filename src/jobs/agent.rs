@@ -3,13 +3,14 @@ use laravel::queue::{Attempt, Queueable, job};
 use laravel::time::{Dates, Timestamp, ToSpan};
 use os::ssh::RusshSession;
 
+use crate::actions::agent_auto_heal::{self, Skip, SshHost};
 use crate::actions::server_leases;
 use crate::config::agent::Agent;
 use crate::events::{AgentStale, AgentStatusChanged};
 use crate::jobs::ProbeServerHealth;
 use crate::jobs::run_package_operation::resume_package_runs;
 use crate::jobs::setup_server::expire_stale_setups;
-use crate::models::{AgentCommand, AgentCommandStatus, AgentRelease, AgentStatus, Server, ServerStatus, SshKey};
+use crate::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerStatus, SshKey};
 use crate::services::agent::{history, releases};
 use crate::services::{agent, log_files, ssh_agent};
 
@@ -18,11 +19,6 @@ const PENDING_COMMAND_TTL: u64 = 120;
 const UNLEASED_COMMAND_TTL: u64 = 600;
 const UPDATING_GRACE: u64 = 180;
 const PRUNE_CHUNK: u64 = 1000;
-
-fn needs_update(server: &Server, release: &AgentRelease) -> bool {
-    server.agent_held_version.as_deref() != Some(release.version.as_str())
-        && !releases::runs_release(server.agent_version.as_deref(), release)
-}
 
 /// Upgrades `openoxide-host` over its tunnel when the host can replace itself, else reinstalls it over
 /// SSH. Either way a build that does not dial back is rolled back.
@@ -53,7 +49,7 @@ impl UpdateAgent {
         let Some(release) = releases::latest_for(&arch).await? else {
             return Ok(());
         };
-        if !needs_update(&server, &release) {
+        if !releases::needs_update(&server, &release) {
             return Ok(());
         }
 
@@ -105,7 +101,7 @@ impl ReconcileAgentVersions {
                 continue;
             };
 
-            if needs_update(&server, &release) {
+            if releases::needs_update(&server, &release) {
                 UpdateAgent { server_id: server.id }.dispatch().await?;
             }
         }
@@ -114,8 +110,8 @@ impl ReconcileAgentVersions {
     }
 }
 
-/// Marks agents that stopped sending heartbeats and queues SSH recovery for each, again with
-/// backoff for as long as they stay down.
+/// Marks agents that stopped sending heartbeats and, once one has been away past the auto-heal grace
+/// window, queues SSH recovery for it, again with backoff for as long as it stays down.
 #[derive(Queueable)]
 pub struct CheckAgentHeartbeat;
 
@@ -150,7 +146,7 @@ impl CheckAgentHeartbeat {
             if server.agent_status != AgentStatus::Unreachable {
                 update!(server {
                     agent_status: AgentStatus::Unreachable,
-                    agent_error: Some("No heartbeat from the host; trying to recover it over SSH."),
+                    agent_error: Some("No heartbeat from the host."),
                 })
                 .await?;
                 let _ = AgentStatusChanged {
@@ -163,6 +159,14 @@ impl CheckAgentHeartbeat {
                 .await;
                 // Recovery can take minutes or be skipped; reachability is answered now.
                 ProbeServerHealth { server_id: server.id }.dispatch().await?;
+            }
+
+            // A panel that was itself down has not given hosts the grace window to redial.
+            let grace = laravel::config().section::<Agent>().auto_heal_grace.as_secs();
+            if agent_auto_heal::eligibility(&server) == Err(Skip::WithinGrace)
+                || agent::panel_started_within(grace).await
+            {
+                continue;
             }
 
             let attempts = server.recovery_attempts.saturating_add(1);
@@ -236,20 +240,26 @@ impl RecoverAgent {
             return Ok(());
         }
 
+        if let Err(skip) = agent_auto_heal::eligibility(&server) {
+            // The host was not looked at, so its SSH status is left to the health probe.
+            return match skip.reason() {
+                Some(reason) if server.stale_alerted_at.is_none() => {
+                    mark_down(&mut server, reason, skip != Skip::NoSshKey).await
+                }
+                _ => Ok(()),
+            };
+        }
+
         let (reason, ssh_reachable) = match self.connect_over_ssh(&server).await {
             Err(error) => (error, false),
-            Ok(session) => match self.restart_over_ssh(&session, &server).await {
-                Ok(()) => {
-                    let wait = *laravel::config().section::<Agent>().recovery_wait;
-                    if agent::wait_until_connected(server.id, wait).await {
-                        return Ok(());
-                    }
-                    ("The host service restarted but did not reconnect to the panel (check `journalctl -u openoxide-host` on the host: TLS/certificate errors are logged there)".to_string(), true)
-                }
+            Ok(session) => match agent_auto_heal::heal(&mut server, &SshHost(&session)).await {
+                Ok(()) => return Ok(()),
                 Err(error) => (error, true),
             },
         };
 
+        // The repair waited on the host, which may have written to the row meanwhile.
+        let mut server = Server::query().find_or_fail(self.server_id).await?;
         mark_down(&mut server, &reason, ssh_reachable).await
     }
 
@@ -260,21 +270,6 @@ impl RecoverAgent {
             .map_err(|e| e.to_string())?
             .ok_or("The SSH key no longer exists")?;
         ssh_agent::connect(server, &key).await
-    }
-
-    async fn restart_over_ssh(&self, session: &RusshSession, server: &Server) -> Result<(), String> {
-        // Restarting an outdated binary (e.g. one built before mTLS) would fail the same way forever.
-        let outdated = match server.agent_arch.as_deref() {
-            Some(arch) => releases::latest_for(arch)
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some_and(|release| needs_update(server, &release)),
-            None => false,
-        };
-        match ssh_agent::service_state(session, server).await? {
-            Some(_) if !outdated => ssh_agent::restart(session, server, None).await,
-            _ => ssh_agent::install(session, server, None).await.map(drop),
-        }
     }
 }
 

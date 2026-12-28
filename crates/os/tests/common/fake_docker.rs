@@ -14,6 +14,8 @@ pub struct FakeExec {
     /// Pid and container id that `inspect` reports; the exec is running while the pid is alive.
     pub process: Option<(u32, String)>,
     pub exit_code: i32,
+    /// The environment container inspect reports.
+    pub env: Vec<String>,
 }
 
 impl FakeExec {
@@ -104,6 +106,8 @@ impl FakeExec {
             )
         } else if request.ends_with("/exec") {
             ("201 Created", r#"{"Id":"e1"}"#.to_string())
+        } else if request.contains("/containers/") && request.ends_with("/json") {
+            ("200 OK", serde_json::json!({"Config": {"Env": self.env}}).to_string())
         } else if request.contains("/json") {
             let (pid, container) = self.process.clone().unwrap_or_default();
             let running = self.running();

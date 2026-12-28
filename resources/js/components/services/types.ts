@@ -8,6 +8,7 @@ export type ServiceTabId =
     | 'Architecture'
     | 'Domains'
     | 'Deployments'
+    | 'Patches'
     | 'Swarm Tasks'
     | 'Volume Backups'
     | 'Backups'
@@ -101,6 +102,7 @@ export function tabsForService(
     hasDatabase = false,
     hasInsightsDatabase = false,
     canBrowseFiles = false,
+    takesPatches = false,
 ): readonly ServiceTabId[] {
     let tabs = service.kind === 'compose' ? COMPOSE_TABS : service.kind === 'database' ? DATABASE_TABS : APP_TABS;
     if (hasDatabase && service.kind !== 'database') tabs = [tabs[0], 'Studio', ...tabs.slice(1)];
@@ -112,9 +114,13 @@ export function tabsForService(
         const at = tabs.indexOf('Logs') + 1;
         tabs = [...tabs.slice(0, at), 'Files', ...tabs.slice(at)];
     }
-    if (!runsSwarmTasks(service)) return tabs;
+    const after = [
+        ...(takesPatches ? (['Patches'] as const) : []),
+        ...(runsSwarmTasks(service) ? (['Swarm Tasks'] as const) : []),
+    ];
+    if (after.length === 0) return tabs;
     const at = tabs.indexOf('Deployments') + 1;
-    return [...tabs.slice(0, at), 'Swarm Tasks', ...tabs.slice(at)];
+    return [...tabs.slice(0, at), ...after, ...tabs.slice(at)];
 }
 
 export interface ProjectItem {
@@ -363,6 +369,7 @@ export interface DeploymentItem {
     status: string;
     rollbackable: boolean;
     rollback_of_id: number | null;
+    patch_count: number;
     logs: string | null;
     started_at: string | null;
     finished_at: string | null;

@@ -2,6 +2,7 @@ import { Link, router } from '@inertiajs/react';
 import { ArrowRight, TriangleAlert } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { revealScrollbar } from '../../../lib/revealScrollbar';
+import { isAgentLost } from '../../../lib/servers';
 import { cn } from '../../../lib/utils';
 import type { AgentStatus } from '../../../types/agent';
 import type { LiveContainer } from '../../shared/liveContainers';
@@ -228,7 +229,9 @@ export function OverviewSection({
                     className="flex shrink-0 items-center gap-2.5 rounded-xl border border-danger-border bg-danger-bg px-4 py-2.5 text-xs text-danger"
                 >
                     <TriangleAlert className="size-4 shrink-0" />
-                    This server is offline. The figures below may be out of date.
+                    {isAgentLost(server)
+                        ? 'The agent is disconnected. The figures below may be out of date.'
+                        : 'This server is offline. The figures below may be out of date.'}
                 </p>
             )}
 

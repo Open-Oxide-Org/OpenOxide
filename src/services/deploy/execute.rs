@@ -17,12 +17,15 @@ use super::compose_restore::{self, Access, ComposeUndo, Previous, wait_until_up}
 use super::detect;
 use super::engine::with_postgres_data;
 use super::error::{DeployError, is_transient};
+use super::patches;
 use super::plan::{ComposePlan, ComposeSource, ContainerPlan, DeployPlan, DropSource, Released, stack_build};
+use super::query_insights;
 use super::registry::RegistryLogin;
 use super::retry;
 use super::rollout::{STARTUP_LOG_LINES, Swap, checkout_commit, roll_out, sync_repository};
 use super::source::RepositoryAuth;
-use super::stack::{self, is_stale_network_error};
+use super::stack;
+use super::stale_network::is_stale_network_error;
 use super::stream::{follow, follow_plan};
 use super::swarm::execute::SwarmDeploy;
 use crate::jobs::deploy_log::DeployLog;
@@ -218,6 +221,21 @@ async fn write_adjacent_env(cli: &OsCli<'_>, compose: &ComposePlan) -> Result<()
     write_remote_file(cli, &path, &compose.env_file).await
 }
 
+async fn warn_overwritten_env(compose: &ComposePlan, checkout: &str, log: &mut DeployLog) {
+    if compose.env_file.trim().is_empty() {
+        return;
+    }
+    let Some((dir, _)) = compose.file.rsplit_once('/') else {
+        return;
+    };
+    let env = format!("{dir}/.env");
+    let patched = |path: &str| format!("{checkout}/{path}") == env;
+    if compose.patches.apply.iter().any(|patch| patched(patch.path.as_str())) {
+        log.step("Warning: the .env patch beside the compose file is replaced by the service's variables")
+            .await;
+    }
+}
+
 async fn report_compose(docker: &DockerCli, plan: &ComposePlan, log: &mut DeployLog) {
     log.step("Service status").await;
     let compose = docker.compose();
@@ -380,6 +398,7 @@ pub(super) async fn fetch_and_build(
         builder,
         notes,
         container,
+        patches: patch_set,
         ..
     } = plan
     else {
@@ -391,7 +410,19 @@ pub(super) async fn fetch_and_build(
         log.step(format!("Fetching branch {branch} into {dir}")).await;
         let git_auth = git_auth(cli, executor, auth, swap).await?;
         let url = repository_url(repo_url, auth);
-        sync_repository(cli, dir, url, branch, *submodules, git_auth.as_ref(), false, log).await?;
+        sync_repository(
+            cli,
+            dir,
+            url,
+            branch,
+            *submodules,
+            git_auth.as_ref(),
+            false,
+            &patch_set.written_before,
+            log,
+        )
+        .await?;
+        patches::apply(cli, dir, patch_set, log).await?;
     }
 
     log.step(format!("Building image {} with {builder}", container.image))
@@ -430,11 +461,24 @@ async fn prepare_compose(
             log.step(format!("Fetching branch {branch} into {checkout}")).await;
             let git_auth = git_auth(cli, access.executor, auth, access.swap).await?;
             let url = repository_url(repo_url, auth);
-            sync_repository(cli, checkout, url, branch, *submodules, git_auth.as_ref(), true, log).await?;
+            sync_repository(
+                cli,
+                checkout,
+                url,
+                branch,
+                *submodules,
+                git_auth.as_ref(),
+                true,
+                &compose.patches.written_before,
+                log,
+            )
+            .await?;
             if let Some(revision) = &compose.revision {
                 log.step(format!("Checking out commit {revision}")).await;
                 checkout_commit(cli, checkout, branch, revision, *submodules, git_auth.as_ref(), log).await?;
             }
+            patches::apply(cli, checkout, &compose.patches, log).await?;
+            warn_overwritten_env(compose, checkout, log).await;
             write_adjacent_env(cli, compose).await?;
         }
     }
@@ -655,6 +699,9 @@ pub(crate) async fn execute(
             };
             write_mount_files(&cli, container).await?;
             roll_out(&docker, container, swap, log).await?;
+            if *postgres {
+                query_insights::enable_statements(&docker, &container.name, &container.env, log).await;
+            }
             log.step(ready_summary(container)).await;
         }
     }

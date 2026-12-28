@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::OsCli;
 use crate::exec::{CommandExecutor, ExecOutput, ExecResult};
 use crate::file::FileMode;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use super::WireGuardConfig;
 use super::cli::{
@@ -18,6 +18,21 @@ pub struct WireGuardHandshake {
     pub timestamp: Option<i64>,
 }
 
+/// Bytes this interface has exchanged with one peer since it came up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireGuardTransfer {
+    pub public_key: String,
+    pub received: u64,
+    pub sent: u64,
+}
+
+/// Where a peer was last heard from; `None` before its first packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireGuardEndpoint {
+    pub public_key: String,
+    pub endpoint: Option<std::net::SocketAddr>,
+}
+
 pub struct WireGuardInterfaceBuilder<'a> {
     executor: &'a CommandExecutor,
     name: String,
@@ -28,132 +43,94 @@ impl<'a> WireGuardInterfaceBuilder<'a> {
         Self { executor, name }
     }
 
-    pub async fn install(self, config: &WireGuardConfig) -> ExecResult<ExecOutput> {
+    /// Where `wg-quick@<name>` reads its configuration.
+    pub fn config_path(&self) -> String {
+        format!("/etc/wireguard/{}.conf", self.name)
+    }
+
+    /// The copy [`backup_config`](Self::backup_config) keeps beside the configuration.
+    pub fn backup_path(&self) -> String {
+        format!("{}.prev", self.config_path())
+    }
+
+    /// Replaces the configuration file atomically, owner-only, with the content on stdin so the
+    /// private key is never echoed. A running interface is not touched.
+    pub async fn write_config(&self, config: &WireGuardConfig) -> ExecResult<()> {
         validate_interface_name(&self.name)?;
-        config
-            .validate()
-            .map_err(|error| crate::exec::ExecError::CommandFailed {
-                code: None,
-                stderr: error.to_string(),
-            })?;
-        let path = format!("/etc/wireguard/{}.conf", self.name);
+        config.validate().map_err(|error| command_error(&error.to_string()))?;
         let os = OsCli::new(self.executor);
         os.dir("/etc/wireguard").create().with_parents().run().await?;
-        let mut rendered = config.render();
-        let write_result = os.file(&path).write(&rendered).execute().await;
-        rendered.zeroize();
-        write_result?;
-        os.file(&path).chmod(FileMode::OwnerReadWrite).run().await?;
-        // Bring the interface up with direct `ip`/`wg` commands instead of the
-        // `wg-quick` wrapper. `wg-quick` shells out to `readlink` on startup,
-        // which on hosts shipping uutils (Rust) coreutils tries to open a
-        // locale file that the distro's AppArmor `wg-quick` profile denies —
-        // aborting the whole bring-up with a confusing exit 126. The low-level
-        // commands below are portable and immune to that. If this host has no
-        // conf-aware tooling we still fall back to `wg-quick up`.
-        match self.bring_up_direct(&os, config).await {
-            Ok(output) => Ok(output),
-            Err(direct_error) => {
-                tracing::debug!(%direct_error, "direct WireGuard bring-up failed; trying wg-quick");
-                match WireGuardQuickBuilder::new(self.executor, WireGuardQuickAction::Up, self.name.clone())
-                    .run()
-                    .await
-                {
-                    Ok(output) => Ok(output),
-                    Err(error) => {
-                        let _ = self.bring_down_direct().await;
-                        let _ = os.file(&path).delete().run().await;
-                        Err(error)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Bring the interface up with explicit `ip`/`wg` commands (no wg-quick).
-    async fn bring_up_direct(&self, _os: &OsCli<'_>, config: &WireGuardConfig) -> ExecResult<ExecOutput> {
-        let name = &self.name;
-        let conf = format!("/etc/wireguard/{name}.conf");
-        // Clean any half-up interface first (idempotent).
-        let _ = self.bring_down_direct().await;
-
-        // 1. Create the WireGuard link.
-        self.executor
-            .run("ip", ["link", "add", "dev", name, "type", "wireguard"])
-            .await?;
-
-        // 2. Load keys + peers via `wg setconf` from a stripped conf (only the
-        //    [Interface] PrivateKey/ListenPort + [Peer] blocks — no Address/DNS/
-        //    MTU, which `wg` rejects). Strip with sed, no readlink involved.
-        let strip = format!(
-            "sed -e '/^Address/d' -e '/^DNS/d' -e '/^MTU/d' -e '/^Table/d' -e '/^Pre/d' -e '/^Post/d' -e '/^SaveConfig/d' {conf}"
-        );
-        if let Err(error) = self
-            .executor
-            .run("bash", ["-c", &format!("wg setconf {name} <({strip})")])
-            .await
-        {
-            let _ = self.bring_down_direct().await;
-            return Err(error);
-        }
-
-        // 3. Assign the tunnel addresses.
-        for address in &config.addresses {
-            if let Err(error) = self.executor.run("ip", ["address", "add", address, "dev", name]).await {
-                let _ = self.bring_down_direct().await;
-                return Err(error);
-            }
-        }
-
-        // 4. Bring the link up (with MTU when configured).
-        let mtu = config.mtu.unwrap_or(1420).to_string();
-        let output = match self
-            .executor
-            .run("ip", ["link", "set", "mtu", mtu.as_str(), "up", "dev", name])
-            .await
-        {
-            Ok(output) => output,
-            Err(error) => {
-                let _ = self.bring_down_direct().await;
-                return Err(error);
-            }
-        };
-
-        // 5. Install the peer routes. wg-quick does this implicitly from
-        //    AllowedIPs; the direct path must do it explicitly or only the
-        //    interface subnet is reachable and custom routes silently do
-        //    nothing. `replace` keeps retries idempotent.
-        for route in route_destinations(config) {
-            if let Err(error) = self.executor.run("ip", ["route", "replace", route, "dev", name]).await {
-                let _ = self.bring_down_direct().await;
-                return Err(error);
-            }
-        }
-        Ok(output)
-    }
-
-    async fn bring_down_direct(&self) -> ExecResult<ExecOutput> {
-        self.executor
-            .run("ip", ["link", "del", "dev", self.name.as_str()])
+        let rendered = Zeroizing::new(config.render());
+        os.file(self.config_path())
+            .write_stdin()
+            .atomic()
+            .mode(FileMode::OwnerReadWrite)
+            .execute(rendered.as_bytes())
             .await
     }
 
+    /// Copies the configuration aside on the host, without reading it back. Nothing happens when
+    /// there is none.
+    pub async fn backup_config(&self) -> ExecResult<()> {
+        validate_interface_name(&self.name)?;
+        OsCli::new(self.executor)
+            .file(self.config_path())
+            .copy(self.backup_path())
+            .preserve(true)
+            .execute()
+            .await
+            .map(drop)
+    }
+
+    /// Moves the backed up configuration back into place.
+    pub async fn restore_backup(&self) -> ExecResult<()> {
+        validate_interface_name(&self.name)?;
+        OsCli::new(self.executor)
+            .file(self.backup_path())
+            .move_to(self.config_path())
+            .force()
+            .execute()
+            .await
+            .map(drop)
+    }
+
+    pub async fn delete_backup(&self) -> ExecResult<()> {
+        validate_interface_name(&self.name)?;
+        OsCli::new(self.executor)
+            .file(self.backup_path())
+            .delete()
+            .run()
+            .await
+            .map(drop)
+    }
+
+    pub async fn delete_config(&self) -> ExecResult<()> {
+        validate_interface_name(&self.name)?;
+        OsCli::new(self.executor)
+            .file(self.config_path())
+            .delete()
+            .run()
+            .await
+            .map(drop)
+    }
+
+    /// Takes the interface down and deletes its configuration.
     pub async fn remove(self) -> ExecResult<ExecOutput> {
         validate_interface_name(&self.name)?;
         let quick = WireGuardQuickBuilder::new(self.executor, WireGuardQuickAction::Down, self.name.clone())
             .run()
             .await;
-        // `wg-quick down` needs the rendered conf; an interface created
-        // directly (or whose conf is already gone) would otherwise survive
-        // teardown. Fall back to deleting the link itself.
+        // `wg-quick down` needs the rendered conf; an interface whose conf is already gone would
+        // otherwise survive teardown.
         if quick.is_err() {
-            let _ = self.bring_down_direct().await;
+            let _ = OsCli::new(self.executor)
+                .network()
+                .link(&self.name)
+                .delete()
+                .run()
+                .await;
         }
-        OsCli::new(self.executor)
-            .file(format!("/etc/wireguard/{}.conf", self.name))
-            .delete()
-            .run()
-            .await
+        OsCli::new(self.executor).file(self.config_path()).delete().run().await
     }
 
     pub async fn latest_handshakes(self) -> ExecResult<ExecOutput> {
@@ -212,6 +189,14 @@ impl<'a> WireGuardInterfaceBuilder<'a> {
         parse_handshakes(&output.stdout)
     }
 
+    pub async fn transfers(&self) -> ExecResult<Vec<WireGuardTransfer>> {
+        parse_transfers(&self.show(WireGuardShowField::Transfer).await?)
+    }
+
+    pub async fn endpoints(&self) -> ExecResult<Vec<WireGuardEndpoint>> {
+        parse_endpoints(&self.show(WireGuardShowField::Endpoints).await?)
+    }
+
     pub async fn save_config(&self) -> ExecResult<ExecOutput> {
         validate_interface_name(&self.name)?;
         WireGuardQuickBuilder::new(self.executor, WireGuardQuickAction::Save, self.name.clone())
@@ -219,41 +204,65 @@ impl<'a> WireGuardInterfaceBuilder<'a> {
             .await
     }
 
-    pub async fn snapshot_config(&self) -> ExecResult<String> {
+    async fn show(&self, field: WireGuardShowField) -> ExecResult<String> {
         validate_interface_name(&self.name)?;
-        let output = OsCli::new(self.executor)
-            .file(format!("/etc/wireguard/{}.conf", self.name))
-            .read()
-            .execute()
+        let output = WireGuardShowBuilder::new(self.executor, WireGuardShowTarget::Interface(self.name.clone()))
+            .field(field)
+            .run()
             .await?;
         Ok(output.stdout)
     }
-
-    pub async fn restore_config(self, config: &mut String) -> ExecResult<ExecOutput> {
-        validate_interface_name(&self.name)?;
-        let path = format!("/etc/wireguard/{}.conf", self.name);
-        let os = OsCli::new(self.executor);
-        let _ = WireGuardQuickBuilder::new(self.executor, WireGuardQuickAction::Down, self.name.clone())
-            .run()
-            .await;
-        let result = async {
-            os.file(&path).write(config.as_str()).execute().await?;
-            os.file(&path).chmod(FileMode::OwnerReadWrite).run().await?;
-            WireGuardQuickBuilder::new(self.executor, WireGuardQuickAction::Up, self.name.clone())
-                .run()
-                .await
-        }
-        .await;
-        config.zeroize();
-        result
-    }
 }
 
-fn route_destinations(config: &WireGuardConfig) -> Vec<&str> {
-    config
-        .peers
-        .iter()
-        .flat_map(|peer| peer.allowed_ips.iter().map(String::as_str))
+/// `public-key<TAB>value` lines, one per peer.
+fn peer_lines(value: &str) -> ExecResult<Vec<(&str, &str)>> {
+    let mut keys = HashSet::new();
+    value
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let (public_key, rest) = line
+                .split_once('\t')
+                .ok_or_else(|| command_error("invalid WireGuard peer output"))?;
+            validate_key(public_key).map_err(|_| command_error("invalid WireGuard peer key"))?;
+            if !keys.insert(public_key) {
+                return Err(command_error("duplicate WireGuard peer key"));
+            }
+            Ok((public_key, rest.trim()))
+        })
+        .collect()
+}
+
+fn parse_transfers(value: &str) -> ExecResult<Vec<WireGuardTransfer>> {
+    peer_lines(value)?
+        .into_iter()
+        .map(|(public_key, rest)| {
+            let mut fields = rest.split_whitespace().map(str::parse::<u64>);
+            let (Some(Ok(received)), Some(Ok(sent)), None) = (fields.next(), fields.next(), fields.next()) else {
+                return Err(command_error("invalid WireGuard transfer counters"));
+            };
+            Ok(WireGuardTransfer {
+                public_key: public_key.to_owned(),
+                received,
+                sent,
+            })
+        })
+        .collect()
+}
+
+fn parse_endpoints(value: &str) -> ExecResult<Vec<WireGuardEndpoint>> {
+    peer_lines(value)?
+        .into_iter()
+        .map(|(public_key, rest)| {
+            let endpoint = match rest {
+                "(none)" => None,
+                value => Some(value.parse().map_err(|_| command_error("invalid WireGuard endpoint"))?),
+            };
+            Ok(WireGuardEndpoint {
+                public_key: public_key.to_owned(),
+                endpoint,
+            })
+        })
         .collect()
 }
 

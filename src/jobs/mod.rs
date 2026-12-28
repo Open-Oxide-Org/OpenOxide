@@ -22,6 +22,7 @@ pub mod swarm_operation;
 pub mod sync_dns_inventory;
 pub mod sync_routes;
 pub mod sync_swarm;
+pub mod sync_wireguard;
 
 pub use agent::{
     CheckAgentHeartbeat, PruneAgentCommands, PruneServerMetrics, ReconcileAgentVersions, RecoverAgent, RollUpMetrics,
@@ -46,3 +47,4 @@ pub use swarm_operation::{RunSwarmOperation, SwarmOperation};
 pub use sync_dns_inventory::SyncDnsInventory;
 pub use sync_routes::SyncRoutes;
 pub use sync_swarm::SyncSwarm;
+pub use sync_wireguard::SyncWireguardNetwork;

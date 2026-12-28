@@ -32,8 +32,21 @@ function replicaTone(replicas: string): DotTone {
     return running === 0 ? 'danger' : 'warning';
 }
 
-export function SwarmTab({ server, active, toolbar, header, titleSlot, drilled, onDrill, onBack }: DockerViewProps) {
-    const { result, loading, reload } = useInspection<SwarmOverview>(`/servers/${server.id}/docker/swarm`, active);
+export function SwarmTab({
+    server,
+    active,
+    preload,
+    toolbar,
+    header,
+    titleSlot,
+    drilled,
+    onDrill,
+    onBack,
+}: DockerViewProps) {
+    const { result, loading, reload } = useInspection<SwarmOverview>(`/servers/${server.id}/docker/swarm`, active, {
+        preload,
+        revalidate: true,
+    });
     const [search, setSearch] = useState('');
 
     const overview = result?.state === 'ready' ? result.report : null;

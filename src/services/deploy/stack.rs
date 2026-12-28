@@ -167,12 +167,6 @@ pub(super) async fn remove_previous(docker: &DockerCli, stack: &str, log: &mut D
     Err(format!("The Swarm stack {stack} was removed, but after 30s {left}."))
 }
 
-/// `docker compose up` reuses an existing container as-is, so one still attached to a network that
-/// was deleted and recreated under the same name fails with this daemon error.
-pub fn is_stale_network_error(message: &str) -> bool {
-    message.contains("Could not attach to network") && message.contains("not found")
-}
-
 /// A locally built image exists on the manager only, so other nodes could not start its tasks.
 pub(super) async fn require_single_node(docker: &DockerCli) -> Result<(), String> {
     if swarm::nodes(docker, None).await?.len() > 1 {

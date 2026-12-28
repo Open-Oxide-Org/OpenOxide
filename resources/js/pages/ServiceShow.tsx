@@ -6,6 +6,7 @@ import {
     Clock,
     DatabaseZap,
     FolderOpen,
+    FileDiff,
     Globe,
     HardDrive,
     type LucideIcon,
@@ -25,12 +26,14 @@ import { ArchitectureTab } from '../components/services/ArchitectureTab';
 import { BackupsTab } from '../components/services/BackupsTab';
 import { DatabaseMetricsTab } from '../components/services/DatabaseMetrics';
 import { DatabaseQueriesTab } from '../components/services/DatabaseQueries';
-import { DatabaseStudioTab } from '../components/services/DatabaseStudioTab';
+import { DatabaseStudioTab } from '../components/lazy';
 import { ConfirmDialog } from '../components/ListKit';
 import { DeploymentsTab } from '../components/services/DeploymentsTab';
 import { DomainsTab } from '../components/services/DomainsTab';
 import { GeneralTab } from '../components/services/GeneralTab';
 import { LogsTab } from '../components/services/LogsTab';
+import { PatchesTab } from '../components/services/PatchesTab';
+import type { ServicePatchItem } from '../components/services/patches';
 import { SchedulesTab } from '../components/services/SchedulesTab';
 import { ServiceFilesTab } from '../components/services/ServiceFilesTab';
 import { ServiceMonitoringTab } from '../components/services/ServiceMonitoringTab';
@@ -80,6 +83,9 @@ interface ServiceShowProps {
     ports: ServicePortItem[];
     mounts: ServiceMountItem[];
     redirects: ServiceRedirectItem[];
+    patches: ServicePatchItem[];
+    /** Builds from a Git checkout, which patchfiles can change. */
+    takesPatches: boolean;
     securities: ServiceSecurityItem[];
     backups: ServiceBackupItem[];
     backupRuns: ServiceBackupRunItem[];
@@ -100,6 +106,7 @@ const TAB_ICONS: Record<ServiceTabId, LucideIcon> = {
     Architecture: Network,
     Domains: Globe,
     Deployments: Rocket,
+    Patches: FileDiff,
     'Swarm Tasks': Layers,
     Schedules: Clock,
     Backups: Archive,
@@ -164,6 +171,8 @@ export default function ServiceShow({
     ports,
     mounts,
     redirects,
+    patches,
+    takesPatches,
     securities,
     backups,
     backupRuns,
@@ -257,14 +266,24 @@ export default function ServiceShow({
         studioTargets.length > 0,
         studioTargets.some((target) => hasInsights(target.engine)),
         canBrowseFiles,
+        takesPatches,
     );
     const [activeTab, setActiveTabState] = useState<ServiceTabId>(() => readInitialTab(tabs, targets === null));
+
+    // The studio's editor is fetched once the page has painted, so opening its tab does not wait.
+    const hasStudio = tabs.includes('Studio');
+    useEffect(() => {
+        if (!hasStudio) return;
+        const timer = window.setTimeout(DatabaseStudioTab.preload, 300);
+        return () => window.clearTimeout(timer);
+    }, [hasStudio]);
 
     const effectiveTab = tabs.includes(activeTab) ? activeTab : 'General';
     const fillsHeight = [
         'Studio',
         'Domains',
         'Deployments',
+        'Patches',
         'Swarm Tasks',
         'Schedules',
         'Backups',
@@ -398,6 +417,9 @@ export default function ServiceShow({
                                     isDeploying={isDeploying}
                                     onDeploy={() => setConfirmDeploy(true)}
                                 />
+                            )}
+                            {effectiveTab === 'Patches' && (
+                                <PatchesTab key={service.id} service={service} patches={patches} />
                             )}
                             {(effectiveTab === 'Volume Backups' || effectiveTab === 'Backups') && (
                                 <BackupsTab

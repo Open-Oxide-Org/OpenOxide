@@ -2,10 +2,14 @@ use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
 
 pub mod command;
+pub mod link;
 pub mod port_probe;
+pub mod route;
 
 pub use command::NetworkCommandBuilder;
+pub use link::LinkBuilder;
 pub use port_probe::{PortProbe, probe_port};
+pub use route::{NetworkRoute, parse_addresses, parse_route_table};
 
 pub struct NetworkCli<'a> {
     pub(crate) executor: &'a CommandExecutor,
@@ -104,6 +108,9 @@ impl<'a> NetworkCli<'a> {
                 format!("( sport = :{port} )"),
             ],
         )
+    }
+    pub fn link(&self, name: impl IntoCommand) -> LinkBuilder<'a> {
+        LinkBuilder::new(self.executor, name.build_str())
     }
     pub fn route_table(&self) -> NetworkCommandBuilder<'a> {
         NetworkCommandBuilder::new(self.executor, "ip", vec!["route".to_string(), "show".to_string()])

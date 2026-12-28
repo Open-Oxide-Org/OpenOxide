@@ -1,4 +1,4 @@
-//! PostgreSQL client tools: `pg_dump`, `pg_restore`, `pg_isready`.
+//! PostgreSQL client tools: `psql`, `pg_dump`, `pg_restore`, `pg_isready`.
 
 use super::build_command;
 use crate::exec::script::IntoCommand;
@@ -44,6 +44,11 @@ macro_rules! client_builder {
 }
 
 client_builder!(
+    PsqlBuilder,
+    "psql",
+    /// Builds a `psql` invocation.
+);
+client_builder!(
     PgDumpBuilder,
     "pg_dump",
     /// Builds a `pg_dump` invocation.
@@ -58,6 +63,37 @@ client_builder!(
     "pg_isready",
     /// Builds a `pg_isready` connection check.
 );
+
+impl PsqlBuilder {
+    /// Ignore any `psqlrc` (`-X`).
+    pub fn no_psqlrc(self) -> Self {
+        self.flag("-X")
+    }
+    /// Connect to host (`-h`).
+    pub fn host(self, host: impl Into<String>) -> Self {
+        self.pair("-h", host)
+    }
+    /// User to connect as (`-U`).
+    pub fn username(self, user: impl Into<String>) -> Self {
+        self.pair("-U", user)
+    }
+    /// Database to connect to (`-d`).
+    pub fn database(self, db: impl Into<String>) -> Self {
+        self.pair("-d", db)
+    }
+    /// Fail instead of prompting for a password (`-w`).
+    pub fn no_password(self) -> Self {
+        self.flag("-w")
+    }
+    /// Run one SQL command and exit (`-c`).
+    pub fn command(self, sql: impl Into<String>) -> Self {
+        self.pair("-c", sql)
+    }
+    /// The binary and its arguments, unquoted, for an argv-based exec.
+    pub fn argv(&self) -> Vec<String> {
+        std::iter::once("psql".to_string()).chain(self.build_args()).collect()
+    }
+}
 
 impl PgDumpBuilder {
     /// Custom archive format (`-Fc`).
@@ -116,6 +152,12 @@ impl PgRestoreBuilder {
 }
 
 impl PgIsReadyBuilder {
+    /// The binary and its arguments, unquoted, for an argv-based exec.
+    pub fn argv(&self) -> Vec<String> {
+        std::iter::once("pg_isready".to_string())
+            .chain(self.build_args())
+            .collect()
+    }
     /// Report on host (`-h`).
     pub fn host(self, host: impl Into<String>) -> Self {
         self.pair("-h", host)

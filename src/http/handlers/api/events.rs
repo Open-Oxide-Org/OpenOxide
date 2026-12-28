@@ -225,7 +225,7 @@ impl Stream {
 
         Some(StreamEvent::ServerStatus {
             server_id: server.id,
-            status: server.status,
+            status: server.shown_status(),
             agent_status: server.agent_status,
         })
     }

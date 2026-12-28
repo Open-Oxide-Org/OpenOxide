@@ -15,6 +15,7 @@ use os::file::FileMode;
 
 use crate::actions::server_leases;
 use crate::config::update::Update;
+use crate::events::AuditRecorded;
 use crate::models::{AgentStatus, Deployment, DeploymentStatus, Server, SshKey, User};
 use crate::services::agent::{self, releases};
 use crate::services::server::executor::ServerExecutor;
@@ -123,6 +124,17 @@ pub async fn start(user: &User, version: &str) -> laravel::Result<Run> {
     })?;
     run.note("Update requested.");
     store.save(&run)?;
+    // Before the updater starts, which restarts the panel.
+    let versions = serde_json::json!({ "from": current, "to": manifest.version }).to_string();
+    AuditRecorded::emit(
+        user,
+        "panel.update_requested",
+        "settings",
+        "panel",
+        None,
+        Some(&versions),
+    )
+    .await;
 
     if let Err(error) = launch(&store, &run, &manifest, token).await {
         run.phase = Phase::Failed;

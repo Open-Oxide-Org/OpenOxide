@@ -16,8 +16,8 @@ pub use config::{
     WireGuardConfig, WireGuardConfigBuilder, WireGuardConfigError, WireGuardHook, WireGuardPeer, WireGuardPeerBuilder,
     WireGuardRoutingTable,
 };
-pub use interface::{WireGuardHandshake, WireGuardInterfaceBuilder};
-pub use key::WireGuardKeyBuilder;
+pub use interface::{WireGuardEndpoint, WireGuardHandshake, WireGuardInterfaceBuilder, WireGuardTransfer};
+pub use key::{WireGuardKeyBuilder, WireGuardKeypair, WireGuardPrivateKey};
 
 pub struct WireGuardCli<'a> {
     pub(crate) executor: &'a CommandExecutor,

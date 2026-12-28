@@ -137,6 +137,7 @@ function useContainerStats(serverId: number, active: boolean) {
     const { result, loading, reload } = useInspection<DockerList<ContainerStats>>(
         `/servers/${serverId}/docker/container-stats`,
         active,
+        { revalidate: true },
     );
 
     useEffect(() => {
@@ -156,6 +157,7 @@ function useContainerStats(serverId: number, active: boolean) {
 export function ContainersTable({
     server,
     active,
+    preload,
     toolbar,
     header,
     titleSlot,
@@ -166,6 +168,7 @@ export function ContainersTable({
     const { result, loading, reload } = useInspection<DockerList<DockerContainer>>(
         `/servers/${server.id}/docker/containers`,
         active,
+        { preload, revalidate: true },
     );
     const stats = useContainerStats(server.id, active);
     const changes = useDockerChanges(server.id, reload);

@@ -9,7 +9,16 @@ const RELOAD_MS = 5_000;
 
 type OnMetrics = (serverId: number, metrics: AgentMetrics) => void;
 
-function Feed({ serverId, onMetrics }: { serverId: number; onMetrics: OnMetrics }) {
+function Feed({
+    serverId,
+    onMetrics,
+    onAgentStatus,
+}: {
+    serverId: number;
+    onMetrics: OnMetrics;
+    onAgentStatus: (serverId: number) => void;
+}) {
+    useEcho(`servers.${serverId}`, '.agent.status', () => onAgentStatus(serverId));
     useEcho<AgentMetrics>(`servers.${serverId}`, '.agent.metrics', (metrics) => onMetrics(serverId, metrics));
     return null;
 }
@@ -21,14 +30,26 @@ export function memoryPercent(metrics: Pick<AgentMetrics, 'mem_used' | 'mem_tota
 
 /**
  * Host usage pushed once a second over the private `servers.{id}` channel. Render `feeds`;
- * `metricsFor` answers `null` until a server has pushed. With `reload`, a page without Echo
- * re-fetches its `servers` prop instead.
+ * `metricsFor` answers `null` until a server has pushed. An agent connecting or dropping re-fetches
+ * `statusProp`. With `reload`, a page without Echo re-fetches its `servers` prop instead.
  */
-export function useLiveServerMetrics(serverIds: (number | null | undefined)[], reload = false) {
+export function useLiveServerMetrics(
+    serverIds: (number | null | undefined)[],
+    { reload = false, statusProp }: { reload?: boolean; statusProp?: string } = {},
+) {
     const [servers, setServers] = useState<Record<number, AgentMetrics>>({});
     const onMetrics = useCallback<OnMetrics>((serverId, metrics) => {
         setServers((previous) => ({ ...previous, [serverId]: metrics }));
     }, []);
+    const onAgentStatus = useCallback(
+        (serverId: number) => {
+            // A dropped agent's last reading must not stay up as a live one.
+            setServers(({ [serverId]: _stale, ...rest }) => rest);
+            // Sent to everyone who may see the server, unlike the owner's dashboard invalidation.
+            if (statusProp) router.reload({ only: [statusProp] });
+        },
+        [statusProp],
+    );
 
     const ids = [...new Set(serverIds.filter((id): id is number => id != null))];
 
@@ -38,7 +59,9 @@ export function useLiveServerMetrics(serverIds: (number | null | undefined)[], r
         return () => window.clearInterval(timer);
     }, [reload]);
 
-    const feeds = echoEnabled ? ids.map((id) => <Feed key={id} serverId={id} onMetrics={onMetrics} />) : null;
+    const feeds = echoEnabled
+        ? ids.map((id) => <Feed key={id} serverId={id} onMetrics={onMetrics} onAgentStatus={onAgentStatus} />)
+        : null;
 
     const metricsFor = (serverId: number | null | undefined) => (serverId == null ? null : (servers[serverId] ?? null));
 

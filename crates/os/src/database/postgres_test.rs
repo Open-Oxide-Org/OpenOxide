@@ -35,3 +35,34 @@ fn pg_restore_shape() {
         .build_str();
     assert_eq!(cmd, "pg_restore '-U' 'app' '-d' 'orders' '-O' '--clean' '--if-exists'");
 }
+
+#[test]
+fn psql_runs_one_command() {
+    let psql = PsqlBuilder::new()
+        .no_psqlrc()
+        .host("127.0.0.1")
+        .username("o'brien")
+        .database("shop")
+        .no_password()
+        .command("SELECT 1");
+    assert_eq!(
+        psql.argv(),
+        [
+            "psql",
+            "-X",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "o'brien",
+            "-d",
+            "shop",
+            "-w",
+            "-c",
+            "SELECT 1"
+        ]
+    );
+    assert_eq!(
+        psql.build_str(),
+        r#"psql '-X' '-h' '127.0.0.1' '-U' "o'brien" '-d' 'shop' '-w' '-c' 'SELECT 1'"#
+    );
+}

@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{ServerMetric, Service, SshKey, User, Workspace, WorkspaceRole, can_use};
+use crate::models::{ServerMetric, Service, SshKey, SwarmAddressSource, User, Workspace, WorkspaceRole, can_use};
 use crate::services::swarm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
@@ -90,6 +90,11 @@ pub struct Server {
     pub stale_alerted_at: Option<Timestamp>,
     /// Why the host is not connected (last recovery failure), shown next to the status badge.
     pub agent_error: Option<String>,
+    /// Opts the server out of restarting or reinstalling a lost agent over SSH.
+    #[default]
+    pub agent_auto_heal_disabled: bool,
+    #[serde(skip)]
+    pub last_agent_heal_at: Option<Timestamp>,
     /// Public IPv4 domains must point at; detected automatically and never a private or loopback address.
     pub public_ip: Option<String>,
     #[serde(skip)]
@@ -127,6 +132,8 @@ pub struct Server {
     /// The panel server that runs cluster commands for this node; a manager points at itself.
     pub swarm_manager_server_id: Option<u64>,
     pub swarm_checked_at: Option<Timestamp>,
+    #[default]
+    pub swarm_address_source: SwarmAddressSource,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 
@@ -143,6 +150,19 @@ pub struct Server {
 impl Server {
     pub fn agent_online(&self) -> bool {
         self.agent_status == AgentStatus::Connected
+    }
+
+    /// What people are shown. `status` also covers SSH, which may still reach a host whose agent is
+    /// gone; a server that relies on an agent reads as offline until it is back.
+    pub fn shown_status(&self) -> ServerStatus {
+        let agent_lost = self.transport != ServerTransport::Ssh
+            && self.agent_version.is_some()
+            && matches!(self.agent_status, AgentStatus::Disconnected | AgentStatus::Unreachable);
+        if agent_lost && self.status == ServerStatus::Online {
+            ServerStatus::Offline
+        } else {
+            self.status
+        }
     }
 
     /// Privileged commands over SSH go through `sudo -n` for every other login.

@@ -18,8 +18,8 @@ use crate::jobs::{
 };
 use crate::models::server_cleanup::list_enabled_settings;
 use crate::models::{
-    PanelBackup, Schedule as UserSchedule, Server, ServerStatus, Service, ServiceBackup, ServiceDomain, Workflow,
-    WorkflowTriggerKind,
+    PanelBackup, Schedule as UserSchedule, Server, ServerStatus, Service, ServiceBackup, ServiceDomain, WireguardPeer,
+    WireguardPeerKind, WireguardPeerStatus, Workflow, WorkflowTriggerKind,
 };
 use crate::services::agent::is_live;
 use crate::services::swarm::snapshots;
@@ -87,6 +87,12 @@ fn schedule(schedule: &mut Schedule) {
         .without_overlapping()
         .on_one_runner();
     schedule
+        .call(queue_wireguard_syncs)
+        .every_minute()
+        .name("wireguard-sync")
+        .without_overlapping()
+        .on_one_runner();
+    schedule
         .call(actions::certificates::renew_due)
         .daily()
         .name("certificate-renewals")
@@ -104,6 +110,26 @@ fn schedule(schedule: &mut Schedule) {
     schedule.job(OptimizeDatabase).daily().on_one_runner();
     schedule.job(PruneAgentCommands).hourly().on_one_runner();
     schedule.job(ReconcileAgentVersions).hourly().on_one_runner();
+}
+
+/// One sync per mesh with anything on a host: it applies what is behind and reads statistics.
+pub async fn queue_wireguard_syncs() -> laravel::Result<()> {
+    let mut networks: Vec<u64> = WireguardPeer::query()
+        .filter(
+            WireguardPeer::kind.eq(WireguardPeerKind::Server) | WireguardPeer::status.eq(WireguardPeerStatus::Removing),
+        )
+        .get()
+        .await?
+        .iter()
+        .map(|peer| peer.wireguard_network_id)
+        .collect();
+    networks.sort_unstable();
+    networks.dedup();
+    for network_id in networks {
+        actions::wireguard::dispatch_sync(network_id).await?;
+    }
+
+    Ok(())
 }
 
 /// One SSH health probe per set-up server whose agent is not reporting.

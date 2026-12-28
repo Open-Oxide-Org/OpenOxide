@@ -212,6 +212,8 @@ function ContainerStack({
 
     return (
         <Link
+            prefetch
+            cacheFor="5s"
             href={`/services/${service.id}`}
             tabIndex={-1}
             aria-label={items.map(stackSummary).join(', ')}
@@ -273,6 +275,8 @@ function ServiceSource({ service }: { service: ServiceCardItem }) {
     const { Icon, text, mono } = serviceSource(service);
     return (
         <Link
+            prefetch
+            cacheFor="5s"
             href={`/services/${service.id}`}
             tabIndex={-1}
             className="pointer-events-auto flex min-w-0 items-center gap-2 text-[11px] text-muted-foreground"
@@ -711,6 +715,8 @@ export function ServiceCard({
         <>
             <div onContextMenu={menu.openAtPointer} className={cn(CARD_SURFACE, 'cursor-pointer')}>
                 <Link
+                    prefetch
+                    cacheFor="5s"
                     href={`/services/${service.id}`}
                     className="absolute inset-0 z-0 rounded-xl"
                     aria-label={`Open ${service.name}`}

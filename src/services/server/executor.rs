@@ -22,6 +22,7 @@ use os::exec::{
     AgentCommandRequest, AgentExecutor, AgentTransport, CommandExecutor, ExecError, ExecResult, ExecStreamEvent,
 };
 use os::ssh::{RusshSession, RusshTerminal, execute_russh_cmd_stream};
+use platform::utils::setup::HostTool;
 use tokio::sync::{Mutex, OnceCell, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -276,6 +277,7 @@ impl ServerExecutor {
             .socket(socket)
             .cmd([shell])
             .size(cols.clamp(10, 500), rows.clamp(5, 200))
+            .default_utf8_locale()
             .connect();
         let exec = tokio::time::timeout(Duration::from_secs(10), open)
             .await
@@ -421,7 +423,29 @@ impl ServerExecutor {
 
     /// Direct `ExecTask` when this process holds the link, otherwise the mailbox row the owning
     /// web process dispatches.
+    ///
+    /// A host without the tool refuses before starting anything, so it is installed and the command
+    /// sent once more.
     async fn grpc_exec(&self, request: AgentCommandRequest, output: mpsc::Sender<ExecStreamEvent>) -> ExecResult<i32> {
+        let error = match self.send_exec(request.clone(), output.clone()).await {
+            Err(error) => error,
+            done => return done,
+        };
+        let Some(tool) = HostTool::from_missing(&error.to_string()) else {
+            return Err(error);
+        };
+        let failed = |reason: String| {
+            ExecError::Agent(format!(
+                "`{}` is missing on this server and could not be installed: {reason}",
+                tool.program()
+            ))
+        };
+        let shell = self.script_executor().await.map_err(failed)?;
+        tool.ensure(&shell).await.map_err(|error| failed(error.to_string()))?;
+        self.send_exec(request, output).await
+    }
+
+    async fn send_exec(&self, request: AgentCommandRequest, output: mpsc::Sender<ExecStreamEvent>) -> ExecResult<i32> {
         match self.grpc_client().await {
             Some(client) => {
                 let task = ExecTaskRequest {

@@ -1,5 +1,5 @@
 /*
- * Selectable palettes, driven by <html data-palette> (components/ThemeMenu.tsx).
+ * Selectable palettes, driven by <html data-palette> (lib/appearance.ts).
  * No attribute = the app's own theme.css.
  *
  * Each palette names its source; values without one are marked approximated.

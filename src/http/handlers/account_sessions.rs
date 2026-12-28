@@ -7,6 +7,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::actions::account_sessions::{owned_sessions, revoke};
+use crate::events::AuditRecorded;
 use crate::models::User;
 
 #[derive(db::FromRow)]
@@ -83,13 +84,20 @@ pub async fn destroy(
         .ok_or_else(|| laravel::abort(404))?;
 
     revoke(user.id, owned_sessions(user.id)?.filter(col("id").eq(id))).await?;
+    record(&user, "account.session_revoked").await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn destroy_others(Authenticated(user): Authenticated<User>, request: Request) -> laravel::Result<StatusCode> {
     let current = request.session()?.id();
     revoke(user.id, owned_sessions(user.id)?.filter(col("id").ne(current))).await?;
+    record(&user, "account.other_sessions_revoked").await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Neither the session ID nor its key is recorded.
+async fn record(user: &User, action: &str) {
+    AuditRecorded::emit(user, action, "access", "user", Some(&user.email), None).await;
 }
 
 pub(crate) fn session_key(id: &str) -> String {

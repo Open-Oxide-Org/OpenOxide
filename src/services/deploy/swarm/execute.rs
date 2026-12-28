@@ -13,6 +13,7 @@ use os::file::FileMode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::super::query_insights::enable_swarm_statements;
 use super::distribute::{self, Distribution};
 use super::render::{Mount, RenderInput, RenderOverrides, SecretRef, render_with};
 use super::rollout;
@@ -748,6 +749,10 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
             ))
             .await;
         }
+    }
+
+    if let DeployPlan::Database { postgres: true, .. } = plan {
+        enable_swarm_statements(&target_docker, &swarm_plan.service, &container.env, log).await;
     }
 
     let inspect = retry::transient(|| async { docker.services().inspect_raw(&swarm_plan.service).await })

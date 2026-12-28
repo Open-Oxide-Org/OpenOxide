@@ -19,6 +19,7 @@ pub mod file_uploads;
 pub mod files;
 pub mod firewall_rules;
 pub mod firewalls;
+pub mod networks;
 pub mod package_removals;
 pub mod package_runs;
 pub mod packages;
@@ -26,6 +27,7 @@ pub mod reboots;
 pub mod schedules;
 pub mod setup;
 pub mod swarm;
+pub mod swarm_addresses;
 pub mod swarm_drain_previews;
 pub mod swarm_join_tokens;
 pub mod swarm_joins;
@@ -44,14 +46,16 @@ use serde_json::json;
 use crate::actions;
 use crate::actions::servers::Bootstrap;
 pub(crate) use crate::actions::ssh_keys::{authorized_key, selectable_key};
+use crate::actions::terminal_audit::{self, TerminalTarget};
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::servers::{
-    DeleteServer, LatestUsage, MetricsQuery, OpenTerminalInput, ServerApplication, ServerListing, StoreServer,
-    TestServerInput, UpdateServer,
+    DeleteServer, LatestUsage, MetricsQuery, OpenTerminalInput, ServerApplication, ServerListing, SetupSummary,
+    StoreServer, TestServerInput, UpdateServer,
 };
 use crate::models::{
-    Project, Resolution, Schedule, ScheduleScope, Server, ServerMetric, ServerPolicy, Service, SshKey, User, Workspace,
+    Project, Resolution, Schedule, ScheduleScope, Server, ServerMetric, ServerPolicy, ServerSetup, Service, SshKey,
+    User, Workspace,
 };
 use crate::services::agent::{self as agent_service, AgentRegistry, history};
 use crate::services::{server, ssh, swarm as cluster, terminal};
@@ -77,7 +81,8 @@ pub async fn index(Authenticated(user): Authenticated<User>, registry: Inject<Ag
             .order_by(Schedule::id.desc())
             .get(),
     )?;
-    let servers = with_latest_metrics(&registry, servers).await?;
+    let mut servers = with_latest_metrics(&registry, servers).await?;
+    attach_latest_setups(&mut servers).await?;
 
     Ok(inertia::render(
         "Servers",
@@ -87,6 +92,25 @@ pub async fn index(Authenticated(user): Authenticated<User>, registry: Inject<Ag
             schedules => schedules,
         },
     ))
+}
+
+async fn attach_latest_setups(servers: &mut [ServerListing]) -> laravel::Result<()> {
+    let ids: Vec<u64> = servers.iter().map(|listing| listing.server.id).collect();
+    let newest = db::table("server_setups")
+        .select([col("id").max()])
+        .filter(col("server_id").is_in(&ids))
+        .group_by(["server_id"]);
+    let mut latest: HashMap<u64, ServerSetup> = ServerSetup::query()
+        .filter(ServerSetup::id.is_in(newest))
+        .get()
+        .await?
+        .into_iter()
+        .map(|setup| (setup.server_id, setup))
+        .collect();
+    for listing in servers {
+        listing.latest_setup = latest.remove(&listing.server.id).map(SetupSummary::from);
+    }
+    Ok(())
 }
 
 /// Metric samples charted on the server page.
@@ -291,7 +315,11 @@ pub async fn terminal_open(
     let cols = form.cols.unwrap_or(100);
     let rows = form.rows.unwrap_or(28);
 
-    match terminal::open_session(&server, user.id, cols, rows, form.shell.as_deref()).await {
+    let opened = terminal::open_session(&server, user.id, cols, rows, form.shell.as_deref()).await;
+    let error = opened.as_ref().err().map(String::as_str);
+    terminal_audit::record(&user, &server, TerminalTarget::Host, error).await;
+
+    match opened {
         Ok((ticket, ws_port)) => Ok((StatusCode::OK, Json(json!({ "ticket": ticket, "ws_port": ws_port })))),
         Err(err) => Err(ApiError::response(StatusCode::BAD_GATEWAY, "terminal_failed", err)),
     }

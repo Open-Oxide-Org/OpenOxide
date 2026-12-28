@@ -89,6 +89,36 @@ fn spawn(
     power(cfg, svc, power_off, powered)
 }
 
+/// A host that finds programs only under `bin_dirs`, so a test can leave one missing.
+#[allow(dead_code)]
+pub fn spawn_host_finding(
+    panel_addr: String,
+    token: String,
+    instance: &str,
+    config: HostConfig,
+    bin_dirs: Vec<std::path::PathBuf>,
+) -> oneshot::Sender<()> {
+    let config = HostConfig {
+        instance_id: instance.to_string(),
+        ..config
+    };
+    let policy = Policy {
+        bin_dirs,
+        ..Default::default()
+    };
+    let svc = Arc::new(HostService::new(policy, config));
+    let (power_off, powered) = oneshot::channel::<()>();
+    let cfg = TunnelConfig {
+        endpoint: panel_addr.parse().expect("a tunnel endpoint"),
+        fallbacks: Vec::new(),
+        token,
+        instance_id: instance.to_string(),
+        tls: false,
+        mtls: None,
+    };
+    power(cfg, svc, power_off, powered)
+}
+
 /// A host with an explicit tunnel configuration, for fallback lists.
 pub fn spawn_tunnel(cfg: TunnelConfig) -> oneshot::Sender<()> {
     let config = HostConfig {

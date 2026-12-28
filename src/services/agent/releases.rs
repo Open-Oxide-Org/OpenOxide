@@ -129,6 +129,12 @@ pub fn version_label(version: &str, sha256: &str) -> String {
     format!("{base}+{}", &sha256[..BUILD_HASH_LEN])
 }
 
+/// Whether the server should move to `release`: it runs another build and has not rolled this one back.
+pub fn needs_update(server: &Server, release: &AgentRelease) -> bool {
+    server.agent_held_version.as_deref() != Some(release.version.as_str())
+        && !runs_release(server.agent_version.as_deref(), release)
+}
+
 /// Whether a host reporting `reported` runs `release`. The content hash decides when the host sends
 /// one; hosts built before that report a bare version.
 pub fn runs_release(reported: Option<&str>, release: &AgentRelease) -> bool {

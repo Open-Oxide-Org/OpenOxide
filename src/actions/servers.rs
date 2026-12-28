@@ -9,7 +9,7 @@ use laravel::prelude::*;
 use serde_json::json;
 
 use crate::actions::ssh_keys::{authorized_key, selectable_key};
-use crate::actions::{log_cleanup, server_leases};
+use crate::actions::{log_cleanup, server_leases, wireguard};
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::servers::{StoreServer, UpdateServer};
@@ -373,6 +373,8 @@ pub async fn delete(
         .filter(Schedule::server_id.eq(Some(server.id)))
         .delete()
         .await?;
+    // Before the agent goes: the other hosts have to drop this one, which no cascade tells them.
+    wireguard::forget_server(&server).await?;
     let name = server.name.clone();
     let server_id = server.id;
     let cleanup = agent_removal::uninstall(&server, authorized_key(user, &server).await).await;

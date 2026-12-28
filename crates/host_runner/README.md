@@ -21,31 +21,12 @@ already equals root. The boundary is mTLS plus the token.
 
 The `agent` profile builds with `panic = "abort"`: a panic ends the daemon and systemd restarts it.
 
-## Toolbox mode
+## Host tools
 
-Runs the allow-listed programs (`ExecTask`) inside a long-lived container
-through the Docker Engine API, so the host needs only Docker. Off unless one of these is set;
-flags win over variables.
-
-| Variable | Flag | Default |
-| --- | --- | --- |
-| `OPENOXIDE_TOOLBOX_IMAGE` | `--toolbox-image` | `dubeyanand/openoxide-toolbox:latest` |
-| `OPENOXIDE_TOOLBOX_CONTAINER` | `--toolbox-container` | `openoxide-toolbox` |
-
-The image is pulled automatically from Docker Hub on first use if not present locally, or you can build it locally:
-
-```sh
-docker build -t dubeyanand/openoxide-toolbox docker/toolbox
-```
-
-The container is created and started on first use with host networking, the Docker socket and
-every `fs_roots` entry mounted at its host path. After changing the image or roots, remove it
-(`docker rm -f openoxide-toolbox`) so it is recreated.
-
-* Only `fs_roots` are shared: host `~/.ssh`, `~/.docker/config.json` and other paths are not visible.
-* `Shell` (PTY) and upload services still run on the host.
-* Timeout and cancellation kill the process tree found through the host's `/proc`, so the host
-  must share a PID view with the Docker daemon.
+Every program runs directly on the host, looked up in the standard `bin` and `sbin` directories.
+Server setup installs `git`, `curl`, `ssh`, `openssl`, `tar`, `unzip`, `rclone`, `nixpacks`,
+`railpack` and `pack`; when the host reports one of them missing, the panel installs it again and
+repeats the command. That needs `OPENOXIDE_ALLOW_SHELL=1` or SSH access to the server.
 
 ## Metrics history
 

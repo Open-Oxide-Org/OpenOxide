@@ -155,7 +155,6 @@ Measured at idle on our own installs:
 | **Panel** (release build, SQLite) | ~50–55 MB typical, ~22 MiB on a fresh install¹ | ~0.2% | 1.4 MB database² |
 | **Server agent** (`openoxide-host`) | 7.5–10 MiB³ | 0.2% | ~9.5–9.9 MB static binary |
 | **Proxy** (`openoxide-traefik`) | ~32 MiB | ~0.03% | – |
-| **Helper** (`openoxide-toolbox`) | ~384 KiB | 0.00% | – |
 | **External database or cache** | **None needed** | – | – |
 
 The panel is one Rust binary with the web server, job queue, scheduler and realtime updates built in, and its data lives in SQLite. There is no separate Postgres or Redis to run.
@@ -165,7 +164,7 @@ The panel is one Rust binary with the web server, job queue, scheduler and realt
 Check it on your own server:
 
 ```sh
-docker stats --no-stream            # panel, proxy and helper
+docker stats --no-stream            # panel and proxy
 systemctl status openoxide-host     # server agent
 ```
 

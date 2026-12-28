@@ -6,7 +6,7 @@ use crate::http::dto::errors::ApiError;
 use crate::http::guards::{ApiGuard, require_either_scope, require_scope};
 use crate::http::handlers::{agent_binaries, agent_enrollments, api, deployments, schedules, webhooks};
 use crate::models::TokenScope;
-use crate::routes::{deploy_limit, enrollment_limit, pairing_limit, webhook_limit};
+use crate::routes::{deploy_limit, enrollment_limit, pairing_limit, pairing_poll_limit, webhook_limit};
 use crate::services::update;
 
 const API_VERSION: &str = "v1";
@@ -41,6 +41,12 @@ pub fn routes(route: &mut Router) {
     route
         .post("/v1/pairing-tokens/exchange", api::pairing_exchanges::store)
         .middleware(pairing_limit());
+    route
+        .post("/v1/pairing-tokens/claim", api::pairing_claims::store)
+        .middleware(pairing_limit());
+    route
+        .get("/v1/pairing-tokens/claim/{claim_id}", api::pairing_claims::show)
+        .middleware(pairing_poll_limit());
 
     // Every route behind a token names the scope it needs, except `/me`. Log text in a
     // response additionally needs `logs`.

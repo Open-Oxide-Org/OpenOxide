@@ -280,12 +280,10 @@ impl RunSwarmOperation {
             ));
         }
 
-        swarm::init(
-            &docker,
-            swarm::advertise_addr(&server.host, server.public_ip.as_deref()).as_deref(),
-        )
-        .await
-        .map_err(Failure::remote)?;
+        let advertise = swarm::address::address_for(&server).await.map_err(Failure::remote)?;
+        swarm::init(&docker, advertise.as_deref())
+            .await
+            .map_err(Failure::remote)?;
         swarm::ensure_overlay_networks(&docker).await.map_err(Failure::remote)?;
         swarm::sync(&mut server).await.map_err(Failure::remote)?;
         self.audit(&server, "server.swarm_initialized").await;

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::compose_restore::ComposeUndo;
 use super::error::{DeployError, is_transient};
 use super::health_wait::{HEALTHCHECK_FORMAT, ready_limit};
+use super::patches::{self, PatchPath};
 use super::plan::ContainerPlan;
 use super::retry;
 use super::stream::follow_until_idle;
@@ -66,6 +67,7 @@ pub(super) async fn sync_repository(
     submodules: bool,
     auth: Option<&GitAuth>,
     keep_replaced: bool,
+    written_before: &[PatchPath],
     log: &mut DeployLog,
 ) -> Result<(), String> {
     let git = cli.git();
@@ -121,6 +123,8 @@ pub(super) async fn sync_repository(
             },
         }
     }
+    // Only now that the fetch worked, so a failed one leaves the patched files alone.
+    patches::clear(cli, dir, written_before, log).await?;
     let out = repository
         .checkout()
         .force()

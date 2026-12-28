@@ -59,7 +59,7 @@ impl WireGuardPeerBuilder {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WireGuardConfig {
-    pub(crate) private_key: String,
+    pub(crate) private_key: WireGuardPrivateKey,
     pub(crate) addresses: Vec<String>,
     pub(crate) listen_port: Option<u16>,
     pub(crate) dns: Vec<std::net::IpAddr>,
@@ -127,7 +127,7 @@ pub struct WireGuardConfigBuilder {
 }
 
 impl WireGuardConfigBuilder {
-    pub fn new(private_key: impl Into<String>) -> Self {
+    pub fn new(private_key: impl Into<WireGuardPrivateKey>) -> Self {
         Self {
             config: WireGuardConfig {
                 private_key: private_key.into(),
@@ -199,7 +199,7 @@ impl WireGuardConfigBuilder {
 
 impl WireGuardConfig {
     pub fn validate(&self) -> Result<(), WireGuardConfigError> {
-        validate_key(&self.private_key).map_err(|_| WireGuardConfigError::InvalidPrivateKey)?;
+        validate_key(self.private_key.expose()).map_err(|_| WireGuardConfigError::InvalidPrivateKey)?;
         if self.addresses.is_empty() {
             return Err(WireGuardConfigError::MissingAddress);
         }
@@ -249,7 +249,9 @@ impl WireGuardConfig {
 
     pub fn render(&self) -> String {
         let mut output = String::from("[Interface]\n");
-        output.push_str(&format!("PrivateKey = {}\n", self.private_key));
+        output.push_str("PrivateKey = ");
+        output.push_str(self.private_key.expose());
+        output.push('\n');
         if !self.addresses.is_empty() {
             output.push_str(&format!("Address = {}\n", self.addresses.join(", ")));
         }
@@ -338,6 +340,8 @@ pub(super) fn validate_endpoint(value: &str) -> Result<(), WireGuardConfigError>
 use std::collections::HashSet;
 
 use base64::Engine;
+
+use super::key::WireGuardPrivateKey;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum WireGuardConfigError {

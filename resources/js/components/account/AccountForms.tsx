@@ -11,6 +11,7 @@ import {
     useRef,
     useState,
 } from 'react';
+import { readAvatarImage } from '../../lib/avatarImage';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
@@ -20,7 +21,8 @@ export interface AccountUser {
     id: number;
     name: string;
     email: string;
-    avatar?: string | null;
+    /** A colour, a preset image, or where the uploaded image is served. */
+    avatar_url?: string | null;
     created_at: string;
 }
 
@@ -55,18 +57,18 @@ export function useProfileForm(user: AccountUser) {
     const form = useForm({
         name: user.name,
         email: user.email,
-        avatar: user.avatar ?? '',
+        avatar: user.avatar_url ?? '',
     });
 
     const syncProfile = useEffectEvent(() => {
-        const values = { name: user.name, email: user.email, avatar: user.avatar ?? '' };
+        const values = { name: user.name, email: user.email, avatar: user.avatar_url ?? '' };
         if (!form.isDirty) form.setData(values);
         form.setDefaults(values);
     });
 
     useEffect(() => {
         syncProfile();
-    }, [user.name, user.email, user.avatar]);
+    }, [user.name, user.email, user.avatar_url]);
 
     const submit = (e: Pick<FormEvent, 'preventDefault'>) => {
         e.preventDefault();
@@ -76,7 +78,7 @@ export function useProfileForm(user: AccountUser) {
             onSuccess: (page) => {
                 // The server trims and lowercases, so adopt what was actually saved.
                 const saved = (page.props.auth as { user: AccountUser }).user;
-                const values = { name: saved.name, email: saved.email, avatar: saved.avatar ?? '' };
+                const values = { name: saved.name, email: saved.email, avatar: saved.avatar_url ?? '' };
                 form.setDefaults(values);
                 form.setData(values);
             },
@@ -335,12 +337,13 @@ export function AvatarPicker({
             toast.error('Image size must be less than 2MB');
             return;
         }
-        const reader = new FileReader();
-        reader.onload = (event) => {
-            onChange(event.target?.result as string);
-            toast.success('Avatar image loaded');
-        };
-        reader.readAsDataURL(file);
+        void readAvatarImage(file).then(
+            (image) => {
+                onChange(image);
+                toast.success('Avatar image loaded');
+            },
+            () => toast.error('Could not read that image'),
+        );
     };
 
     const swatch =

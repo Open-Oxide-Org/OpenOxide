@@ -423,8 +423,82 @@ async fn enable(
         })
 }
 
+/// What [`open_port`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PortOpened {
+    Added,
+    /// The rule was already there, so it is not this caller's to take away.
+    Present,
+    /// No firewall the panel manages; nothing was changed.
+    Unmanaged(String),
+}
+
+fn inbound(port: u16, protocol: NetworkProtocol) -> Option<FirewallRuleSpec> {
+    Some(FirewallRuleSpec {
+        action: RuleAction::Allow,
+        port: Some(PortSpec::single(port)?),
+        protocol: Some(protocol),
+        source: RuleSource::Any,
+    })
+}
+
+fn allow_rule(snapshot: &Snapshot, spec: FirewallRuleSpec) -> Option<Removal> {
+    let removal = match snapshot.model.kind {
+        FirewallKind::Ufw => Removal::Ufw(spec),
+        _ => Removal::Port {
+            zone: snapshot.default_zone.clone(),
+            port: spec.port?,
+            protocol: spec.protocol?,
+        },
+    };
+    snapshot.removal(&removal.fingerprint())
+}
+
+/// Allows inbound traffic to a port. The caller holds the server's lease.
+pub async fn open_port(
+    server: &Server,
+    executor: &CommandExecutor,
+    port: u16,
+    protocol: NetworkProtocol,
+) -> Result<PortOpened, String> {
+    let snapshot = server::inspection::read_firewall(executor)
+        .await
+        .map_err(|error| server::inspection::failure(&error))?;
+    if let Some(reason) = snapshot.read_only_reason() {
+        return Ok(PortOpened::Unmanaged(reason));
+    }
+    if snapshot.model.kind == FirewallKind::Firewalld && !snapshot.model.active {
+        return Ok(PortOpened::Unmanaged("firewalld is stopped.".into()));
+    }
+    let spec = inbound(port, protocol).ok_or("Ports start at 1.")?;
+    if allow_rule(&snapshot, spec).is_some() {
+        return Ok(PortOpened::Present);
+    }
+    let added = execute(server, executor, &snapshot, Step::Add(spec)).await;
+    let _ = server::snapshot::invalidate(server.id).await;
+    added.map(|()| PortOpened::Added)
+}
+
+/// Takes back a rule [`open_port`] added. The caller holds the server's lease.
+pub async fn close_port(
+    server: &Server,
+    executor: &CommandExecutor,
+    port: u16,
+    protocol: NetworkProtocol,
+) -> Result<(), String> {
+    let snapshot = server::inspection::read_firewall(executor)
+        .await
+        .map_err(|error| server::inspection::failure(&error))?;
+    let Some(removal) = inbound(port, protocol).and_then(|spec| allow_rule(&snapshot, spec)) else {
+        return Ok(());
+    };
+    let removed = execute(server, executor, &snapshot, Step::Remove(removal)).await;
+    let _ = server::snapshot::invalidate(server.id).await;
+    removed
+}
+
 /// Connections that already exist survive on connection tracking, so only a new one proves anything.
-async fn verify(server: &Server) -> Result<(), String> {
+pub(crate) async fn verify(server: &Server) -> Result<(), String> {
     let connect = async {
         let transport = ServerExecutor::new(server)?;
         let executor = if server.ssh_key_id.is_some() && server.transport != ServerTransport::Agent {

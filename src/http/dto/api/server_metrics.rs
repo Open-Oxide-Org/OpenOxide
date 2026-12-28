@@ -106,7 +106,7 @@ impl ServerMetricsResource {
         let cutoff = range.cutoff();
         Self {
             server_id: listing.server.id,
-            status: listing.server.status,
+            status: listing.server.shown_status(),
             agent_status: listing.server.agent_status,
             cpu_percent: listing.cpu_percent,
             memory_percent: listing.memory_percent,

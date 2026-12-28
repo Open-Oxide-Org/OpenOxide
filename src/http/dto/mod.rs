@@ -68,5 +68,6 @@ pub mod swarm;
 pub mod swarm_settings;
 pub mod tags;
 pub mod vault;
+pub mod wireguard;
 pub mod workflows;
 pub mod workspaces;

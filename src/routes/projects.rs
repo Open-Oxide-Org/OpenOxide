@@ -176,6 +176,27 @@ pub fn routes(route: &mut Router) {
         projects::service_resources::destroy_domain,
     );
 
+    route.get(
+        "/services/{service}/source-files",
+        projects::service_source_files::index,
+    );
+    route.get(
+        "/services/{service}/source-files/content",
+        projects::service_source_file_contents::show,
+    );
+    route
+        .post("/services/{service}/patches", projects::service_patches::store)
+        .middleware(LimitBody::megabytes(2));
+    route.get("/service-patches/{service_patch}", projects::service_patches::show);
+    route
+        .patch("/service-patches/{service_patch}", projects::service_patches::update)
+        .middleware(LimitBody::megabytes(2));
+    route.delete("/service-patches/{service_patch}", projects::service_patches::destroy);
+    route.patch(
+        "/service-patches/{service_patch}/enabled",
+        projects::service_patch_states::update,
+    );
+
     route.post("/services/{service}/ports", projects::service_resources::store_port);
     route.patch(
         "/service-ports/{service_port}",

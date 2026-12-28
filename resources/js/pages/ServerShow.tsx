@@ -14,6 +14,7 @@ import {
     ShieldCheck,
     Terminal,
     Trash2,
+    Waypoints,
     Wrench,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -31,6 +32,7 @@ import { Fail2BanSection } from '../components/servers/show/Fail2BanSection';
 import { FileTreeSection } from '../components/servers/show/FileTreeSection';
 import { FirewallSection } from '../components/servers/show/FirewallSection';
 import { type MonitoringRange, MonitoringSection, RangeSwitcher } from '../components/servers/show/MonitoringSection';
+import { NetworkSection } from '../components/servers/show/NetworkSection';
 import { OverviewSection } from '../components/servers/show/OverviewSection';
 import { UpdatesSection } from '../components/servers/show/UpdatesSection';
 import { useLiveContainers } from '../components/shared/liveContainers';
@@ -45,6 +47,8 @@ import {
 } from '../components/ui/dropdown';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../components/ui/sheet';
 import { useLiveServerMetrics } from '../hooks/useLiveServerMetrics';
+import { PRIVATE_NETWORKS_ENABLED } from '../lib/features';
+import { isAgentLost, shownStatus } from '../lib/servers';
 import { setPageContext } from '../lib/pageContextNav';
 import { echoEnabled } from '../lib/reverb';
 import { cn } from '../lib/utils';
@@ -87,17 +91,28 @@ const SECTIONS = [
     },
     { id: 'monitoring', label: 'Monitoring', icon: Activity, description: 'Resource usage and host metrics.' },
     { id: 'firewall', label: 'Firewall', icon: ShieldCheck, description: 'Firewall rules and listening ports.' },
+    {
+        id: 'network',
+        label: 'Network',
+        icon: Waypoints,
+        description: 'Private network access.',
+        admin: true,
+    },
     { id: 'fail2ban', label: 'Fail2Ban', icon: ShieldBan, description: 'Banned addresses and jails.', admin: true },
     { id: 'updates', label: 'Updates', icon: Download, description: 'System packages.' },
 ] as const;
 
 type SectionId = (typeof SECTIONS)[number]['id'];
 
-const sectionsFor = (canAdminister: boolean) => SECTIONS.filter((section) => canAdminister || !('admin' in section));
+const sectionsFor = (canAdminister: boolean) =>
+    SECTIONS.filter(
+        (section) => (canAdminister || !('admin' in section)) && (PRIVATE_NETWORKS_ENABLED || section.id !== 'network'),
+    );
 
 // Opened sections stay mounted while hidden, and live readings re-render the page every few seconds.
 const Firewall = memo(FirewallSection);
 const Fail2Ban = memo(Fail2BanSection);
+const Network = memo(NetworkSection);
 const Files = memo(FileTreeSection);
 const Docker = memo(DockerSection);
 const Updates = memo(UpdatesSection);
@@ -128,7 +143,7 @@ const RELOAD_MS = 5_000;
 const HISTORY_EVERY_MS = 60_000;
 
 function ServerShowPage({
-    server,
+    server: record,
     applications,
     history,
     historyAvailable,
@@ -142,6 +157,8 @@ function ServerShowPage({
     range: MonitoringRange | null;
     canAdminister: boolean;
 }) {
+    const server = useMemo(() => ({ ...record, status: shownStatus(record) }), [record]);
+    const agentLost = isAgentLost(record);
     const sections = useMemo(() => sectionsFor(canAdminister), [canAdminister]);
     const isSection = useCallback(
         (value: string): value is SectionId => sections.some(({ id }) => id === value),
@@ -164,7 +181,7 @@ function ServerShowPage({
     // A section that drills into one of its items replaces the title with where that is.
     const [titleSlot, setTitleSlot] = useState<HTMLDivElement | null>(null);
 
-    const { metricsFor, feeds: metricFeeds } = useLiveServerMetrics([server.id]);
+    const { metricsFor, feeds: metricFeeds } = useLiveServerMetrics([server.id], { statusProp: 'server' });
     const { serverContainers, feeds: containerFeeds } = useLiveContainers([server.id]);
     const liveMetrics = metricsFor(server.id);
     const containers = serverContainers(server.id);
@@ -333,6 +350,12 @@ function ServerShowPage({
                                     <StateDot state={SERVER_STATE[server.status]} label={server.status} />
                                     <span aria-hidden="true">·</span>
                                     <span className="truncate">{address}</span>
+                                    {agentLost && (
+                                        <>
+                                            <span aria-hidden="true">·</span>
+                                            <span className="shrink-0 text-danger">agent {record.agent_status}</span>
+                                        </>
+                                    )}
                                     {server.last_checked_at && server.agent_status !== 'connected' && (
                                         <>
                                             <span aria-hidden="true">·</span>
@@ -346,6 +369,7 @@ function ServerShowPage({
                         </div>
                     </div>
                     {(section === 'firewall' ||
+                        section === 'network' ||
                         section === 'fail2ban' ||
                         section === 'updates' ||
                         (section === 'docker' && canAdminister)) && (
@@ -435,7 +459,7 @@ function ServerShowPage({
                                             variant="destructive"
                                             className="gap-2 text-xs"
                                             onClick={() =>
-                                                server.status === 'offline'
+                                                record.status === 'offline'
                                                     ? setConfirmForce(true)
                                                     : setConfirmDelete(true)
                                             }
@@ -506,6 +530,15 @@ function ServerShowPage({
                         active={section === 'firewall'}
                     />
                 </Lazy>
+                <Lazy active={section === 'network'}>
+                    <Network
+                        active={section === 'network'}
+                        serverId={server.id}
+                        serverName={server.name}
+                        inCluster={server.swarm_state === 'active'}
+                        headerSlot={section === 'network' ? headerSlot : null}
+                    />
+                </Lazy>
                 <Lazy active={section === 'fail2ban'}>
                     <Fail2Ban
                         active={section === 'fail2ban'}
@@ -550,7 +583,7 @@ function ServerShowPage({
                 title="Delete Server"
                 description={`Are you sure you want to delete "${server.name}" (${server.host})?`}
             />
-            <ForceRemoveDialog server={confirmForce ? server : null} onClose={() => setConfirmForce(false)} />
+            <ForceRemoveDialog server={confirmForce ? record : null} onClose={() => setConfirmForce(false)} />
         </>
     );
 }

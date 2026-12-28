@@ -33,10 +33,12 @@ import {
     SlidersHorizontal,
     Tags,
     Users,
+    Waypoints,
     Workflow,
     X,
 } from 'lucide-react';
 import { type ComponentType, Fragment, type ReactElement, type ReactNode, useEffect, useRef, useState } from 'react';
+import { PRIVATE_NETWORKS_ENABLED } from '../lib/features';
 import { useActivePill } from '../lib/useActivePill';
 import { CONTEXT_GROUPS, type SidebarContext } from '../lib/pageContextNav';
 import { revealScrollbar } from '../lib/revealScrollbar';
@@ -88,6 +90,7 @@ const GROUPS: Group[] = [
         items: [
             { label: 'Servers', href: '/servers', icon: Server },
             { label: 'Swarm', href: '/swarm', icon: Layers },
+            ...(PRIVATE_NETWORKS_ENABLED ? [{ label: 'Network', href: '/networks', icon: Waypoints }] : []),
             { label: 'Proxy', href: '/infra', icon: Activity },
             { label: 'Certificates', href: '/certificates', icon: FileKey },
         ],

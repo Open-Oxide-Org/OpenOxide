@@ -1,3 +1,4 @@
+use crate::env::locale::{DEFAULT_LOCALE, LocaleVar, TerminalProgram, default_lang_command};
 use crate::exec::{ExecError, ExecResult, SshAuth, SshHostKey};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::*;
@@ -364,6 +365,27 @@ pub async fn execute_russh_cmd_stream(
     Ok((exit_code, stdout, stderr))
 }
 
+/// The server's answer to the last channel request that asked for one.
+async fn accepted(channel: &mut Channel<client::Msg>) -> ExecResult<bool> {
+    let reply = async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(true),
+                Some(ChannelMsg::Failure) => return Ok(false),
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                    return Err(ExecError::Ssh("SSH channel closed while opening the terminal".into()));
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(CHANNEL_REPLY_TIMEOUT, reply)
+        .await
+        .map_err(|_| ExecError::Ssh("sshd did not answer the terminal request".into()))?
+}
+
+const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct RusshTerminal {
     input_tx: mpsc::Sender<Vec<u8>>,
     resize_tx: mpsc::Sender<(u16, u16)>,
@@ -403,8 +425,21 @@ impl RusshTerminal {
             )
             .await
             .map_err(|e| ExecError::Ssh(format!("Failed to request PTY: {e}")))?;
+        accepted(&mut channel).await?;
 
-        if let Some(cmd) = command {
+        // Stock Debian, Ubuntu and RHEL accept `LANG`, and PAM's system locale still wins over it.
+        channel
+            .set_env(true, LocaleVar::Lang.name(), DEFAULT_LOCALE)
+            .await
+            .map_err(|e| ExecError::Ssh(format!("Failed to set the terminal locale: {e}")))?;
+        let fallback = if accepted(&mut channel).await? {
+            None
+        } else {
+            let program = command.map_or(TerminalProgram::LoginShell, TerminalProgram::Command);
+            Some(default_lang_command(program))
+        };
+
+        if let Some(cmd) = fallback.as_deref().or(command) {
             channel
                 .exec(true, cmd)
                 .await

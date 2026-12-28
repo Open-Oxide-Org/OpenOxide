@@ -6,7 +6,6 @@ import { TestConnectionButton, TestConnectionIcon } from '../components/shared/T
 import { memoryPercent, useLiveServerMetrics } from '../hooks/useLiveServerMetrics';
 import { ForceRemoveDialog } from '../components/servers/ForceRemoveDialog';
 import { useRetained } from '../hooks/useRetained';
-import { toast } from '../lib/toast';
 import { CellTitle, DataTable, PaginationFooter, Td, Th, Tr, usePagination } from '../components/ui/table';
 import {
     Activity,
@@ -16,6 +15,7 @@ import {
     Network,
     Pencil,
     Plus,
+    ScrollText,
     Server,
     Terminal,
     Trash2,
@@ -24,17 +24,18 @@ import {
     Zap,
 } from 'lucide-react';
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
-import { LogViewer } from '../components/services/LogViewer';
-import { TONE_STYLE } from '../lib/deployment-format';
-import { cn } from '../lib/utils';
+import { SetupSheet, type SetupRequest } from '../components/servers/SetupSheet';
+import { isSettingUp, type SetupSummary } from '../lib/serverSetup';
 import { OsLogo } from '../components/OsLogo';
 import { dockerLabel, ServerCard } from '../components/servers/ServerCard';
+import { useHoverPrefetch } from '../lib/pagePrefetch';
+import { serverRoute, type ServerRoute, shortOsName, shownStatus } from '../lib/servers';
+import { formatMemoryPair } from '../components/shared/serviceStats';
 import { SshKeySteps } from '../components/servers/SshKeyInstall';
 import { ServerTerminalModal } from '../components/lazy';
-import { formatWhen, fullDate } from '../lib/deployment-format';
+import { lastChecked } from '../lib/deployment-format';
 import type { AgentStatus } from '../types/agent';
 import { csrfToken } from '../lib/csrfToken';
-import { errorMessage } from '../lib/errorMessage';
 import {
     ConfirmDialog,
     ListRegion,
@@ -48,50 +49,46 @@ import {
     ClearFilters,
 } from '../components/ListKit';
 import { Button } from '../components/ui/button';
-import { DotLabel } from '../components/ui/dot-label';
+import { DotLabel, type DotTone } from '../components/ui/dot-label';
 import { SearchSelect } from '../components/ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../components/ui/sheet';
 import { DropdownMenuItem } from '../components/ui/dropdown';
 import { SshKeyIcon, sshKeyOption } from '../components/shared/ResourceIcons';
 import { allOption, dotOption, iconOption } from '../components/shared/OptionIcons';
 
-const MAX_RECONNECTS = 10;
-
-const SERVER_TONE = {
-    online: 'success',
-    offline: 'danger',
-    pending: 'warning',
+const SERVER_STATUS = {
+    online: { tone: 'success', label: 'Online' },
+    offline: { tone: 'danger', label: 'Offline' },
+    pending: { tone: 'warning', label: 'Pending' },
 } as const;
 
-const AGENT_TONE = {
-    connected: 'success',
-    updating: 'info',
-    unreachable: 'danger',
-    disconnected: 'danger',
-} as const satisfies Record<AgentStatus, string>;
+const ROUTE = {
+    agent: { tone: 'success', label: 'Connected' },
+    updating: { tone: 'info', label: 'Updating' },
+    fallback: { tone: 'warning', label: 'SSH fallback' },
+    disconnected: { tone: 'danger', label: 'Disconnected' },
+    ssh: { tone: 'muted', label: 'SSH only' },
+} as const satisfies Record<ServerRoute, { tone: DotTone; label: string }>;
 
-function AgentState({ server }: { server: Server }) {
-    if (!server.agent_version) return <DotLabel tone="muted">Not installed</DotLabel>;
-    const status = server.agent_status ?? 'disconnected';
-    return (
-        <DotLabel tone={AGENT_TONE[status]} pulse={status === 'updating'} className="capitalize">
-            {status}
-        </DotLabel>
-    );
-}
-
-function Meter({ percent }: { percent: number | null }) {
+function Usage({ percent, title }: { percent: number | null; title?: string }) {
     if (percent === null) return <span className="text-muted-foreground">—</span>;
 
+    const [bar, text] =
+        percent >= 90
+            ? ['bg-danger-solid', 'text-danger']
+            : percent >= 75
+              ? ['bg-warning-solid', 'text-warning']
+              : ['bg-foreground/50', 'text-foreground/90'];
+
     return (
-        <div className="flex w-full items-center gap-2">
-            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-foreground/10">
+        <div title={title} className="flex w-full items-center gap-2.5">
+            <div aria-hidden className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-foreground/10">
                 <div
-                    className={`h-full rounded-full ${percent >= 90 ? 'bg-danger-solid' : percent >= 75 ? 'bg-warning-solid' : 'bg-foreground/60'}`}
+                    className={`h-full rounded-full ${bar}`}
                     style={{ width: `${Math.min(100, Math.max(0, percent))}%` }}
                 />
             </div>
-            <span className="w-9 shrink-0 text-right text-xs text-muted-foreground">{Math.round(percent)}%</span>
+            <span className={`w-9 shrink-0 text-right text-xs ${text}`}>{Math.round(percent)}%</span>
         </div>
     );
 }
@@ -119,6 +116,7 @@ interface Server {
     transport?: 'auto' | 'agent' | 'ssh';
     swarm_role?: 'manager' | 'worker' | null;
     swarm_state?: string | null;
+    latest_setup?: SetupSummary;
     cpu_percent: number | null;
     memory_percent: number | null;
     mem_used?: number | null;
@@ -130,13 +128,14 @@ interface Server {
 function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys: SshKey[] }) {
     const { metrics: liveMetrics, feeds: metricFeeds } = useLiveServerMetrics(
         listed.map((server) => server.id),
-        true,
+        { reload: true, statusProp: 'servers' },
     );
     // Pushed figures replace the page's as they arrive, so cards, rows and the sheet move together.
     const servers = useMemo(
         () =>
-            listed.map((server) => {
-                const live = liveMetrics[server.id];
+            listed.map((row) => {
+                const server = { ...row, status: shownStatus(row), route: serverRoute(row) };
+                const live = liveMetrics[row.id];
                 return live
                     ? {
                           ...server,
@@ -158,27 +157,12 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
     const [editing, setEditing] = useState<Server | null>(null);
     const [deleteTarget, setDeleteTarget] = useState<Server | null>(null);
     const [terminalServer, setTerminalServer] = useState<Server | null>(null);
-    const [setupServer, setSetupServer] = useState<Server | null>(null);
-    const [setupTarget, setSetupTarget] = useState<Server | null>(null);
-    const shownSetup = useRetained(setupServer);
-    const [setupLogs, setSetupLogs] = useState<string>('');
-    const [setupState, setSetupState] = useState<'idle' | 'running' | 'success' | 'failed'>('idle');
-    const setupTone =
-        TONE_STYLE[
-            {
-                idle: 'queued',
-                running: 'running',
-                success: 'success',
-                failed: 'failed',
-            }[setupState] as 'queued' | 'running' | 'success' | 'failed'
-        ];
-    const [setupMessage, setSetupMessage] = useState<string | null>(null);
+    const [setup, setSetup] = useState<SetupRequest | null>(null);
     const [knownIds, setKnownIds] = useState<number[] | null>(null);
     const [onboardId, setOnboardId] = useState<number | null>(null);
     const [sshReady, setSshReady] = useState(false);
     const onboarding = servers.find((s) => s.id === onboardId);
     const onboardKey = sshKeys.find((k) => k.id === onboarding?.ssh_key_id);
-    const [settingUpId, setSettingUpId] = useState<number | null>(null);
     const [contextMenu, setContextMenu] = useState<{
         x: number;
         y: number;
@@ -193,7 +177,10 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
 
     const [forceTarget, setForceTarget] = useState<Server | null>(null);
     const requestDelete = (server: Server) =>
-        server.status === 'offline' ? setForceTarget(server) : setDeleteTarget(server);
+        // A lost agent alone is no reason to skip the cleanup over SSH.
+        listed.find(({ id }) => id === server.id)?.status === 'offline'
+            ? setForceTarget(server)
+            : setDeleteTarget(server);
 
     // A refused delete offers to force it, whether it was asked for here or on the server page.
     const { blockedServer } = usePage<{ blockedServer: number | null }>().props;
@@ -203,13 +190,25 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
+    const openSetup = (server: Server, intent: SetupRequest['intent']) => setSetup({ server, intent, key: Date.now() });
+    // A run in progress is only followed; otherwise the sheet asks before starting one.
+    const askSetup = (server: Server) => openSetup(server, isSettingUp(server.latest_setup) ? 'logs' : 'ask');
+
+    // Cards of running setups catch up even with the sheet closed.
+    const settingUp = listed.some((server) => isSettingUp(server.latest_setup));
+    useEffect(() => {
+        if (!settingUp) return;
+        const timer = window.setInterval(() => router.reload({ only: ['servers'] }), 5000);
+        return () => window.clearInterval(timer);
+    }, [settingUp]);
+
     // The server page links here to re-run the setup of one server.
     useEffect(() => {
         const params = new URLSearchParams(window.location.search);
         const id = Number(params.get('setup'));
         if (!id) return;
         const target = listed.find((server) => server.id === id);
-        if (target) setSetupTarget(target);
+        if (target) askSetup(target);
         window.history.replaceState(window.history.state, '', '/servers');
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
@@ -265,6 +264,7 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
     };
 
     const openDetail = (server: Server) => router.visit(`/servers/${server.id}`);
+    const hoverPrefetch = useHoverPrefetch();
 
     const filtered = useMemo(() => {
         const q = search.trim().toLowerCase();
@@ -340,119 +340,6 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
             window.clearInterval(timer);
         };
     }, [sheetOpen, onboarding?.id, sshReady]); // eslint-disable-line react-hooks/exhaustive-deps
-
-    useEffect(() => {
-        if (!setupServer) return;
-
-        setSetupLogs('');
-        setSetupState('running');
-        setSetupMessage(null);
-        setSettingUpId(setupServer.id);
-
-        let es: EventSource | null = null;
-        let cancelled = false;
-        let retry: number | undefined;
-        let attempts = 0;
-
-        const fail = (message: string) => {
-            setSetupState('failed');
-            setSetupMessage(message);
-            setSettingUpId(null);
-            toast.error(message);
-        };
-
-        const follow = () => {
-            const source = new EventSource(`/servers/${setupServer.id}/setup/stream`);
-            es = source;
-
-            source.onopen = () => {
-                // A new stream replays the run from its start.
-                setSetupLogs('');
-                setSetupMessage(null);
-            };
-
-            source.addEventListener('log', (event) => {
-                attempts = 0;
-                try {
-                    const payload = JSON.parse((event as MessageEvent).data) as {
-                        text?: string;
-                    };
-                    if (payload.text) {
-                        setSetupLogs((prev) => prev + payload.text);
-                    }
-                } catch {
-                    // ignore malformed line
-                }
-            });
-
-            source.addEventListener('done', (event) => {
-                try {
-                    const payload = JSON.parse((event as MessageEvent).data) as {
-                        ok?: boolean;
-                        message?: string;
-                    };
-                    setSetupState(payload.ok ? 'success' : 'failed');
-                    setSetupMessage(payload.message ?? null);
-                    if (payload.ok) {
-                        toast.success(payload.message || 'Server setup complete');
-                    } else {
-                        toast.error(payload.message || 'Server setup failed');
-                    }
-                } finally {
-                    setSettingUpId(null);
-                    source.close();
-                    router.reload({ only: ['servers'] });
-                }
-            });
-
-            source.addEventListener('update', (event) => {
-                if ((event as MessageEvent).data === '</stream>') {
-                    setSettingUpId(null);
-                    source.close();
-                }
-            });
-
-            // Losing the stream says nothing about the queued job, so reconnect instead of failing it.
-            source.onerror = () => {
-                source.close();
-                attempts += 1;
-                if (attempts > MAX_RECONNECTS) {
-                    setSetupMessage('Connection lost. Setup may still be running; run setup again to reconnect.');
-                    setSettingUpId(null);
-                    return;
-                }
-                setSetupMessage('Connection lost. Reconnecting…');
-                retry = window.setTimeout(follow, 2000);
-            };
-        };
-
-        void fetch(`/servers/${setupServer.id}/setup`, {
-            method: 'POST',
-            headers: { Accept: 'application/json', 'X-XSRF-TOKEN': csrfToken() },
-        })
-            .then(async (res) => {
-                if (cancelled) return;
-                if (!res.ok) {
-                    fail(errorMessage(await res.text()) ?? 'Server setup could not be started.');
-                    return;
-                }
-                follow();
-            })
-            .catch(() => {
-                if (!cancelled) fail('Server setup could not be started.');
-            });
-
-        return () => {
-            cancelled = true;
-            window.clearTimeout(retry);
-            setSettingUpId(null);
-            es?.close();
-        };
-    }, [setupServer]);
-
-    const runSetup = (server: Server) => {
-        setSetupServer(server);
-    };
 
     const testFormConnection = () => {
         setTestResult(null);
@@ -555,14 +442,15 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                             <ServerCard
                                 key={server.id}
                                 server={server}
-                                settingUp={settingUpId === server.id}
+                                settingUp={isSettingUp(server.latest_setup)}
+                                {...hoverPrefetch(`/servers/${server.id}`)}
                                 onOpen={() => openDetail(server)}
                                 onContextMenu={(e) => {
                                     e.preventDefault();
                                     e.stopPropagation();
                                     setContextMenu({
                                         x: Math.min(e.clientX, window.innerWidth - 190),
-                                        y: Math.min(e.clientY, window.innerHeight - 180),
+                                        y: Math.min(e.clientY, window.innerHeight - 260),
                                         server,
                                     });
                                 }}
@@ -571,21 +459,25 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                     </ViewGrid>
                 ) : (
                     <DataTable
-                        storageKey="servers-columns"
+                        storageKey="servers-columns-v2"
+                        minWidth={330}
                         head={
                             <>
                                 <Th first>Server</Th>
-                                <Th width={110}>Status</Th>
-                                <Th width={130}>Agent</Th>
-                                <Th width={136}>Last checked</Th>
-                                <Th className="max-lg:hidden">OS</Th>
-                                <Th width={100} className="max-lg:hidden">
+                                <Th width={100}>Status</Th>
+                                <Th width={128} className="max-md:hidden">
+                                    Agent
+                                </Th>
+                                <Th width={128} className="max-xl:hidden">
+                                    OS
+                                </Th>
+                                <Th width={96} className="max-xl:hidden">
                                     Docker
                                 </Th>
-                                <Th width={110} className="max-xl:hidden">
+                                <Th align="right" width={108} className="max-lg:hidden">
                                     CPU
                                 </Th>
-                                <Th width={110} className="max-xl:hidden">
+                                <Th align="right" width={108} className="max-lg:hidden">
                                     Memory
                                 </Th>
                                 <Th align="right" width={64}>
@@ -598,13 +490,14 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                         {pagination.paged.map((server) => (
                             <Tr
                                 key={server.id}
+                                {...hoverPrefetch(`/servers/${server.id}`)}
                                 onClick={() => openDetail(server)}
                                 onContextMenu={(e) => {
                                     e.preventDefault();
                                     e.stopPropagation();
                                     setContextMenu({
                                         x: Math.min(e.clientX, window.innerWidth - 190),
-                                        y: Math.min(e.clientY, window.innerHeight - 220),
+                                        y: Math.min(e.clientY, window.innerHeight - 260),
                                         server,
                                     });
                                 }}
@@ -612,46 +505,67 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                                 <Td first>
                                     <CellTitle
                                         icon={<OsLogo osInfo={server.os_info} />}
-                                        title={server.name}
-                                        subtitle={`${server.username}@${server.host}:${server.port}`}
+                                        title={<span title={server.name}>{server.name}</span>}
+                                        subtitle={
+                                            <span title={`${server.username}@${server.host}:${server.port}`}>
+                                                {server.is_local ? 'This machine' : server.host}
+                                            </span>
+                                        }
                                         mono
                                     />
                                 </Td>
                                 <Td>
-                                    <DotLabel tone={SERVER_TONE[server.status]} className="capitalize">
-                                        {server.status}
+                                    <DotLabel
+                                        tone={SERVER_STATUS[server.status].tone}
+                                        // A connected agent reports by heartbeat, so its last SSH probe is old news.
+                                        title={
+                                            server.route !== 'agent' && server.last_checked_at
+                                                ? `SSH ${lastChecked(server.last_checked_at)}`
+                                                : undefined
+                                        }
+                                    >
+                                        {SERVER_STATUS[server.status].label}
                                     </DotLabel>
                                 </Td>
-                                <Td>
-                                    <AgentState server={server} />
+                                <Td className="max-md:hidden">
+                                    <DotLabel
+                                        tone={ROUTE[server.route].tone}
+                                        pulse={server.route === 'updating'}
+                                        title={
+                                            server.agent_version
+                                                ? `Agent ${server.agent_version} · ${server.agent_status ?? 'disconnected'}`
+                                                : 'No agent installed'
+                                        }
+                                    >
+                                        {ROUTE[server.route].label}
+                                    </DotLabel>
                                 </Td>
-                                <Td muted>
-                                    {/* A connected agent reports by heartbeat, so its last SSH probe is old news. */}
-                                    <span title={fullDate(server.last_checked_at)}>
-                                        {server.agent_status === 'connected'
-                                            ? 'Live'
-                                            : formatWhen(server.last_checked_at)}
-                                    </span>
-                                </Td>
-                                <Td className="max-lg:hidden">
+                                <Td className="max-xl:hidden">
                                     {server.os_info ? (
                                         <span className="truncate" title={server.os_info}>
-                                            {server.os_info.replace(/\s*\([^)]*\)/, '')}
+                                            {shortOsName(server.os_info)}
                                         </span>
                                     ) : (
-                                        <span className="text-muted-foreground">Not detected</span>
+                                        <span className="text-muted-foreground">—</span>
                                     )}
                                 </Td>
-                                <Td mono muted className="max-lg:hidden">
+                                <Td mono muted className="max-xl:hidden">
                                     <span className="truncate" title={server.docker_version ?? undefined}>
-                                        {dockerLabel(server.docker_version)?.replace('Docker ', '') ?? '—'}
+                                        {dockerLabel(server.docker_version)?.replace('Docker ', '') || '—'}
                                     </span>
                                 </Td>
-                                <Td className="max-xl:hidden">
-                                    <Meter percent={server.cpu_percent} />
+                                <Td align="right" className="max-lg:hidden">
+                                    <Usage percent={server.cpu_percent} />
                                 </Td>
-                                <Td className="max-xl:hidden">
-                                    <Meter percent={server.memory_percent} />
+                                <Td align="right" className="max-lg:hidden">
+                                    <Usage
+                                        percent={server.memory_percent}
+                                        title={
+                                            server.mem_used != null && server.mem_total
+                                                ? formatMemoryPair(server.mem_used, server.mem_total)
+                                                : undefined
+                                        }
+                                    />
                                 </Td>
                                 <Td align="right">
                                     <RowMenu
@@ -659,17 +573,28 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                                         onEdit={server.is_local ? undefined : () => openEdit(server)}
                                         onDelete={server.is_local ? undefined : () => requestDelete(server)}
                                     >
-                                        <DropdownMenuItem
-                                            onClick={() => testConnection(server.id)}
-                                            className="gap-2 text-xs"
-                                        >
-                                            <TestConnectionIcon testing={false} /> Test connection
+                                        <DropdownMenuItem onClick={() => askSetup(server)} className="gap-2 text-xs">
+                                            <Wrench className="size-3.5" /> Setup server
                                         </DropdownMenuItem>
+                                        {server.latest_setup && (
+                                            <DropdownMenuItem
+                                                onClick={() => openSetup(server, 'logs')}
+                                                className="gap-2 text-xs"
+                                            >
+                                                <ScrollText className="size-3.5" /> Setup logs
+                                            </DropdownMenuItem>
+                                        )}
                                         <DropdownMenuItem
                                             onClick={() => setTerminalServer(server)}
                                             className="gap-2 text-xs"
                                         >
                                             <Terminal className="size-3.5" /> Terminal
+                                        </DropdownMenuItem>
+                                        <DropdownMenuItem
+                                            onClick={() => testConnection(server.id)}
+                                            className="gap-2 text-xs"
+                                        >
+                                            <TestConnectionIcon testing={false} /> Test connection
                                         </DropdownMenuItem>
                                     </RowMenu>
                                 </Td>
@@ -747,7 +672,7 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                                         className="h-10 px-5"
                                         onClick={() => {
                                             setSheetOpen(false);
-                                            runSetup(onboarding);
+                                            openSetup(onboarding, 'run');
                                         }}
                                     >
                                         <Wrench className="size-3.5" /> Setup Server
@@ -964,6 +889,32 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                         <Terminal className="size-3.5" />
                         Terminal
                     </button>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            const srv = shownMenu.server;
+                            setContextMenu(null);
+                            askSetup(srv);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium hover:bg-muted"
+                    >
+                        <Wrench className="size-3.5" />
+                        Setup server
+                    </button>
+                    {shownMenu.server.latest_setup && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                const srv = shownMenu.server;
+                                setContextMenu(null);
+                                openSetup(srv, 'logs');
+                            }}
+                            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium hover:bg-muted"
+                        >
+                            <ScrollText className="size-3.5" />
+                            Setup logs
+                        </button>
+                    )}
                     {!shownMenu.server.is_local && (
                         <>
                             <div className="my-1 h-px bg-border" />
@@ -994,78 +945,7 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
 
             <ForceRemoveDialog server={forceTarget} onClose={() => setForceTarget(null)} />
 
-            {/* Setup Live Logs Sidebar Sheet */}
-            <Sheet
-                open={!!setupServer}
-                onOpenChange={(open) => {
-                    if (!open) setSetupServer(null);
-                }}
-            >
-                <SheetContent side="right" className="overflow-hidden p-0 sm:data-[side=right]:max-w-[920px]">
-                    {shownSetup && (
-                        <>
-                            <SheetHeader className="gap-2.5 pr-14">
-                                <div className="flex flex-wrap items-center gap-2.5">
-                                    <SheetTitle>Setup — {shownSetup.name}</SheetTitle>
-                                    {setupState !== 'idle' && (
-                                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                                            <span
-                                                className={cn(
-                                                    'size-1.5 rounded-full',
-                                                    setupTone.dot,
-                                                    setupTone.pulse && 'animate-pulse',
-                                                )}
-                                            />
-                                            {setupTone.label}
-                                        </span>
-                                    )}
-                                </div>
-                                <SheetDescription className="font-mono">
-                                    {shownSetup.username}@{shownSetup.host}:{shownSetup.port}
-                                </SheetDescription>
-                            </SheetHeader>
-
-                            {setupMessage && (
-                                <div
-                                    className={cn(
-                                        'mx-5 my-3 rounded-lg border px-3 py-2 text-xs',
-                                        setupState === 'success'
-                                            ? 'border-success-border bg-success-bg text-success'
-                                            : 'border-danger-border bg-danger-bg text-danger',
-                                    )}
-                                >
-                                    {setupMessage}
-                                </div>
-                            )}
-
-                            <LogViewer
-                                logs={setupLogs}
-                                live={setupState === 'running'}
-                                className="flex-1"
-                                lineClassName={(line) =>
-                                    line.trimStart().startsWith('==>') ? 'font-medium text-foreground' : ''
-                                }
-                                emptyText={
-                                    setupState === 'running' ? 'Waiting for SSH output...' : 'No SSH setup output.'
-                                }
-                            />
-                        </>
-                    )}
-                </SheetContent>
-            </Sheet>
-
-            <ConfirmDialog
-                open={!!setupTarget}
-                onClose={() => setSetupTarget(null)}
-                onConfirm={() => {
-                    if (setupTarget) runSetup(setupTarget);
-                    setSetupTarget(null);
-                }}
-                title="Setup Server?"
-                description={`This installs Docker, Swarm and the tools OpenOxide needs on "${setupTarget?.name}" over SSH.`}
-                confirmLabel="Setup Server"
-                tone="default"
-            />
+            <SetupSheet request={setup} onClose={() => setSetup(null)} />
 
             <ServerTerminalModal server={terminalServer} onClose={() => setTerminalServer(null)} />
         </>

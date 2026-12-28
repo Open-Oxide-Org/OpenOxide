@@ -88,8 +88,13 @@ impl RemotePath {
         let any = |folders: &[&str]| folders.iter().any(|folder| self.within(folder));
         if any(&["/proc", "/sys", "/dev"]) {
             Some(PathWarning::Kernel)
-        } else if any(&["/root", "/etc/shadow", "/etc/gshadow", "/etc/ssl/private"])
-            || self.0.split('/').any(|part| part == ".ssh" || part == ".gnupg")
+        } else if any(&[
+            "/root",
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/etc/ssl/private",
+            "/etc/wireguard",
+        ]) || self.0.split('/').any(|part| part == ".ssh" || part == ".gnupg")
         {
             Some(PathWarning::Secrets)
         } else if any(&["/etc/openoxide", "/var/lib/openoxide", "/opt/openoxide"]) {

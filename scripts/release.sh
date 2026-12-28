@@ -5,7 +5,6 @@
 # Usage: scripts/release.sh <version-tag> [--no-docker] [--no-gh]     e.g. scripts/release.sh v0.1.0
 #   --no-docker   skip the docker build + Docker Hub push
 #   --no-gh       skip the GitHub Release upload (the tarball is still built in dist/)
-#   --with-toolbox  rebuild + push the toolbox image even if docker/toolbox is unchanged (or OPENOXIDE_FORCE_TOOLBOX=1)
 # Dashboard updates need a signed manifest: set OPENOXIDE_RELEASE_SIGNING_KEY to the Ed25519 private key.
 # OPENOXIDE_RELEASE_NOTES (file) becomes the changelog; OPENOXIDE_RELEASE_MIN_VERSION bounds upgrades.
 # Needs: node/npm, rust, `gh auth login` (GitHub), `docker login` (Docker Hub).
@@ -24,18 +23,15 @@ throttle() { if [ "$niceness" -gt 0 ]; then nice -n "$niceness" "$@"; else "$@";
 signing_key="${OPENOXIDE_RELEASE_SIGNING_KEY:-}"
 repo="Open-Oxide-Org/openoxide"
 image="dubeyanand/openoxide"
-toolbox_image="dubeyanand/openoxide-toolbox"
 
 version=""
 docker_push=1
 gh_upload=1
-force_toolbox="${OPENOXIDE_FORCE_TOOLBOX:-0}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-docker) docker_push=0 ;;
         --no-gh) gh_upload=0 ;;
-        --with-toolbox) force_toolbox=1 ;;
-        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) [ -z "$version" ] || { echo "only one version tag allowed" >&2; exit 2; }; version="$1" ;;
     esac
@@ -150,20 +146,6 @@ fi
 
 if [ "$docker_push" -eq 1 ]; then
     docker push "${image}:latest"
-    # Hash of the toolbox build context; recorded only after a successful push.
-    toolbox_hash="$(cd docker/toolbox && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
-    hash_file="dist/.toolbox.sha256"
-    if [ "$force_toolbox" -ne 1 ] && [ "$(cat "$hash_file" 2>/dev/null)" = "$toolbox_hash" ] \
-        && docker image inspect "${toolbox_image}:latest" >/dev/null 2>&1; then
-        echo "==> toolbox unchanged since last push, retagging ${toolbox_image}:${version}"
-        docker tag "${toolbox_image}:latest" "${toolbox_image}:${version}"
-    else
-        echo "==> docker ${toolbox_image}:${version}"
-        throttle docker build -t "${toolbox_image}:${version}" -t "${toolbox_image}:latest" docker/toolbox
-    fi
-    docker push "${toolbox_image}:${version}"
-    docker push "${toolbox_image}:latest"
-    printf '%s\n' "$toolbox_hash" > "$hash_file"
 fi
 
 echo "Released ${version}."

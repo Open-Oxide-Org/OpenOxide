@@ -5,4 +5,3 @@ pub mod http;
 pub mod procfs;
 pub mod stats_stream;
 mod swarm;
-pub mod toolbox;

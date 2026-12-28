@@ -6,6 +6,7 @@ import { installTitleTooltips } from './components/ui/tooltip';
 import { RecoveringPusher } from './lib/echoRecovery';
 import { installDeleteGuard } from './lib/deleteGuard';
 import { errorMessage } from './lib/errorMessage';
+import { installPageChunkPrefetch } from './lib/pagePrefetch';
 import { reverbKey } from './lib/reverb';
 import { toast } from './lib/toast';
 
@@ -47,6 +48,7 @@ void createInertiaApp({
 });
 
 installDeleteGuard();
+installPageChunkPrefetch();
 
 // Prefetched pages embed shared props (active workspace, memberships), so any write may stale them all.
 const mutating = new Set<string>();

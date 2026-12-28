@@ -17,7 +17,8 @@ type Scope =
     | 'schedules'
     | 'backups'
     | 'audit_logs'
-    | 'settings';
+    | 'settings'
+    | 'networks';
 
 interface Invalidation {
     scope: Scope;
@@ -59,6 +60,11 @@ const PAGE_SCOPES: Record<string, PageScopes> = {
     Deployments: { deployments: ['deployments'], services: ['deployments'], projects: ['deployments'] },
     DeploymentShow: { deployments: ['deployment', 'done'], services: ['deployment'] },
     Servers: { servers: ['servers'], ssh_keys: ['sshKeys'] },
+    ServerShow: { servers: ['server'] },
+    Networks: {
+        networks: ['network', 'peers', 'availableServers'],
+        servers: ['peers', 'availableServers'],
+    },
     Certificates: { certificates: ['certificates'], servers: ['servers'] },
     Tags: { tags: ['tags'] },
     SshKeys: { ssh_keys: ['keys'] },
@@ -168,6 +174,7 @@ export function useDashboardRealtime(userId: number | undefined) {
         function invalidate(event?: Invalidation) {
             if (!active) return;
             if (event?.scope === 'settings') window.dispatchEvent(new Event('dashboard:settings-invalidated'));
+            if (event?.scope === 'networks') window.dispatchEvent(new Event('dashboard:networks-invalidated'));
             const refresh = getRefresh(event);
             if (!refresh) return;
 

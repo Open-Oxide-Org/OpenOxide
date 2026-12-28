@@ -1,5 +1,4 @@
 use super::swarm;
-use super::toolbox::{self, Toolbox};
 use agent_grpc::EXEC_ALLOWED_PROGRAMS;
 use serde::Deserialize;
 use std::io::{Read, Write};
@@ -123,8 +122,6 @@ pub struct Policy {
     pub unix_sockets: Vec<PathBuf>,
     /// Where allow-listed programs are looked up.
     pub bin_dirs: Vec<PathBuf>,
-    /// When set, programs run inside this container instead of on the host.
-    pub toolbox: Option<Toolbox>,
 }
 
 impl Default for Policy {
@@ -135,7 +132,6 @@ impl Default for Policy {
             fs_roots: roots,
             unix_sockets: vec!["/var/run/docker.sock".into(), "/run/docker.sock".into()],
             bin_dirs: BIN_DIRS.iter().map(PathBuf::from).collect(),
-            toolbox: None,
         }
     }
 }
@@ -272,29 +268,14 @@ pub fn split_env(req: &ExecRequest) -> Result<EnvSplit, ExecError> {
     Ok((vars, Some(inner)))
 }
 
-enum Target {
-    Host(PathBuf),
-    Toolbox(Toolbox),
-}
-
 fn host_binary(policy: &Policy, program: &str) -> Option<PathBuf> {
     policy.bin_dirs.iter().map(|d| d.join(program)).find(|p| p.is_file())
 }
 
+/// Checks the request against the allow-list and resolves the program on the host.
 pub fn validate(policy: &Policy, req: &ExecRequest) -> Result<PathBuf, ExecError> {
-    match validate_target(policy, req)? {
-        Target::Host(path) => Ok(path),
-        Target::Toolbox(_) => {
-            let (_, inner) = split_env(req)?;
-            let program = inner.as_ref().map_or(req.program.as_str(), |r| r.program.as_str());
-            Ok(program.into())
-        }
-    }
-}
-
-fn validate_target(policy: &Policy, req: &ExecRequest) -> Result<Target, ExecError> {
     if let (_, Some(inner)) = split_env(req)? {
-        return validate_target(policy, &inner);
+        return validate(policy, &inner);
     }
     let program = req.program.as_str();
     if !EXEC_ALLOWED_PROGRAMS.contains(&program) {
@@ -400,18 +381,7 @@ fn validate_target(policy: &Policy, req: &ExecRequest) -> Result<Target, ExecErr
         },
         _ => {}
     }
-    if let Some(toolbox) = &policy.toolbox {
-        // Resolved by the container's own PATH.
-        return Ok(Target::Toolbox(toolbox.clone()));
-    }
-    if let Some(path) = host_binary(policy, program) {
-        return Ok(Target::Host(path));
-    }
-    if toolbox::has_socket(policy) {
-        // Program is missing on the host; fall back to the default toolbox container.
-        return Ok(Target::Toolbox(Toolbox::default()));
-    }
-    Err(ExecError::Spawn(format!("`{program}` not found")))
+    host_binary(policy, program).ok_or_else(|| ExecError::Spawn(format!("`{program}` not found")))
 }
 
 /// `rclone` may only talk to the panel's `src_*`/`dest_*` remotes, plus one local file for `copyto`
@@ -689,7 +659,7 @@ pub fn run_streaming(
 ) -> Result<i32, ExecError> {
     let (env, inner) = split_env(req)?;
     let req = inner.as_ref().unwrap_or(req);
-    let target = validate_target(policy, req)?;
+    let path = validate(policy, req)?;
     let mut cwd_path = None;
     if let Some(cwd) = &req.cwd {
         let real = Path::new(cwd)
@@ -705,12 +675,6 @@ pub fn run_streaming(
         }
         cwd_path = Some(real);
     }
-    let path = match target {
-        Target::Toolbox(toolbox) => {
-            return toolbox::run(policy, &toolbox, req, &env, cwd_path.as_deref(), timeout, sink);
-        }
-        Target::Host(path) => path,
-    };
     let mut cmd = Command::new(path);
     if let Some(real) = cwd_path {
         cmd.current_dir(real);

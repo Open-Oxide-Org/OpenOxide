@@ -30,6 +30,14 @@ pub struct Agent {
     #[env("OPENOXIDE_AGENT_RECOVERY_WAIT_SECONDS", seconds, default = 45)]
     pub recovery_wait: ExactDuration,
 
+    /// How long an agent must stay away before it is restarted or reinstalled over SSH.
+    #[env("OPENOXIDE_AGENT_AUTO_HEAL_GRACE_SECONDS", seconds, default = 180)]
+    pub auto_heal_grace: ExactDuration,
+
+    /// Least time between two automatic repairs of one server.
+    #[env("OPENOXIDE_AGENT_AUTO_HEAL_COOLDOWN_SECONDS", seconds, default = 1800)]
+    pub auto_heal_cooldown: ExactDuration,
+
     /// `host:port` the panel listens on for dial-out `host_runner` tunnels (NAT / private VMs). Off when empty.
     #[env("OPENOXIDE_TUNNEL_LISTEN")]
     pub tunnel_listen: Option<String>,

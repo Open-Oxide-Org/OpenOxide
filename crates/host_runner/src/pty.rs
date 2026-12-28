@@ -1,9 +1,12 @@
 //! Host PTY bridge: spawn a program on a pseudo-terminal, stream its output, accept input/resize.
 
+use os::env::locale::terminal_locale;
+use os::env::terminal::ColorVar;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +16,9 @@ pub enum PtyEvent {
     Output(Vec<u8>),
     Exit(i32),
 }
+
+/// Accepted by every shell the host allows (`sh`, `bash`, `ash`, `zsh`).
+const LOGIN_FLAG: &str = "-l";
 
 /// Writes waiting for the terminal; a program that stops reading fills this and then slows its sender.
 const INPUT_QUEUE: usize = 8;
@@ -35,22 +41,52 @@ const POLL_MS: i32 = 100;
 const AFTER_EXIT: Duration = Duration::from_millis(500);
 
 impl Pty {
+    /// The session `sshd` would start: a login shell in the home directory, so the same profile
+    /// and rc files set up its prompt and colours.
+    pub fn login_shell(shell: &Path, cols: u16, rows: u16) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
+        let mut cmd = Command::new(shell);
+        cmd.arg(LOGIN_FLAG);
+        let home = home();
+        if Path::new(&home).is_dir() {
+            cmd.current_dir(home);
+        }
+        Self::start(cmd, Some(shell), cols, rows)
+    }
+
     pub fn spawn(
         program: &str,
         args: &[String],
         cols: u16,
         rows: u16,
     ) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
-        let (master, slave) = open_pair(cols, rows)?;
         let mut cmd = Command::new(program);
-        cmd.args(args)
-            .env_clear()
-            .env("TERM", "xterm-256color")
+        cmd.args(args);
+        Self::start(cmd, None, cols, rows)
+    }
+
+    fn start(
+        mut cmd: Command,
+        shell: Option<&Path>,
+        cols: u16,
+        rows: u16,
+    ) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
+        let (master, slave) = open_pair(cols, rows)?;
+        cmd.env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
+            .env("HOME", home())
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
+        for var in ColorVar::ALL {
+            cmd.env(var.name(), var.value());
+        }
+        // Plain `dircolors` in an rc file refuses to run without it.
+        if let Some(shell) = shell {
+            cmd.env("SHELL", shell);
+        }
+        for (var, value) in terminal_locale(|name| std::env::var(name).ok()) {
+            cmd.env(var.name(), value);
+        }
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
@@ -120,6 +156,10 @@ impl Drop for Pty {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+fn home() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| "/root".into())
 }
 
 /// Waits for the descriptor to be ready; `false` when the time ran out.

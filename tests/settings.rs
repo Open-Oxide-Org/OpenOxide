@@ -92,9 +92,10 @@ async fn users_can_list_and_revoke_only_their_other_sessions(app: Application) -
         .with_cookies_from(&other_login)
         .await
         .assert_ok();
+    // Each revocation refreshes the sessions page and, through its audit event, the audit log.
     let events = broadcasts.broadcast_named("dashboard.invalidated");
-    assert_eq!(events.len(), 2);
-    assert!(events.iter().all(|event| event.payload["scope"] == "settings"));
+    let count = |scope: &str| events.iter().filter(|event| event.payload["scope"] == scope).count();
+    assert_eq!((count("settings"), count("audit_logs"), events.len()), (2, 2, 4));
 
     Ok(())
 }

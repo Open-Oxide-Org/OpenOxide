@@ -51,6 +51,14 @@ pub struct AgentRecovered {
     pub server_name: String,
 }
 
+/// A lost agent was restarted or reinstalled over SSH and reconnected.
+#[derive(Event)]
+pub struct AgentAutoHealed {
+    pub server_id: u64,
+    pub user_id: u64,
+    pub server_name: String,
+}
+
 /// A server marked offline answered over SSH again.
 #[derive(Event)]
 pub struct ServerReachable {

@@ -34,6 +34,7 @@ mod swarm_snapshot;
 mod tag;
 mod user;
 mod vault_provider;
+mod wireguard;
 mod workflow;
 mod workspace;
 
@@ -53,7 +54,7 @@ pub use git_provider::{GitProvider, GitProviderPolicy};
 pub use in_app_notification::{InAppNotification, NotificationLevel};
 pub use mail_provider::{MailProvider, MailProviderKind, MailProviderPolicy};
 pub use notification_channel::{NotificationChannel, NotificationChannelPolicy};
-pub use pairing_code::PairingCode;
+pub use pairing_code::{PairingCode, PairingStatus};
 pub use panel_backup::PanelBackup;
 pub use project::{Project, ProjectPolicy};
 pub use push_device::{DevicePlatform, PushDevice, PushProvider};
@@ -67,15 +68,18 @@ pub use server_setup::{ServerSetup, ServerSetupStatus};
 pub use service::{DeployMode, Service, ServiceKind, ServicePolicy, ServiceStatus, SwarmTarget};
 pub use service_analytics::{AccessLogCursor, ServiceTrafficBreakdown, ServiceTrafficBucket};
 pub use service_resources::{
-    CertificateType, ServiceBackup, ServiceBackupPolicy, ServiceBackupRun, ServiceDomain, ServiceDomainPolicy,
-    ServiceMount, ServiceMountPolicy, ServicePort, ServicePortPolicy, ServiceRedirect, ServiceRedirectPolicy,
-    ServiceSecurity,
+    CertificateType, PatchOperation, ServiceBackup, ServiceBackupPolicy, ServiceBackupRun, ServiceDomain,
+    ServiceDomainPolicy, ServiceMount, ServiceMountPolicy, ServicePatch, ServicePatchPolicy, ServicePort,
+    ServicePortPolicy, ServiceRedirect, ServiceRedirectPolicy, ServiceSecurity,
 };
 pub use ssh_key::{SshKey, SshKeyPolicy};
 pub use swarm_snapshot::SwarmSnapshot;
 pub use tag::{Tag, TagPolicy};
-pub use user::{RESERVED_OWNER_EMAIL, User, UserFactory};
+pub use user::{AVATAR_PATH, RESERVED_OWNER_EMAIL, User, UserFactory};
 pub use vault_provider::{VaultProvider, VaultProviderPolicy};
+pub use wireguard::{
+    SwarmAddressSource, WireguardNetwork, WireguardNetworkPolicy, WireguardPeer, WireguardPeerKind, WireguardPeerStatus,
+};
 pub use workflow::{
     RunSignal, Workflow, WorkflowPolicy, WorkflowRun, WorkflowRunStatus, WorkflowRunStep, WorkflowStepKind,
     WorkflowStepStatus, WorkflowTriggerKind,

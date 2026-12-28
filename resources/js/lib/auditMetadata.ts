@@ -50,6 +50,7 @@ const SINGLE_VALUES: Record<string, { label: string; code?: boolean }> = {
     'server.docker_container_killed': { label: 'Container', code: true },
     'server.docker_container_removed': { label: 'Container', code: true },
     'server.docker_terminal_opened': { label: 'Container', code: true },
+    'git_provider.connected': { label: 'Provider' },
     'server.docker_image_pulled': { label: 'Image', code: true },
     'server.docker_image_removed': { label: 'Image', code: true },
     'server.docker_images_pruned': { label: 'Images', code: true },
@@ -64,6 +65,7 @@ const SINGLE_VALUES: Record<string, { label: string; code?: boolean }> = {
     'server.cleanup_run': { label: 'Cleanup' },
     'service.domain_added': { label: 'Domain', code: true },
     'service.mount_added': { label: 'Mount path', code: true },
+    'service.patch_added': { label: 'File path', code: true },
     'service.redirect_added': { label: 'Redirect pattern', code: true },
     'service.backup_created': { label: 'Backup' },
     'service.security_added': { label: 'Username' },
@@ -122,6 +124,8 @@ const SENTENCES: { actions: RegExp; pattern: RegExp; facts: (match: RegExpExecAr
 
 const FIELD_LABELS: Record<string, string> = {
     force: 'Forced',
+    server_id: 'Server ID',
+    service_id: 'Service ID',
     ttl: 'TTL',
     'swarm_node.outcome': 'Swarm node',
     'swarm_node.reason': 'Reason',

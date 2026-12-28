@@ -11,6 +11,7 @@ import {
     PanelLeft,
     LogOut,
     OctagonXIcon,
+    Palette,
     TriangleAlertIcon,
     User,
 } from 'lucide-react';
@@ -18,13 +19,15 @@ import { Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState 
 import { Toaster } from 'sonner';
 import { useDashboardPresence } from '../hooks/useDashboardPresence';
 import { DashboardRealtimeConnected, useDashboardRealtime } from '../hooks/useDashboardRealtime';
+import { useDarkMode } from '../lib/appearance';
 import { HELP_LINKS } from '../lib/helpLinks';
 import { type SidebarContext, usePageContext } from '../lib/pageContextNav';
 import { dismissToast, toast } from '../lib/toast';
 import { cn } from '../lib/utils';
 import { RedesignedSidebarPanel } from './SidebarRedesigned';
 import { NotificationInbox } from './NotificationInbox';
-import { ModeToggle, PaletteMenu, useDarkMode } from './ThemeMenu';
+import { AppearanceSheet } from './AppearanceSheet';
+import { AppearanceButton, ModeToggle } from './ThemeMenu';
 import type { AppVersion } from './update/SidebarVersion';
 import { UpdateSheet } from './update/UpdateSheet';
 import { useSystemUpdate } from './update/useSystemUpdate';
@@ -54,6 +57,7 @@ const PAGE_TITLES: [href: string, title: string][] = [
     ['/workflows', 'Workflows'],
     ['/servers', 'Servers'],
     ['/swarm', 'Swarm'],
+    ['/networks', 'Network'],
     ['/infra', 'Proxy'],
     ['/registries', 'Registry'],
     ['/certificates', 'Certificates'],
@@ -100,6 +104,7 @@ export function AppShell({ title, actions, children }: { title?: string; actions
     const pageContext = usePageContext();
     const sidebarContext: SidebarContext | null = pageContext && 'items' in pageContext ? pageContext : null;
     const [accountOpen, setAccountOpen] = useState(false);
+    const [appearanceOpen, setAppearanceOpen] = useState(false);
     const version = props.appVersion;
     const update = useSystemUpdate(!!user && !!version);
     const [navOpen, setNavOpen] = useState(false);
@@ -256,7 +261,7 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                         {actions}
                         <div className="flex shrink-0 items-center gap-0.5">
                             <ModeToggle />
-                            <PaletteMenu />
+                            <AppearanceButton onClick={() => setAppearanceOpen(true)} />
                             <NotificationInbox />
                             <DropdownMenu>
                                 <DropdownMenuTrigger
@@ -264,7 +269,7 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                                     className="group/avatar -mr-1 ml-1.5 flex size-8 cursor-pointer items-center justify-center rounded-full outline-none"
                                 >
                                     <span className="rounded-full ring-foreground/15 transition-shadow group-hover/avatar:ring-3 group-focus-visible/avatar:ring-3 group-focus-visible/avatar:ring-ring/60 group-aria-expanded/avatar:ring-3">
-                                        <UserAvatar avatar={user?.avatar} />
+                                        <UserAvatar avatar={user?.avatar_url} />
                                     </span>
                                 </DropdownMenuTrigger>
                                 <DropdownMenuContent align="end" sideOffset={6} className="w-64">
@@ -278,6 +283,10 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                                     <DropdownMenuItem className={USER_MENU_ROW} onClick={() => setAccountOpen(true)}>
                                         <User />
                                         Account
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem className={USER_MENU_ROW} onClick={() => setAppearanceOpen(true)}>
+                                        <Palette />
+                                        Appearance
                                     </DropdownMenuItem>
                                     <DropdownMenuItem
                                         className={USER_MENU_ROW}
@@ -325,7 +334,10 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                 </header>
 
                 <main className="relative flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain px-4 pt-4 sm:px-6 sm:pt-6 lg:px-8 lg:pt-8">
-                    <div className="mx-auto flex min-h-0 w-full max-w-[1920px] min-w-0 flex-1 flex-col gap-6 after:-mt-6 after:block after:h-4 after:shrink-0 after:content-[''] sm:after:h-6 lg:after:h-8">
+                    <div
+                        data-slot="app-content"
+                        className="mx-auto flex min-h-0 w-full max-w-[1920px] min-w-0 flex-1 flex-col gap-6 after:-mt-6 after:block after:h-4 after:shrink-0 after:content-[''] sm:after:h-6 lg:after:h-8"
+                    >
                         <DashboardRealtimeConnected.Provider value={realtimeConnected}>
                             {children}
                         </DashboardRealtimeConnected.Provider>
@@ -354,6 +366,7 @@ export function AppShell({ title, actions, children }: { title?: string; actions
             </Sheet>
 
             {user && <AccountSheet user={user} open={accountOpen} onOpenChange={setAccountOpen} />}
+            <AppearanceSheet open={appearanceOpen} onOpenChange={setAppearanceOpen} />
             {version && <UpdateSheet version={version} update={update} />}
 
             <div

@@ -19,6 +19,7 @@ pub enum DashboardScope {
     Backups,
     AuditLogs,
     Settings,
+    Networks,
 }
 
 #[derive(Event)]

@@ -1,24 +1,7 @@
-use super::{parse_allowed_ips, parse_handshakes, parse_peer_public_keys, route_destinations};
-use crate::wireguard::{WireGuardConfig, WireGuardPeer};
+use super::{parse_allowed_ips, parse_handshakes, parse_peer_public_keys};
 
 const KEY_ONE: &str = "DM5qhLAE20PG9BbfBCger+Ac9D2NDOwCtY1rbYDLf34=";
 const KEY_TWO: &str = "nwQHKWewX3F+JSitCr3JSYVfwJg1Gc9kU12xjz5HpmM=";
-
-#[test]
-fn installs_routes_for_every_peer_allowed_ip() {
-    let config = WireGuardConfig {
-        private_key: KEY_ONE.into(),
-        addresses: vec!["10.77.8.1/24".into()],
-        peers: vec![WireGuardPeer {
-            public_key: KEY_TWO.into(),
-            allowed_ips: vec!["10.77.8.2/32".into(), "192.168.1.0/24".into()],
-            endpoint: None,
-            persistent_keepalive: None,
-        }],
-        ..Default::default()
-    };
-    assert_eq!(route_destinations(&config), ["10.77.8.2/32", "192.168.1.0/24"]);
-}
 
 #[test]
 fn parses_latest_handshakes() {

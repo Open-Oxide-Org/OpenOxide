@@ -43,10 +43,11 @@ interface ImageRow {
     tag: string | null;
 }
 
-export function ImagesTable({ server, active, toolbar, header }: DockerViewProps) {
+export function ImagesTable({ server, active, preload, toolbar, header }: DockerViewProps) {
     const { result, loading, reload } = useInspection<DockerList<DockerImage>>(
         `/servers/${server.id}/docker/images`,
         active,
+        { preload, revalidate: true },
     );
     const changes = useDockerChanges(server.id, reload);
     // Apart from the other changes: a pull can take many minutes and must not block them.

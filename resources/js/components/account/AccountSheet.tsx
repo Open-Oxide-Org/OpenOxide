@@ -93,7 +93,7 @@ function AccountPanel({ user }: { user: AccountUser }) {
                             <div className="px-1.5 pt-5 pb-1.5">
                                 <AvatarPicker
                                     avatarValue={form.data.avatar}
-                                    savedValue={user.avatar ?? ''}
+                                    savedValue={user.avatar_url ?? ''}
                                     onChange={(val) => form.setData('avatar', val)}
                                 />
                             </div>

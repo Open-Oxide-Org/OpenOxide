@@ -249,6 +249,7 @@ export function DeploymentsTab({
                             <Th width={110}>Release</Th>
                             <Th width={110}>Rollback</Th>
                             <Th width={110}>Commit</Th>
+                            {service.kind !== 'database' && <Th width={90}>Patches</Th>}
                             <Th width={110}>Duration</Th>
                             <Th width={150} align="right">
                                 When
@@ -320,6 +321,7 @@ export function DeploymentsTab({
                                 <Td mono muted>
                                     {d.commit_sha ? d.commit_sha.slice(0, 7) : '—'}
                                 </Td>
+                                {service.kind !== 'database' && <Td muted>{d.patch_count || '—'}</Td>}
                                 <Td muted>{formatDuration(d.started_at, d.finished_at)}</Td>
                                 <Td align="right" muted>
                                     <span title={fullDate(d.created_at)}>{formatWhen(d.created_at)}</span>

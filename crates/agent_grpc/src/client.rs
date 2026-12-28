@@ -118,7 +118,7 @@ impl Incoming {
         });
         let channel = Endpoint::from_static("http://tunnel.invalid")
             .http2_keep_alive_interval(crate::KEEPALIVE_INTERVAL)
-            .keep_alive_timeout(crate::KEEPALIVE_TIMEOUT)
+            .keep_alive_timeout(crate::PANEL_KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true)
             .initial_stream_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONNECTION_WINDOW)

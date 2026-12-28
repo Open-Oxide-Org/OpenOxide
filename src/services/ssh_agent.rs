@@ -316,7 +316,7 @@ pub async fn hold(server: &Server, version: Option<String>) -> Result<(), String
     Ok(())
 }
 
-/// The unit's `systemctl is-active` state, or `None` when it is not installed.
+/// The unit's `systemctl is-active` state, or `None` when the unit or the binary is missing.
 pub async fn service_state(session: &RusshSession, server: &Server) -> Result<Option<String>, String> {
     let (stdout, _) = run_as_root(session, server, &state_script(), b"", None, Duration::from_secs(30)).await?;
     let state = String::from_utf8_lossy(&stdout).trim().to_string();
@@ -580,7 +580,7 @@ fn state_script() -> String {
     let cli = OsCli::new(&executor);
 
     sh! {
-        if raw!(cli.file(UNIT_PATH).exists()) {
+        if raw!(cli.file(UNIT_PATH).exists()) && raw!(cli.file(BINARY_PATH).exists()) {
             ir!(cli.service(SERVICE).running().non_fatal());
         } else {
             echo("missing");

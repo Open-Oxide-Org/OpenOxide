@@ -57,9 +57,8 @@ export type MetricChart =
     /** Two opposite directions of traffic on one scale. */
     | { form: 'flow'; values: Reading[]; opposite: Reading[]; labels: [string, string] };
 
-const RIGHT = 58;
-const TOP = 16;
-const AXIS = 22;
+const TOP = 14;
+const AXIS = 18;
 const GLIDE: KeyframeAnimationOptions = { duration: 700, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' };
 const GRID_LINE = 'stroke-border [shape-rendering:crispEdges]';
 const ZERO_LINE = 'stroke-foreground/25 [shape-rendering:crispEdges]';
@@ -110,18 +109,35 @@ export function MetricGrid({ charts, children }: { charts: MetricChart[]; childr
     );
 }
 
+/** Roughly how wide a chart label is drawn at 10px. */
+const labelWidth = (text: string) =>
+    Array.from(text).reduce((sum, char) => sum + (char === '%' ? 8.3 : /[ ./:,]/.test(char) ? 3 : 6), 0);
+
+/** The room beside the plot for its longest axis label, so that labels end at the card's padding. */
+const gutterFor = (ticks: Drawing['ticks']) => {
+    const longest = Math.max(0, ...ticks.map((tick) => labelWidth(tick.label ?? '')));
+    return longest && Math.ceil(longest) + 8;
+};
+
 function BigValue({ text, className }: { text: string; className: string }) {
     const [, amount, unit] = /^([\d.,]+)\s*(.*)$/.exec(text) ?? [null, text, ''];
     return (
         <p
             className={cn(
-                'leading-[1.15] font-semibold tracking-[-0.02em] whitespace-nowrap text-foreground',
+                'font-semibold tracking-[-0.02em] whitespace-nowrap text-foreground tabular-nums',
                 className,
+                // Last, because a font size after it would drop it.
+                'leading-8',
             )}
         >
             {amount}
             {unit && (
-                <span className="ml-[0.18em] text-[0.58em] font-medium tracking-normal text-muted-foreground">
+                <span
+                    className={cn(
+                        'text-[0.58em] leading-none font-medium tracking-normal text-muted-foreground',
+                        unit !== '%' && 'ml-[0.16em]',
+                    )}
+                >
                     {unit}
                 </span>
             )}
@@ -163,10 +179,10 @@ interface PlotFrame {
     middle: (slot: number) => number;
 }
 
-function plotFrame(width: number, height: number, timeline: Timeline): PlotFrame {
-    const right = Math.max(0, width - RIGHT);
+function plotFrame(width: number, height: number, timeline: Timeline, gutter: number): PlotFrame {
+    const right = Math.max(0, width - gutter);
     const slotWidth = right / timeline.count;
-    const columnWidth = Math.max(1.5, Math.min(slotWidth - Math.min(4, Math.max(1, slotWidth * 0.26)), 22));
+    const columnWidth = Math.max(1.5, Math.min(slotWidth - Math.min(3, Math.max(1, slotWidth * 0.2)), 22));
     return {
         width,
         height,
@@ -403,13 +419,18 @@ function Plot({
         return () => observer.disconnect();
     }, []);
 
-    const frame = useMemo(() => plotFrame(width, height, timeline), [width, height, timeline]);
-    const drawing = useMemo<Drawing | null>(() => {
-        if (!hasData) return null;
-        if (chart.form === 'columns') return drawColumns(chart, frame, label, `url(#${id}-fill)`, timeline.open);
-        if (chart.form === 'flow') return drawFlow(chart, frame, label, tone);
-        return drawLevel(chart, frame, label, timeline.open);
-    }, [chart, frame, hasData, id, label, timeline.open, tone]);
+    const { frame, drawing } = useMemo(() => {
+        const draw = (frame: PlotFrame): Drawing | null => {
+            if (!hasData) return null;
+            if (chart.form === 'columns') return drawColumns(chart, frame, label, `url(#${id}-fill)`, timeline.open);
+            if (chart.form === 'flow') return drawFlow(chart, frame, label, tone);
+            return drawLevel(chart, frame, label, timeline.open);
+        };
+        // The labels depend on the height alone, so a first pass tells how much width they need.
+        const gutter = gutterFor(draw(plotFrame(width, height, timeline, 0))?.ticks ?? []);
+        const frame = plotFrame(width, height, timeline, gutter);
+        return { frame, drawing: draw(frame) };
+    }, [chart, hasData, height, id, label, timeline, tone, width]);
 
     // Finishing a period slides the marks one slot to the left instead of jumping.
     const moving = useRef<SVGGElement>(null);
@@ -456,11 +477,8 @@ function Plot({
     const clocks = timeTicks(timeline.start, timeline.end, width < 420 ? range.tick * 2 : range.tick);
     const timeOf = (index: number) => slotTime(slotStart(timeline, index), range);
     const peakText = drawing?.peak && `${format(drawing.peak.value)} at ${timeOf(drawing.peak.slot)}`;
-    /** Keeps centered text of roughly this length inside the plot. */
-    const centered = (x: number, text: string) => {
-        const half = text.length * 3;
-        return Math.max(half, Math.min(right - half, x));
-    };
+    /** Keeps something centered on `x` inside the plot. */
+    const centered = (x: number, size: number) => Math.max(size / 2, Math.min(right - size / 2, x));
     const point = slot === null ? null : (drawing?.pointY?.(slot) ?? null);
     const readSlot = (index: number) => read(slotStart(timeline, index) + timeline.step / 2);
     const readUnderPointer = (event: PointerEvent<SVGSVGElement>) => {
@@ -539,7 +557,7 @@ function Plot({
                             <g key={tick}>
                                 <line x1={x} x2={x} y1={TOP} y2={baseline} className={cn(GRID_LINE, 'opacity-60')} />
                                 {x > 16 && x < right - 14 && (
-                                    <text x={x} y={height - 5} textAnchor="middle" className="fill-muted-foreground">
+                                    <text x={x} y={height - 4} textAnchor="middle" className="fill-muted-foreground">
                                         {range.tick >= 86_400_000 ? day(tick) : clockTime(tick)}
                                     </text>
                                 )}
@@ -556,7 +574,7 @@ function Plot({
                                 className={tick.zero ? ZERO_LINE : GRID_LINE}
                             />
                             {'label' in tick && tick.label && (
-                                <text x={right + 8} y={tick.y + 3.5} className="fill-muted-foreground">
+                                <text x={width} y={tick.y + 3.5} textAnchor="end" className="fill-muted-foreground">
                                     {tick.label}
                                 </text>
                             )}
@@ -605,8 +623,8 @@ function Plot({
 
                     {slot === null && drawing?.peak && peakText && (
                         <text
-                            x={centered(middle(drawing.peak.slot), peakText)}
-                            y={drawing.peak.y - 6}
+                            x={centered(middle(drawing.peak.slot), labelWidth(peakText))}
+                            y={drawing.peak.y - 4}
                             textAnchor="middle"
                             className="chart-label chart-fade fill-foreground font-medium"
                         >
@@ -626,7 +644,11 @@ function Plot({
                                     className="fill-current stroke-card"
                                 />
                             )}
-                            <TimePill text={timeOf(slot)} x={centered(middle(slot), timeOf(slot))} y={height - 18} />
+                            <TimePill
+                                text={timeOf(slot)}
+                                x={centered(middle(slot), pillWidth(timeOf(slot)))}
+                                y={height - 17}
+                            />
                         </>
                     )}
                 </svg>
@@ -639,7 +661,7 @@ function Plot({
             {!hasData && (
                 <div
                     role="status"
-                    className="pointer-events-none absolute inset-0 flex items-center justify-center pr-14 pb-5"
+                    className="pointer-events-none absolute inset-0 flex items-center justify-center pb-1"
                 >
                     <span
                         className={cn(
@@ -655,8 +677,10 @@ function Plot({
     );
 }
 
+const pillWidth = (text: string) => labelWidth(text) + 12;
+
 function TimePill({ text, x, y }: { text: string; x: number; y: number }) {
-    const width = text.length * 6 + 12;
+    const width = pillWidth(text);
     return (
         <g>
             <rect x={x - width / 2} y={y} width={width} height="17" rx="5" className="fill-foreground" />
@@ -709,7 +733,7 @@ export function MetricCard({
     const shown = (figure: number | null | undefined) => (figure == null ? '—' : format(figure));
     const beside = note?.(value, slot);
     const bar = capacity ? (
-        <UsageBar share={(value ?? 0) / capacity} tone={tone} className={wide ? 'h-2' : 'w-33'} />
+        <UsageBar share={(value ?? 0) / capacity} tone={tone} className={wide ? 'h-2' : 'w-28'} />
     ) : null;
 
     const summary = !readings.length
@@ -719,17 +743,17 @@ export function MetricCard({
           : `Between ${format(Math.min(...readings))} and ${format(peakOf(chart.form === 'columns' && chart.peaks ? chart.peaks : chart.values))}.`;
 
     return (
-        <section className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4">
-            <header className="flex min-h-14 items-start justify-between gap-3">
+        <section className="flex min-w-0 flex-col gap-1 rounded-xl border border-border bg-card p-4">
+            <header className="flex min-h-13 items-start justify-between gap-x-3 gap-y-1">
                 <div className="min-w-0">
-                    <h3 className="text-[13px] font-medium text-foreground">{title}</h3>
+                    <h3 className="text-[13px] leading-5 font-medium text-foreground">{title}</h3>
                     {chart.form !== 'flow' && <BigValue text={shown(value)} className="text-[28px]" />}
                 </div>
                 {chart.form === 'flow' ? (
-                    <div className="flex gap-4.5">
+                    <div className="flex gap-4">
                         {chart.labels.map((name, i) => (
                             <div key={name}>
-                                <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                <p className="flex items-center gap-1.5 text-[11px] leading-5 text-muted-foreground">
                                     <span
                                         aria-hidden
                                         className={cn('size-2 rounded-xs bg-current', i ? tone.alt : tone.main)}
@@ -744,7 +768,7 @@ export function MetricCard({
                         ))}
                     </div>
                 ) : (
-                    <div className="flex flex-col items-end gap-1.5 text-right text-xs text-muted-foreground tabular-nums">
+                    <div className="flex flex-col items-end gap-0.5 text-right text-xs leading-5 text-muted-foreground tabular-nums">
                         {wide ? readings.length > 1 && <span>{changeOver(readings, capacity, range)}</span> : beside}
                         {!wide && bar}
                     </div>
@@ -752,7 +776,7 @@ export function MetricCard({
             </header>
 
             {wide && bar && (
-                <div className="flex flex-col gap-1.5">
+                <div className="my-1 flex flex-col gap-1.5">
                     {bar}
                     <p className="flex justify-between gap-3 text-xs text-muted-foreground tabular-nums">
                         <span>{beside}</span>

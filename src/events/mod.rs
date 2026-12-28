@@ -8,7 +8,8 @@ mod swarm;
 mod workflow;
 
 pub use agent::{
-    AgentRecovered, AgentStale, AgentStatusChanged, ContainersSampled, ServerMetricsUpdated, ServerReachable,
+    AgentAutoHealed, AgentRecovered, AgentStale, AgentStatusChanged, ContainersSampled, ServerMetricsUpdated,
+    ServerReachable,
 };
 pub use audit_log::AuditRecorded;
 pub use dashboard::{DashboardInvalidated, DashboardScope, WorkspaceRevoked};

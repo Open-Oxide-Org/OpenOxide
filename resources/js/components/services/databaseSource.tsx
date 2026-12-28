@@ -8,7 +8,7 @@ import type { LiveContainer } from '../shared/liveContainers';
 import { ServiceIcon } from '../shared/ServiceIcon';
 import { SearchSelect } from '../ui/search-select';
 import { ContainerStatesContext } from './containerStates';
-import { type StudioTargetState, TargetIcon } from './DatabaseStudioTab';
+import { type StudioTargetState, TargetIcon } from './studio/target';
 import { EmptyState, LoadingSkeleton } from './ServiceMonitoringTab';
 import { type DatabaseEngine, databaseEngine, hasInsights, type ServiceDetail } from './types';
 

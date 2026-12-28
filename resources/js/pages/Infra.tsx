@@ -1,19 +1,13 @@
-import { MergeView } from '@codemirror/merge';
 import { useActiveWorkspaceKey } from '../hooks/useActiveWorkspaceKey';
-import { EditorState } from '@codemirror/state';
-import { EditorView, lineNumbers } from '@codemirror/view';
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
 import { Head, Link, router, useHttp } from '@inertiajs/react';
 import {
     ChevronDown,
-    ChevronLeft,
     ChevronRight,
     Check,
     Copy,
     FileCode,
     FilePlus,
-    Folder,
-    FolderOpen,
     FolderPlus,
     GitCompare,
     Lock,
@@ -29,21 +23,13 @@ import {
     ShieldCheck,
     Trash2,
     TriangleAlert,
-    X,
 } from 'lucide-react';
-import {
-    type FormEvent,
-    type ReactNode,
-    type WheelEvent,
-    useCallback,
-    useEffect,
-    useId,
-    useMemo,
-    useRef,
-    useState,
-} from 'react';
+import { type FormEvent, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { toast } from '../lib/toast';
 import { copyText } from '../lib/clipboard';
+import { FolderGlyph } from '../components/servers/show/files/glyphs';
+import { FileTabs } from '../components/shared/FileTabs';
+import { FileTypeIcon } from '../components/shared/FileTypeIcon';
 import { SectionHeader } from '../components/ListKit';
 import { YamlCodeEditor } from '../components/lazy';
 import { LogViewer } from '../components/services/LogViewer';
@@ -60,7 +46,6 @@ import { Input } from '../components/ui/input';
 import { SearchSelect } from '../components/ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../components/ui/sheet';
 import { Switch } from '../components/ui/switch';
-import { codeExtensions } from '../lib/codemirror';
 import { ServerOptionIcon } from '../components/OsLogo';
 
 type ProxyStatus = 'not_installed' | 'running' | 'stopped' | 'error';
@@ -295,7 +280,6 @@ function NewEntryInput({
     const [isCreating, setIsCreating] = useState(false);
     const entry = name.trim() ? resolveEntry(tree, draft, name) : null;
     const error = isCreating ? null : (entry?.error ?? failure);
-    const Icon = isCreating ? RefreshCw : draft.kind === 'file' ? FileCode : Folder;
 
     const submit = async () => {
         if (isCreating || entry === null || entry.error !== undefined) return;
@@ -310,7 +294,13 @@ function NewEntryInput({
         <div className="w-full shrink-0">
             <div style={treeIndent(level)} className="flex h-7 items-center gap-1.5 pr-2">
                 <span className="w-3.5 shrink-0" />
-                <Icon className={`size-3.5 shrink-0 opacity-70 ${isCreating ? 'animate-spin' : ''}`} />
+                {isCreating ? (
+                    <RefreshCw className="size-4 shrink-0 animate-spin opacity-70" />
+                ) : draft.kind === 'file' ? (
+                    <FileTypeIcon path={name.trim() || 'name.yml'} />
+                ) : (
+                    <FolderGlyph className="h-[13px] w-4" />
+                )}
                 <input
                     autoFocus
                     aria-label={draft.kind === 'file' ? 'New file name' : 'New folder name'}
@@ -413,7 +403,7 @@ function TreeNode({
                 className={`${TREE_ROW} ${isSelected ? TREE_SELECTED : TREE_HOVER}`}
             >
                 <span className="w-3.5 shrink-0" />
-                <FileCode className={`size-3.5 shrink-0 text-muted-foreground`} />
+                <FileTypeIcon path={item.relative_path} />
                 <span className="truncate" title={item.relative_path}>
                     {item.display_name ?? item.name}
                 </span>
@@ -424,7 +414,6 @@ function TreeNode({
 
     const isOpen = !controls.collapsed.has(item.relative_path);
     const Chevron = isOpen ? ChevronDown : ChevronRight;
-    const FolderIcon = isOpen ? FolderOpen : Folder;
 
     return (
         <div className="w-full">
@@ -437,7 +426,7 @@ function TreeNode({
                     className={`${TREE_ROW} min-w-0 flex-1`}
                 >
                     <Chevron className="size-3.5 shrink-0" />
-                    <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    <FolderGlyph open={isOpen} className="h-[13px] w-4" />
                     <span className="truncate">{item.name}</span>
                 </button>
                 <div className="hidden group-focus-within:block group-hover:block pointer-coarse:block">
@@ -695,6 +684,9 @@ function Modal({
     );
 }
 
+// Only the unsaved changes view compares files, so the editor's diff code loads apart from the page.
+const loadMergeView = () => import('../lib/mergeView');
+
 function TraefikDiffModal({
     onClose,
     path,
@@ -708,24 +700,15 @@ function TraefikDiffModal({
 }) {
     const mount = useCallback(
         (parent: HTMLDivElement) => {
-            const side = (doc: string) => ({
-                doc,
-                extensions: [
-                    lineNumbers(),
-                    ...codeExtensions('yaml'),
-                    EditorState.readOnly.of(true),
-                    EditorView.editable.of(false),
-                    EditorView.lineWrapping,
-                ],
+            let view: { destroy: () => void } | undefined;
+            let closed = false;
+            void loadMergeView().then(({ mountMergeView }) => {
+                if (!closed) view = mountMergeView(parent, original, modified, 'yaml');
             });
-            const view = new MergeView({
-                a: side(original),
-                b: side(modified),
-                parent,
-                collapseUnchanged: { margin: 3, minSize: 6 },
-                gutter: true,
-            });
-            return () => view.destroy();
+            return () => {
+                closed = true;
+                view?.destroy();
+            };
         },
         [original, modified],
     );
@@ -810,153 +793,6 @@ function copyPath(label: string, path: string) {
     });
 }
 
-function EditorTabs({
-    tabs,
-    activePath,
-    onSelect,
-    onClose,
-    trailing,
-    labels,
-}: {
-    labels: Map<string, string>;
-    tabs: OpenFile[];
-    activePath: string | null;
-    onSelect: (path: string) => void;
-    onClose: (tab: OpenFile) => void;
-    trailing?: ReactNode;
-}) {
-    const stripRef = useRef<HTMLDivElement>(null);
-    const [canScrollLeft, setCanScrollLeft] = useState(false);
-    const [canScrollRight, setCanScrollRight] = useState(false);
-
-    const updateScroll = useCallback(() => {
-        const el = stripRef.current;
-        if (!el) return;
-        setCanScrollLeft(el.scrollLeft > 0);
-        setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 1);
-    }, []);
-
-    useEffect(() => {
-        const el = stripRef.current;
-        if (!el) return;
-        updateScroll();
-        const observer = new ResizeObserver(updateScroll);
-        observer.observe(el);
-        return () => observer.disconnect();
-    }, [updateScroll, tabs]);
-
-    useEffect(() => {
-        if (!activePath) return;
-        const active = Array.from(stripRef.current?.querySelectorAll<HTMLElement>('[role="tab"]') ?? []).find(
-            (node) => node.title === activePath,
-        );
-        active?.scrollIntoView({
-            behavior: 'smooth',
-            block: 'nearest',
-            inline: 'nearest',
-        });
-    }, [activePath, tabs.length]);
-
-    const scrollByPage = (direction: -1 | 1) => {
-        const el = stripRef.current;
-        el?.scrollBy({
-            left: direction * Math.max(el.clientWidth * 0.6, 120),
-            behavior: 'smooth',
-        });
-    };
-
-    const onWheel = (event: WheelEvent<HTMLDivElement>) => {
-        const el = event.currentTarget;
-        if (el.scrollWidth <= el.clientWidth || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
-        el.scrollLeft += event.deltaY;
-    };
-
-    const arrowClass =
-        'flex w-7 shrink-0 cursor-pointer items-center justify-center text-muted-foreground hover:bg-muted hover:text-foreground';
-
-    return (
-        <div className="relative flex h-9 shrink-0 items-stretch bg-muted/30">
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-border/60" />
-            {canScrollLeft && (
-                <button
-                    type="button"
-                    aria-label="Scroll tabs left"
-                    onClick={() => scrollByPage(-1)}
-                    className={`${arrowClass} border-r border-border/60`}
-                >
-                    <ChevronLeft className="size-4" />
-                </button>
-            )}
-            <div
-                ref={stripRef}
-                role="tablist"
-                onScroll={updateScroll}
-                onWheel={onWheel}
-                className="no-scrollbar flex min-w-0 flex-1 overflow-x-auto overflow-y-hidden"
-            >
-                {tabs.map((tab) => {
-                    const active = tab.path === activePath;
-                    const modified = isModified(tab);
-                    return (
-                        <div
-                            key={tab.path}
-                            onAuxClick={(event) => event.button === 1 && onClose(tab)}
-                            className={`group flex h-full shrink-0 items-center border-r border-r-border/60 pr-1.5 text-[13px] ${
-                                active
-                                    ? 'relative z-10 bg-card font-medium text-foreground'
-                                    : 'text-muted-foreground hover:text-foreground'
-                            }`}
-                        >
-                            <button
-                                type="button"
-                                role="tab"
-                                aria-selected={active}
-                                title={tab.path}
-                                onClick={() => onSelect(tab.path)}
-                                className="flex h-full cursor-pointer items-center gap-1.5 pr-1.5 pl-3"
-                            >
-                                <FileCode className="size-3.5 text-muted-foreground" />
-                                {labels.get(tab.path) ?? fileName(tab.path)}
-                                {tab.state === 'ready' && (tab.readOnly || tab.locked) && (
-                                    <Lock aria-label="Locked" className="size-3 opacity-60" />
-                                )}
-                            </button>
-                            <button
-                                type="button"
-                                aria-label={`Close ${tab.path}${modified ? ' (unsaved)' : ''}`}
-                                onClick={() => onClose(tab)}
-                                className="flex size-5 cursor-pointer items-center justify-center rounded hover:bg-muted"
-                            >
-                                {modified && <span className="size-2 rounded-full bg-current group-hover:hidden" />}
-                                <X
-                                    className={`size-3.5 ${
-                                        modified
-                                            ? 'hidden group-hover:block'
-                                            : active
-                                              ? ''
-                                              : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100'
-                                    }`}
-                                />
-                            </button>
-                        </div>
-                    );
-                })}
-            </div>
-            {canScrollRight && (
-                <button
-                    type="button"
-                    aria-label="Scroll tabs right"
-                    onClick={() => scrollByPage(1)}
-                    className={`${arrowClass} border-l border-border/60`}
-                >
-                    <ChevronRight className="size-4" />
-                </button>
-            )}
-            {trailing && <div className="flex shrink-0 items-center gap-1.5 px-2">{trailing}</div>}
-        </div>
-    );
-}
-
 function configHint(path: string): string {
     if (path === STATIC_CONFIG) {
         return 'Static config: changes take effect only after Traefik is restarted.';
@@ -1017,6 +853,9 @@ function InfraPage({
         dirtyRef.current = hasUnsaved;
         tabsRef.current = tabs;
     }, [hasUnsaved, tabs]);
+    useEffect(() => {
+        if (hasUnsaved) void loadMergeView();
+    }, [hasUnsaved]);
 
     const patchTab = (id: number, patch: Partial<OpenFile>) =>
         setTabs((open) => open.map((tab) => (tab.id === id ? { ...tab, ...patch } : tab)));
@@ -1601,12 +1440,20 @@ function InfraPage({
                         </div>
 
                         <div className="flex min-h-[450px] min-w-0 flex-1 flex-col overflow-hidden">
-                            <EditorTabs
-                                labels={tabLabels}
-                                tabs={tabs}
-                                activePath={activePath}
+                            <FileTabs
+                                tabs={tabs.map((tab) => ({
+                                    id: tab.path,
+                                    path: tab.path,
+                                    label: tabLabels.get(tab.path) ?? fileName(tab.path),
+                                    modified: isModified(tab),
+                                    locked: tab.state === 'ready' && (tab.readOnly || tab.locked),
+                                }))}
+                                active={activePath}
                                 onSelect={showFile}
-                                onClose={closeTab}
+                                onClose={(path) => {
+                                    const tab = tabs.find((tab) => tab.path === path);
+                                    if (tab) closeTab(tab);
+                                }}
                                 trailing={
                                     <>
                                         {file?.state === 'ready' && !file.readOnly && (

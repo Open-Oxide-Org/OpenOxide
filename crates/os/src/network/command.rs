@@ -13,6 +13,10 @@ impl<'a> NetworkCommandBuilder<'a> {
     pub(crate) fn new(executor: &'a CommandExecutor, cmd: &'static str, args: Vec<String>) -> Self {
         Self { executor, cmd, args }
     }
+    /// The program and arguments, for running the command somewhere else (such as a transient unit).
+    pub fn command(&self) -> (&'static str, &[String]) {
+        (self.cmd, &self.args)
+    }
     pub async fn run(self) -> ExecResult<ExecOutput> {
         self.executor.run(self.cmd, &self.args).await
     }

@@ -1,4 +1,4 @@
-import { Head } from '@inertiajs/react';
+import { Head, usePage } from '@inertiajs/react';
 import {
     Bell,
     Box,
@@ -114,8 +114,14 @@ function formatWhen(iso: string): string {
 const ACTION_LABELS: Record<string, string> = {
     'account.profile_updated': 'Updated account profile',
     'account.password_changed': 'Changed account password',
-    'account.password_reset': 'Reset password from the server',
+    'account.password_reset': 'Reset password',
+    'account.password_reset_requested': 'Requested password reset',
+    'account.session_revoked': 'Revoked a session',
+    'account.other_sessions_revoked': 'Revoked other sessions',
     'auth.registered': 'Registered account',
+    'auth.login': 'Signed in',
+    'auth.login_failed': 'Failed sign-in',
+    'auth.logout': 'Signed out',
     'project.created': 'Created project',
     'project.updated': 'Updated project',
     'project.deleted': 'Deleted project',
@@ -143,6 +149,11 @@ const ACTION_LABELS: Record<string, string> = {
     'service.mount_added': 'Added service mount',
     'service.mount_updated': 'Updated service mount',
     'service.mount_deleted': 'Deleted service mount',
+    'service.patch_added': 'Added patch',
+    'service.patch_updated': 'Updated patch',
+    'service.patch_enabled': 'Enabled patch',
+    'service.patch_disabled': 'Disabled patch',
+    'service.patch_deleted': 'Deleted patch',
     'service.port_added': 'Added service port',
     'service.port_deleted': 'Deleted service port',
     'service.redirect_added': 'Added service redirect',
@@ -173,6 +184,11 @@ const ACTION_LABELS: Record<string, string> = {
     'certificate.updated': 'Updated certificate',
     'certificate.renewed': 'Renewed certificate',
     'certificate.deleted': 'Deleted certificate',
+    'certificate.install_requested': 'Requested certificate installation',
+    'git_provider.connected': 'Connected Git provider',
+    'server.terminal_opened': 'Opened host terminal',
+    'service.terminal_opened': 'Opened service terminal',
+    'panel.update_requested': 'Requested panel update',
     'schedule.created': 'Created schedule',
     'schedule.executed': 'Executed schedule',
     'schedule.deleted': 'Deleted schedule',
@@ -237,7 +253,7 @@ function humanizeAction(action: string): { label: string; dot: string } {
     const label = ACTION_LABELS[action] ?? unlistedActionLabel(action);
     const verb = action.split(/[._]/).pop() ?? '';
     let dot = 'bg-emerald-500';
-    if (/deleted|removed|revoked/.test(verb)) dot = 'bg-rose-500';
+    if (/deleted|removed|revoked|failed/.test(verb)) dot = 'bg-rose-500';
     else if (/updated|restarted|renewed|rotated|applied|executed|run|command|setup|changed|triggered|back/.test(verb))
         dot = 'bg-sky-500';
     else if (/stopped|cleared|paused/.test(verb)) dot = 'bg-amber-500';
@@ -248,6 +264,8 @@ function humanizeAction(action: string): { label: string; dot: string } {
 const RESOURCE_META: Record<string, { label: string; icon: LucideIcon }> = {
     server: { label: 'Server', icon: Server },
     user: { label: 'User', icon: UserIcon },
+    panel: { label: 'Panel', icon: Server },
+    git_provider: { label: 'Git provider', icon: FolderGit2 },
     account: { label: 'Account', icon: UserIcon },
     service: { label: 'Service', icon: Box },
     project: { label: 'Project', icon: FolderGit2 },
@@ -539,15 +557,14 @@ function CopyJson({ text }: { text: string }) {
 }
 
 export default function AuditLogs({
-    user,
     auditLogs,
     auditServices,
 }: {
-    user: AccountUser;
     auditLogs: AuditLogItem[];
     auditServices: AuditService[];
 }) {
     // Audit filters
+    const { user } = usePage<{ auth: { user: AccountUser } }>().props.auth;
     const [search, setSearch] = useState('');
     const [category, setCategory] = useState<string>('all');
     const [actor, setActor] = useState<string>('all');
@@ -750,7 +767,9 @@ export default function AuditLogs({
                                 return (
                                     <Tr key={ev.id} onClick={() => setSelectedEvent(ev)}>
                                         <Td first>
-                                            <UserAvatar avatar={ev.user_email === user.email ? user.avatar : null} />
+                                            <UserAvatar
+                                                avatar={ev.user_email === user.email ? user.avatar_url : null}
+                                            />
                                             <span className="truncate">{ev.user_email}</span>
                                         </Td>
                                         <Td>
@@ -787,7 +806,7 @@ export default function AuditLogs({
                 event={selectedEvent}
                 events={filteredLogs}
                 services={auditServices}
-                actorAvatar={user.avatar ?? null}
+                actorAvatar={user.avatar_url ?? null}
                 actorEmail={user.email}
                 onSelect={setSelectedEvent}
                 onClose={() => setSelectedEvent(null)}

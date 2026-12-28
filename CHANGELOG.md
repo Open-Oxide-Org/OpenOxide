@@ -2,6 +2,12 @@
 
 Notable changes per release. Dates are tag dates (UTC). Release assets and notes are on the [Releases page](https://github.com/open-Oxide-Org/OpenOxide/releases). Entries are summarized from the tagged commit messages. Versions follow `v0.x.y` while the project is pre-1.0.
 
+## [Unreleased]
+
+### Removed
+
+- The `openoxide-toolbox` container and image. `openoxide-host` runs every command directly on the host, and server setup, agent enrollment and the panel install any missing tool there. An existing `openoxide-toolbox` container is no longer used and can be removed with `docker rm -f openoxide-toolbox`.
+
 ## [v0.1.24] - 2026-12-26
 
 - feat: choose a Swarm target for a service; new services default to Swarm on servers that are in a cluster

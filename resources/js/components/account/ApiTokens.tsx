@@ -1,5 +1,5 @@
 import { Check, CheckCircle2, CircleDashed, Copy, Layers, QrCode, Trash2, TriangleAlert } from 'lucide-react';
-import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { type FormEvent, type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { toIsoDay } from '../../lib/calendarDate';
 import { csrfToken } from '../../lib/csrfToken';
@@ -19,16 +19,7 @@ import { Field } from './AccountForms';
 import { formatDate } from './formatDate';
 import { PairPhone } from './PairPhone';
 import { RowsLoading } from './RowsLoading';
-
-type TokenScope = 'read' | 'logs' | 'deploy' | 'write' | 'dangerous' | 'secrets';
-
-const SCOPES: { value: TokenScope; hint: string; warning?: string }[] = [
-    { value: 'read', hint: 'Servers, services and deployments' },
-    { value: 'logs', hint: 'Build and container logs', warning: 'Unknown secrets an app prints are not masked.' },
-    { value: 'deploy', hint: 'Deploy, cancel and roll back' },
-    { value: 'write', hint: 'Restart services' },
-    { value: 'dangerous', hint: 'Stop services', warning: 'Can take services offline.' },
-];
+import { SCOPES, type TokenScope } from './tokenScopes';
 
 /** MCP tools never read secrets, so only API tokens are offered this one. */
 const SECRETS_SCOPE: (typeof SCOPES)[number] = {
@@ -171,18 +162,23 @@ export function ApiTokens({
         setError('');
     };
 
-    useEffect(() => {
-        const controller = new AbortController();
-        fetch(endpoint, { headers: { Accept: 'application/json' }, cache: 'no-store', signal: controller.signal })
+    const load = useCallback((signal?: AbortSignal) => {
+        fetch(endpoint, { headers: { Accept: 'application/json' }, cache: 'no-store', signal })
             .then(async (response) => {
                 if (!response.ok) throw new Error();
                 setTokens(await response.json());
             })
             .catch(() => {
-                if (!controller.signal.aborted) setError('Could not load tokens.');
+                if (!signal?.aborted) setError('Could not load tokens.');
             });
-        return () => controller.abort();
     }, []);
+    const reload = useCallback(() => load(), [load]);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        load(controller.signal);
+        return () => controller.abort();
+    }, [load]);
 
     async function create(event: FormEvent) {
         event.preventDefault();
@@ -513,7 +509,7 @@ export function ApiTokens({
                         </SheetDescription>
                     </SheetHeader>
                     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
-                        <PairPhone />
+                        <PairPhone onConnected={reload} onDone={() => setPairing(false)} />
                     </div>
                 </SheetContent>
             </Sheet>

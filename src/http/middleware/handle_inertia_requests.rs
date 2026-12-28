@@ -1,6 +1,7 @@
 use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
 use laravel::inertia::{self, Props, props};
 use laravel::prelude::*;
+use laravel::time::Timestamp;
 use serde::Serialize;
 
 use crate::http::handlers::notifications::unread_count;
@@ -36,7 +37,8 @@ impl inertia::Middleware for HandleInertiaRequests {
             .as_deref()
             .is_some_and(|latest| release::is_newer(latest, &current));
 
-        let settings_user = user.clone();
+        let shared_user = user.as_ref().map(SharedUser::from);
+        let settings_user = user;
 
         Ok(props! {
             reverbKey => reverb_key(),
@@ -49,7 +51,7 @@ impl inertia::Middleware for HandleInertiaRequests {
             bitbucketEnabled => BITBUCKET_ENABLED,
             name => laravel::config().app.name.clone(),
             auth => props! {
-                user => user,
+                user => shared_user,
                 isPanelAdmin => panel_admin,
                 workspaces => workspaces,
             },
@@ -65,6 +67,28 @@ impl inertia::Middleware for HandleInertiaRequests {
 
     fn error_page(&self) -> Option<&str> {
         Some("Error")
+    }
+}
+
+/// The signed-in user as every page needs it.
+#[derive(Serialize)]
+struct SharedUser {
+    id: u64,
+    name: String,
+    email: String,
+    avatar_url: Option<String>,
+    created_at: Timestamp,
+}
+
+impl From<&User> for SharedUser {
+    fn from(user: &User) -> Self {
+        Self {
+            id: user.id,
+            name: user.name.clone(),
+            email: user.email.clone(),
+            avatar_url: user.avatar_url(),
+            created_at: user.created_at,
+        }
     }
 }
 

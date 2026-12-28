@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use super::archive::{self, ArchiveKind};
 use super::engine::{Engine, Sqld};
 use super::options::RuntimeOptions;
+use super::patches::{PatchSet, PlannedPatch};
 use super::secrets::parse_env_pairs;
 use super::swarm::render::RenderOverrides;
 use super::swarm::settings::TargetNode;
@@ -85,6 +86,7 @@ pub enum DeployPlan {
         /// Settings the chosen builder cannot apply, reported in the deploy log.
         notes: Vec<String>,
         container: Box<ContainerPlan>,
+        patches: PatchSet,
     },
     Compose(ComposePlan),
     Image {
@@ -195,6 +197,27 @@ impl Released {
 }
 
 impl DeployPlan {
+    /// The patch set of a plan that fetches a Git checkout; `None` for every other plan.
+    pub fn patches_mut(&mut self) -> Option<&mut PatchSet> {
+        match self {
+            Self::App {
+                drop: None, patches, ..
+            } => Some(patches),
+            Self::Compose(compose) if matches!(compose.source, ComposeSource::Git { .. }) => Some(&mut compose.patches),
+            _ => None,
+        }
+    }
+
+    pub fn patches(&self) -> Option<&PatchSet> {
+        match self {
+            Self::App {
+                drop: None, patches, ..
+            } => Some(patches),
+            Self::Compose(compose) if matches!(compose.source, ComposeSource::Git { .. }) => Some(&compose.patches),
+            _ => None,
+        }
+    }
+
     pub fn container(&self) -> Option<&ContainerPlan> {
         match self {
             Self::App { container, .. }
@@ -268,6 +291,9 @@ pub struct ComposePlan {
     pub pull: bool,
     /// Config file name and content, written to `{dir}/files`.
     pub files: Vec<(String, String)>,
+    pub patches: PatchSet,
+    /// What the running version was patched with, put back if this deployment fails.
+    pub previous_patches: Vec<PlannedPatch>,
 }
 
 impl ComposePlan {
@@ -467,13 +493,45 @@ fn source_dir(checkout: &str, build_path: Option<&str>) -> Result<String, String
     })
 }
 
-/// The archive a Drop service builds, or `None` for a service that builds a repository.
-fn drop_source(service: &Service) -> Result<Option<DropSource>, String> {
-    if !service
+fn is_drop(service: &Service) -> bool {
+    service
         .source_type
         .as_deref()
         .is_some_and(|kind| kind.eq_ignore_ascii_case("DROP"))
-    {
+}
+
+/// The repository a compose service reads its file from, unless pinned to the pasted YAML.
+fn compose_repository(service: &Service) -> Option<&str> {
+    non_blank(&service.repo_url).filter(|_| service.source_type.as_deref() != Some("RAW"))
+}
+
+/// Where a deployment checks out the repository of a service that [`takes_patches`].
+pub fn checkout_dir(service: &Service) -> Result<String, String> {
+    match service.kind {
+        ServiceKind::Compose => match compose_plan(service, "")?.source {
+            ComposeSource::Git { checkout, .. } => Ok(checkout),
+            _ => Err("This service has no repository checkout.".to_string()),
+        },
+        _ => Ok(app_dir(service.id)),
+    }
+}
+
+fn app_dir(service_id: u64) -> String {
+    format!("/opt/openoxide/apps/{service_id}")
+}
+
+/// Whether a deployment of this service fetches a Git checkout, which is what patches change.
+pub fn takes_patches(service: &Service) -> bool {
+    match service.kind {
+        ServiceKind::App => !uses_image(service) && !is_drop(service) && non_blank(&service.repo_url).is_some(),
+        ServiceKind::Compose => compose_repository(service).is_some(),
+        ServiceKind::Database => false,
+    }
+}
+
+/// The archive a Drop service builds, or `None` for a service that builds a repository.
+fn drop_source(service: &Service) -> Result<Option<DropSource>, String> {
+    if !is_drop(service) {
         return Ok(None);
     }
     let archive = non_blank(&service.drop_archive_path).ok_or("Upload an archive before deploying this service.")?;
@@ -509,8 +567,7 @@ fn validate_repository<'a>(repo_url: &'a str, branch: &str) -> Result<&'a str, S
 pub fn compose_plan(service: &Service, env_text: &str) -> Result<ComposePlan, String> {
     let id = service.id;
     let dir = format!("/opt/openoxide/compose/{id}");
-    let repo_url = non_blank(&service.repo_url).filter(|_| service.source_type.as_deref() != Some("RAW"));
-    let (file, source) = match repo_url {
+    let (file, source) = match compose_repository(service) {
         Some(repo_url) => {
             let repo_url = validate_repository(repo_url, &service.branch)?.to_string();
             let checkout = format!("{dir}/repo");
@@ -550,6 +607,8 @@ pub fn compose_plan(service: &Service, env_text: &str) -> Result<ComposePlan, St
         pull: service.pull_images,
         revision: None,
         files: Vec::new(),
+        patches: PatchSet::default(),
+        previous_patches: Vec::new(),
         file,
         source,
         dir,
@@ -678,7 +737,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                     (repo_url, branch)
                 }
             };
-            let dir = format!("/opt/openoxide/apps/{id}");
+            let dir = app_dir(id);
             let image = format!("{name}:{deployment_id}");
             let env = parse_env_pairs(env_text);
             let (builder, strategy) = build_strategy(service)?;
@@ -747,6 +806,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
             .map_err(|error| error.to_string())?;
 
             DeployPlan::App {
+                patches: PatchSet::default(),
                 submodules: service.enable_submodules && drop.is_none(),
                 drop,
                 source_dir,
@@ -836,7 +896,7 @@ pub fn plan_deploy(service: &Service, env_text: &str, deployment_id: u64) -> Res
                     if let Some(arguments) = non_blank(&service.command_args) {
                         command.extend(command_words(arguments)?);
                     }
-                    command
+                    engine.with_query_insights(&image, command)
                 }
             };
 

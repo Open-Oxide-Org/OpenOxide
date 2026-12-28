@@ -3,8 +3,8 @@ use serde::Serialize;
 
 use crate::http::dto::schedules::{CronExpression, TimeZoneName};
 use crate::models::{
-    CertificateType, DeployMode, Schedule, ScheduleShell, Server, ServerStatus, Service, ServiceKind, ServiceStatus,
-    SwarmTarget,
+    CertificateType, DeployMode, PatchOperation, Schedule, ScheduleShell, Server, ServerStatus, Service, ServiceKind,
+    ServiceStatus, SwarmTarget,
 };
 use crate::services::routing::valid_host;
 use crate::services::topology::EdgeKind;
@@ -340,6 +340,66 @@ pub struct SaveServiceMount {
     pub content: Option<String>,
     #[serde(default)]
     pub read_only: bool,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct SaveServicePatch {
+    #[serde(default)]
+    pub operation: PatchOperation,
+    #[validate(required)]
+    pub file_path: String,
+    /// The whole new file; ignored for a delete. Both names are in `UNTRIMMED`.
+    pub file_text: Option<String>,
+    /// The repository blob the text was written against, when the editor read it.
+    pub base_blob: Option<String>,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct SaveServicePatchState {
+    pub enabled: bool,
+}
+
+/// One patch with its contents, only for the editor.
+#[derive(Serialize)]
+pub struct ServicePatchContents {
+    pub id: u64,
+    pub operation: PatchOperation,
+    pub file_path: String,
+    pub file_text: String,
+    pub base_blob: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+pub struct SourceFiles {
+    pub files: Vec<SourceFileEntry>,
+    /// The repository has more files than are listed.
+    pub truncated: bool,
+    /// Why there is nothing to list.
+    pub unavailable: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct SourceFileEntry {
+    pub path: String,
+    pub blob: String,
+    pub size: u64,
+}
+
+#[laravel::query]
+pub struct SourceFileQuery {
+    #[serde(default)]
+    pub file_path: String,
+}
+
+/// A committed file as the repository has it.
+#[derive(Serialize)]
+pub struct SourceFileView {
+    pub path: String,
+    pub blob: String,
+    pub size: u64,
+    pub content: String,
 }
 
 #[laravel::input]

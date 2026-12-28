@@ -1,4 +1,5 @@
 use laravel::auth::policy;
+use laravel::crypt::Encrypted;
 use laravel::model::{BelongsTo, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
@@ -42,6 +43,11 @@ pub struct Deployment {
     /// The pasted compose file a successful stack deployment used.
     #[serde(skip)]
     pub compose_snapshot: Option<String>,
+    /// The patches this deployment applied, which a compose rollback applies again.
+    #[serde(skip)]
+    pub patches_snapshot: Option<Encrypted<String>>,
+    #[default]
+    pub patch_count: i32,
     #[default]
     pub rollbackable: bool,
     pub rollback_of_id: Option<u64>,

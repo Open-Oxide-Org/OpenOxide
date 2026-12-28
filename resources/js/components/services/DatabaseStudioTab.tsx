@@ -50,7 +50,7 @@ import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import { ConfirmDialog, SectionHeader } from '../ListKit';
 import { STATE_DOT } from '../servers/ServerSections';
-import { ServiceIcon } from '../shared/ServiceIcon';
+import { type StudioTargetState, TargetIcon } from './studio/target';
 import { StudioDiagramPanel } from '../lazy';
 import type { DiagramSubset } from './studio/StudioDiagramPanel';
 import { type CodeLanguage, YamlCodeEditor } from '../YamlCodeEditor';
@@ -88,7 +88,7 @@ import {
 } from './studio/sql';
 import { headerMeta, headerTitle, type View, ViewToolbar, Workspace } from './studio/WorkspaceHeader';
 import { StudioStructurePanel, useStructure, useStructureCache } from './StudioStructurePanel';
-import { databaseEngine, type ServiceDetail, type StudioTarget } from './types';
+import { databaseEngine, type ServiceDetail } from './types';
 
 interface StudioSchemaResponse {
     engine: StudioEngine;
@@ -966,25 +966,7 @@ function ResizeHandle({
     );
 }
 
-/** A compose or linked database, with what is known of its container; `null` while nothing is. */
-export type StudioTargetState = StudioTarget & { state: string | null };
-
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-
-export function TargetIcon({ target }: { target: StudioTarget }) {
-    return (
-        <ServiceIcon
-            service={{
-                kind: target.database_service_id === null ? 'compose' : 'database',
-                // A compose service's name (`cache`, `store`) is not a product to look an icon up by.
-                name: target.database_service_id === null ? null : target.name,
-                db_kind: target.engine,
-                image: target.image,
-            }}
-            className="size-4"
-        />
-    );
-}
 
 /** The engine's icon with the container's state on its corner. */
 function TargetStateIcon({ target }: { target: StudioTargetState }) {

@@ -654,6 +654,8 @@ export function Tr({
     children,
     onClick,
     onContextMenu,
+    onPointerEnter,
+    onPointerLeave,
     selected,
     testId,
     row,
@@ -661,6 +663,8 @@ export function Tr({
     children: ReactNode;
     onClick?: () => void;
     onContextMenu?: ComponentProps<'tr'>['onContextMenu'];
+    onPointerEnter?: () => void;
+    onPointerLeave?: () => void;
     selected?: boolean;
     testId?: string;
     /** Its place in the whole list, when only the rows in view are mounted. */
@@ -673,6 +677,8 @@ export function Tr({
             aria-selected={selected}
             onClick={onClick}
             onContextMenu={onContextMenu}
+            onPointerEnter={onPointerEnter}
+            onPointerLeave={onPointerLeave}
             className={cx(
                 'group/row transition-colors duration-100 hover:bg-(--table-hover) [&:last-child>td]:border-b-(--table-edge)',
                 onClick && 'cursor-pointer',

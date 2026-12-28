@@ -6,7 +6,7 @@ import { cn } from '../../lib/utils';
 import { ClearFilters, FilterMenu, SlidingGroup, Toolbar, ToolbarMenu, ToolbarSearch } from '../ListKit';
 import { DataTable, TableEmpty, Td, Th, Tr } from '../ui/table';
 import { DatabaseTabLayout, useDatabaseSource } from './databaseSource';
-import type { StudioTargetState } from './DatabaseStudioTab';
+import type { StudioTargetState } from './studio/target';
 import { type Choices, filterQueries, NO_CHOICES } from './queryFilters';
 import { HighlightedQuery } from './queryHighlight';
 import { EmptyState } from './ServiceMonitoringTab';
@@ -339,7 +339,14 @@ function ContainerQueries({
         return (
             <div className="flex min-w-0 flex-col gap-2">
                 {entries.length === 0 ? (
-                    message(view === 'active' ? 'No queries are running right now.' : 'No slow queries recorded.')
+                    message(
+                        view === 'top'
+                            ? 'No slow queries recorded.'
+                            : // An engine with no list of running queries says so in its notice.
+                              shown.notice
+                              ? 'No queries are running right now.'
+                              : 'Only queries running right now appear here — check Slow / Top for query history.',
+                    )
                 ) : rows.length === 0 ? (
                     <div role="status">
                         <TableEmpty

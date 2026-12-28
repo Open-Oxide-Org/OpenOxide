@@ -6,7 +6,6 @@ use agent_grpc::v1::*;
 use common::{policy, start_host_with};
 use host_runner::capabilities::exec::{self, ExecError, ExecRequest, Policy};
 use host_runner::capabilities::http::{self, HttpError, HttpRequest};
-use host_runner::capabilities::toolbox::Toolbox;
 use host_runner::db_metrics::{Database, Poller, discovery, stats};
 use host_runner::db_studio::{self, DbEngine, DbTarget, Limits, StudioQueryRequest};
 use host_runner::metrics_recorder;
@@ -222,84 +221,6 @@ async fn a_container_list_over_one_megabyte_is_still_read() {
         .await
         .unwrap();
     assert_eq!(reply.into_inner().metrics[0].containers_running, Some(200));
-}
-
-fn toolbox_policy(root: &Path, socket: &Path) -> Policy {
-    Policy {
-        toolbox: Some(Toolbox::default()),
-        ..fake_policy(root, socket)
-    }
-}
-
-/// A running toolbox whose exec start is answered with `attach`.
-fn toolbox_engine(socket: &Path, attach: &'static [u8], running: bool, inspections: Arc<AtomicUsize>) {
-    engine(socket, move |line, stream| {
-        if line.starts_with("POST /exec/e1/start") {
-            let _ = stream.write_all(attach);
-        } else if line.starts_with("GET /exec/") {
-            inspections.fetch_add(1, Ordering::SeqCst);
-            json_reply(stream, 200, &format!(r#"{{"Running":{running},"ExitCode":0,"Pid":0}}"#));
-        } else if line.contains("/exec ") {
-            json_reply(stream, 201, r#"{"Id":"e1"}"#);
-        } else {
-            json_reply(stream, 200, r#"{"State":{"Running":true}}"#);
-        }
-    });
-}
-
-#[test]
-fn a_cut_exec_stream_is_an_error_and_not_a_clean_exit() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("d.sock");
-    toolbox_engine(
-        &socket,
-        b"HTTP/1.1 101 UPGRADED\r\n\r\n\x01\0\0\0",
-        false,
-        Arc::default(),
-    );
-    let policy = toolbox_policy(dir.path(), &socket);
-    let result = exec::run(&policy, &command("docker", &["ps"], None), Duration::from_secs(3), 1024);
-    assert!(
-        matches!(&result, Err(ExecError::Spawn(m)) if m.contains("mid-frame")),
-        "{result:?}"
-    );
-}
-
-#[test]
-fn a_lingering_exec_is_not_polled_without_pause() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("d.sock");
-    let inspections = Arc::new(AtomicUsize::new(0));
-    toolbox_engine(&socket, b"HTTP/1.1 101 UPGRADED\r\n\r\n", true, inspections.clone());
-    let policy = toolbox_policy(dir.path(), &socket);
-    let result = exec::run(&policy, &command("docker", &["ps"], None), Duration::from_secs(2), 1024);
-    assert!(matches!(result, Err(ExecError::Timeout)), "{result:?}");
-    assert!(inspections.load(Ordering::SeqCst) < 30, "{inspections:?}");
-}
-
-#[test]
-fn an_endless_pull_progress_line_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("d.sock");
-    engine(&socket, |line, stream| {
-        if line.contains("/images/create") {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
-            let block = [b'a'; 64 * 1024];
-            for _ in 0..64 {
-                if stream.write_all(&block).is_err() {
-                    return;
-                }
-            }
-        } else {
-            json_reply(stream, 404, "{}");
-        }
-    });
-    let policy = toolbox_policy(dir.path(), &socket);
-    let result = exec::run(&policy, &command("docker", &["ps"], None), Duration::from_secs(5), 1024);
-    assert!(
-        matches!(&result, Err(ExecError::Spawn(m)) if m.contains("line too long")),
-        "{result:?}"
-    );
 }
 
 fn history_point(at: i64) -> ServerHistoryPoint {

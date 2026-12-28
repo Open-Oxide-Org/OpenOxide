@@ -76,6 +76,7 @@ pub async fn exec_shell(
         .socket_path(socket)
         .cmd([shell])
         .size(cols, rows)
+        .default_utf8_locale()
         .connect();
     tokio::time::timeout(Duration::from_secs(10), open)
         .await

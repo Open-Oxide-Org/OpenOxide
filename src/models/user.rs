@@ -1,5 +1,7 @@
 use laravel::auth::{Authenticatable, RememberToken};
 use laravel::hash::{Password, PasswordHash};
+use std::hash::{DefaultHasher, Hasher};
+
 use laravel::model::{Faker, IntoCreate, create, factory, model, update};
 use laravel::str;
 use laravel::time::Timestamp;
@@ -28,7 +30,35 @@ pub struct User {
 /// `.invalid` is reserved, so it never belongs to a real person.
 pub const RESERVED_OWNER_EMAIL: &str = "installer@openoxide.invalid";
 
+/// Where the signed-in user's uploaded avatar is served.
+pub const AVATAR_PATH: &str = "/account/avatar";
+
+const INLINE_AVATAR_BYTES: usize = 2048;
+
+fn is_uploaded_image(avatar: &str) -> bool {
+    avatar
+        .split_once(',')
+        .is_some_and(|(head, _)| head.starts_with("data:image/") && head.ends_with(";base64"))
+}
+
 impl User {
+    /// What the page shows as the avatar. A large uploaded image is linked rather than inlined, so
+    /// it is not sent again with every page. Colours and the small preset images stay as they are.
+    pub fn avatar_url(&self) -> Option<String> {
+        let avatar = self.avatar.as_deref().filter(|avatar| !avatar.is_empty())?;
+        if avatar.len() <= INLINE_AVATAR_BYTES || !is_uploaded_image(avatar) {
+            return Some(avatar.to_string());
+        }
+        Some(format!("{AVATAR_PATH}?v={}", self.avatar_version()))
+    }
+
+    /// Changes with the image, so a replaced avatar is never served from a browser's cache.
+    pub fn avatar_version(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(self.avatar.as_deref().unwrap_or_default().as_bytes());
+        format!("{:016x}", hasher.finish())
+    }
+
     pub async fn has_account() -> laravel::Result<bool> {
         User::query()
             .filter(User::email.ne(RESERVED_OWNER_EMAIL))

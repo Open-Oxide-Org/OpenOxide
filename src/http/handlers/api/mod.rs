@@ -16,6 +16,7 @@ pub mod me;
 pub mod mounts;
 pub mod notification_reads;
 pub mod notifications;
+pub mod pairing_claims;
 pub mod pairing_exchanges;
 pub mod pairing_tokens;
 pub mod projects;

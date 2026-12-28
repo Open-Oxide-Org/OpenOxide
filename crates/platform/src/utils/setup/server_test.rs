@@ -127,7 +127,7 @@ fn oneshot_setup_script_contains_expected_steps() {
     assert!(script.contains("Removing directory created at Traefik config file path"));
     assert!(script.contains("https://get.docker.com"));
     assert!(!script.contains("https://nixpacks.com/install.sh"));
-    assert!(!script.contains("_openoxide_pack_url="));
+    assert!(script.contains("_openoxide_pack_url="));
     assert!(script.contains(
             "_openoxide_vpn_addr=$(ip '-4' '-o' 'addr' 'show' | grep '-E' '^[0-9]+: (tailscale|wg|zt|wt|nebula|ipsec|ppp|tun|tap)' | grep '-oE' \"([0-9]+\\\\.){3}[0-9]+\" | head '-n' '1')"
         ));
@@ -216,7 +216,7 @@ fn generated_build_server_setup_stops_before_deploy_only_steps() {
     assert!(script.contains("https://get.docker.com"));
 
     assert!(!script.contains("https://nixpacks.com/install.sh"));
-    assert!(!script.contains("_openoxide_pack_url="));
+    assert!(script.contains("_openoxide_pack_url="));
     assert!(!script.contains("docker swarm init"));
     assert!(!script.contains("docker network create --driver overlay"));
     assert!(!script.contains("traefik:v"));
@@ -224,16 +224,18 @@ fn generated_build_server_setup_stops_before_deploy_only_steps() {
 }
 
 #[test]
-fn toolbox_hosts_do_not_get_rclone_installed_on_the_os() {
-    let host = ServerSetup::new_local(SetupConfig::default()).compile_oneshot_script(true);
-    assert!(host.contains("rclone"));
-
-    let toolbox = ServerSetup::new_local(SetupConfig {
-        toolbox: true,
-        ..Default::default()
-    })
-    .compile_oneshot_script(true);
-    assert!(!toolbox.contains("rclone"));
+fn every_setup_installs_the_missing_tools_on_the_host() {
+    for build_server in [false, true] {
+        let script = ServerSetup::new_local(SetupConfig {
+            build_server,
+            ..Default::default()
+        })
+        .compile_oneshot_script(true);
+        for tool in HostTool::REQUIRED.into_iter().chain(HostTool::OPTIONAL) {
+            let announce = format!("==> Installing {}...", tool.program());
+            assert!(script.contains(&announce), "{announce}\n{script}");
+        }
+    }
 }
 
 #[test]

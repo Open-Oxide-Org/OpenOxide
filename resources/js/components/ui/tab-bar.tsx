@@ -6,10 +6,13 @@ export function TabBar<T extends string>({
     tabs,
     current,
     onSelect,
+    size = 'default',
 }: {
     tabs: { id: T; label: string; count?: number }[];
     current: T;
     onSelect: (id: T) => void;
+    /** `sm` is as tall as a small button. */
+    size?: 'default' | 'sm';
 }) {
     const refs = useRef(new Map<T, HTMLButtonElement>());
     const [pill, setPill] = useState<{ x: number; w: number } | null>(null);
@@ -18,7 +21,16 @@ export function TabBar<T extends string>({
 
     useLayoutEffect(() => {
         const el = refs.current.get(current);
-        if (el) setPill({ x: el.offsetLeft, w: el.offsetWidth });
+        if (!el) return;
+        // A bar that is hidden has no size, so it is measured again once shown or resized.
+        const measure = () => {
+            const { offsetLeft: x, offsetWidth: w } = el;
+            setPill((pill) => (w === 0 ? null : pill?.x === x && pill.w === w ? pill : { x, w }));
+        };
+        measure();
+        const observer = new ResizeObserver(measure);
+        observer.observe(el);
+        return () => observer.disconnect();
     }, [current, tabs.length, tabs.map((t) => t.count).join()]);
 
     useEffect(() => {
@@ -29,12 +41,16 @@ export function TabBar<T extends string>({
     }, [pill]);
 
     return (
-        <div role="tablist" className="relative flex w-fit gap-1 rounded-lg bg-muted p-1">
+        <div
+            role="tablist"
+            className={cn('relative flex w-fit gap-1 rounded-lg bg-muted', size === 'sm' ? 'p-0.5' : 'p-1')}
+        >
             {pill && (
                 <span
                     aria-hidden
                     className={cn(
-                        'pointer-events-none absolute top-1 left-0 h-7 rounded-md bg-background shadow-sm ring-1 ring-foreground/5 will-change-transform motion-reduce:transition-none',
+                        'pointer-events-none absolute left-0 h-7 rounded-md bg-background shadow-sm ring-1 ring-foreground/5 will-change-transform motion-reduce:transition-none',
+                        size === 'sm' ? 'top-0.5' : 'top-1',
                         animate && 'transition-[transform,width] duration-250 ease-[cubic-bezier(0.32,0.72,0,1)]',
                     )}
                     style={{ width: pill.w, transform: `translate3d(${pill.x}px,0,0)` }}
@@ -53,6 +69,7 @@ export function TabBar<T extends string>({
                     onClick={() => onSelect(id)}
                     className={cn(
                         'relative z-10 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors duration-200 outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+                        size === 'sm' && 'max-sm:px-2',
                         current === id ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
                     )}
                 >
