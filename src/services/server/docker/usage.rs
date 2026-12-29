@@ -5,18 +5,18 @@ use std::time::Duration;
 
 use laravel::cache;
 use os::OsCli;
-use os::docker::{DockerCli, parse_docker_size};
+use os::docker::inventory::Inventory;
+use os::docker::parse_docker_size;
 use os::exec::CommandExecutor;
 use serde::Deserialize;
 
 use super::ownership::{Facts, Ownership};
-use super::{DockerFailure, IDS_PER_COMMAND, USAGE_TIMEOUT};
+use super::{DockerFailure, USAGE_TIMEOUT};
 use crate::http::dto::docker::{DockerOwner, DockerUsage};
 use crate::models::Server;
 use crate::services::server::executor::ServerExecutor;
 
 const SIZES_TTL: Duration = Duration::from_secs(60);
-const ATTACHMENT_FORMAT: &str = r#"{"name":{{json .Name}},"image":{{json .Image}},"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}},"service_label":{{json (index .Config.Labels "openoxide.service_id")}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"working_dir":{{json (index .Config.Labels "com.docker.compose.project.working_dir")}},"stack":{{json (index .Config.Labels "com.docker.stack.namespace")}},"swarm_task":{{json (index .Config.Labels "com.docker.swarm.task.id")}}}"#;
 
 /// One container, running or not, and everything it keeps in use.
 #[derive(Debug, Deserialize)]
@@ -58,37 +58,20 @@ impl Attachment {
 
 /// Every container on the host. A report that is cut short is an error, never a shorter list:
 /// whatever it left out would look unused.
-pub async fn attachments(docker: &DockerCli) -> Result<Vec<Attachment>, DockerFailure> {
-    // A container can be removed between listing it and reading it.
-    match read_attachments(docker).await {
-        Err(DockerFailure::NotFound) => read_attachments(docker).await,
-        result => result,
-    }
-}
-
-async fn read_attachments(docker: &DockerCli) -> Result<Vec<Attachment>, DockerFailure> {
-    let listed = docker.containers().ps().all().quiet().run().await?.stdout;
-    let ids: Vec<&str> = listed.split_whitespace().collect();
-    let mut attachments = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(IDS_PER_COMMAND) {
-        let output = docker
-            .containers()
-            .inspect_cmd(chunk[0])
-            .containers(chunk[1..].iter().copied())
-            .format(ATTACHMENT_FORMAT)
-            .run()
-            .await?;
-        let before = attachments.len();
-        for line in output.stdout.lines().filter(|line| !line.trim().is_empty()) {
+pub fn attachments(inventory: &Inventory) -> Result<Vec<Attachment>, DockerFailure> {
+    let attachments = inventory
+        .attachments
+        .iter()
+        .map(|line| {
             let mut attachment: Attachment = serde_json::from_str(line).map_err(|_| incomplete())?;
             attachment.facts.name = attachment.facts.name.trim_start_matches('/').to_string();
-            attachments.push(attachment);
-        }
-        if attachments.len() - before != chunk.len() {
-            return Err(incomplete());
-        }
+            Ok(attachment)
+        })
+        .collect::<Result<Vec<_>, DockerFailure>>()?;
+    match attachments.len() == inventory.attached {
+        true => Ok(attachments),
+        false => Err(incomplete()),
     }
-    Ok(attachments)
 }
 
 fn incomplete() -> DockerFailure {

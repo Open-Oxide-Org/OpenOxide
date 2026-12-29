@@ -457,7 +457,7 @@ async fn a_runs_log_is_served_to_its_owner_and_deleted_with_the_workflow(app: Ap
     let url = format!("/workflow-runs/{}/log", run.id);
 
     let body: Value = app.get(&url).acting_as(&owner).await.assert_ok().json();
-    assert!(body["output"].as_str().unwrap().contains("✔ yes"));
+    assert!(body["text"].as_str().unwrap().contains("✔ yes"));
     app.get(&url).acting_as(&stranger).await.assert_forbidden();
 
     let path = run.log_path.clone().unwrap();

@@ -11,6 +11,7 @@ use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::services::SaveServiceBackup;
 use crate::jobs::{BackupOperation, RunPanelBackup, RunServiceBackup};
+use crate::listeners;
 use crate::models::{
     AuditChange, Destination, DestinationPolicy, PanelBackup, Project, ScheduleStatus, Server, Service, ServiceBackup,
     ServiceBackupRun, ServiceKind, User,
@@ -281,6 +282,7 @@ async fn claim(backup_id: u64, plan: Plan) -> laravel::Result<()> {
         })
         .await?;
 
+        listeners::backup_changed(backup_id).await;
         RunServiceBackup {
             backup_id,
             run_id,

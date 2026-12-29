@@ -1,11 +1,13 @@
 //! Read-only looks at a server's host firewall, listening ports and pending package updates.
 //! They run typed `os` builders as shell scripts, over the agent or SSH.
 
-use futures_util::future::try_join_all;
+use std::time::Duration;
+
 use laravel::prelude::*;
 use os::OsCli;
 use os::exec::{CommandExecutor, ExecError};
-use os::firewall::{FIREWALLD_NOT_RUNNING, FirewallBackend};
+use os::firewall::{FirewallProbe, FirewalldProbe, probe};
+use os::network::listening::{ListeningSocket, SocketProtocol, parse_sockets};
 use os::package::{PackageManager, detect_manager, is_security_suite, parse_security};
 use serde::{Deserialize, Serialize};
 
@@ -13,13 +15,14 @@ use os::system::sshd;
 
 use crate::models::Server;
 use crate::services::firewall::model::{
-    Entry, FirewallModel, IncomingPolicy, Removal, RuleKind, Zone, parse_active_zones, parse_ufw_added,
-    parse_ufw_default, parse_zone,
+    Entry, FirewallModel, IncomingPolicy, Removal, RuleKind, Zone, parse_ufw_added, parse_ufw_default, parse_zone,
 };
-use crate::services::server;
-use crate::services::server::executor::ServerExecutor;
+use crate::services::server::executor::{Route, ServerExecutor};
+use crate::services::{firewall, server};
 
 pub use crate::services::firewall::model::FirewallKind;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What a panel page shows for one inspection: the report, or why the host cannot give it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,7 +51,7 @@ pub struct ZoneRule {
     pub fingerprint: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum PortProtocol {
     Tcp,
@@ -60,6 +63,48 @@ pub struct ListeningPort {
     pub protocol: PortProtocol,
     pub address: String,
     pub port: u16,
+    /// The process holding the socket; absent when the host would not say, and for non-admins.
+    #[serde(default)]
+    pub process: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub user: Option<String>,
+    /// The container or panel service that publishes the port.
+    #[serde(default)]
+    pub container: Option<PortContainer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortContainer {
+    /// The container, or the Swarm service for an ingress port.
+    pub name: Option<String>,
+    pub service: Option<PortService>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortService {
+    pub id: u64,
+    pub name: String,
+}
+
+impl FirewallReport {
+    /// What someone who does not administer the server sees: panel services, but no processes and
+    /// no other containers.
+    pub fn without_process_owners(mut self) -> Self {
+        for socket in &mut self.listening {
+            socket.process = None;
+            socket.pid = None;
+            socket.user = None;
+            socket.container = socket.container.take().and_then(|container| {
+                Some(PortContainer {
+                    name: None,
+                    service: Some(container.service?),
+                })
+            });
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -138,18 +183,42 @@ async fn executor(server: &Server) -> Result<CommandExecutor, String> {
 }
 
 pub async fn firewall(server: &Server) -> Inspected<FirewallReport> {
-    let executor = match executor(server).await {
-        Ok(executor) => executor,
-        Err(reason) => return Inspected::Unavailable { reason },
-    };
-    match read_firewall(&executor).await {
-        Ok(snapshot) => Inspected::Ready {
-            report: snapshot.report(),
-        },
-        Err(error) => Inspected::Unavailable {
-            reason: failure(&error),
-        },
+    match inspect_firewall(server).await {
+        Ok(report) => Inspected::Ready { report },
+        Err(reason) => Inspected::Unavailable { reason },
     }
+}
+
+/// One call where the host can gather it all, else scripts.
+async fn inspect_firewall(server: &Server) -> Result<FirewallReport, String> {
+    let transport = ServerExecutor::new(server)?;
+    let call = transport.typed(async |client| client.read_firewall().await);
+    // Asked for beside the firewall rather than after it, to share the round trip.
+    let (reading, holders) = tokio::join!(tokio::time::timeout(PROBE_TIMEOUT, call), async {
+        match transport.route() {
+            Route::Agent => Some(firewall::listening::docker_holders(server).await),
+            Route::Ssh => None,
+        }
+    });
+    let reading = reading.map_err(|_| "The server did not answer in time.".to_string())?;
+
+    let Some(reading) = reading else {
+        let executor = executor(server).await?;
+        let sockets = firewall::listening::typed_sockets(server).await;
+        let snapshot = read_firewall_with(&executor, sockets)
+            .await
+            .map_err(|error| failure(&error))?;
+        let mut report = snapshot.report();
+        firewall::listening::resolve_owners(server, &executor, &mut report.listening, holders).await;
+        return Ok(report);
+    };
+    let reading = reading.map_err(|status| status.message().to_owned())?;
+    let mut snapshot = Snapshot::from_probe(reading.probe);
+    snapshot.listening = reading.sockets.into_iter().map(ListeningPort::from).collect();
+    let mut report = snapshot.report();
+    let executor = executor(server).await?;
+    firewall::listening::resolve_owners(server, &executor, &mut report.listening, holders).await;
+    Ok(report)
 }
 
 pub async fn updates(server: &Server) -> Inspected<UpdatesReport> {
@@ -254,84 +323,72 @@ impl Snapshot {
     }
 }
 
-/// firewalld answers 252 while it is stopped, which is a state rather than a failure.
-async fn firewalld_running(cli: &OsCli<'_>) -> Result<bool, ExecError> {
-    match cli.firewall().firewalld().state().run().await {
-        Ok(_) => Ok(true),
-        Err(ExecError::CommandFailed {
-            code: Some(FIREWALLD_NOT_RUNNING),
-            ..
-        }) => Ok(false),
-        Err(error) => Err(error),
-    }
+pub async fn read_firewall(executor: &CommandExecutor) -> Result<Snapshot, ExecError> {
+    read_firewall_with(executor, None).await
 }
 
-pub async fn read_firewall(executor: &CommandExecutor) -> Result<Snapshot, ExecError> {
-    let cli = OsCli::new(executor);
-    let (has_ufw, has_firewalld) = tokio::join!(cli.has_command("ufw").run(), cli.has_command("firewall-cmd").run(),);
-    let (has_ufw, has_firewalld) = (has_ufw.is_ok(), has_firewalld.is_ok());
-    let (ufw_status, firewalld_active) = tokio::try_join!(
-        async {
-            match has_ufw {
-                true => Ok(Some(cli.firewall().inspect(FirewallBackend::Ufw).run().await?.stdout)),
-                false => Ok(None),
-            }
-        },
-        async { Ok::<_, ExecError>(has_firewalld && firewalld_running(&cli).await?) },
-    )?;
-    let ufw_active = ufw_status
-        .as_deref()
-        .is_some_and(|status| status.contains("Status: active"));
-
-    let mut snapshot = Snapshot {
-        model: FirewallModel {
-            kind: FirewallKind::None,
-            active: false,
-            zones: Vec::new(),
-        },
-        default_zone: String::new(),
-        sshd_ports: Vec::new(),
-        rules: Vec::new(),
-        lines: Vec::new(),
-        removable: Vec::new(),
-        listening: Vec::new(),
-        both_active: ufw_active && firewalld_active,
-        default_incoming: None,
-    };
-
-    let backend = async {
-        // The one that is running decides; with neither running, ufw is preferred.
-        if let Some(status) = ufw_status.filter(|_| ufw_active || !firewalld_active) {
-            read_ufw(&cli, &status, &mut snapshot).await?;
-        } else if has_firewalld {
-            read_firewalld(&cli, firewalld_active, &mut snapshot).await?;
-        } else if cli.has_command("iptables").run().await.is_ok() {
-            let output = cli.firewall().inspect(FirewallBackend::Iptables).run().await?;
-            snapshot.model.kind = FirewallKind::Iptables;
-            snapshot.model.active = true;
-            snapshot.lines = non_empty_lines(&output.stdout);
+/// `sockets` are those the host already listed; `None` reads them over `executor`.
+async fn read_firewall_with(
+    executor: &CommandExecutor,
+    sockets: Option<Vec<ListeningPort>>,
+) -> Result<Snapshot, ExecError> {
+    let listening = async {
+        match sockets {
+            Some(sockets) => sockets,
+            // A host that cannot list sockets still has a firewall worth showing.
+            None => OsCli::new(executor)
+                .network()
+                .listen_ports_with_process()
+                .run()
+                .await
+                .map_or_else(|_| Vec::new(), |output| parse_listening(&output.stdout)),
         }
-        Ok::<_, ExecError>(())
     };
-    let (backend, listening, sshd_config) = tokio::join!(
-        backend,
-        cli.network().listen_ports_detailed().run(),
-        cli.system().sshd_config().run(),
-    );
-    backend?;
-
-    // A host that cannot list sockets still has a firewall worth showing.
-    snapshot.listening = listening.map_or_else(|_| Vec::new(), |output| parse_listening(&output.stdout));
-    snapshot.sshd_ports = sshd_config.map_or_else(|_| Vec::new(), |output| sshd::parse_ports(&output.stdout));
-
+    let (probed, listening) = tokio::join!(probe(executor), listening);
+    let mut snapshot = Snapshot::from_probe(probed?);
+    snapshot.listening = listening;
     Ok(snapshot)
 }
 
-async fn read_ufw(cli: &OsCli<'_>, status: &str, snapshot: &mut Snapshot) -> Result<(), ExecError> {
-    let added = cli.firewall().ufw().show_added().run().await?.stdout;
+impl Snapshot {
+    /// What the host's answers mean; `listening` is filled by the caller.
+    fn from_probe(probe: FirewallProbe) -> Self {
+        let ufw_active = probe
+            .ufw_status
+            .as_deref()
+            .is_some_and(|status| status.contains("Status: active"));
+        let mut snapshot = Self {
+            model: FirewallModel {
+                kind: FirewallKind::None,
+                active: false,
+                zones: Vec::new(),
+            },
+            default_zone: String::new(),
+            sshd_ports: probe.sshd_config.as_deref().map_or_else(Vec::new, sshd::parse_ports),
+            rules: Vec::new(),
+            lines: Vec::new(),
+            removable: Vec::new(),
+            listening: Vec::new(),
+            both_active: ufw_active && probe.firewalld_active,
+            default_incoming: None,
+        };
+        if let (Some(status), Some(added)) = (&probe.ufw_status, &probe.ufw_added) {
+            read_ufw(status, added, &mut snapshot);
+        } else if let Some(firewalld) = probe.firewalld {
+            read_firewalld(firewalld, probe.firewalld_active, &mut snapshot);
+        } else if let Some(listing) = probe.iptables {
+            snapshot.model.kind = FirewallKind::Iptables;
+            snapshot.model.active = true;
+            snapshot.lines = non_empty_lines(&listing);
+        }
+        snapshot
+    }
+}
+
+fn read_ufw(status: &str, added: &str, snapshot: &mut Snapshot) {
     let default = parse_ufw_default(status);
     let mut entries = Vec::new();
-    for rule in parse_ufw_added(&added) {
+    for rule in parse_ufw_added(added) {
         let removal = rule.spec.map(Removal::Ufw);
         let from = match &rule.comment {
             Some(comment) => format!("{} # {comment}", rule.from),
@@ -362,43 +419,12 @@ async fn read_ufw(cli: &OsCli<'_>, status: &str, snapshot: &mut Snapshot) -> Res
         }],
     };
     snapshot.default_incoming = default;
-    Ok(())
 }
 
-async fn read_firewalld(cli: &OsCli<'_>, running: bool, snapshot: &mut Snapshot) -> Result<(), ExecError> {
-    let firewalld = cli.firewall().firewalld();
-    let (default_zone, active) = tokio::try_join!(
-        async {
-            match running {
-                true => firewalld.default_zone().run().await,
-                false => firewalld.offline_default_zone().run().await,
-            }
-        },
-        async {
-            match running {
-                true => Ok(firewalld.active_zones().run().await?.stdout),
-                false => Ok(String::new()),
-            }
-        },
-    )?;
-    let default_zone = default_zone.stdout.trim().to_string();
-
-    let mut names = vec![default_zone.clone()];
-    names.extend(
-        parse_active_zones(&active)
-            .into_iter()
-            .filter(|name| *name != default_zone),
-    );
-
-    let listings = try_join_all(names.iter().map(async |name| match running {
-        true => firewalld.list(name).permanent(false).run().await,
-        false => firewalld.offline_list(name).run().await,
-    }))
-    .await?;
-
+fn read_firewalld(probe: FirewalldProbe, running: bool, snapshot: &mut Snapshot) {
+    let default_zone = probe.default_zone;
     let mut zones = Vec::new();
-    for (name, listing) in names.into_iter().zip(listings) {
-        let listing = listing.stdout;
+    for (name, listing) in probe.zones {
         let parsed = parse_zone(&name, &listing, name == default_zone);
         snapshot.lines.extend(non_empty_lines(&listing));
         snapshot.removable.extend(
@@ -417,7 +443,6 @@ async fn read_firewalld(cli: &OsCli<'_>, running: bool, snapshot: &mut Snapshot)
         zones,
     };
     snapshot.default_zone = default_zone;
-    Ok(())
 }
 
 async fn inspect_updates(executor: &CommandExecutor) -> Result<UpdatesReport, ExecError> {
@@ -482,29 +507,26 @@ fn non_empty_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Sockets in `ss -H -ltnu` output (`Netid State Recv-Q Send-Q Local:Port Peer:Port`).
+/// Sockets in `ss -H -ltnu[p]` output.
 pub fn parse_listening(output: &str) -> Vec<ListeningPort> {
-    let mut ports: Vec<ListeningPort> = output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let protocol = match fields.next()? {
-                "tcp" => PortProtocol::Tcp,
-                "udp" => PortProtocol::Udp,
-                _ => return None,
-            };
-            let local = fields.nth(3)?;
-            let (address, port) = local.rsplit_once(':')?;
-            Some(ListeningPort {
-                protocol,
-                address: address.trim_matches(['[', ']']).to_string(),
-                port: port.parse().ok()?,
-            })
-        })
-        .collect();
-    ports.sort_by(|a, b| (a.port, a.protocol as u8, &a.address).cmp(&(b.port, b.protocol as u8, &b.address)));
-    ports.dedup();
-    ports
+    parse_sockets(output).into_iter().map(ListeningPort::from).collect()
+}
+
+impl From<ListeningSocket> for ListeningPort {
+    fn from(socket: ListeningSocket) -> Self {
+        Self {
+            protocol: match socket.protocol {
+                SocketProtocol::Tcp => PortProtocol::Tcp,
+                SocketProtocol::Udp => PortProtocol::Udp,
+            },
+            address: socket.address,
+            port: socket.port,
+            process: socket.process,
+            pid: socket.pid,
+            user: socket.user,
+            container: None,
+        }
+    }
 }
 
 /// Pending updates in the manager's own list output; `false` when the format is not understood.

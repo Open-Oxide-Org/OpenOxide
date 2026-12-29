@@ -12,13 +12,15 @@ use serde_json::json;
 use crate::actions::server_leases;
 use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
+use crate::http::dto::log_chunks::LogChunkQuery;
 use crate::http::dto::packages::{StorePackageRun, StreamFrom};
 use crate::jobs::RunPackageOperation;
 use crate::jobs::run_package_operation::{LEASE_SECONDS, lease_owner};
 use crate::models::{PackageOperation, PackageRunStatus, Server, ServerPackageRun, ServerPolicy, User};
+use crate::services::log_files::{ChunkAt, LogChunk};
 use crate::services::{log_files, server};
 
-const POLL: Duration = Duration::from_millis(500);
+const POLL: Duration = Duration::from_millis(300);
 const MAX_STREAM: Duration = Duration::from_secs(900);
 const KEPT_RUNS: usize = 20;
 
@@ -132,7 +134,24 @@ async fn prune(server_id: u64) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Streams a run's output from `offset`; it never starts one.
+/// Part of a run's output.
+pub async fn log(
+    Authenticated(user): Authenticated<User>,
+    Path((server_id, run_id)): Path<(u64, u64)>,
+    Query(q): Query<LogChunkQuery>,
+) -> laravel::Result<Json<LogChunk>> {
+    let server = Server::query().find_or_fail(server_id).await?;
+    user.authorize(ServerPolicy::view, &server).await?;
+    let run = ServerPackageRun::query()
+        .filter(ServerPackageRun::server_id.eq(server_id))
+        .find_or_fail(run_id)
+        .await?;
+
+    Ok(Json(log_files::chunk(run.log_path.as_deref(), q.at()).await))
+}
+
+/// Streams a run's output from `offset`, or from the end of its log, saying where that starts.
+/// It never starts one.
 pub async fn show(
     Authenticated(user): Authenticated<User>,
     Path((server_id, run_id)): Path<(u64, u64)>,
@@ -147,16 +166,29 @@ pub async fn show(
 
     Ok(EventStream::channel(async move |sender| {
         let deadline = tokio::time::Instant::now() + MAX_STREAM;
-        let mut sent = usize::try_from(from.offset.unwrap_or(0)).unwrap_or(0);
+        let mut sent = from.offset.map(|offset| usize::try_from(offset).unwrap_or(usize::MAX));
 
         loop {
             // The status first: a finished run's log is complete by the time it says so.
             let current = ServerPackageRun::query().find_or_fail(run.id).await?;
-            let (text, size) = log_files::read_from(current.log_path.as_deref(), sent).await;
+            let path = current.log_path.as_deref();
+            let (text, start, size) = match sent {
+                Some(from) => {
+                    let (text, size) = log_files::read_from(path, from).await;
+                    (text, None, size)
+                }
+                None => {
+                    let tail = log_files::chunk(path, ChunkAt::Tail).await;
+                    (tail.text, Some(tail.start), tail.offset as usize)
+                }
+            };
 
-            if size > sent {
-                let body = json!({ "text": text, "offset": size });
-                sent = size;
+            if !text.is_empty() {
+                let mut body = json!({ "text": text, "offset": size });
+                if let Some(start) = start {
+                    body["start"] = start.into();
+                }
+                sent = Some(size);
                 if sender.send(Event::new("log", Json(body))).await.is_err() {
                     return Ok(());
                 }

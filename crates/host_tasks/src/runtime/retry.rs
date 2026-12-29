@@ -15,11 +15,11 @@ fn policy() -> ExponentialBuilder {
 }
 
 /// The waits between attempts, for a step that logs as it streams and so loops by hand.
-pub(super) fn delays() -> impl Iterator<Item = Duration> {
+pub fn delays() -> impl Iterator<Item = Duration> {
     policy().build()
 }
 
-pub(super) async fn transient<T, F>(step: impl FnMut() -> F) -> ExecResult<T>
+pub async fn transient<T, F>(step: impl FnMut() -> F) -> ExecResult<T>
 where
     F: Future<Output = ExecResult<T>>,
 {

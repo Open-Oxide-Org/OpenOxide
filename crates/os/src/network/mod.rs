@@ -3,6 +3,7 @@ use crate::exec::script::IntoCommand;
 
 pub mod command;
 pub mod link;
+pub mod listening;
 pub mod port_probe;
 pub mod route;
 
@@ -90,6 +91,27 @@ impl<'a> NetworkCli<'a> {
     }
     pub fn listen_ports_detailed(&self) -> NetworkCommandBuilder<'a> {
         NetworkCommandBuilder::new(self.executor, "ss", vec!["-H".into(), "-ltnu".into()])
+    }
+    /// [`listen_ports_detailed`](Self::listen_ports_detailed) with the processes holding each socket.
+    /// `ss` names another user's process only to root.
+    pub fn listen_ports_with_process(&self) -> NetworkCommandBuilder<'a> {
+        NetworkCommandBuilder::new(self.executor, "ss", vec!["-H".into(), "-ltnup".into()])
+    }
+    /// `pid user` lines for these processes.
+    pub fn process_users(&self, pids: &[u32]) -> NetworkCommandBuilder<'a> {
+        let pids = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        NetworkCommandBuilder::new(
+            self.executor,
+            "ps",
+            vec![
+                "-o".into(),
+                "pid=".into(),
+                "-o".into(),
+                "user:32=".into(),
+                "-p".into(),
+                pids,
+            ],
+        )
     }
     /// Every address of every interface, both families.
     pub fn addresses(&self) -> NetworkCommandBuilder<'a> {

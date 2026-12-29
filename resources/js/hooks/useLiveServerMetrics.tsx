@@ -1,10 +1,11 @@
 import { router } from '@inertiajs/react';
 import { useEcho } from '@laravel/echo-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useContext } from 'react';
 import { echoEnabled } from '../lib/reverb';
 import type { AgentMetrics } from '../types/agent';
+import { DashboardRealtimeConnected } from './useDashboardRealtime';
 
-/** Without Echo nothing is pushed, so the page asks for fresh figures instead. */
+/** Without a connection nothing is pushed, so the page asks for fresh figures instead. */
 const RELOAD_MS = 5_000;
 
 type OnMetrics = (serverId: number, metrics: AgentMetrics) => void;
@@ -31,7 +32,7 @@ export function memoryPercent(metrics: Pick<AgentMetrics, 'mem_used' | 'mem_tota
 /**
  * Host usage pushed once a second over the private `servers.{id}` channel. Render `feeds`;
  * `metricsFor` answers `null` until a server has pushed. An agent connecting or dropping re-fetches
- * `statusProp`. With `reload`, a page without Echo re-fetches its `servers` prop instead.
+ * `statusProp`. With `reload`, a page without a connection re-fetches its `servers` prop instead.
  */
 export function useLiveServerMetrics(
     serverIds: (number | null | undefined)[],
@@ -51,13 +52,14 @@ export function useLiveServerMetrics(
         [statusProp],
     );
 
+    const connected = useContext(DashboardRealtimeConnected);
     const ids = [...new Set(serverIds.filter((id): id is number => id != null))];
 
     useEffect(() => {
-        if (!reload || echoEnabled) return;
+        if (!reload || connected) return;
         const timer = window.setInterval(() => router.reload({ only: ['servers'] }), RELOAD_MS);
         return () => window.clearInterval(timer);
-    }, [reload]);
+    }, [reload, connected]);
 
     const feeds = echoEnabled
         ? ids.map((id) => <Feed key={id} serverId={id} onMetrics={onMetrics} onAgentStatus={onAgentStatus} />)

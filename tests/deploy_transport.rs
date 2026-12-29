@@ -143,7 +143,7 @@ async fn deploys_through_the_live_agent(_app: Application) -> laravel::Result<()
 
     let deployment = Deployment::query().find_or_fail(f.deployment.id).await?;
     assert_eq!(deployment.status, DeploymentStatus::Succeeded);
-    assert!(deployment.logs().await.contains("Deployed via gRPC host"));
+    assert!(deployment.logs().await.contains("Deployed via agent host"));
 
     let commands = AgentCommand::query()
         .filter(AgentCommand::server_id.eq(f.server.id))

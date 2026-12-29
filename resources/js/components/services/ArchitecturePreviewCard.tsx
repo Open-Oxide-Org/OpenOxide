@@ -164,8 +164,10 @@ function BuildLogsSection({ deployments }: { deployments: DeploymentItem[] }) {
     const latest = deployments[0] ?? null;
     const tone = latest ? deploymentTone(latest.status) : null;
     const active = tone === 'queued' || tone === 'running';
-    const logs = useDeploymentLogs({ id: latest?.id ?? 0, logs: latest?.logs }, active, () =>
-        router.reload({ only: ['deployments', 'service'] }),
+    const { text: logs, older } = useDeploymentLogs(
+        { id: latest?.id ?? 0, logs: latest?.logs, logs_start: latest?.logs_start },
+        active,
+        () => router.reload({ only: ['deployments', 'service'] }),
     );
     const [open, setOpen] = useState(active);
     const seen = useRef({ id: latest?.id, tone });
@@ -209,6 +211,7 @@ function BuildLogsSection({ deployments }: { deployments: DeploymentItem[] }) {
                 <LogViewer
                     key={latest?.id}
                     logs={logs}
+                    older={latest ? older : undefined}
                     live={latest ? TONE_STYLE[deploymentTone(latest.status)].pulse : false}
                     emptyText="Build logs will appear here after the first deployment."
                     className="border-t border-border"

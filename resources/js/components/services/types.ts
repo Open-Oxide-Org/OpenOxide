@@ -340,6 +340,7 @@ export interface ServiceBackupItem {
     last_status: 'queued' | 'running' | 'succeeded' | 'failed' | null;
     last_run_at: string | null;
     last_output: string | null;
+    last_output_start?: number;
     last_object_key: string | null;
     created_at?: string;
     updated_at?: string;
@@ -352,6 +353,7 @@ export interface ServiceBackupRunItem {
     status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
     destination_id: number | null;
     object_key: string | null;
+    output_start?: number;
     size_bytes: number | null;
     volume_name: string | null;
     database_name: string | null;
@@ -371,6 +373,8 @@ export interface DeploymentItem {
     rollback_of_id: number | null;
     patch_count: number;
     logs: string | null;
+    /** Where `logs` begins in the log file, when it is only the end of it. */
+    logs_start?: number;
     started_at: string | null;
     finished_at: string | null;
     created_at: string;

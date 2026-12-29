@@ -78,7 +78,8 @@ pub struct Schedule {
     #[default]
     pub enabled: bool,
     pub last_status: Option<ScheduleStatus>,
-    pub last_output: Option<String>,
+    #[serde(skip)]
+    pub log_path: Option<String>,
     pub last_run_at: Option<Timestamp>,
     /// Fences a run: only the job holding the current id may claim or record it.
     #[serde(skip)]
@@ -92,6 +93,13 @@ pub struct Schedule {
     pub service: BelongsTo<Option<Service>>,
     #[belongs_to]
     pub server: BelongsTo<Option<Server>>,
+}
+
+impl Schedule {
+    /// The last run's output read from its file.
+    pub async fn last_output(&self) -> String {
+        crate::services::log_files::read(self.log_path.as_deref()).await
+    }
 }
 
 pub struct SchedulePolicy;

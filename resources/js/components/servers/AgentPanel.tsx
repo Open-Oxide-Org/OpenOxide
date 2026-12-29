@@ -17,7 +17,7 @@ import {
     Square,
     Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useContext } from 'react';
 import { useLiveServerMetrics } from '../../hooks/useLiveServerMetrics';
 import { useRetained } from '../../hooks/useRetained';
 import { errorMessage } from '../../lib/errorMessage';
@@ -32,6 +32,7 @@ import { DotLabel, type DotTone } from '../ui/dot-label';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 import { SearchSelect } from '../ui/search-select';
 import { iconOption } from '../shared/OptionIcons';
+import { DashboardRealtimeConnected } from '../../hooks/useDashboardRealtime';
 
 const STATUS_TONE: Record<AgentStatus, DotTone> = {
     connected: 'success',
@@ -299,12 +300,13 @@ export function AgentPanel({ server, onClose }: { server: { id: number; name: st
         setMetrics(null);
     }, [shown?.id]);
 
+    const connected = useContext(DashboardRealtimeConnected);
     useEffect(() => {
         load();
-        if (serverId === undefined || echoEnabled) return;
+        if (serverId === undefined || connected) return;
         const timer = window.setInterval(load, 10_000);
         return () => window.clearInterval(timer);
-    }, [serverId, load]);
+    }, [serverId, load, connected]);
 
     const outdated = Boolean(overview?.latest_version && overview.version !== overview.latest_version);
 

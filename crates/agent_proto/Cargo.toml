@@ -5,7 +5,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
+agent_proto_macros = { path = "../agent_proto_macros" }
+flate2 = "1"
 futures-core = "0.3"
+# The process table types; without `ssh`, which the host build leaves out.
+os = { package = "oxos", path = "../os", default-features = false }
 # Ring only; no metrics, port mapping or address publishing. `~1.7` because a 1.x minor has broken before.
 iroh = { version = "~1.7", default-features = false, features = ["tls-ring"] }
 serde = { version = "1", features = ["derive"] }

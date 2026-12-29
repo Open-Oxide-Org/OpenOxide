@@ -8,9 +8,12 @@ import { allStatusesOption, deploymentToneOption } from './OptionIcons';
 import { ClearFilters, FilterMenu, Toolbar, ToolbarSearch } from '../ListKit';
 import { DotLabel } from '../servers/swarmShared';
 import { LogViewer } from '../services/LogViewer';
+import { useTailLog } from '../../hooks/useTailLog';
 import { Button } from '../ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
+import { useRunLogPush } from '../../hooks/useRunLogPush';
+import { useInvalidation, useLiveUpdates } from '../../hooks/useLiveUpdates';
 
 interface ScheduleRun {
     id: number;
@@ -19,6 +22,8 @@ interface ScheduleRun {
     finished_at: string | null;
     exit_code: number | null;
     output: string | null;
+    /** Set when `output` is only the end of the run's log. */
+    output_start?: number;
     created_at: string;
 }
 
@@ -62,6 +67,14 @@ export function ScheduleRuns({
     const shown = schedule;
     const active = runs?.some((run) => isScheduleActive(run.status)) || isScheduleActive(schedule.last_status);
 
+    const [grown, setGrown] = useState(0);
+    useRunLogPush('schedule', id, () => setGrown((count) => count + 1));
+    // A run that starts and ends between two looks leaves `last_status` as it was.
+    useInvalidation('schedules', (event) => {
+        if (event.id === id) setGrown((count) => count + 1);
+    });
+    const live = useLiveUpdates();
+
     useEffect(() => {
         setRuns(undefined);
         setOlder([]);
@@ -96,19 +109,19 @@ export function ScheduleRuns({
                 })
                 .catch(() => current && setError('Could not load the run history.'));
         void load();
-        const timer = active ? window.setInterval(load, 2000) : undefined;
+        const timer = active && !live ? window.setInterval(load, 2000) : undefined;
         return () => {
             current = false;
             window.clearInterval(timer);
         };
-    }, [id, active, schedule.last_status]);
+    }, [id, active, live, schedule.last_status, grown]);
 
     // The list behind the sheet shows the same status.
     useEffect(() => {
-        if (!isScheduleActive(schedule.last_status)) return;
+        if (live || !isScheduleActive(schedule.last_status)) return;
         const timer = window.setInterval(() => router.reload({ only: [reloadProp] }), 3000);
         return () => window.clearInterval(timer);
-    }, [reloadProp, schedule.last_status]);
+    }, [live, reloadProp, schedule.last_status]);
 
     const loadOlder = async () => {
         if (!nextToken) return;
@@ -130,6 +143,12 @@ export function ScheduleRuns({
     const pagination = usePagination(filtered, 'schedule-runs', 25);
     const isFiltered = status !== 'all';
     const logsRun = rows.find((run) => run.id === logsRunId);
+    const runLog = useTailLog(
+        logsRun ? `/schedules/${id}/runs/${logsRun.id}/log` : null,
+        !!logsRun && isScheduleActive(logsRun.status),
+        grown,
+        { text: logsRun?.output ?? '', start: logsRun?.output_start ?? 0 },
+    );
 
     return (
         <>
@@ -302,7 +321,8 @@ export function ScheduleRuns({
                             </SheetHeader>
                             <LogViewer
                                 key={logsRun.id}
-                                logs={logsRun.output ?? ''}
+                                logs={runLog.text}
+                                older={runLog.older}
                                 live={isScheduleActive(logsRun.status)}
                                 emptyText={isScheduleActive(logsRun.status) ? 'Waiting for output...' : 'No output.'}
                                 className="flex-1"

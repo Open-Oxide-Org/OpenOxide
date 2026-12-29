@@ -8,6 +8,7 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::workflows::next_run_after_now;
+use crate::services::log_files::{self, LogKind};
 
 pub const DEFAULT_SCHEDULE: &str = "0 3 * * *";
 
@@ -118,11 +119,38 @@ pub struct ServerCleanupRun {
     pub status: CleanupStatus,
     #[default]
     pub reclaimed_bytes: i64,
-    #[column("details_json")]
-    pub details: Option<Json<serde_json::Value>>,
-    pub error: Option<String>,
+    #[serde(skip)]
+    pub log_path: Option<String>,
     pub started_at: Timestamp,
     pub finished_at: Option<Timestamp>,
+}
+
+/// What a run reported, kept in its log file as JSON.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CleanupLog {
+    pub details: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+/// A run together with what its log file holds.
+#[derive(Debug, Serialize)]
+pub struct CleanupRecord {
+    #[serde(flatten)]
+    pub run: ServerCleanupRun,
+    #[serde(flatten)]
+    pub log: CleanupLog,
+}
+
+impl ServerCleanupRun {
+    pub async fn log(&self) -> CleanupLog {
+        let text = log_files::read(self.log_path.as_deref()).await;
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    pub async fn into_record(self) -> CleanupRecord {
+        let log = self.log().await;
+        CleanupRecord { run: self, log }
+    }
 }
 
 /// Whether the scheduler can read the expression and it would ever fire.
@@ -195,11 +223,13 @@ pub async fn finish_run(
     details: Option<serde_json::Value>,
     error: Option<String>,
 ) -> laravel::Result<()> {
+    let path = LogKind::CleanupRun.path(run.id);
+    let log = serde_json::to_string(&CleanupLog { details, error })?;
+    log_files::write(&path, &log).await?;
     update!(run {
         status: status,
         reclaimed_bytes: reclaimed_bytes,
-        details: details.map(Json),
-        error: error,
+        log_path: Some(path.as_str()),
         finished_at: Some(laravel::now()),
     })
     .await?;

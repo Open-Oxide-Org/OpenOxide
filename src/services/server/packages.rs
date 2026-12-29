@@ -1,11 +1,15 @@
 //! What a package operation may do on a host, decided against what the host says right now.
 
+use std::collections::HashSet;
+use std::time::Duration;
+
+use agent_proto::rpc::SearchPackagesRequest;
+use host_tasks::{PackageChange, check_removal, installed_on};
 use os::OsCli;
 use os::exec::CommandExecutor;
-use os::package::{
-    InstalledPackage, PackageCommand, PackageManager, PackageName, PackageUpgradeSecurityBuilder, RemovalPreview,
-    detect_manager_strict, parse_installed, parse_security,
-};
+use os::package::{PackageCandidate, PackageManager, PackageName, PackageQuery, detect_search_manager};
+
+pub use host_tasks::package_support as support;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{PackageOperation, Server};
@@ -15,6 +19,7 @@ use crate::services::server::inspection::{Inspected, failure};
 
 const MAX_LISTED: usize = 300;
 pub const MAX_SELECTED: usize = 100;
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Removal {
@@ -44,37 +49,35 @@ pub async fn executor(server: &Server) -> Result<CommandExecutor, String> {
     ServerExecutor::new(server)?.script_executor().await
 }
 
-/// The manager this host's packages may be changed with, or why they may not be.
-pub async fn support(executor: &CommandExecutor) -> Result<PackageManager, String> {
-    let os = OsCli::new(executor);
-    let (ostree, manager, systemd) = tokio::join!(
-        os.file("/run/ostree-booted").exists().run(),
-        detect_manager_strict(executor),
-        os.dir("/run/systemd/system").exists().run(),
-    );
-    if ostree.is_ok() {
-        return Err("This is an image-based system; change its packages on the host.".into());
-    }
-    let manager = manager.ok_or("The panel changes packages only on apt and dnf distributions.")?;
-    if systemd.is_err() {
-        return Err("This host does not run systemd, which package changes need.".into());
-    }
-    Ok(manager)
-}
-
-async fn installed_packages(
-    executor: &CommandExecutor,
-    manager: PackageManager,
-) -> Result<Vec<InstalledPackage>, String> {
-    let output = OsCli::new(executor)
-        .package_api()
-        .list_installed()
-        .manager(manager)
-        .fields()
-        .run()
+/// Packages the host's index offers by a name like `query`; nothing is stored. A host that cannot
+/// answer the typed call is asked through the builders, never through the mailbox.
+pub async fn matches(server: &Server, query: PackageQuery) -> Result<Vec<PackageCandidate>, String> {
+    let search = async {
+        let host = ServerExecutor::new(server)?;
+        let request = SearchPackagesRequest {
+            query: query.as_str().to_string(),
+        };
+        match host.typed(async |client| client.search_packages(request).await).await {
+            Some(reply) => reply
+                .map(|list| list.packages)
+                .map_err(|status| status.message().to_string()),
+            None => {
+                let executor = host.direct_script_executor().await?;
+                let manager = detect_search_manager(&executor)
+                    .await
+                    .ok_or("This host's packages cannot be searched.")?;
+                OsCli::new(&executor)
+                    .package_api()
+                    .matches(manager, query)
+                    .run()
+                    .await
+                    .map_err(|error| failure(&error))
+            }
+        }
+    };
+    tokio::time::timeout(SEARCH_TIMEOUT, search)
         .await
-        .map_err(|error| failure(&error))?;
-    Ok(parse_installed(manager, &output.stdout))
+        .map_err(|_| "The package search took too long.".to_string())?
 }
 
 /// Every package on the host; [`search`] narrows it.
@@ -82,7 +85,7 @@ pub async fn installed(server: &Server) -> Inspected<Vec<Installed>> {
     let listed = async {
         let executor = executor(server).await?;
         let manager = support(&executor).await?;
-        installed_packages(&executor, manager).await
+        installed_on(&executor, manager).await
     };
     let mut packages = match listed.await {
         Ok(packages) => packages,
@@ -109,11 +112,13 @@ pub fn search(mut packages: Vec<Installed>, query: &str) -> InstalledList {
     InstalledList { packages, total }
 }
 
-fn is_installed(packages: &[InstalledPackage], name: &PackageName) -> bool {
-    let arch = name.as_str().split_once(':').map(|(_, arch)| arch);
-    packages
-        .iter()
-        .any(|package| package.name == name.base() && arch.is_none_or(|arch| package.arch == arch))
+/// Those of the comma-separated `names` that are installed, however long the whole list is.
+pub fn named(mut packages: Vec<Installed>, names: &str) -> InstalledList {
+    let names: HashSet<&str> = names.split(',').collect();
+    packages.retain(|package| names.contains(package.name.as_str()));
+    let total = packages.len();
+    packages.truncate(MAX_LISTED);
+    InstalledList { packages, total }
 }
 
 fn protected_refusal(name: &str) -> Option<String> {
@@ -127,118 +132,23 @@ pub async fn preview_removal(
     manager: PackageManager,
     name: &PackageName,
 ) -> Result<Removal, String> {
-    let mut removal = Removal {
+    let check = check_removal(executor, manager, name, &protected_refusal).await?;
+    Ok(Removal {
         name: name.as_str().to_string(),
-        removes: Vec::new(),
-        refusal: protected_refusal(name.as_str()),
-    };
-    if removal.refusal.is_some() {
-        return Ok(removal);
-    }
-    if !is_installed(&installed_packages(executor, manager).await?, name) {
-        removal.refusal = Some(format!("{} is not installed.", name.as_str()));
-        return Ok(removal);
-    }
-    let preview = OsCli::new(executor)
-        .package_api()
-        .preview_remove(manager, name.clone())
-        .run()
-        .await
-        .map_err(|error| failure(&error))?;
-    match preview {
-        RemovalPreview::Removes(names) => {
-            removal.refusal = match names.is_empty() {
-                true => Some("The package manager did not say what it would remove.".into()),
-                false => names.iter().find_map(|name| protected_refusal(name)),
-            };
-            removal.removes = names;
-        }
-        RemovalPreview::NeededBy(explanation) => {
-            removal.refusal = Some(format!("Other installed packages need it:\n{explanation}"));
-        }
-    }
-    Ok(removal)
+        removes: check.removes,
+        refusal: check.refusal,
+    })
 }
 
-/// The command for a run, checked against the host as it is now. `None` when nothing needs doing.
-pub async fn command(
-    executor: &CommandExecutor,
-    manager: PackageManager,
-    operation: PackageOperation,
-    names: &[String],
-) -> Result<Option<PackageCommand>, String> {
-    let names: Vec<PackageName> = names
-        .iter()
-        .map(|name| PackageName::parse(name).ok_or_else(|| format!("{name:?} is not a package name.")))
-        .collect::<Result<_, _>>()?;
-    let os = OsCli::new(executor);
-    let packages = os.package_api();
-    let single = || names.first().ok_or_else(|| "No package was named.".to_string());
-    let unsupported = || "This package manager cannot do that.".to_string();
-
-    match operation {
-        PackageOperation::Refresh => packages.refresh_index(manager).map(Some).ok_or_else(unsupported),
-        PackageOperation::UpgradeAll => packages
-            .upgrade_all()
-            .manager(manager)
-            .command()
-            .map(Some)
-            .ok_or_else(unsupported),
-        PackageOperation::UpgradeSecurity if manager == PackageManager::Dnf => {
-            Ok(PackageUpgradeSecurityBuilder::command(manager))
-        }
-        PackageOperation::UpgradeSecurity => {
-            let output = packages
-                .list_security(manager)
-                .run()
-                .await
-                .map_err(|error| failure(&error))?;
-            let security = parse_security(manager, &output.stdout)
-                .iter()
-                .filter_map(|name| PackageName::parse(name))
-                .collect();
-            Ok(packages.upgrade(security).command(manager))
-        }
-        PackageOperation::UpgradeSelected => {
-            let installed = installed_packages(executor, manager).await?;
-            if let Some(missing) = names.iter().find(|name| !is_installed(&installed, name)) {
-                return Err(format!("{} is not installed.", missing.as_str()));
-            }
-            packages
-                .upgrade(names)
-                .command(manager)
-                .map(Some)
-                .ok_or_else(unsupported)
-        }
-        PackageOperation::Install => {
-            let name = single()?;
-            let found = packages.available(manager, name.clone()).run().await;
-            if !matches!(found, Ok(true)) {
-                return Err(format!(
-                    "No package called {} is available. Refresh the package index and check the name.",
-                    name.as_str()
-                ));
-            }
-            os.package(name.as_str())
-                .install()
-                .manager(manager)
-                .no_remove()
-                .command()
-                .map(Some)
-                .ok_or_else(unsupported)
-        }
-        PackageOperation::Remove => {
-            let name = single()?;
-            if let Some(refusal) = preview_removal(executor, manager, name).await?.refusal {
-                return Err(refusal);
-            }
-            os.package(name.as_str())
-                .remove()
-                .manager(manager)
-                .no_autoremove()
-                .command()
-                .map(Some)
-                .ok_or_else(unsupported)
+impl From<PackageOperation> for PackageChange {
+    fn from(operation: PackageOperation) -> Self {
+        match operation {
+            PackageOperation::Refresh => Self::Refresh,
+            PackageOperation::UpgradeAll => Self::UpgradeAll,
+            PackageOperation::UpgradeSecurity => Self::UpgradeSecurity,
+            PackageOperation::UpgradeSelected => Self::UpgradeSelected,
+            PackageOperation::Install => Self::Install,
+            PackageOperation::Remove => Self::Remove,
         }
     }
 }

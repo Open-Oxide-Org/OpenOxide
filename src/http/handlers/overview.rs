@@ -9,8 +9,8 @@ use serde::Serialize;
 use crate::http::dto::projects::ServiceSummary;
 use crate::http::handlers::{deployments, servers};
 use crate::models::{
-    Deployment, DeploymentStatus, Environment, MetricRange, Project, Server, ServerStatus, Service, ServiceDomain,
-    User, Workspace,
+    DeployMode, Deployment, DeploymentStatus, Environment, MetricRange, Project, Server, ServerStatus, Service,
+    ServiceDomain, User, Workspace,
 };
 use crate::services::agent::{self as agent_service, AgentRegistry, history};
 
@@ -33,6 +33,10 @@ struct OverviewService {
     #[serde(flatten)]
     summary: ServiceSummary,
     project_id: u64,
+    /// Where its containers are watched.
+    server_id: Option<u64>,
+    deploy_mode: DeployMode,
+    compose_type: Option<String>,
     domain: Option<OverviewDomain>,
     /// The latest reading, absent once it has gone stale.
     cpu_percent: Option<f64>,
@@ -155,6 +159,9 @@ pub async fn show(
                     let current = service.stats_at.is_some_and(|at| at > fresh);
                     OverviewService {
                         project_id,
+                        server_id: service.server_id,
+                        deploy_mode: service.deploy_mode,
+                        compose_type: service.compose_type.clone(),
                         domain,
                         cpu_percent: service.stats_cpu_percent.filter(|_| current),
                         mem_used: service.stats_mem_used.filter(|_| current),

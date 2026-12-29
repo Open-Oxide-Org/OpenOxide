@@ -1,10 +1,12 @@
-//! Cleanup across a Swarm, over a manager and workers answered by fake agents. No Docker runs.
+//! Cleanup across a Swarm, over a manager and workers answered by fake agents that predate
+//! `RunTask`, so the panel runs the steps itself. No Docker runs.
 
 use app::models::server_cleanup::ServerCleanupRun;
 use app::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, AuditLog, Server, ServerStatus, ServerTransport, User,
 };
 use app::services::log_files::{self, LogKind};
+use app::services::server::executor::TASKS_UNSUPPORTED;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -38,9 +40,13 @@ async fn answering<T>(broken: Option<u64>, work: impl IntoFuture<Output = T>) ->
                 .get()
                 .await?;
             for mut command in pending {
+                let task = command.kind == "task";
                 let prunes_volumes = command.payload.contains("volume") && command.payload.contains("prune");
                 let fails = prunes_volumes && broken == Some(command.server_id);
-                let output = if fails {
+                let fails = fails || task;
+                let output = if task {
+                    TASKS_UNSUPPORTED
+                } else if fails {
                     "daemon is busy"
                 } else if prunes_volumes {
                     "Total reclaimed space: 2kB"
@@ -161,7 +167,7 @@ async fn a_node_whose_prune_fails_does_not_stop_the_others(app: Application) -> 
         .filter_map(|log| log.metadata)
         .collect();
     assert_eq!(details.len(), 2);
-    assert!(details[0].contains("volumes (failed: "), "{}", details[0]);
+    assert!(details[0].contains("volumes (failed)"), "{}", details[0]);
     assert!(details[1].contains("volumes (succeeded)"), "{}", details[1]);
     Ok(())
 }

@@ -4,11 +4,11 @@
 
 use std::time::Duration;
 
+use host_tasks::{PackageLaunch, PlanPackageChange, StartPackageUnit};
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
 use os::OsCli;
 use os::exec::CommandExecutor;
-use os::package::PackageCommand;
 use os::service::{RUN_STATE, UnitState, parse_unit_state};
 
 use crate::actions::server_leases;
@@ -16,13 +16,19 @@ use crate::events::AuditRecorded;
 use crate::models::{PackageRunStatus, Server, ServerPackageRun, User};
 use crate::services::agent;
 use crate::services::log_files::{self, LogKind};
-use crate::services::server;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::server::inspection::failure;
 use crate::services::server::snapshot;
+use crate::services::server::{self, tasks};
 
 const HOST_LOG_DIR: &str = "/var/log/openoxide";
 const CHUNK: u64 = 64 * 1024;
-const POLL: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(400);
+/// The wait after an unanswered look, doubling while the host stays away.
+const RETRY: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+/// How often the follower renews its lease and says it is alive.
+const HEARTBEAT: Duration = Duration::from_secs(10);
 /// One job follows for this long, then hands over to the next.
 const FOLLOW: Duration = Duration::from_secs(15 * 60);
 pub const LEASE_SECONDS: i64 = 600;
@@ -109,14 +115,19 @@ async fn note(run: &mut ServerPackageRun, text: &str) -> laravel::Result<()> {
 
 /// Checks the host again and starts the unit; `false` when the run ended here.
 async fn start(server: &Server, run: &mut ServerPackageRun) -> laravel::Result<bool> {
-    let prepared: Result<(CommandExecutor, Option<PackageCommand>), String> = async {
+    let prepared: Result<(ServerExecutor, CommandExecutor, Option<PackageLaunch>), String> = async {
+        let link = ServerExecutor::new(server)?;
         let executor = server::packages::executor(server).await?;
-        let manager = server::packages::support(&executor).await?;
-        let command = server::packages::command(&executor, manager, run.operation, &run.packages.0).await?;
-        Ok((executor, command))
+        let plan = PlanPackageChange {
+            change: run.operation.into(),
+            packages: run.packages.0.clone(),
+            protected: server::protected_packages::rules(),
+        };
+        let launch = tasks::run_over(Some(&link), &executor, plan).await?;
+        Ok((link, executor, launch))
     }
     .await;
-    let (executor, command) = match prepared {
+    let (link, executor, launch) = match prepared {
         Ok(prepared) => prepared,
         Err(reason) => {
             note(run, &format!("{reason}\n")).await?;
@@ -124,7 +135,7 @@ async fn start(server: &Server, run: &mut ServerPackageRun) -> laravel::Result<b
             return Ok(false);
         }
     };
-    let Some(command) = command else {
+    let Some(launch) = launch else {
         let message = "No security updates are pending.";
         note(run, &format!("{message}\n")).await?;
         finish(run, PackageRunStatus::Succeeded, Some(0), message).await?;
@@ -144,10 +155,15 @@ async fn start(server: &Server, run: &mut ServerPackageRun) -> laravel::Result<b
     }
     run.status = PackageRunStatus::Running;
 
-    let shown = command.args().join(" ");
-    note(run, &format!("$ {} {shown}\n", command.program())).await?;
-    if let Err(error) = launch(&executor, run, &command).await {
-        // The reply can be lost after systemd has already started it.
+    let shown = launch.args.join(" ");
+    note(run, &format!("$ {} {shown}\n", launch.program)).await?;
+    let task = StartPackageUnit {
+        unit: run.unit.clone(),
+        log_dir: HOST_LOG_DIR.to_string(),
+        launch,
+    };
+    if let Err(error) = tasks::run_over(Some(&link), &executor, task).await {
+        // The link can drop after the host has already started it.
         if !matches!(
             unit_state(&executor, run).await,
             Ok(UnitState::Running | UnitState::Finished { .. })
@@ -161,25 +177,6 @@ async fn start(server: &Server, run: &mut ServerPackageRun) -> laravel::Result<b
     Ok(true)
 }
 
-async fn launch(executor: &CommandExecutor, run: &ServerPackageRun, command: &PackageCommand) -> Result<(), String> {
-    let os = OsCli::new(executor);
-    os.dir(HOST_LOG_DIR)
-        .create()
-        .run()
-        .await
-        .map_err(|error| failure(&error))?;
-    let mut unit = os
-        .service_api()
-        .transient(run.unit.as_str(), command.program())
-        .args(command.args().iter().cloned())
-        .remain_after_exit()
-        .append_output_to(host_log(run));
-    for (key, value) in command.env() {
-        unit = unit.setenv(*key, *value);
-    }
-    unit.run().await.map(drop).map_err(|error| failure(&error))
-}
-
 async fn unit_state(executor: &CommandExecutor, run: &ServerPackageRun) -> Result<UnitState, String> {
     let output = OsCli::new(executor)
         .service(service_name(run))
@@ -190,8 +187,22 @@ async fn unit_state(executor: &CommandExecutor, run: &ServerPackageRun) -> Resul
     Ok(parse_unit_state(&output.stdout))
 }
 
-/// Copies what the host's log has gained. A running unit's last, unfinished line waits for the
-/// next look, so a chunk never ends inside a character.
+/// How much of a chunk can be copied now without ending inside a character. An unfinished line
+/// goes too, such as a progress line or a prompt, unless it ends outside ASCII: a character cut
+/// in half reads as a replacement, so it waits for the rest.
+fn flushable(chunk: &str, ended: bool) -> usize {
+    let full = chunk.len() as u64 >= CHUNK;
+    if (ended && !full) || chunk.ends_with(|last: char| last.is_ascii()) {
+        return chunk.len();
+    }
+    match chunk.rfind(['\n', '\r']) {
+        Some(end) => end + 1,
+        None if full => chunk.trim_end_matches(char::REPLACEMENT_CHARACTER).len(),
+        None => 0,
+    }
+}
+
+/// Copies what the host's log has gained.
 async fn drain(executor: &CommandExecutor, run: &mut ServerPackageRun, ended: bool) -> laravel::Result<()> {
     loop {
         let read = OsCli::new(executor)
@@ -206,12 +217,7 @@ async fn drain(executor: &CommandExecutor, run: &mut ServerPackageRun, ended: bo
             return Ok(());
         };
         let full = output.stdout.len() as u64 >= CHUNK;
-        let keep = match output.stdout.rfind('\n') {
-            _ if ended && !full => output.stdout.len(),
-            Some(newline) => newline + 1,
-            None if full => output.stdout.len(),
-            None => 0,
-        };
+        let keep = flushable(&output.stdout, ended);
         if keep == 0 {
             return Ok(());
         }
@@ -236,6 +242,8 @@ async fn drain(executor: &CommandExecutor, run: &mut ServerPackageRun, ended: bo
 async fn follow(server: &Server, mut run: ServerPackageRun) -> laravel::Result<()> {
     let deadline = tokio::time::Instant::now() + FOLLOW;
     let mut executor = None;
+    let mut beat = tokio::time::Instant::now();
+    let mut retry = RETRY;
     loop {
         if executor.is_none() {
             // The route can change while a run lasts, such as when the agent restarts.
@@ -246,8 +254,12 @@ async fn follow(server: &Server, mut run: ServerPackageRun) -> laravel::Result<(
             Some(executor) => unit_state(executor, &run).await.ok(),
             None => None,
         };
+        let mut wait = POLL;
         match (state, &executor) {
-            (Some(UnitState::Running), Some(executor)) => drain(executor, &mut run, false).await?,
+            (Some(UnitState::Running), Some(executor)) => {
+                drain(executor, &mut run, false).await?;
+                retry = RETRY;
+            }
             (Some(UnitState::Finished { exit_code, success }), Some(executor)) => {
                 drain(executor, &mut run, true).await?;
                 let (status, message) = match success {
@@ -268,6 +280,8 @@ async fn follow(server: &Server, mut run: ServerPackageRun) -> laravel::Result<(
             }
             _ => {
                 executor = None;
+                wait = retry;
+                retry = (retry * 2).min(RETRY_MAX);
                 if run.created_at < agent::seconds_ago(GIVE_UP_SECONDS) {
                     let message = "The panel lost contact with the host. The operation may still be running there.";
                     return finish(&mut run, PackageRunStatus::Failed, None, message).await;
@@ -275,16 +289,19 @@ async fn follow(server: &Server, mut run: ServerPackageRun) -> laravel::Result<(
             }
         }
 
-        server_leases::claim(run.server_id, &lease_owner(run.id), LEASE_SECONDS).await?;
-        update!(ServerPackageRun::query().filter(ServerPackageRun::id.eq(run.id)) {
-            updated_at: laravel::now(),
-        })
-        .await?;
+        if beat.elapsed() >= HEARTBEAT {
+            beat = tokio::time::Instant::now();
+            server_leases::claim(run.server_id, &lease_owner(run.id), LEASE_SECONDS).await?;
+            update!(ServerPackageRun::query().filter(ServerPackageRun::id.eq(run.id)) {
+                updated_at: laravel::now(),
+            })
+            .await?;
+        }
         if tokio::time::Instant::now() >= deadline {
             RunPackageOperation { run_id: run.id }.dispatch().await?;
             return Ok(());
         }
-        tokio::time::sleep(POLL).await;
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -337,3 +354,7 @@ async fn finish(
     .await;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "run_package_operation_test.rs"]
+mod tests;

@@ -1,36 +1,23 @@
 //! Compose services of type `STACK`, which run as Swarm services rather than containers.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use os::docker::DockerCli;
 use os::docker::core::types::NodeAvailability;
-use os::docker::error::{DockerObject, is_missing, message_is_missing};
 use os::docker::query::filter::ContainerFilter;
-use os::docker::{DockerCli, TaskState};
-use os::exec::ExecError;
-use serde_json::Value;
+use os::exec::{CommandExecutor, ExecError};
 use serde_yaml_ng::{Mapping, Value as Yaml};
-use tokio::time::Instant;
 
-use super::error::DeployError;
 use super::plan::ComposePlan;
-use super::retry;
+use super::rollout::Swap;
+use super::rollout_task;
 use super::secrets::parse_env_pairs;
-use super::swarm::converge::{
-    DEFAULT_POLL_INTERVAL_MS, ServiceSnapshot, UpdateState, failure_message, update_timeout_ms,
-};
 use super::swarm::execute::ensure_member;
-use super::swarm::rollout::{self, Task};
-use super::swarm::settings::UpdateConfig;
 use crate::jobs::deploy_log::DeployLog;
+use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm::{self, ClusterRoute, NodeState, PlacementTarget};
-
-/// Every service has to stay converged this long, so a task that starts and dies is not a success.
-const SETTLED_POLLS: u32 = 5;
-/// Swarm ignores `depends_on`, so a service may fail a few times while what it needs comes up.
-const MAX_FAILED_TASKS: usize = 5;
-/// Polls a service may stay unplaceable, or without any task left to run, before it is given up.
-const STUCK_POLLS: u32 = 8;
+pub use host_tasks::stack_services;
+use host_tasks::{DeployStack, Secret};
 
 /// Refuses, before anything is written, a control server that cannot deploy stacks and a target
 /// node that would leave every task pending.
@@ -182,303 +169,32 @@ pub(super) async fn require_single_node(docker: &DockerCli) -> Result<(), String
 
 /// `overrides` are compose files merged over the plan's, in order.
 pub(super) async fn deploy(
-    docker: &DockerCli,
+    link: &ServerExecutor,
+    commands: &CommandExecutor,
     plan: &ComposePlan,
     overrides: &[String],
+    swap: &Swap,
     log: &mut DeployLog,
 ) -> Result<(), String> {
-    // Containers and networks left by `docker compose` would clash with the stack's.
-    docker
-        .compose()
-        .down()
-        .project(&plan.project)
-        .run()
-        .await
-        .map_err(|e| format!("docker compose down failed: {e}"))?;
-    let before = observe_previous(docker, &plan.project)
-        .await
-        .map_err(|e| format!("Could not read the stack's current state: {e}"))?;
-    log.step(format!("Running docker stack deploy {}", plan.project)).await;
-    let mut deploy = docker.stacks().deploy(&plan.project).compose_file(&plan.file);
-    for file in overrides {
-        deploy = deploy.compose_file(file);
-    }
-    let mut deploy = deploy.prune().with_registry_auth().flags(plan.command.iter().cloned());
-    for (key, value) in stack_env(&plan.env_file) {
-        deploy = deploy.env(key, value);
-    }
-    let out = deploy
-        .run()
-        .await
-        .map_err(|e| format!("docker stack deploy failed: {e}"))?;
-    log.output(&out.stdout);
-    log.output(&out.stderr);
-
-    let converged = wait(docker, &plan.project, before, log).await;
-
-    log.step("Service status").await;
-    match docker.stacks().services(&plan.project).run().await {
-        Ok(out) => log.output(&out.stdout),
-        Err(error) => log.output(&format!("Could not read service status: {error}")),
-    }
-    converged?;
-    log.step("Stack deployed and every service converged").await;
-    Ok(())
-}
-
-/// What a service of the stack looked like before this deployment.
-#[derive(Default)]
-struct Before {
-    update_started_at: Option<String>,
-    task_ids: BTreeSet<String>,
-}
-
-async fn observe_previous(docker: &DockerCli, stack: &str) -> Result<BTreeMap<String, Before>, String> {
-    let mut before = BTreeMap::new();
-    let names = stack_services(docker, stack)
-        .await
-        .map_err(|e| format!("docker stack services failed: {e}"))?;
-    for name in names {
-        // A service removed since the listing has no previous state; any other failure is unknown state.
-        let raw = match docker.services().inspect_raw(&name).await {
-            Ok(raw) => raw,
-            Err(error) if is_missing(&error, DockerObject::Service, &name) => continue,
-            Err(error) => return Err(format!("docker service inspect of {name} failed: {error}")),
-        };
-        let update_started_at = ServiceSnapshot::from_inspect(first(&raw)).update_started_at;
-        let tasks = match rollout::tasks(docker, &name).await {
-            Ok(tasks) => tasks,
-            Err(error) if message_is_missing(&error, DockerObject::Service, &name) => continue,
-            Err(error) => return Err(error),
-        };
-        let task_ids = tasks.into_iter().map(|task| task.id).collect();
-        before.insert(
-            name,
-            Before {
-                update_started_at,
-                task_ids,
-            },
-        );
-    }
-    Ok(before)
-}
-
-fn first(inspect: &Value) -> &Value {
-    inspect.get(0).unwrap_or(inspect)
-}
-
-/// How long `docker service inspect` says a rollout of this service may take.
-fn rollout_timeout(spec: &Value, replicas: u64) -> u64 {
-    let config = |key: &str| {
-        spec.get(key).map(|config| UpdateConfig {
-            parallelism: config["Parallelism"].as_u64(),
-            delay: config["Delay"].as_u64(),
-            monitor: config["Monitor"].as_u64(),
-            ..UpdateConfig::default()
-        })
+    let task = DeployStack {
+        project: plan.project.clone(),
+        file: plan.file.clone(),
+        overrides: overrides.to_vec(),
+        flags: plan.command.clone(),
+        env: stack_env(&plan.env_file)
+            .into_iter()
+            .map(|(key, value)| (key, Secret::new(value)))
+            .collect(),
     };
-    update_timeout_ms(
-        config("UpdateConfig").as_ref(),
-        config("RollbackConfig").as_ref(),
-        replicas,
-    )
-}
-
-#[derive(Default)]
-struct Watched {
-    failed: BTreeSet<String>,
-    stuck: u32,
-    last_error: Option<String>,
-}
-
-/// One poll of one service.
-struct Health {
-    converged: bool,
-    summary: String,
-    /// Why waiting longer is pointless.
-    fatal: Option<String>,
-    timeout_ms: u64,
-}
-
-async fn health(docker: &DockerCli, name: &str, before: &Before, watched: &mut Watched) -> Result<Health, String> {
-    let raw = retry::transient(|| async { docker.services().inspect_raw(name).await })
-        .await
-        .map_err(|source| DeployError::NamedServiceInspect {
-            name: name.to_string(),
-            source,
-        })?;
-    let inspect = first(&raw);
-    let spec = &inspect["Spec"];
-    let snapshot = ServiceSnapshot::from_inspect(inspect);
-    // A failed state left by an earlier deployment says nothing about this one.
-    let state = snapshot
-        .update_state
-        .as_deref()
-        .map(UpdateState::parse)
-        .filter(|_| before.update_started_at.is_none() || before.update_started_at != snapshot.update_started_at);
-
-    let tasks = rollout::tasks(docker, name).await.unwrap_or_default();
-    for task in &tasks {
-        if matches!(
-            TaskState::parse(&task.current_state),
-            TaskState::Failed | TaskState::Rejected
-        ) && !before.task_ids.contains(&task.id)
-        {
-            watched.failed.insert(task.id.clone());
-            let error = task.error.trim();
-            if !error.is_empty() {
-                watched.last_error = Some(error.to_string());
-            }
-        }
+    let deployed = rollout_task::hand_over(link, commands, task, swap, log).await;
+    // A host that lost the link may still be deploying.
+    if deployed.is_err()
+        && let Err(error) = swap.stop_host_task().await
+    {
+        log.step(format!("Could not stop the stack deployment on the host: {error}"))
+            .await;
     }
-    let wanted: Vec<&Task> = tasks
-        .iter()
-        .filter(|task| task.desired_state.eq_ignore_ascii_case("running"))
-        .collect();
-    let running = wanted
-        .iter()
-        .filter(|task| TaskState::parse(&task.current_state) == TaskState::Running)
-        .count() as u64;
-    let completed = tasks
-        .iter()
-        .filter(|task| TaskState::parse(&task.current_state) == TaskState::Complete)
-        .map(|task| task.name.as_str())
-        .collect::<BTreeSet<_>>()
-        .len() as u64;
-
-    let mode = &spec["Mode"];
-    let replicas = mode["Replicated"]["Replicas"]
-        .as_u64()
-        .or_else(|| mode["ReplicatedJob"]["TotalCompletions"].as_u64());
-    // These may finish and stay finished, such as a migration.
-    let may_complete = mode.get("ReplicatedJob").is_some()
-        || mode.get("GlobalJob").is_some()
-        || matches!(
-            spec["TaskTemplate"]["RestartPolicy"]["Condition"].as_str(),
-            Some("none" | "on-failure")
-        );
-    let done = if may_complete { completed } else { 0 };
-    let all_running = running == wanted.len() as u64;
-    let enough = match replicas {
-        Some(replicas) if may_complete => all_running && running + done >= replicas,
-        Some(replicas) => all_running && running == replicas,
-        None => all_running && running + done > 0,
-    };
-    let in_progress = state.as_ref().is_some_and(UpdateState::is_in_progress);
-    let converged = enough && !in_progress;
-
-    let count = match replicas {
-        Some(replicas) => format!("{running}/{replicas}"),
-        None => format!("{running}/{}", wanted.len()),
-    };
-    let mut summary = format!("{name}: {count} tasks running");
-    if done > 0 {
-        summary.push_str(&format!(", {done} completed"));
-    }
-
-    let unplaceable = wanted.iter().find(|task| task.error.contains("no suitable node"));
-    let gave_up = wanted.is_empty() && !watched.failed.is_empty() && !in_progress;
-    if !converged && (unplaceable.is_some() || gave_up) {
-        watched.stuck += 1;
-    } else {
-        watched.stuck = 0;
-    }
-    if let Some(task) = unplaceable {
-        watched.last_error = Some(task.error.trim().to_string());
-    }
-
-    let fatal = match &state {
-        Some(state) if state.is_failure() => Some(failure_message(
-            state,
-            snapshot.update_message.as_deref(),
-            watched.last_error.as_deref(),
-        )),
-        _ if converged => None,
-        _ if watched.failed.len() >= MAX_FAILED_TASKS || watched.stuck >= STUCK_POLLS => Some(format!(
-            "{count} tasks running, {} failed. Last task error: {}",
-            watched.failed.len(),
-            watched.last_error.as_deref().unwrap_or("none reported")
-        )),
-        _ => None,
-    };
-    if !converged && let Some(error) = &watched.last_error {
-        summary.push_str(&format!(" (last task error: {error})"));
-    }
-
-    Ok(Health {
-        converged,
-        summary,
-        fatal,
-        timeout_ms: rollout_timeout(spec, replicas.unwrap_or(1)),
-    })
-}
-
-/// Blocks until every service of the stack runs its tasks, naming the ones that do not.
-async fn wait(
-    docker: &DockerCli,
-    stack: &str,
-    before: BTreeMap<String, Before>,
-    log: &mut DeployLog,
-) -> Result<(), String> {
-    let names = stack_services(docker, stack)
-        .await
-        .map_err(|e| format!("docker stack services failed: {e}"))?;
-    if names.is_empty() {
-        return Err(format!("The stack {stack} has no services after the deploy."));
-    }
-    let fresh = Before::default();
-    let mut watched: BTreeMap<&str, Watched> = BTreeMap::new();
-    let (started, mut settled, mut reported) = (Instant::now(), 0, String::new());
-
-    loop {
-        let (mut fatal, mut waiting, mut summaries) = (Vec::new(), Vec::new(), Vec::new());
-        let mut timeout_ms = 0;
-        for name in &names {
-            let previous = before.get(name).unwrap_or(&fresh);
-            let health = health(docker, name, previous, watched.entry(name).or_default()).await?;
-            timeout_ms = timeout_ms.max(health.timeout_ms);
-            if let Some(reason) = health.fatal {
-                fatal.push(format!("{name}: {reason}"));
-            }
-            if !health.converged {
-                waiting.push(health.summary.clone());
-            }
-            summaries.push(health.summary);
-        }
-        let progress = summaries.join("; ");
-        if progress != reported {
-            log.step(format!("Convergence {progress}")).await;
-            reported = progress;
-        }
-        if !fatal.is_empty() {
-            return Err(format!("The stack failed to start. {}", fatal.join("; ")));
-        }
-        settled = if waiting.is_empty() { settled + 1 } else { 0 };
-        if settled >= SETTLED_POLLS {
-            return Ok(());
-        }
-        if started.elapsed() >= Duration::from_millis(timeout_ms) {
-            return Err(format!(
-                "The stack did not converge within {} seconds. {}",
-                timeout_ms / 1_000,
-                waiting.join("; ")
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(DEFAULT_POLL_INTERVAL_MS)).await;
-    }
-}
-
-/// The Swarm service names (`{stack}_{service}`) of a deployed stack.
-pub async fn stack_services(docker: &DockerCli, stack: &str) -> Result<Vec<String>, ExecError> {
-    let out = docker.stacks().services(stack).format("{{.Name}}").run().await?;
-    Ok(out
-        .stdout
-        .lines()
-        .map(str::trim)
-        // The CLI's notice for an empty stack is on stderr, which some transports merge into stdout.
-        .filter(|line| !line.is_empty() && !line.starts_with("Nothing found in stack:"))
-        .map(str::to_string)
-        .collect())
+    deployed
 }
 
 /// Restarts every task in place, as `compose restart` does for containers. Swarm rolls the services

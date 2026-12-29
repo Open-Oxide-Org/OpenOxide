@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,7 +9,7 @@ use laravel::http::client;
 use laravel::model::{create, update};
 use laravel::queue::{Queueable, job};
 use os::exec::CommandExecutor;
-use os::exec::script::IntoCommand;
+use os::exec::live::line_buffered_script;
 use tokio_util::sync::CancellationToken;
 use workflow::{
     CertificateAction, Checkpoint, DnsZoneAction, HttpMethod, NodeConfig, NodeExecutor, Outcome, PanelBackupAction,
@@ -16,7 +18,7 @@ use workflow::{
 
 use crate::actions;
 use crate::actions::{backups, certificates, deployments, dns};
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, RunLogSource};
 use crate::http::handlers::projects::service_scalings;
 use crate::http::handlers::projects::services::{ContainerOperation, load_authorized_service, operate_container};
 use crate::jobs::run_schedule::{Finished, kill_on_host};
@@ -27,6 +29,7 @@ use crate::models::{
     WorkflowStepStatus, Workspace, can_use,
 };
 use crate::services::dns::Dns;
+use crate::services::live_log::LiveLog;
 use crate::services::log_files;
 use crate::services::notifications::{self, NotificationEvent};
 use crate::services::server::executor::ServerExecutor;
@@ -167,6 +170,7 @@ fn drive(run_id: u64) -> BoxFuture<'static, laravel::Result<WorkflowRunStatus>> 
                     workflow,
                     user,
                     log_path: run.log_path.clone().unwrap_or_default(),
+                    streamed: Mutex::default(),
                 };
                 executor
                     .log("The stored state of this run cannot be read; nothing more was run.\n")
@@ -182,6 +186,7 @@ fn drive(run_id: u64) -> BoxFuture<'static, laravel::Result<WorkflowRunStatus>> 
             workflow: workflow.clone(),
             user,
             log_path: run.log_path.clone().unwrap_or_default(),
+            streamed: Mutex::default(),
         };
         if checkpoint.is_some() {
             executor
@@ -264,6 +269,8 @@ struct Executor {
     workflow: Workflow,
     user: User,
     log_path: String,
+    /// Command steps whose output is already in the log.
+    streamed: Mutex<HashSet<String>>,
 }
 
 impl Executor {
@@ -404,8 +411,17 @@ impl Executor {
             other => other,
         };
         let token = CancellationToken::new();
+        let live = LiveLog {
+            paths: vec![self.log_path.clone()],
+            notice: Some((self.workflow.user_id, RunLogSource::Workflow, self.run_id)),
+            indent: "  ",
+        };
         let finished = tokio::select! {
-            result = command.execute_cancelled(&executor, &token) => Finished::from_exec(result),
+            result = live.follow(|sender| {
+                let (program, args) = line_buffered_script(command);
+                let (executor, token) = (&executor, &token);
+                async move { executor.run_stream_cancelled(program, args, sender, token).await }
+            }) => Finished::from_exec(result),
             () = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
                 kill_on_host(&executor, &pid_file).await;
                 Finished::failed_with(format!("The command timed out after {timeout_secs}s."))
@@ -418,6 +434,12 @@ impl Executor {
         // Without an exit code the channel may have closed with the command still running.
         if finished.exit_code.is_none() {
             kill_on_host(&executor, &pid_file).await;
+        }
+        // Without an exit code the message may not be among what was streamed.
+        if finished.exit_code.is_some()
+            && let Ok(mut streamed) = self.streamed.lock()
+        {
+            streamed.insert(node_id.to_string());
         }
         StepResult {
             success: finished.status == ScheduleStatus::Succeeded,
@@ -912,7 +934,15 @@ impl NodeExecutor for Executor {
                     Port::Error => "error",
                 });
                 let mut text = format!("{mark} {} → {}\n", update.node_id, port.unwrap_or("-"));
-                if let Some(output) = update.output.as_deref().filter(|output| !output.trim().is_empty()) {
+                let streamed = self
+                    .streamed
+                    .lock()
+                    .is_ok_and(|mut streamed| streamed.remove(&update.node_id));
+                if let Some(output) = update
+                    .output
+                    .as_deref()
+                    .filter(|output| !streamed && !output.trim().is_empty())
+                {
                     let excerpt: String = output.chars().take(MAX_STEP_LOG_CHARS).collect();
                     for line in excerpt.trim_end().lines() {
                         text.push_str("  ");

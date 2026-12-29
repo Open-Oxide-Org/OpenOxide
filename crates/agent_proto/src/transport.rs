@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use iroh::endpoint::{
     Connection, ConnectionError, Incoming, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 
 use crate::client::AgentClient;
 use crate::codec::{self, CodecError};
@@ -61,6 +61,36 @@ pub struct Network {
     pub relay: RelayChoice,
     /// The one UDP socket to use; `None` takes a random port on every interface.
     pub bind: Option<SocketAddr>,
+}
+
+/// How a connection's data travels right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkPath {
+    Direct(SocketAddr),
+    Relay(RelayUrl),
+}
+
+impl std::fmt::Display for LinkPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct(address) => write!(f, "Direct ({address})"),
+            Self::Relay(url) => write!(f, "Relay ({url})"),
+        }
+    }
+}
+
+impl LinkPath {
+    /// The path selected for `connection` and its round-trip time, once there is one.
+    pub fn selected(connection: &Connection) -> Option<(Self, Duration)> {
+        let paths = connection.paths();
+        let path = paths.iter().find(|path| path.is_selected())?;
+        let via = match path.remote_addr() {
+            TransportAddr::Ip(address) => Self::Direct(*address),
+            TransportAddr::Relay(url) => Self::Relay(url.clone()),
+            _ => return None,
+        };
+        Some((via, path.rtt()))
+    }
 }
 
 /// Why a side closed the connection, sent as the QUIC application error code.
@@ -227,6 +257,7 @@ impl HostSession {
         let open = Open {
             protocol: PROTOCOL_VERSION,
             stream: StreamKind::Control,
+            accept: Default::default(),
         };
         codec::write_message(&mut send, &open).await?;
         let hello = match codec::read_message(&mut recv).await {

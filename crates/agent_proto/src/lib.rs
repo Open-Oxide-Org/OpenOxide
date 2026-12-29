@@ -1,6 +1,7 @@
 //! The panel ↔ host protocol over `iroh`: framing, typed control messages, Ed25519 identity and
 //! the two ends of the connection.
 
+pub mod api;
 pub mod client;
 pub mod codec;
 pub mod identity;

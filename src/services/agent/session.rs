@@ -649,6 +649,8 @@ pub async fn broadcast_metrics(server_id: u64, metrics: &Metrics) {
         disk_total: metrics.disk_total,
         load1: metrics.load1,
         containers_running: metrics.containers_running,
+        net_rx: metrics.net_rx,
+        net_tx: metrics.net_tx,
         recorded_at: laravel::now().to_string(),
     }
     .dispatch()

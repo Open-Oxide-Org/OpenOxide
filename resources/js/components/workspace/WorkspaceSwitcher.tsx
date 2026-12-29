@@ -76,7 +76,11 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
                 return {
                     auth: {
                         ...auth,
-                        workspaces: { active: restar(auth.workspaces.active), all: auth.workspaces.all.map(restar) },
+                        workspaces: {
+                            ...auth.workspaces,
+                            active: restar(auth.workspaces.active),
+                            all: auth.workspaces.all.map(restar),
+                        },
                     },
                 };
             })

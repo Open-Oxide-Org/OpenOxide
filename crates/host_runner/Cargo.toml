@@ -16,9 +16,11 @@ agent_proto = { path = "../agent_proto" }
 # Same minor and features as `agent_proto`, for the stream types.
 iroh = { version = "~1.7", default-features = false, features = ["tls-ring"] }
 wasm_monitor = { path = "../wasm_monitor" }
+host_tasks = { path = "../host_tasks" }
 os = { package = "oxos", path = "../os", default-features = false }
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "fs", "io-util", "signal"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = "0.7"
 sha2 = "0.10"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
 use agent_proto::message::{Capability, HostHello};
-use agent_proto::transport::{CloseCode, HostDialer, Network, PanelListener, RelayChoice, TransportError};
+use agent_proto::transport::{CloseCode, HostDialer, LinkPath, Network, PanelListener, RelayChoice, TransportError};
 use agent_proto::{EndpointAddr, EndpointId, PROTOCOL_VERSION, SecretKey};
 
 fn loopback() -> Network {
@@ -55,6 +55,11 @@ async fn a_paired_host_says_hello_and_answers_pings() {
         .0;
 
     assert_eq!(session.id(), expected);
+    let (path, _) = LinkPath::selected(session.connection()).expect("a selected path");
+    assert!(
+        matches!(path, LinkPath::Direct(address) if address.ip().is_loopback()),
+        "{path}"
+    );
     assert_eq!(session.hello(), &hello(PROTOCOL_VERSION));
     for seq in 1..=3 {
         let pong = session.ping().await.unwrap();

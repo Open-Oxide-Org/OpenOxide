@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 
 use crate::actions;
 use crate::http::dto::api::servers::ServerSetupResource;
+use crate::http::dto::log_chunks::LogChunkQuery;
 use crate::http::dto::servers::SetupRun;
 use crate::models::{Server, ServerPolicy, ServerSetup, ServerSetupStatus, User};
-use crate::services::log_files;
+use crate::services::log_files::{self, ChunkAt, LogChunk};
 
 const POLL: Duration = Duration::from_millis(400);
 const MAX_STREAM: Duration = Duration::from_secs(900);
@@ -46,8 +47,26 @@ pub async fn store(
     ))
 }
 
-/// Replays a setup run's output from its start, the latest one unless `?setup=` names another, and
-/// follows it until it finishes. It never starts one.
+/// Part of a setup run's output, the latest run unless `?setup=` names another.
+pub async fn log(
+    Authenticated(user): Authenticated<User>,
+    server: Server,
+    Query(query): Query<SetupRun>,
+    Query(q): Query<LogChunkQuery>,
+) -> laravel::Result<Json<LogChunk>> {
+    user.authorize(ServerPolicy::view, &server).await?;
+    let runs = ServerSetup::query().filter(ServerSetup::server_id.eq(server.id));
+    let run = match query.setup {
+        Some(id) => runs.filter(ServerSetup::id.eq(id)).first_or_fail().await?,
+        None => runs.order_by(ServerSetup::id.desc()).first_or_fail().await?,
+    };
+
+    Ok(Json(log_files::chunk(run.log_path.as_deref(), q.at()).await))
+}
+
+/// Replays the end of a setup run's output, the latest one unless `?setup=` names another, and
+/// follows it until it finishes. The first event of a long log says where it starts. It never
+/// starts one.
 pub async fn show(
     Authenticated(user): Authenticated<User>,
     server: Server,
@@ -69,15 +88,28 @@ pub async fn show(
         };
 
         let deadline = tokio::time::Instant::now() + MAX_STREAM;
-        let mut sent = 0usize;
+        let mut sent = None;
 
         loop {
             let current = ServerSetup::query().find_or_fail(setup.id).await?;
-            let (text, size) = log_files::read_from(current.log_path.as_deref(), sent).await;
+            let path = current.log_path.as_deref();
+            let (text, start, size) = match sent {
+                Some(from) => {
+                    let (text, size) = log_files::read_from(path, from).await;
+                    (text, from, size)
+                }
+                None => {
+                    let tail = log_files::chunk(path, ChunkAt::Tail).await;
+                    (tail.text, tail.start as usize, tail.offset as usize)
+                }
+            };
 
-            if size > sent {
-                let body = json!({ "stream": "stdout", "text": text });
-                sent = size;
+            if !text.is_empty() {
+                let mut body = json!({ "stream": "stdout", "text": text });
+                if sent.is_none() {
+                    body["start"] = start.into();
+                }
+                sent = Some(size);
                 if sender.send(Event::new("log", Json(body))).await.is_err() {
                     return Ok(());
                 }

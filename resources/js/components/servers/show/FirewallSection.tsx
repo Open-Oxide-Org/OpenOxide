@@ -1,8 +1,11 @@
 import {
     ArrowRightLeft,
     Ban,
+    Box,
     Check,
     CodeXml,
+    Copy,
+    Cpu,
     Gauge,
     Globe,
     Loader2,
@@ -10,7 +13,6 @@ import {
     MapPin,
     MessageSquare,
     Network,
-    Plug,
     Plus,
     Power,
     RefreshCw,
@@ -18,21 +20,34 @@ import {
     ShieldCheck,
     ShieldOff,
     Trash2,
-    TriangleAlert,
     X,
 } from 'lucide-react';
-import { type ComponentProps, Fragment, useState } from 'react';
+import { Link } from '@inertiajs/react';
+import { type ComponentProps, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { copyText } from '../../../lib/clipboard';
 import { cn } from '../../../lib/utils';
 import { FilterMenu, ToolbarButton, ToolbarSearch } from '../../ListKit';
 import { allOption, dotOption } from '../../shared/OptionIcons';
 import { Button } from '../../ui/button';
 import { DataTable, RowAction, TableEmpty, Td, Th, Tr } from '../../ui/table';
 import { useInspection } from '../ServerSections';
-import { type FirewallChange, FirewallDialogs, Segments, useFirewallChanges } from './FirewallControls';
+import { type FirewallChange, FirewallDialogs, useFirewallChanges } from './FirewallControls';
 import { FirewallRuleSheet } from './FirewallRuleSheet';
 import { FirewalldZones, IptablesRules, RawRules, type ZoneRule } from './FirewallRules';
 import { parseFirewalld, parseIptables } from './firewallText';
+import { TablePane, TablePanes } from './TablePane';
+
+interface ListeningSocket {
+    protocol: 'tcp' | 'udp';
+    address: string;
+    port: number;
+    /** Sent to administrators only, and only when the host names the process. */
+    process: string | null;
+    pid: number | null;
+    user: string | null;
+    container: { name: string | null; service: { id: number; name: string } | null } | null;
+}
 
 interface FirewallReport {
     kind: 'ufw' | 'firewalld' | 'iptables' | 'none';
@@ -40,7 +55,7 @@ interface FirewallReport {
     rules: { to: string; action: string; from: string; fingerprint: string | null }[];
     lines: string[];
     zone_rules: ZoneRule[];
-    listening: { protocol: 'tcp' | 'udp'; address: string; port: number }[];
+    listening: ListeningSocket[];
     read_only_reason: string | null;
     default_incoming: 'allow' | 'deny' | null;
     ssh_ports: number[];
@@ -53,6 +68,8 @@ interface ServerFacts {
     canAdminister: boolean;
     /** Where the page header takes this section's primary action. */
     headerSlot: HTMLElement | null;
+    /** Opens another section of the server page, such as `docker/containers`. */
+    onSelectSection: (hash: string) => void;
 }
 
 const ACTIONS = {
@@ -63,7 +80,6 @@ const ACTIONS = {
 } as const;
 
 type Action = keyof typeof ACTIONS;
-type View = 'rules' | 'listening';
 type ActionFilter = 'all' | Action;
 type ProtocolFilter = 'all' | 'tcp' | 'udp';
 
@@ -138,12 +154,10 @@ export function FirewallSection({ active, ...server }: ServerFacts & { active: b
     }
     if (result.state === 'unavailable') {
         return (
-            <div className="flex flex-col gap-4">
-                <div className="flex items-center justify-between">
-                    <p className="flex items-center gap-2 text-xs font-medium text-foreground">
-                        <StatusDot on={false} />
-                        Firewall unavailable
-                    </p>
+            <TableEmpty
+                title="Firewall could not be read"
+                hint={result.reason}
+                action={
                     <IconButton
                         icon={RefreshCw}
                         label="Refresh"
@@ -151,9 +165,8 @@ export function FirewallSection({ active, ...server }: ServerFacts & { active: b
                         disabled={loading}
                         onClick={reload}
                     />
-                </div>
-                <TableEmpty title="Firewall could not be read" hint={result.reason} />
-            </div>
+                }
+            />
         );
     }
 
@@ -171,11 +184,12 @@ function FirewallView({
     loading: boolean;
     onReload: () => void;
 }) {
-    const [view, setView] = useState<View>('rules');
     const [showRaw, setShowRaw] = useState(false);
     const [search, setSearch] = useState('');
     const [action, setAction] = useState<ActionFilter>('all');
     const [protocol, setProtocol] = useState<ProtocolFilter>('all');
+    const [portSearch, setPortSearch] = useState('');
+    const [portProtocol, setPortProtocol] = useState<ProtocolFilter>('all');
     const [adding, setAdding] = useState(false);
     const [pending, setPending] = useState<FirewallChange | null>(null);
     const changes = useFirewallChanges(server.serverId, onReload);
@@ -212,7 +226,7 @@ function FirewallView({
                   zone.richRules.length,
               0,
           ));
-    const protocolApplies = view === 'listening' || ufw || !raw;
+    const protocolApplies = ufw || !raw;
     const filtered = search !== '' || action !== 'all' || (protocolApplies && protocol !== 'all');
 
     const clear = () => {
@@ -220,80 +234,29 @@ function FirewallView({
         setAction('all');
         setProtocol('all');
     };
+    const portsFiltered = portSearch !== '' || portProtocol !== 'all';
+    const portQuery = portSearch.trim().toLowerCase();
+    const sockets = report.listening.filter(
+        (socket) =>
+            (portProtocol === 'all' || socket.protocol === portProtocol) &&
+            [
+                socket.port,
+                socket.protocol,
+                socket.address,
+                socket.process ?? '',
+                socket.pid ?? '',
+                socket.user ?? '',
+                socket.container?.name ?? '',
+                socket.container?.service?.name ?? '',
+            ]
+                .join(' ')
+                .toLowerCase()
+                .includes(portQuery),
+    );
 
     return (
         // The negative margin leaves room for focus rings inside the scroll box.
         <div className="@container -m-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-1">
-            {managed && <StatusLine report={report} />}
-
-            {/* One row when there is room; otherwise search and filters drop to a second line. */}
-            <div className="flex shrink-0 flex-wrap items-center gap-2 @3xl:flex-nowrap">
-                <ViewSwitch
-                    value={view}
-                    ruleCount={ruleCount}
-                    portCount={report.listening.length}
-                    exposed={exposed}
-                    onChange={(next) => {
-                        setView(next);
-                        setAction('all');
-                    }}
-                />
-                <div
-                    className={cn(
-                        'order-last flex min-w-0 basis-full flex-wrap items-center gap-2 @3xl:order-none @3xl:flex-1 @3xl:basis-0 [&>label]:min-w-32 @3xl:[&>label]:basis-32',
-                        // UFW has two filters, which fill a narrow line on their own.
-                        view === 'rules' && ufw ? '[&>label]:basis-full' : '[&>label]:basis-32',
-                    )}
-                >
-                    <ToolbarSearch
-                        value={search}
-                        onChange={setSearch}
-                        placeholder={view === 'rules' ? 'Search rules…' : 'Search ports…'}
-                        hint={false}
-                    />
-                    {view === 'rules' && ufw && (
-                        <FilterMenu title="Action" value={action} options={ACTION_OPTIONS} onChange={setAction} />
-                    )}
-                    {protocolApplies && (
-                        <FilterMenu
-                            title="Protocol"
-                            value={protocol}
-                            options={PROTOCOL_OPTIONS}
-                            onChange={setProtocol}
-                        />
-                    )}
-                    {filtered && <IconButton icon={X} label="Clear filters" onClick={clear} />}
-                </div>
-                <div className="ml-auto flex items-center gap-2">
-                    {view === 'rules' && parsed && (
-                        <IconButton
-                            icon={CodeXml}
-                            label="Raw output"
-                            title={showRaw ? 'Show structured rules' : 'Show raw output'}
-                            aria-pressed={showRaw}
-                            className={cn(showRaw && 'bg-muted hover:bg-muted [&>svg]:text-foreground')}
-                            onClick={() => setShowRaw(!showRaw)}
-                        />
-                    )}
-                    {controls && (
-                        <IconButton
-                            icon={changes.processing ? Loader2 : Power}
-                            label={report.active ? 'Disable firewall' : 'Enable firewall'}
-                            spinning={changes.processing}
-                            disabled={changes.processing}
-                            onClick={() => setPending({ kind: 'toggle', enabled: !report.active })}
-                        />
-                    )}
-                    <IconButton
-                        icon={RefreshCw}
-                        label="Refresh"
-                        spinning={loading}
-                        disabled={loading}
-                        onClick={onReload}
-                    />
-                </div>
-            </div>
-
             {canAdd &&
                 server.headerSlot &&
                 createPortal(
@@ -309,46 +272,154 @@ function FirewallView({
                     server.headerSlot,
                 )}
 
-            {view === 'listening' ? (
-                <ListeningTable
-                    sockets={report.listening.filter(
-                        (socket) =>
-                            (protocol === 'all' || socket.protocol === protocol) &&
-                            matches(socket.port, socket.protocol, socket.address),
+            <TablePanes>
+                <TablePane
+                    title="Rules"
+                    count={ruleCount}
+                    status={
+                        report.kind === 'none'
+                            ? undefined
+                            : {
+                                  tone: report.active ? 'ok' : 'idle',
+                                  label: `${report.kind} ${report.active ? 'active' : 'inactive'}`,
+                                  hint: report.read_only_reason ?? undefined,
+                              }
+                    }
+                    actions={
+                        <>
+                            {parsed && (
+                                <IconButton
+                                    icon={CodeXml}
+                                    label="Raw output"
+                                    title={showRaw ? 'Show structured rules' : 'Show raw output'}
+                                    aria-pressed={showRaw}
+                                    className={cn(showRaw && 'bg-muted hover:bg-muted [&>svg]:text-foreground')}
+                                    onClick={() => setShowRaw(!showRaw)}
+                                />
+                            )}
+                            {controls && (
+                                <IconButton
+                                    icon={changes.processing ? Loader2 : Power}
+                                    label={report.active ? 'Disable firewall' : 'Enable firewall'}
+                                    spinning={changes.processing}
+                                    disabled={changes.processing}
+                                    onClick={() => setPending({ kind: 'toggle', enabled: !report.active })}
+                                />
+                            )}
+                            <IconButton
+                                icon={RefreshCw}
+                                label="Refresh"
+                                spinning={loading}
+                                disabled={loading}
+                                onClick={onReload}
+                            />
+                        </>
+                    }
+                    toolbar={
+                        <>
+                            <ToolbarSearch
+                                value={search}
+                                onChange={setSearch}
+                                placeholder="Search rules…"
+                                hint={false}
+                            />
+                            {ufw && (
+                                <FilterMenu
+                                    title="Action"
+                                    value={action}
+                                    options={ACTION_OPTIONS}
+                                    onChange={setAction}
+                                />
+                            )}
+                            {protocolApplies && (
+                                <FilterMenu
+                                    title="Protocol"
+                                    value={protocol}
+                                    options={PROTOCOL_OPTIONS}
+                                    onChange={setProtocol}
+                                />
+                            )}
+                            {filtered && <IconButton icon={X} label="Clear filters" onClick={clear} />}
+                        </>
+                    }
+                >
+                    {report.kind === 'none' ? (
+                        <TableEmpty
+                            icon={<ShieldOff className="size-8" strokeWidth={1.5} />}
+                            title="No host firewall found"
+                            hint="ufw, firewalld and iptables are all missing. Listening ports are reachable unless a cloud firewall blocks them."
+                        />
+                    ) : raw ? (
+                        <div className="flex min-h-0 flex-1 flex-col overflow-auto p-3">
+                            <RawRules lines={report.lines.filter((line) => matches(line))} unrecognized={!parsed} />
+                        </div>
+                    ) : zones ? (
+                        <div className="min-h-0 flex-1 overflow-auto p-3">
+                            <FirewalldZones
+                                zones={zones}
+                                query={query}
+                                protocol={protocol}
+                                removable={report.zone_rules}
+                                onRemove={onRemove}
+                            />
+                        </div>
+                    ) : ruleset ? (
+                        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
+                            <IptablesRules ruleset={ruleset} query={query} protocol={protocol} />
+                        </div>
+                    ) : (
+                        <RulesTable
+                            rules={rules.filter(
+                                (rule) =>
+                                    (action === 'all' || rule.verb === action) &&
+                                    (protocol === 'all' || rule.protocol === 'any' || rule.protocol === protocol) &&
+                                    matches(rule.port, rule.protocol, rule.action, rule.source, rule.comment),
+                            )}
+                            total={rules.length}
+                            active={report.active}
+                            onRemove={onRemove}
+                        />
                     )}
-                    total={report.listening.length}
-                />
-            ) : report.kind === 'none' ? (
-                <TableEmpty
-                    icon={<ShieldOff className="size-8" strokeWidth={1.5} />}
-                    title="No host firewall found"
-                    hint="ufw, firewalld and iptables are all missing. Listening ports are reachable unless a cloud firewall blocks them."
-                />
-            ) : raw ? (
-                <RawRules lines={report.lines.filter((line) => matches(line))} unrecognized={!parsed} />
-            ) : zones ? (
-                <FirewalldZones
-                    zones={zones}
-                    query={query}
-                    protocol={protocol}
-                    removable={report.zone_rules}
-                    onRemove={onRemove}
-                />
-            ) : ruleset ? (
-                <IptablesRules ruleset={ruleset} query={query} protocol={protocol} />
-            ) : (
-                <RulesTable
-                    rules={rules.filter(
-                        (rule) =>
-                            (action === 'all' || rule.verb === action) &&
-                            (protocol === 'all' || rule.protocol === 'any' || rule.protocol === protocol) &&
-                            matches(rule.port, rule.protocol, rule.action, rule.source, rule.comment),
-                    )}
-                    total={rules.length}
-                    active={report.active}
-                    onRemove={onRemove}
-                />
-            )}
+                </TablePane>
+                <TablePane
+                    title="Listening ports"
+                    count={report.listening.length}
+                    countHint={`${exposed} of ${report.listening.length} reachable from the network`}
+                    toolbar={
+                        <>
+                            <ToolbarSearch
+                                value={portSearch}
+                                onChange={setPortSearch}
+                                placeholder="Search ports…"
+                                shortcut={false}
+                            />
+                            <FilterMenu
+                                title="Protocol"
+                                value={portProtocol}
+                                options={PROTOCOL_OPTIONS}
+                                onChange={setPortProtocol}
+                            />
+                            {portsFiltered && (
+                                <IconButton
+                                    icon={X}
+                                    label="Clear port filters"
+                                    onClick={() => {
+                                        setPortSearch('');
+                                        setPortProtocol('all');
+                                    }}
+                                />
+                            )}
+                        </>
+                    }
+                >
+                    <ListeningTable
+                        sockets={sockets}
+                        total={report.listening.length}
+                        canAdminister={server.canAdminister}
+                        onSelectSection={server.onSelectSection}
+                    />
+                </TablePane>
+            </TablePanes>
             {managed && (
                 <>
                     <FirewallRuleSheet
@@ -368,103 +439,6 @@ function FirewallView({
                 </>
             )}
         </div>
-    );
-}
-
-function StatusDot({ on }: { on: boolean }) {
-    return (
-        <span
-            aria-hidden
-            className={cn('size-1.5 shrink-0 rounded-full', on ? 'bg-success-solid' : 'bg-muted-foreground/40')}
-        />
-    );
-}
-
-/** Whether the firewall is on, and what it does not cover. */
-function StatusLine({ report }: { report: FirewallReport }) {
-    const notes = [
-        report.active &&
-            report.default_incoming &&
-            `Unlisted connections are ${report.default_incoming === 'allow' ? 'allowed' : 'blocked'}`,
-        report.read_only_reason,
-    ].filter(Boolean);
-
-    return (
-        <div className="flex shrink-0 flex-col gap-1.5 text-xs/5 text-muted-foreground">
-            <p className="flex items-baseline gap-2">
-                <span className="flex h-3 items-center">
-                    <StatusDot on={report.active} />
-                </span>
-                <span className="min-w-0">
-                    <span className="font-medium text-foreground">
-                        {report.kind} {report.active ? 'active' : 'inactive'}
-                    </span>
-                    {notes.map((note) => (
-                        <Fragment key={String(note)}>
-                            <span aria-hidden className="mx-1.5 text-muted-foreground/60">
-                                ·
-                            </span>
-                            {note}
-                        </Fragment>
-                    ))}
-                </span>
-            </p>
-            {report.kind === 'ufw' && (
-                <p className="flex items-start gap-2">
-                    <TriangleAlert aria-hidden className="mt-1 -mr-0.5 -ml-[3px] size-3 shrink-0 text-warning" />
-                    Published Docker ports bypass ufw, so a deny rule does not close them.
-                </p>
-            )}
-        </div>
-    );
-}
-
-function ViewSwitch({
-    value,
-    ruleCount,
-    portCount,
-    exposed,
-    onChange,
-}: {
-    value: View;
-    ruleCount?: number;
-    portCount: number;
-    exposed: number;
-    onChange: (value: View) => void;
-}) {
-    const count = (total?: number) =>
-        total !== undefined && <span className="font-normal text-muted-foreground tabular-nums">{total}</span>;
-
-    return (
-        <Segments
-            label="View"
-            value={value}
-            onChange={onChange}
-            className="h-8"
-            buttonClassName="px-2.5 sm:px-3"
-            options={[
-                {
-                    value: 'rules',
-                    label: (
-                        <>
-                            <span>Rules</span> {count(ruleCount)}
-                        </>
-                    ),
-                },
-                {
-                    value: 'listening',
-                    title: `${exposed} of ${portCount} reachable from the network`,
-                    label: (
-                        <>
-                            <span>
-                                Listening<span className="max-sm:sr-only"> ports</span>
-                            </span>{' '}
-                            {count(portCount)}
-                        </>
-                    ),
-                },
-            ]}
-        />
     );
 }
 
@@ -497,20 +471,28 @@ function RulesTable({
 
     return (
         <DataTable
-            storageKey="server-show-firewall-rules"
-            className="min-h-64"
+            storageKey="server-show-firewall-rules-split"
+            minWidth={0}
             head={
                 <>
-                    <Th first width={180}>
+                    <Th first width={100} className="@max-md:w-20! @max-md:min-w-0!">
                         Port
                     </Th>
-                    <Th width={110} icon={<ArrowRightLeft className="size-3.5" />}>
+                    <Th width={100} className="@max-md:hidden">
                         Protocol
                     </Th>
-                    <Th width={150}>Action</Th>
+                    <Th width={110} className="@max-md:w-24! @max-md:min-w-0!">
+                        Action
+                    </Th>
                     <Th icon={<MapPin className="size-3.5" />}>Source</Th>
-                    <Th icon={<MessageSquare className="size-3.5" />}>Comment</Th>
-                    {onRemove && <Th width={64}>Actions</Th>}
+                    <Th icon={<MessageSquare className="size-3.5" />} className="@max-2xl:hidden">
+                        Comment
+                    </Th>
+                    {onRemove && (
+                        <Th width={64} className="@max-md:w-13! @max-md:min-w-0!">
+                            Actions
+                        </Th>
+                    )}
                 </>
             }
         >
@@ -523,8 +505,11 @@ function RulesTable({
                     <Tr key={index}>
                         <Td first mono height={44}>
                             {rule.port}
+                            {rule.protocol !== 'any' && (
+                                <span className="text-muted-foreground @md:hidden">/{rule.protocol}</span>
+                            )}
                         </Td>
-                        <Td mono muted height={44}>
+                        <Td mono muted height={44} className="@max-md:hidden">
                             {rule.protocol === 'any' ? 'Any' : rule.protocol.toUpperCase()}
                         </Td>
                         <Td height={44}>
@@ -535,7 +520,7 @@ function RulesTable({
                             <SourceIcon aria-hidden className="size-3.5 shrink-0" />
                             <span className="truncate">{rule.source}</span>
                         </Td>
-                        <Td muted height={44}>
+                        <Td muted height={44} className="@max-2xl:hidden">
                             {rule.comment || '—'}
                         </Td>
                         {onRemove && (
@@ -563,36 +548,112 @@ function RulesTable({
     );
 }
 
-function ListeningTable({ sockets, total }: { sockets: FirewallReport['listening']; total: number }) {
+/** The line the copy action puts on the clipboard. */
+function describeSocket({ protocol, address, port, process, pid, user, container }: ListeningSocket) {
+    return [
+        `${address.includes(':') ? `[${address}]` : address}:${port}/${protocol}`,
+        process && `${process}${pid === null ? '' : ` (PID ${pid})`}`,
+        user && `user ${user}`,
+        container?.name && `container ${container.name}`,
+        container?.service && `service ${container.service.name}`,
+    ]
+        .filter(Boolean)
+        .join(' · ');
+}
+
+/** The service or container behind a port, and otherwise the process holding it. */
+function PortOwner({
+    socket,
+    canAdminister,
+    onSelectSection,
+}: {
+    socket: ListeningSocket;
+    canAdminister: boolean;
+    onSelectSection: (hash: string) => void;
+}) {
+    const { container, process, pid, user } = socket;
+    const holder = process && `${process}${pid === null ? '' : ` · PID ${pid}`}${user ? ` · ${user}` : ''}`;
+
+    if (container) {
+        const { service, name } = container;
+
+        const title = [name, holder].filter(Boolean).join(' · ');
+        const className = 'truncate text-foreground/90 hover:underline';
+
+        return (
+            <>
+                <Box aria-hidden className="size-3.5 shrink-0" />
+                {service ? (
+                    <Link href={`/services/${service.id}`} className={className} title={title}>
+                        {service.name}
+                    </Link>
+                ) : (
+                    <button
+                        type="button"
+                        className={className}
+                        title={title}
+                        onClick={() => onSelectSection('docker/containers')}
+                    >
+                        {name}
+                    </button>
+                )}
+            </>
+        );
+    }
+    if (holder) {
+        return (
+            <>
+                <Cpu aria-hidden className="size-3.5 shrink-0" />
+                <span className="truncate" title={holder}>
+                    {holder}
+                </span>
+            </>
+        );
+    }
+
+    return canAdminister ? (
+        <span className="truncate" title="The host names another user's processes only to root.">
+            Owner unavailable
+        </span>
+    ) : (
+        <span title="Only administrators see processes.">—</span>
+    );
+}
+
+function ListeningTable({
+    sockets,
+    total,
+    canAdminister,
+    onSelectSection,
+}: {
+    sockets: ListeningSocket[];
+    total: number;
+    canAdminister: boolean;
+    onSelectSection: (hash: string) => void;
+}) {
     if (sockets.length === 0) {
         return <TableEmpty title={total > 0 ? 'No ports match' : 'No listening sockets reported'} />;
     }
 
     return (
         <DataTable
-            storageKey="server-show-listening"
-            className="min-h-64"
-            minWidth={0}
+            storageKey="server-show-listening-split"
+            minWidth={480}
             head={
                 <>
-                    <Th
-                        first
-                        width={180}
-                        className="max-sm:w-20! max-sm:min-w-0!"
-                        icon={<Plug className="size-3.5 max-sm:hidden" />}
-                    >
+                    <Th first width={96} className="@max-md:w-24! @max-md:min-w-0!">
                         Port
                     </Th>
-                    <Th
-                        width={110}
-                        className="max-sm:w-20! max-sm:min-w-0!"
-                        icon={<ArrowRightLeft className="size-3.5 max-sm:hidden" />}
-                    >
+                    <Th width={96} className="@max-lg:hidden">
                         Protocol
                     </Th>
-                    <Th icon={<MapPin className="size-3.5" />}>Address</Th>
-                    <Th className="max-sm:w-13! max-sm:min-w-0!" icon={<Globe className="size-3.5" />}>
-                        <span className="max-sm:sr-only">Exposure</span>
+                    <Th icon={<MapPin className="size-3.5 @max-md:hidden" />}>Address</Th>
+                    <Th width={120} className="@max-2xl:w-13! @max-2xl:min-w-0!" icon={<Globe className="size-3.5" />}>
+                        <span className="@max-2xl:sr-only">Exposure</span>
+                    </Th>
+                    <Th icon={<Cpu className="size-3.5 @max-md:hidden" />}>Owner</Th>
+                    <Th width={64} className="@max-md:w-13! @max-md:min-w-0!">
+                        Actions
                     </Th>
                 </>
             }
@@ -605,8 +666,9 @@ function ListeningTable({ sockets, total }: { sockets: FirewallReport['listening
                     <Tr key={`${socket.protocol}-${socket.address}-${socket.port}`}>
                         <Td first mono height={44}>
                             {socket.port}
+                            <span className="text-muted-foreground @lg:hidden">/{socket.protocol}</span>
                         </Td>
-                        <Td mono muted height={44}>
+                        <Td mono muted height={44} className="@max-lg:hidden">
                             {socket.protocol.toUpperCase()}
                         </Td>
                         <Td mono muted height={44}>
@@ -619,9 +681,24 @@ function ListeningTable({ sockets, total }: { sockets: FirewallReport['listening
                                 aria-hidden
                                 className={cn('size-3.5 shrink-0', !local && 'text-foreground')}
                             />
-                            <span className={cn('truncate max-sm:sr-only', !local && 'text-foreground/90')}>
+                            <span className={cn('truncate @max-2xl:sr-only', !local && 'text-foreground/90')}>
                                 {local ? 'This host only' : 'Network'}
                             </span>
+                        </Td>
+                        <Td muted height={44}>
+                            <PortOwner
+                                socket={socket}
+                                canAdminister={canAdminister}
+                                onSelectSection={onSelectSection}
+                            />
+                        </Td>
+                        <Td height={44}>
+                            <RowAction
+                                label={`Copy port ${socket.port} details`}
+                                onClick={() => void copyText(describeSocket(socket))}
+                            >
+                                <Copy className="size-3.5" />
+                            </RowAction>
                         </Td>
                     </Tr>
                 );

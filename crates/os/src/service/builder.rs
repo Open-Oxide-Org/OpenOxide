@@ -1,4 +1,4 @@
-use super::{ServiceActionBuilder, ServiceLogsBuilder, ServiceShowBuilder, UnitProperty};
+use super::{ServiceActionBuilder, ServiceCommandBuilder, ServiceLogsBuilder, ServiceShowBuilder, UnitProperty};
 use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
 
@@ -52,6 +52,10 @@ impl<'a> ServiceBuilder<'a> {
     }
     pub fn reset_failed(self) -> ServiceShowBuilder<'a> {
         ServiceShowBuilder::reset_failed(self.executor, self.name)
+    }
+    /// The unit file and its drop-ins, as `systemctl cat` prints them.
+    pub fn cat(self) -> ServiceCommandBuilder<'a> {
+        ServiceCommandBuilder::new(self.executor, vec!["cat".into(), "--no-pager".into(), self.name])
     }
     pub fn logs(self, limit: impl IntoCommand) -> ServiceLogsBuilder<'a> {
         ServiceLogsBuilder::new(self.executor, self.name, limit)

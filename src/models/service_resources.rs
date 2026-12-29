@@ -264,7 +264,8 @@ pub struct ServiceBackup {
     /// Identifies the queued or running operation, so a superseded job records nothing.
     #[serde(skip)]
     pub run_id: Option<String>,
-    pub last_output: Option<String>,
+    #[serde(skip)]
+    pub log_path: Option<String>,
     /// Object written by the last successful backup; what a restore reads.
     pub last_object_key: Option<String>,
     pub created_at: Timestamp,
@@ -274,6 +275,13 @@ pub struct ServiceBackup {
     pub service: BelongsTo<Service>,
     #[belongs_to]
     pub destination: BelongsTo<Option<Destination>>,
+}
+
+impl ServiceBackup {
+    /// The last run's output read from its file.
+    pub async fn last_output(&self) -> String {
+        crate::services::log_files::read(self.log_path.as_deref()).await
+    }
 }
 
 /// One queued backup or restore, kept as history after the rule moves on.

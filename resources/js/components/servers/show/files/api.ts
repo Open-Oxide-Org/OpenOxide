@@ -51,7 +51,7 @@ export class FileRequestError extends Error {
     }
 }
 
-async function send(url: string, method = 'GET', body?: FormData | object): Promise<Response> {
+export async function send(url: string, method = 'GET', body?: FormData | object): Promise<Response> {
     const json = body !== undefined && !(body instanceof FormData);
     let response: Response;
     try {

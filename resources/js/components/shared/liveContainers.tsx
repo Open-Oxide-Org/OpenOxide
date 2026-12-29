@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { echoEnabled } from '../../lib/reverb';
 import { loadSwarmTasks } from '../services/swarm/api';
 import type { ServiceStats } from './serviceStats';
+import { SwarmTaskFeed } from './swarmTaskFeed';
 
 export interface LiveContainer {
     service_id: number;
@@ -107,29 +108,22 @@ function ServerFeed({ serverId, onContainers }: { serverId: number; onContainers
 
 function TaskFeed({
     serviceId,
+    serverIds,
     onTasks,
 }: {
     serviceId: number;
+    serverIds: (number | null)[];
     onTasks: (serviceId: number, tasks: LiveTask[] | null) => void;
 }) {
-    useEffect(() => {
-        let current = true;
-        let polling = false;
-        const load = async () => {
-            if (polling || document.hidden) return;
-            polling = true;
-            const result = await loadSwarmTasks(serviceId).catch(() => null);
-            polling = false;
-            if (current) onTasks(serviceId, result?.ok ? result.data : null);
-        };
-        void load();
-        const timer = setInterval(() => void load(), TASK_POLL_MS);
-        return () => {
-            current = false;
-            clearInterval(timer);
-        };
-    }, [serviceId, onTasks]);
-    return null;
+    const reading = useRef(false);
+    const read = async () => {
+        if (reading.current) return;
+        reading.current = true;
+        const result = await loadSwarmTasks(serviceId).catch(() => null);
+        reading.current = false;
+        onTasks(serviceId, result?.ok ? result.data : null);
+    };
+    return <SwarmTaskFeed serviceId={serviceId} serverIds={serverIds} pollMs={TASK_POLL_MS} read={() => void read()} />;
 }
 
 const wantedTasks = (tasks: LiveTask[]) => tasks.filter((task) => task.desired_state.toLowerCase() === 'running');
@@ -160,7 +154,14 @@ export function useLiveContainers(serverIds: (number | null)[], clusterServiceId
         ...[...new Set([...serverIds, ...taskServers].filter((id) => id !== null))].map((id) => (
             <ServerFeed key={`server-${id}`} serverId={id} onContainers={onContainers} />
         )),
-        ...[...clusterIds].map((id) => <TaskFeed key={`service-${id}`} serviceId={id} onTasks={onTasks} />),
+        ...[...clusterIds].map((id) => (
+            <TaskFeed
+                key={`service-${id}`}
+                serviceId={id}
+                serverIds={[...serverIds, ...taskServers]}
+                onTasks={onTasks}
+            />
+        )),
     ];
 
     /** `null` for a standalone service, and while the cluster has not said where the tasks are. */

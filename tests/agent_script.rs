@@ -76,9 +76,9 @@ async fn a_server_schedule_runs_over_the_tunnel(app: Application) -> laravel::Re
         ran.last_status,
         Some(ScheduleStatus::Succeeded),
         "{:?}",
-        ran.last_output
+        ran.last_output().await
     );
-    assert!(ran.last_output.unwrap_or_default().contains("from-42"));
+    assert!(ran.last_output().await.contains("from-42"));
     Ok(())
 }
 
@@ -102,7 +102,7 @@ async fn a_host_without_shells_refuses_scripts(_app: Application) -> laravel::Re
     let outcome = run_cleanup(&server, &[CleanupTarget::Networks], CleanupTrigger::Manual)
         .await
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
-    assert_eq!(outcome.run.status, CleanupStatus::Failed);
+    assert_eq!(outcome.run.run.status, CleanupStatus::Failed);
     Ok(())
 }
 

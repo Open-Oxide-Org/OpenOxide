@@ -11,6 +11,18 @@ pub enum ShellKind {
 }
 
 impl ShellKind {
+    /// [`Self::tracked_script`] with line-buffered output where the container has `stdbuf`.
+    fn live_script(self) -> &'static str {
+        match self {
+            Self::Sh => {
+                "line=; command -v stdbuf >/dev/null 2>&1 && line='stdbuf -oL -eL'; $line sh -c \"$1\"; exit $?"
+            }
+            Self::Bash => {
+                "line=; command -v stdbuf >/dev/null 2>&1 && line='stdbuf -oL -eL'; $line bash -c \"$1\"; exit $?"
+            }
+        }
+    }
+
     /// The parent is always `sh`; the command is a positional argument, never spliced into the script.
     fn tracked_script(self) -> &'static str {
         match self {
@@ -109,6 +121,28 @@ impl<'a> ExecBuilder<'a> {
         a.push(&self.id);
         a.push_all(cmd.into_iter().map(Into::into));
         self.cli.execute_process(&a, &[], Some(stdin.as_ref())).await
+    }
+
+    /// [`Self::run_tracked`], sending output as the command writes it.
+    pub async fn stream_tracked(
+        self,
+        marker: impl Into<String>,
+        command: impl Into<String>,
+        sender: mpsc::Sender<DockerStreamEvent>,
+    ) -> DockerResult<DockerExitStatus> {
+        let script = self.shell.live_script();
+        self.env("PYTHONUNBUFFERED", "1")
+            .run_stream(
+                [
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    script.to_string(),
+                    marker.into(),
+                    command.into(),
+                ],
+                sender,
+            )
+            .await
     }
 
     pub async fn run_stream(

@@ -23,7 +23,7 @@ pub enum VolumeServiceTarget {
 }
 
 /// What gets archived: a Docker named volume, or a host directory that is bind-mounted into containers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VolumeSource {
     Volume(String),
     Directory(String),

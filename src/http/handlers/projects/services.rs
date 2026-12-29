@@ -224,10 +224,10 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
             takesPatches => takes_patches,
             redirects => redirects,
             securities => securities,
-            backups => backups,
-            backupRuns => backup_runs_with_output(backup_runs).await,
+            backups => log_files::embed_each(&backups, "last_output", |b| b.log_path.as_deref()).await,
+            backupRuns => log_files::embed_each(&backup_runs, "output", |run| run.log_path.as_deref()).await,
             deployments => crate::http::handlers::deployments::with_logs(deployments).await,
-            schedules => schedules,
+            schedules => log_files::embed_each(&schedules, "last_output", |s| s.log_path.as_deref()).await,
             dependencies => dependencies,
             clusterServices => cluster_services,
             studioTargets => studio_targets,
@@ -615,7 +615,10 @@ pub async fn clear_deployments(
 
 /// The output of one member of a compose stack, looked up among the stack's own so a request cannot
 /// name any other container on the host.
-async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str) -> laravel::Result<String> {
+const LOG_TAIL: usize = 200;
+const MAX_LOG_TAIL: usize = 2000;
+
+async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str, tail: usize) -> laravel::Result<String> {
     let failed = |error| remote_failed("logs", error);
     let gone = || {
         ApiError::response(
@@ -634,7 +637,13 @@ async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str) -> l
         {
             return Err(gone());
         }
-        let out = docker.services().logs(name).tail("200").run().await.map_err(failed)?;
+        let out = docker
+            .services()
+            .logs(name)
+            .tail(tail.to_string())
+            .run()
+            .await
+            .map_err(failed)?;
         return Ok(out.stdout + &out.stderr);
     }
 
@@ -653,15 +662,13 @@ async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str) -> l
     if !listed.stdout.lines().any(|name| name.trim() == member) {
         return Err(gone());
     }
-    docker.container(member).logs().tail(200).output().await.map_err(failed)
-}
-
-async fn backup_runs_with_output(runs: Vec<ServiceBackupRun>) -> Vec<serde_json::Value> {
-    let mut values = Vec::with_capacity(runs.len());
-    for run in &runs {
-        values.push(log_files::embed(run, "output", run.log_path.as_deref()).await);
-    }
-    values
+    docker
+        .container(member)
+        .logs()
+        .tail(tail)
+        .output()
+        .await
+        .map_err(failed)
 }
 
 pub async fn logs(
@@ -682,9 +689,10 @@ pub(crate) async fn container_logs(
     query: &ContainerLogsQuery,
 ) -> laravel::Result<String> {
     let docker = executor.docker(CONTAINER_TIMEOUT);
+    let tail = query.tail.map_or(LOG_TAIL, |tail| tail.clamp(1, MAX_LOG_TAIL));
     if service.on_swarm() && service.kind != ServiceKind::Compose {
         let name = format!("{}_app", crate::services::deploy::swarm::stack_name(service.id as i64));
-        let logs = service_logs(&docker, &name, 200)
+        let logs = service_logs(&docker, &name, tail)
             .await
             .map_err(|error| remote_failed("service logs", error))?;
         let logs = match query.replica.as_deref().filter(|replica| !replica.is_empty()) {
@@ -697,20 +705,20 @@ pub(crate) async fn container_logs(
     let logs = if service.kind == ServiceKind::Compose {
         let stack = stack(service)?;
         if let Some(member) = &query.container {
-            let logs = member_logs(&docker, &stack, member).await?;
+            let logs = member_logs(&docker, &stack, member, tail).await?;
             return Ok(logs);
         }
         if stack.stack {
-            stack_logs(&docker, &stack.project, 200).await
+            stack_logs(&docker, &stack.project, tail).await
         } else {
             let compose = docker.compose();
             let logs = compose.logs_all().project(stack.project).file(stack.file);
-            let logs = logs.env_file(stack.env_path).no_color().tail(200);
+            let logs = logs.env_file(stack.env_path).no_color().tail(tail);
             logs.output().await.map(|out| out.stdout + &out.stderr)
         }
     } else {
         let container = docker.container(container_name(service.id));
-        container.logs().tail(200).output().await
+        container.logs().tail(tail).output().await
     }
     .map_err(|error| remote_failed("logs", error))?;
 
@@ -898,10 +906,11 @@ pub async fn terminal_open(
     terminal_audit::record(&user, server, target, error).await;
 
     match opened {
-        Ok((ticket, ws_port)) => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({ "ticket": ticket, "ws_port": ws_port })),
-        )),
+        Ok((ticket, ws_port)) => {
+            let transport = terminal::transport_of(&ticket);
+            let body = serde_json::json!({ "ticket": ticket, "ws_port": ws_port, "transport": transport });
+            Ok((StatusCode::OK, Json(body)))
+        }
         Err(err) => Err(ApiError::response(StatusCode::BAD_GATEWAY, "terminal_failed", err)),
     }
 }

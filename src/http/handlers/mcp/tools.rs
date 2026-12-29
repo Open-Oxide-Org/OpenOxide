@@ -716,6 +716,7 @@ async fn get_service_logs(caller: &Caller<'_>, input: ServiceLogsInput) -> Resul
     let service = caller.service(input.service_id, ServicePolicy::view).await?;
     let (service, executor) = load_authorized_service(caller.user, service.id, ServicePolicy::view).await?;
     let query = ContainerLogsQuery {
+        tail: None,
         container: input.container,
         replica: input.replica,
     };

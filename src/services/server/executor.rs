@@ -7,9 +7,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_proto::message::Capability;
 use agent_proto::rpc::{
     AttachExecRequest, CancelExecRequest, ExecTaskOutput, ExecTaskOutputKind, ExecTaskRequest, FileUploadHeader,
-    RunScriptRequest, ShellMessage, ShellOpen, TerminalEnv,
+    RunScriptRequest, RunTaskRequest, ShellMessage, ShellOpen, TerminalEnv,
 };
 use agent_proto::{AgentClient, Code, Status, Streaming};
 use async_trait::async_trait;
@@ -42,6 +43,8 @@ pub const REATTACH_GRACE: Duration = Duration::from_secs(600);
 const REATTACH_EVERY: Duration = Duration::from_millis(300);
 /// What a command fails with on a host that predates `RunScript`.
 pub const SCRIPTS_UNSUPPORTED: &str = "This agent cannot run scripts; update it.";
+/// What a task fails with on a host that predates `RunTask`.
+pub const TASKS_UNSUPPORTED: &str = "This agent cannot run tasks; update it.";
 const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 const NO_KEY: &str = "Agent is offline and the server has no SSH key attached for fallback.";
 
@@ -168,6 +171,29 @@ impl ServerExecutor {
         match self.route {
             Route::Agent => self.agent_exec(request, output).await.map_err(|e| e.to_string()),
             Route::Ssh => self.ssh_exec(request, output).await,
+        }
+    }
+
+    /// Hands a `host_tasks` task to the agent once; its events arrive as stdout lines. A host that
+    /// predates the call or the task answers [`TASKS_UNSUPPORTED`], having started nothing.
+    pub async fn run_task(
+        &self,
+        task: String,
+        command_id: String,
+        timeout_seconds: u32,
+        output: mpsc::Sender<ExecStreamEvent>,
+    ) -> ExecResult<i32> {
+        match self.agent_client().await {
+            Some(client) => {
+                let request = RunTaskRequest {
+                    stdin: task.into_bytes(),
+                    timeout_seconds,
+                    command_id,
+                    detach: true,
+                };
+                run_over_link(self.server.id, client, Start::Task(request), output).await
+            }
+            None => exec_over_mailbox(self.server.id, CommandKind::Task { task }, timeout_seconds, output).await,
         }
     }
 
@@ -323,6 +349,14 @@ impl ServerExecutor {
             return self.ssh_command_executor().await;
         }
         let executor = self.over_agent(deploy_command_secs(), true);
+        // Only a host without the flag (too old, shells off, or linked elsewhere) is asked.
+        if self
+            .agent_client()
+            .await
+            .is_some_and(|client| client.has(Capability::Script))
+        {
+            return Ok(executor);
+        }
         match executor.run("true", std::iter::empty::<&str>()).await {
             Ok(_) => Ok(executor),
             Err(error) if error.to_string().contains(SCRIPTS_UNSUPPORTED) => self.ssh_command_executor().await,
@@ -367,6 +401,21 @@ impl ServerExecutor {
             CommandExecutor::Remote(remote) => CommandExecutor::Remote(Box::new(remote.with_command_timeout(timeout))),
             other => other,
         })
+    }
+
+    /// One typed call answered by the host itself, without a shell. `None` when there is no link
+    /// in this process or the host predates the call, so the caller takes its own fallback.
+    pub async fn typed<T, F>(&self, call: impl FnOnce(AgentClient) -> F) -> Option<Result<T, Status>>
+    where
+        F: Future<Output = Result<T, Status>>,
+    {
+        if self.route != Route::Agent {
+            return None;
+        }
+        match call(self.agent_client().await?).await {
+            Err(status) if status.code() == Code::Unimplemented => None,
+            reply => Some(reply),
+        }
     }
 
     /// The host link, when this process is the one holding it.
@@ -526,6 +575,7 @@ fn mailbox_stdin(stdin: Vec<u8>) -> ExecResult<Option<String>> {
 enum Start {
     Exec(ExecTaskRequest),
     Script(RunScriptRequest),
+    Task(RunTaskRequest),
 }
 
 impl Start {
@@ -533,6 +583,7 @@ impl Start {
         match self {
             Self::Exec(task) => &task.command_id,
             Self::Script(task) => &task.command_id,
+            Self::Task(task) => &task.command_id,
         }
     }
 
@@ -540,6 +591,7 @@ impl Start {
         match self {
             Self::Exec(task) => task.timeout_seconds,
             Self::Script(task) => task.timeout_seconds,
+            Self::Task(task) => task.timeout_seconds,
         }
     }
 }
@@ -589,15 +641,20 @@ async fn follow(
     command_id: &str,
     output: &mpsc::Sender<ExecStreamEvent>,
 ) -> ExecResult<i32> {
+    let unsupported = match start {
+        Start::Task(_) => TASKS_UNSUPPORTED,
+        _ => SCRIPTS_UNSUPPORTED,
+    };
     let refused = |status: Status| {
         ExecError::Agent(match status.code() {
-            Code::Unimplemented => SCRIPTS_UNSUPPORTED.to_string(),
+            Code::Unimplemented => unsupported.to_string(),
             _ => status.message().to_string(),
         })
     };
     let opened = match start {
         Start::Exec(task) => client.exec_task(task).await,
         Start::Script(task) => client.run_script(task).await,
+        Start::Task(task) => client.run_task(task).await,
     };
     let mut stream = match opened {
         Ok(stream) => Some(stream),

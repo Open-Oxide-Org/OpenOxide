@@ -142,8 +142,7 @@ export function InstalledPackages({
     return (
         <>
             <DataTable
-                storageKey="server-show-installed"
-                className="min-h-64"
+                storageKey="server-show-installed-split"
                 minWidth={0}
                 footer={
                     total > packages.length && (
@@ -157,10 +156,10 @@ export function InstalledPackages({
                         <Th first icon={<Package className="size-3.5" />}>
                             Package
                         </Th>
-                        <Th width={260} className="max-sm:hidden">
+                        <Th width={190} className="@max-md:hidden">
                             Version
                         </Th>
-                        <Th width={110} className="max-md:hidden">
+                        <Th width={90} className="@max-2xl:hidden">
                             Arch
                         </Th>
                         <Th width={64}>Actions</Th>
@@ -176,17 +175,17 @@ export function InstalledPackages({
                                     {pkg.name}
                                 </span>
                                 {/* Narrow screens have no room for a version column. */}
-                                <span className="block truncate font-mono text-[11px] text-muted-foreground sm:hidden">
+                                <span className="block truncate font-mono text-[11px] text-muted-foreground @md:hidden">
                                     {pkg.version}
                                 </span>
                             </span>
                         </Td>
-                        <Td mono muted height={44} className="max-sm:hidden">
+                        <Td mono muted height={44} className="@max-md:hidden">
                             <span className="truncate" title={pkg.version}>
                                 {pkg.version}
                             </span>
                         </Td>
-                        <Td mono muted height={44} className="max-md:hidden">
+                        <Td mono muted height={44} className="@max-2xl:hidden">
                             {pkg.arch}
                         </Td>
                         <Td height={44}>

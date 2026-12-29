@@ -71,6 +71,7 @@ export function BackupHistorySheet({
                             )}
                             {run.output && (
                                 <pre className="mt-2 max-h-40 overflow-auto rounded-md border bg-muted/30 p-2 text-[11px] whitespace-pre-wrap">
+                                    {run.output_start ? '… earlier output is not shown\n' : ''}
                                     {run.output}
                                 </pre>
                             )}

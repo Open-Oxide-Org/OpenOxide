@@ -7,10 +7,9 @@ pub use os::docker::core::types::digest_for;
 
 use super::settings::{ModeKind, SwarmSettings};
 use crate::jobs::deploy_log::DeployLog;
-use crate::services::deploy::error::DeployError;
 use crate::services::deploy::plan::DeployPlan;
 use crate::services::deploy::registry::RegistryLogin;
-use crate::services::deploy::retry;
+use host_tasks::{DeployError, retry};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Distribution {

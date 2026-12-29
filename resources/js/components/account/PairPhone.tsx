@@ -1,6 +1,9 @@
 import { CircleCheck, CircleX, RefreshCw } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { usePage } from '@inertiajs/react';
+import { echo, echoIsConfigured } from '@laravel/echo-react';
+import { type ReactNode, useCallback, useContext, useEffect, useEffectEvent, useRef, useState } from 'react';
+import { DashboardRealtimeConnected } from '../../hooks/useDashboardRealtime';
 import { csrfToken } from '../../lib/csrfToken';
 import { errorMessage } from '../../lib/errorMessage';
 import { Button } from '../ui/button';
@@ -87,6 +90,23 @@ export function PairPhone({ onConnected, onDone }: { onConnected: () => void; on
     const open = status === 'waiting' || status === 'claimed';
     const connected = status === 'approved' || status === 'consumed';
 
+    const userId = usePage<{ auth?: { user?: { id: number } | null } }>().props.auth?.user?.id;
+    // The phone's moves are pushed to this user alone, so a connection is all it takes.
+    const live = useContext(DashboardRealtimeConnected);
+    const [changes, setChanges] = useState(0);
+    const onChanged = useEffectEvent((event: { id: number }) => {
+        if (event.id === id) setChanges((count) => count + 1);
+    });
+    useEffect(() => {
+        if (userId == null || !echoIsConfigured()) return;
+        const channel = echo<'reverb'>().private(`user.${userId}`);
+        const listener = (event: { id: number }) => onChanged(event);
+        channel.listen('.pairing.changed', listener);
+        return () => {
+            channel.stopListening('.pairing.changed', listener);
+        };
+    }, [userId]);
+
     useEffect(() => {
         if (!id || !open) return;
         let stopped = false;
@@ -104,14 +124,16 @@ export function PairPhone({ onConnected, onDone }: { onConnected: () => void; on
             } catch {
                 // The next poll tries again.
             }
-            if (!stopped) timer = setTimeout(poll, POLL_MS);
+            if (!stopped && !live) timer = setTimeout(poll, POLL_MS);
         };
-        timer = setTimeout(poll, POLL_MS);
+        // Once when pushed, which also covers a change that came before the listener.
+        if (live) void poll();
+        else timer = setTimeout(poll, POLL_MS);
         return () => {
             stopped = true;
             clearTimeout(timer);
         };
-    }, [id, open]);
+    }, [id, open, live, changes]);
 
     useEffect(() => {
         if (connected) onConnected();

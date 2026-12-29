@@ -247,7 +247,7 @@ async fn a_database_placed_on_a_worker_is_scaled_by_the_manager_and_copied_there
         backup.last_status,
         Some(ScheduleStatus::Succeeded),
         "{:?} {commands:?}",
-        backup.last_output
+        backup.last_output().await
     );
     assert_eq!(servers_of(&commands, "_app=0\""), [f.manager.id]);
     assert_eq!(servers_of(&commands, "_app=1\""), [f.manager.id]);
@@ -269,7 +269,7 @@ async fn tasks_on_two_nodes_are_refused_before_anything_is_touched(_app: Applica
     let (backup, commands) = backed_up(&f, tasks).await?;
 
     assert_eq!(backup.last_status, Some(ScheduleStatus::Failed));
-    let output = backup.last_output.unwrap_or_default();
+    let output = backup.last_output().await;
     assert!(output.contains("manager-1") && output.contains("worker-1"), "{output}");
     assert!(servers_of(&commands, "rclone").is_empty());
     assert!(servers_of(&commands, "scale").is_empty());
@@ -284,11 +284,7 @@ async fn a_stopped_unpinned_database_is_not_backed_up_from_a_guessed_node(_app: 
     let (backup, commands) = backed_up(&f, Cluster::default()).await?;
 
     assert_eq!(backup.last_status, Some(ScheduleStatus::Failed));
-    assert!(
-        backup
-            .last_output
-            .is_some_and(|output| output.contains("pin it to one node"))
-    );
+    assert!(backup.last_output().await.contains("pin it to one node"));
     assert!(servers_of(&commands, "rclone").is_empty());
 
     Ok(())
@@ -314,7 +310,7 @@ async fn a_task_on_an_unregistered_node_names_the_node(_app: Application) -> lar
     .await?;
 
     assert_eq!(backup.last_status, Some(ScheduleStatus::Failed));
-    assert!(backup.last_output.is_some_and(|output| output.contains("host-w1")));
+    assert!(backup.last_output().await.contains("host-w1"));
 
     Ok(())
 }
@@ -337,7 +333,7 @@ async fn a_pinned_backup_is_copied_from_its_node_id_when_hostnames_repeat(_app: 
         backup.last_status,
         Some(ScheduleStatus::Succeeded),
         "{:?}",
-        backup.last_output
+        backup.last_output().await
     );
     let copies = servers_of(&commands, "rclone");
     assert!(

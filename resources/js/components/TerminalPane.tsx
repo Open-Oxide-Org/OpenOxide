@@ -5,7 +5,7 @@ import { useEffect, useRef } from 'react';
 import { csrfToken } from '../lib/csrfToken';
 import { cn } from '../lib/utils';
 import type { ContainerTarget, ServerTarget } from './ServerTerminalModal';
-import type { TerminalStatus, TerminalTab } from './terminalTabs';
+import type { TerminalStatus, TerminalTab, TerminalTransport } from './terminalTabs';
 
 // xterm's default ANSI colors assume a dark background; yellow and white vanish on a light one.
 const LIGHT_ANSI = {
@@ -50,6 +50,7 @@ export function TerminalPane({
     active,
     expanded,
     onStatus,
+    onTransport,
     onTerminal,
 }: {
     server: ServerTarget;
@@ -59,6 +60,7 @@ export function TerminalPane({
     active: boolean;
     expanded: boolean;
     onStatus: (id: number, status: TerminalStatus, error?: string) => void;
+    onTransport: (id: number, transport: TerminalTransport) => void;
     onTerminal: (id: number, term: Terminal | null) => void;
 }) {
     const containerRef = useRef<HTMLDivElement | null>(null);
@@ -165,6 +167,7 @@ export function TerminalPane({
                 });
                 const json = (await res.json()) as {
                     ticket?: string;
+                    transport?: TerminalTransport;
                     message?: string;
                 };
                 if (cancelled) return;
@@ -177,6 +180,8 @@ export function TerminalPane({
                     );
                     return;
                 }
+
+                if (json.transport) onTransport(id, json.transport);
 
                 const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
                 const wsUrl = `${scheme}://${window.location.host}/ws/terminal?ticket=${encodeURIComponent(json.ticket)}`;

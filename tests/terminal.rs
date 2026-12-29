@@ -6,7 +6,7 @@ mod support;
 use std::time::Duration;
 
 use app::models::{Project, Server, ServerTransport, Service, SshKey, User};
-use app::services::terminal;
+use app::services::terminal::{self, TerminalTransport};
 use futures_util::{SinkExt, StreamExt};
 use host_runner::service::HostConfig;
 use laravel::model::{create, update};
@@ -145,6 +145,7 @@ async fn the_browser_terminal_uses_the_grpc_shell_and_falls_back_to_ssh_when_the
     let (ticket, port) = terminal::open_session(&server, user.id, 80, 24, Some("sh"))
         .await
         .unwrap();
+    assert_eq!(terminal::transport_of(&ticket), Some(TerminalTransport::Agent));
     let mut socket = attach(&ticket, port).await;
     socket
         .send(Message::Binary(b"echo who-$(id -un)-end\n".to_vec().into()))
@@ -213,6 +214,7 @@ async fn the_browser_terminal_uses_the_grpc_shell_and_falls_back_to_ssh_when_the
     let (ticket, port) = terminal::open_session(&server, user.id, 100, 30, Some("sh"))
         .await
         .unwrap();
+    assert_eq!(terminal::transport_of(&ticket), Some(TerminalTransport::SshFallback));
     let mut socket = attach(&ticket, port).await;
     socket
         .send(Message::Binary(b"echo who-$(id -un)-end\n".to_vec().into()))

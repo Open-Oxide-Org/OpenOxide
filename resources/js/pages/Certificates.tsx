@@ -50,6 +50,7 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { DotLabel, type DotTone } from '../components/ui/dot-label';
 import { PaginationFooter, CellTitle, CellIcon, RowActions, Chip } from '../components/ui/table';
 import { allOption, dotOption, iconOption } from '../components/shared/OptionIcons';
+import { useLiveUpdates } from '../hooks/useLiveUpdates';
 
 interface CertificateItem {
     id: number;
@@ -262,11 +263,12 @@ export default function Certificates({
 
     // Installation runs in the queue, so the list is refreshed until it settles.
     const installing = certificates.some((item) => item.install_status === 'pending');
+    const live = useLiveUpdates();
     useEffect(() => {
-        if (!installing) return;
+        if (!installing || live) return;
         const timer = window.setInterval(() => router.reload({ only: ['certificates'] }), 2000);
         return () => window.clearInterval(timer);
-    }, [installing]);
+    }, [installing, live]);
 
     const hostId = servers.find((s) => s.is_local)?.id ?? null;
 

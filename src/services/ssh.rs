@@ -334,8 +334,14 @@ pub async fn setup_server_stream(
     .map_err(|e| format!("Setup command failed: {e}"))?;
 
     if exit_code != 0 {
+        // Only the last line: the whole output is in the log file, and this text is stored in the database.
         let err = String::from_utf8_lossy(&stderr);
-        return Err(format!("Setup exited with {exit_code}: {err}"));
+        let last = err
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default();
+        return Err(format!("Setup exited with {exit_code}: {}", last.trim()));
     }
 
     // One script each, so a failed download costs only that tool.

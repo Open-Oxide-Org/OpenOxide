@@ -58,6 +58,11 @@ services:
             # Same port inside and out: the panel's own host dials it on loopback.
             OPENOXIDE_IROH_BIND: '0.0.0.0:${OPENOXIDE_DEV_TUNNEL_PORT:-17443}'
             OPENOXIDE_IROH_PUBLIC: '${OPENOXIDE_DEV_TUNNEL_PUBLIC:-127.0.0.1:${OPENOXIDE_DEV_TUNNEL_PORT:-17443}}'
+            # `default` lets each side pick among n0's relays by measured latency. To pin one, set e.g.
+            # OPENOXIDE_IROH_RELAY=https://aps1-1.relay.n0.iroh.link (Asia Pacific), then run server setup
+            # again: a host keeps the relay written into its agent.env. The panel logs `host_runner link
+            # is Direct|Relay`. A remote host can only dial direct when TUNNEL_PUBLIC is an address it
+            # reaches and TUNNEL_BIND is not loopback, with that UDP port open.
             OPENOXIDE_IROH_RELAY: '${OPENOXIDE_IROH_RELAY:-default}'
         volumes:
             - .:/app

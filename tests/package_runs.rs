@@ -96,9 +96,15 @@ async fn a_run_has_its_own_unit_and_is_followed_to_its_end(app: Application) -> 
         "--setenv=DEBIAN_FRONTEND=noninteractive".into(),
         "DPkg::Lock::Timeout=300".into(),
         "upgrade -y".into(),
+        "--setenv=PYTHONUNBUFFERED=1".into(),
+        "-- apt-get".into(),
     ] {
         assert!(started[0].contains(&part), "{part} in {}", started[0]);
     }
+    assert!(
+        !scripts.iter().any(|script| script.contains("stdbuf")),
+        "its LD_PRELOAD leaks into dpkg's hooks: {scripts:?}"
+    );
     let log = app::services::log_files::read(finished.log_path.as_deref()).await;
     assert!(log.ends_with(LOG), "{log}");
     assert!(!is_leased(&server).await?);

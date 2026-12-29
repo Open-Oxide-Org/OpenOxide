@@ -4,35 +4,35 @@
 use os::docker::TaskState;
 use serde_json::Value;
 
+pub use host_tasks::{
+    SWARM_DEFAULT_MONITOR_NS as DEFAULT_MONITOR_NS, SWARM_MIN_UPDATE_TIMEOUT_MS as MIN_UPDATE_TIMEOUT_MS,
+    SWARM_POLL_MS as DEFAULT_POLL_INTERVAL_MS, SWARM_UPDATE_TIMEOUT_BUFFER_MS as UPDATE_TIMEOUT_BUFFER_MS,
+    swarm_failure_message as failure_message,
+};
 pub use os::docker::core::types::UpdateState;
+
+use host_tasks::{RolloutPhase, rollout_phase_ms, rollout_window_ms};
 
 use super::settings::UpdateConfig;
 
-pub const DEFAULT_MONITOR_NS: u64 = 30_000_000_000;
-pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
-pub const MIN_UPDATE_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
-pub const UPDATE_TIMEOUT_BUFFER_MS: u64 = 60 * 1_000;
-
 pub const SUPERSEDED: &str = "Swarm service update was superseded by another operation";
+
+fn phase(config: &UpdateConfig) -> RolloutPhase {
+    RolloutPhase {
+        parallelism: config.parallelism,
+        delay_ns: config.delay,
+        monitor_ns: config.monitor,
+    }
+}
 
 /// `batches * monitor + (batches - 1) * delay`, defaults as in Dokploy (parallelism 1, monitor 30s).
 pub fn phase_timeout_ms(config: Option<&UpdateConfig>, replicas: u64) -> u64 {
-    let parallelism = config.and_then(|c| c.parallelism).unwrap_or(1);
-    let batches = if parallelism == 0 {
-        1
-    } else {
-        replicas.max(1).div_ceil(parallelism).max(1)
-    };
-    let monitor_ms = config.and_then(|c| c.monitor).unwrap_or(DEFAULT_MONITOR_NS) / 1_000_000;
-    let delay_ms = config.and_then(|c| c.delay).unwrap_or(0) / 1_000_000;
-    batches * monitor_ms + (batches - 1) * delay_ms
+    rollout_phase_ms(config.map(phase).as_ref(), replicas)
 }
 
 /// Update phase + rollback phase + buffer, never below ten minutes.
 pub fn update_timeout_ms(update: Option<&UpdateConfig>, rollback: Option<&UpdateConfig>, replicas: u64) -> u64 {
-    let calculated =
-        phase_timeout_ms(update, replicas) + phase_timeout_ms(rollback, replicas) + UPDATE_TIMEOUT_BUFFER_MS;
-    calculated.max(MIN_UPDATE_TIMEOUT_MS)
+    rollout_window_ms(update.map(phase).as_ref(), rollback.map(phase).as_ref(), replicas)
 }
 
 /// The parts of `docker service inspect` the convergence loop reads.
@@ -147,26 +147,6 @@ pub fn latest_task_failure(tasks: &[TaskInfo], expected_force_update: u64) -> Op
     let exit = task.exit_code.map(|code| format!("exit code {code}"));
     let parts: Vec<String> = detail.map(str::to_owned).into_iter().chain(exit).collect();
     (!parts.is_empty()).then(|| parts.join(", "))
-}
-
-fn summary(state: &UpdateState) -> &'static str {
-    match state {
-        UpdateState::RollbackCompleted => "Swarm service update rolled back",
-        UpdateState::RollbackPaused => "Swarm service rollback paused",
-        _ => "Swarm service update paused",
-    }
-}
-
-/// `"<summary>[: <message>][. Latest task failure: <failure>]"`.
-pub fn failure_message(state: &UpdateState, message: Option<&str>, task_failure: Option<&str>) -> String {
-    let mut out = summary(state).to_owned();
-    if let Some(message) = message.filter(|m| !m.is_empty()) {
-        out.push_str(&format!(": {message}"));
-    }
-    if let Some(failure) = task_failure.filter(|f| !f.is_empty()) {
-        out.push_str(&format!(". Latest task failure: {failure}"));
-    }
-    out
 }
 
 pub fn timeout_message(timeout_ms: u64, last_state: &str) -> String {

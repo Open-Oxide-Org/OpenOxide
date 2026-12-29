@@ -1,27 +1,24 @@
 //! Answers the streams a panel opens on the link: one call per stream. A panel that drops its end
 //! drops the call here.
 
-use crate::service::{HostService, Out};
-use agent_proto::codec::{self, FrameKind};
-use agent_proto::message::{Open, StreamKind};
-use agent_proto::rpc::*;
-use agent_proto::wire::{self, Body, Reply};
+use crate::service::HostService;
+use agent_proto::api::{HostCall, dispatch};
+use agent_proto::codec::{self, Encoding, FrameKind};
+use agent_proto::message::Open;
+use agent_proto::wire::{self, Body, Inbound, Out, Reply};
 use agent_proto::{PROTOCOL_VERSION, Status};
 use futures_util::stream;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
-use tokio_stream::{Stream, StreamExt};
+use tokio_stream::StreamExt;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Scripts and the input piped into commands.
 const REQUEST_LIMIT: usize = 8 << 20;
-
-type Chunks = Pin<Box<dyn Stream<Item = Result<Vec<u8>, Status>> + Send>>;
 
 /// Runs calls until the connection ends; dropping this future drops them all.
 pub async fn serve(connection: Connection, svc: Arc<HostService>) {
@@ -43,31 +40,13 @@ async fn call(svc: Arc<HostService>, send: SendStream, mut recv: RecvStream) {
     if open.protocol != PROTOCOL_VERSION {
         return fail(send, Status::failed_precondition("protocol version mismatch")).await;
     }
-    match open.stream {
-        StreamKind::GetServerMetrics => unary(send, recv, |()| svc.get_server_metrics()).await,
-        StreamKind::StreamServerMetrics => {
-            streaming(send, recv, |()| svc.stream_server_metrics()).await;
-        }
-        StreamKind::GetMetricsHistory => unary(send, recv, |r| svc.get_metrics_history(r)).await,
-        StreamKind::StreamContainerStats => {
-            streaming(send, recv, |r| svc.stream_container_stats(r)).await;
-        }
-        StreamKind::GetContainerStates => unary(send, recv, |()| svc.get_container_states()).await,
-        StreamKind::WatchContainerStates => {
-            streaming(send, recv, |()| svc.watch_container_states()).await;
-        }
-        StreamKind::ExecTask => streaming(send, recv, |r| svc.exec_task(r)).await,
-        StreamKind::RunScript => streaming(send, recv, |r| svc.run_script(r)).await,
-        StreamKind::AttachExec => streaming(send, recv, |r| svc.attach_exec(r)).await,
-        StreamKind::CancelExec => unary(send, recv, |r| svc.cancel_exec(r)).await,
-        StreamKind::DbStudio => unary(send, recv, |r| svc.db_studio(r)).await,
-        StreamKind::DbInsights => unary(send, recv, |r| svc.db_insights(r)).await,
-        StreamKind::Shell => shell(svc, send, recv).await,
-        StreamKind::UploadFile => upload(send, recv, |header, data| svc.upload_file(header, data)).await,
-        StreamKind::ApplyUpdate => upload(send, recv, |header, data| svc.apply_update(header, data)).await,
-        StreamKind::Control | StreamKind::Unknown => {
-            fail(send, Status::unimplemented("this host does not know that call")).await;
-        }
+    let call = Call {
+        send,
+        recv,
+        encoding: open.accept,
+    };
+    if let Err(Call { send, .. }) = dispatch(open.stream, &*svc, call).await {
+        fail(send, Status::unimplemented("this host does not know that call")).await;
     }
 }
 
@@ -76,12 +55,12 @@ async fn fail(mut send: SendStream, status: Status) {
     let _ = send.finish();
 }
 
-async fn answer<T: Serialize + Body>(mut send: SendStream, result: Result<T, Status>) {
+async fn answer<T: Serialize + Body>(mut send: SendStream, result: Result<T, Status>, encoding: Encoding) {
     let reply = match result {
         Ok(item) => Reply::Item(item),
         Err(status) => Reply::Error(status),
     };
-    let _ = wire::write_item(&mut send, &reply).await;
+    let _ = wire::write_item_as(&mut send, &reply, encoding).await;
     let _ = send.finish();
 }
 
@@ -91,36 +70,94 @@ async fn request<Q: DeserializeOwned + Body>(recv: &mut RecvStream) -> Result<Q,
         .map_err(|error| Status::invalid_argument(error.to_string()))
 }
 
-async fn unary<Q, R, F>(send: SendStream, mut recv: RecvStream, work: impl FnOnce(Q) -> F)
-where
-    F: Future<Output = Result<R, Status>>,
-    Q: DeserializeOwned + Body,
-    R: Serialize + Body,
-{
-    let gone = send.stopped();
-    let result = tokio::select! {
-        result = async { work(request(&mut recv).await?).await } => result,
-        _ = gone => return,
-    };
-    answer(send, result).await;
+/// The stream of one call.
+struct Call {
+    send: SendStream,
+    recv: RecvStream,
+    encoding: Encoding,
 }
 
-async fn streaming<Q, R, F>(send: SendStream, mut recv: RecvStream, work: impl FnOnce(Q) -> F)
-where
-    F: Future<Output = Result<Out<R>, Status>>,
-    Q: DeserializeOwned + Body,
-    R: Serialize + Body,
-{
-    let gone = send.stopped();
-    let result = tokio::select! {
-        result = async { work(request(&mut recv).await?).await } => result,
-        _ = gone => return,
-    };
-    forward(send, result).await;
+impl HostCall for Call {
+    async fn unary<Q, R, F>(mut self, work: impl FnOnce(Q) -> F + Send)
+    where
+        Q: DeserializeOwned + Body + Send,
+        R: Serialize + Body + Send + Sync,
+        F: Future<Output = Result<R, Status>> + Send,
+    {
+        let gone = self.send.stopped();
+        let result = tokio::select! {
+            result = async { work(request(&mut self.recv).await?).await } => result,
+            _ = gone => return,
+        };
+        answer(self.send, result, self.encoding).await;
+    }
+
+    async fn stream<Q, R, F>(mut self, work: impl FnOnce(Q) -> F + Send)
+    where
+        Q: DeserializeOwned + Body + Send,
+        R: Serialize + Body + Send + Sync,
+        F: Future<Output = Result<Out<R>, Status>> + Send,
+    {
+        let gone = self.send.stopped();
+        let result = tokio::select! {
+            result = async { work(request(&mut self.recv).await?).await } => result,
+            _ = gone => return,
+        };
+        forward(self.send, result, self.encoding).await;
+    }
+
+    async fn upload<Q, R, F>(mut self, work: impl FnOnce(Q, Out<Vec<u8>>) -> F + Send)
+    where
+        Q: DeserializeOwned + Send,
+        R: Serialize + Body + Send + Sync,
+        F: Future<Output = Result<R, Status>> + Send,
+    {
+        let header = match wire::read_header::<_, Q>(&mut self.recv, REQUEST_LIMIT).await {
+            Ok((header, _)) => header,
+            Err(error) => return fail(self.send, Status::invalid_argument(error.to_string())).await,
+        };
+        let gone = self.send.stopped();
+        let result = tokio::select! {
+            result = work(header, chunks(self.recv)) => result,
+            _ = gone => return,
+        };
+        answer(self.send, result, self.encoding).await;
+    }
+
+    async fn bidi<Q, T, F>(mut self, work: impl FnOnce(Q, Inbound<T>) -> F + Send)
+    where
+        Q: DeserializeOwned + Send,
+        T: Serialize + DeserializeOwned + Body + Send + Sync + 'static,
+        F: Future<Output = Result<Out<T>, Status>> + Send,
+    {
+        let open = match wire::read_header::<_, Q>(&mut self.recv, REQUEST_LIMIT).await {
+            Ok((open, _)) => open,
+            Err(error) => return fail(self.send, Status::invalid_argument(error.to_string())).await,
+        };
+        // A read is not cancel safe, so it has a task of its own.
+        let (input, queued) = tokio::sync::mpsc::channel::<T>(1);
+        let mut recv = self.recv;
+        let mut reader = JoinSet::new();
+        reader.spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    message = wire::read_item::<_, T>(&mut recv, REQUEST_LIMIT) => message,
+                    () = input.closed() => return,
+                };
+                let Ok(message) = message else { return };
+                if input.send(message).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let result = work(open, Inbound(queued)).await;
+        // Terminal keystrokes gain nothing from deflating.
+        forward(self.send, result, Encoding::Identity).await;
+    }
 }
 
 /// Sends a call's items as they come; dropping the stream, as when the panel hangs up, ends it.
-async fn forward<R: Serialize + Body>(mut send: SendStream, result: Result<Out<R>, Status>) {
+async fn forward<R: Serialize + Body>(mut send: SendStream, result: Result<Out<R>, Status>, encoding: Encoding) {
     let mut items = match result {
         Ok(items) => items,
         Err(status) => return fail(send, status).await,
@@ -140,7 +177,7 @@ async fn forward<R: Serialize + Body>(mut send: SendStream, result: Result<Out<R
             Some(Err(status)) => (Reply::Error(status), true),
             None => (Reply::End, true),
         };
-        if wire::write_item(&mut send, &reply).await.is_err() {
+        if wire::write_item_as(&mut send, &reply, encoding).await.is_err() {
             return;
         }
         if last {
@@ -150,33 +187,8 @@ async fn forward<R: Serialize + Body>(mut send: SendStream, result: Result<Out<R
     }
 }
 
-async fn shell(svc: Arc<HostService>, send: SendStream, mut recv: RecvStream) {
-    let open = match wire::read_header::<_, ShellOpen>(&mut recv, REQUEST_LIMIT).await {
-        Ok((open, _)) => open,
-        Err(error) => return fail(send, Status::invalid_argument(error.to_string())).await,
-    };
-    // A read is not cancel safe, so it has a task of its own.
-    let (input, queued) = tokio::sync::mpsc::channel::<ShellMessage>(1);
-    let mut reader = JoinSet::new();
-    reader.spawn(async move {
-        loop {
-            let message = tokio::select! {
-                message = wire::read_item::<_, ShellMessage>(&mut recv, REQUEST_LIMIT) => message,
-                () = input.closed() => return,
-            };
-            let Ok(message) = message else { return };
-            if input.send(message).await.is_err() {
-                return;
-            }
-        }
-    });
-    let inbound = tokio_stream::wrappers::ReceiverStream::new(queued);
-    let result = svc.shell(open, inbound).await;
-    forward(send, result).await;
-}
-
 /// The raw bytes that follow an upload's header.
-fn chunks(recv: RecvStream) -> Chunks {
+fn chunks(recv: RecvStream) -> Out<Vec<u8>> {
     Box::pin(stream::try_unfold(recv, |mut recv| async move {
         match codec::read_frame(&mut recv).await {
             Ok(Some(frame)) if frame.kind == FrameKind::Data => Ok(Some((frame.payload, recv))),
@@ -185,22 +197,4 @@ fn chunks(recv: RecvStream) -> Chunks {
             Err(error) => Err(Status::unavailable(error.to_string())),
         }
     }))
-}
-
-async fn upload<Q, R, F>(send: SendStream, mut recv: RecvStream, work: impl FnOnce(Q, Chunks) -> F)
-where
-    F: Future<Output = Result<R, Status>>,
-    Q: DeserializeOwned,
-    R: Serialize + Body,
-{
-    let header = match wire::read_header::<_, Q>(&mut recv, REQUEST_LIMIT).await {
-        Ok((header, _)) => header,
-        Err(error) => return fail(send, Status::invalid_argument(error.to_string())).await,
-    };
-    let gone = send.stopped();
-    let result = tokio::select! {
-        result = work(header, chunks(recv)) => result,
-        _ = gone => return,
-    };
-    answer(send, result).await;
 }

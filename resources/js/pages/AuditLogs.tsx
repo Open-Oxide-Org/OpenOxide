@@ -223,6 +223,8 @@ const ACTION_LABELS: Record<string, string> = {
     'server.docker_network_disconnected': 'Disconnected container from network',
     'server.docker_networks_pruned': 'Removed unused networks',
     'server.cleanup_run': 'Ran Docker cleanup',
+    'server.process_signalled': 'Signalled a process',
+    'server.unit_changed': 'Changed a systemd unit',
     'server.reboot_requested': 'Requested server reboot',
     'server.reboot_cancelled': 'Cancelled server reboot',
     'dns.record_created': 'Added DNS record',

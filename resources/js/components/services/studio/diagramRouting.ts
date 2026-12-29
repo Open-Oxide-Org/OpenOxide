@@ -294,8 +294,11 @@ function snap(routes: Point[][], bundles: string[]) {
                 const [a, b] = [points[at - 1], points[at]];
                 if (a[axis] !== b[axis] || a[other] === b[other]) continue;
                 // The runs at either end belong to their ports, which stay put.
-                if (at === 1 || at === points.length - 1) held.set(bundle, [...(held.get(bundle) ?? []), a[axis]]);
-                else movable.push({ bundle, a, b });
+                if (at === 1 || at === points.length - 1) {
+                    const values = held.get(bundle);
+                    if (values) values.push(a[axis]);
+                    else held.set(bundle, [a[axis]]);
+                } else movable.push({ bundle, a, b });
             }
         });
         for (const { bundle, a, b } of movable) {
@@ -318,6 +321,18 @@ export function crossings(routes: Point[][], bundles: string[]): Point[][] {
             return [{ bundle: bundles[index], y: end.y, low, high }];
         }),
     );
+    across.sort((a, b) => a.y - b.y);
+    /** The first level run lower than `y`, so an upright run only looks at those beside it. */
+    const below = (y: number) => {
+        let low = 0;
+        let high = across.length;
+        while (low < high) {
+            const middle = (low + high) >> 1;
+            if (across[middle].y <= y) low = middle + 1;
+            else high = middle;
+        }
+        return low;
+    };
     // A break this near a corner would bite into its curve.
     const clear = RADIUS + GAP;
     return routes.map((points, index) => {
@@ -326,15 +341,12 @@ export function crossings(routes: Point[][], bundles: string[]): Point[][] {
             const [start, end] = [points[at - 1], points[at]];
             if (start.x !== end.x) continue;
             const [top, bottom] = [Math.min(start.y, end.y) + clear, Math.max(start.y, end.y) - clear];
-            const under = across.filter(
-                (run) =>
-                    run.bundle !== bundles[index] &&
-                    run.y > top &&
-                    run.y < bottom &&
-                    run.low < end.x &&
-                    run.high > end.x,
-            );
-            const ys = [...new Set(under.map((run) => run.y))].sort((a, b) => (end.y > start.y ? a - b : b - a));
+            const under = new Set<number>();
+            for (let next = below(top); next < across.length && across[next].y < bottom; next++) {
+                const run = across[next];
+                if (run.bundle !== bundles[index] && run.low < end.x && run.high > end.x) under.add(run.y);
+            }
+            const ys = [...under].sort((a, b) => (end.y > start.y ? a - b : b - a));
             found.push(...ys.map((y) => ({ x: end.x, y })));
         }
         return found;

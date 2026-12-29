@@ -6,10 +6,11 @@ fn messages_have_a_stable_json_shape() {
     let open = Open {
         protocol: 1,
         stream: StreamKind::Control,
+        accept: Default::default(),
     };
     assert_eq!(
         serde_json::to_value(open).unwrap(),
-        json!({"protocol": 1, "stream": "control"})
+        json!({"protocol": 1, "stream": "control", "accept": "identity"})
     );
     assert_eq!(
         serde_json::to_value(ControlRequest::Ping { seq: 4 }).unwrap(),

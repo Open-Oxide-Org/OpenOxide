@@ -373,3 +373,17 @@ async fn container_states_are_watched_and_resent_only_when_they_change() {
     std::fs::write(&listing, line("exited")).unwrap();
     assert_eq!(next_states(&mut states).await.containers[0].state, "exited");
 }
+
+#[tokio::test]
+async fn the_first_process_table_does_not_wait_for_a_cpu_reading() {
+    let h = start_host(false).await;
+
+    let first = h.client.list_processes().await.unwrap();
+    assert!(first.cpu_pending);
+    assert!(!first.processes.is_empty());
+    // Too soon to measure against, and it must not push out the only reading there is.
+    assert!(h.client.list_processes().await.unwrap().cpu_pending);
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!h.client.list_processes().await.unwrap().cpu_pending);
+}

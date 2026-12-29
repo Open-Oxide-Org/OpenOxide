@@ -20,7 +20,7 @@ use crate::services::deploy::swarm::execute::{Host, SwarmDeploy, dropped_out};
 use crate::services::deploy::{
     Access, PatchPath, PatchSet, PlannedPatch, RepositoryAuth, Swap, abandon_compose, abandon_rollout, abandon_swarm,
     apply_options, execute, execute_swarm, generate_password, is_serving, needs_password, registry_sign_in, released,
-    resolve_auth, secret_values,
+    resolve_auth, secret_values, signs_in_on_rollout,
 };
 pub use crate::services::deploy::{
     ComposePlan, ComposeSource, ContainerPlan, DeployPlan, Publish, Readiness, RegistryLogin, Released, compose_plan,
@@ -274,7 +274,7 @@ async fn deploy(
                     Some(Box::pin(execute_swarm(&work, &mut log)).await?)
                 }
                 None => {
-                    if let Some(registry) = &registry {
+                    if let Some(registry) = registry.as_ref().filter(|_| !signs_in_on_rollout(&plan)) {
                         registry_sign_in(registry, executor, &mut log).await?;
                     }
                     let done = execute(
@@ -284,6 +284,7 @@ async fn deploy(
                         &swap,
                         server_executor,
                         service.is_stack().then_some(&route),
+                        registry.as_ref(),
                         &mut log,
                     )
                     .await;
@@ -339,6 +340,7 @@ async fn deploy(
                 }
             } else if let DeployPlan::Compose(compose) = &plan {
                 let access = Access {
+                    link: server_executor,
                     executor,
                     auth: auth.as_ref(),
                     swap: &swap,
@@ -358,6 +360,12 @@ async fn deploy(
                             .await;
                     }
                 }
+            } else if let Err(error) = swap.stop_host_task().await {
+                tracing::warn!(deployment_id, %error, "could not stop the rollout on the host");
+                log.step(format!(
+                    "Could not stop the rollout on the host, check its containers: {error}"
+                ))
+                .await;
             } else if let DeployPlan::App { container, .. }
             | DeployPlan::Image { container }
             | DeployPlan::Release { container }

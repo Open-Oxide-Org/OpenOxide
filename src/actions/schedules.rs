@@ -8,6 +8,7 @@ use crate::events::AuditRecorded;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::schedules::SaveSchedule;
 use crate::jobs::RunSchedule;
+use crate::listeners;
 use crate::models::{
     AuditChange, Project, Schedule, ScheduleRunRecord, ScheduleScope, ScheduleStatus, Server, Service, User,
 };
@@ -188,6 +189,7 @@ pub async fn queue_run(schedule_id: u64) -> laravel::Result<()> {
             status: ScheduleStatus::Queued,
         })
         .await?;
+        listeners::schedule_changed(schedule_id).await;
         RunSchedule { schedule_id, run_id }.dispatch().await?;
 
         Ok(())
@@ -199,10 +201,11 @@ pub async fn queue_run(schedule_id: u64) -> laravel::Result<()> {
 /// nothing is active.
 pub async fn cancel_run(schedule_id: u64) -> laravel::Result<()> {
     db::transaction_with_attempts(3, async |_| {
+        let path = LogKind::Schedule.path(schedule_id);
         let cancelled = update!(Schedule::query()
             .filter(Schedule::id.eq(schedule_id) & Schedule::last_status.is_in(ScheduleStatus::ACTIVE)) {
             last_status: Some(ScheduleStatus::Cancelled),
-            last_output: Some("Cancelled."),
+            log_path: Some(path.as_str()),
             last_run_at: Some(laravel::now()),
             updated_at: laravel::now(),
         })
@@ -214,7 +217,10 @@ pub async fn cancel_run(schedule_id: u64) -> laravel::Result<()> {
                 "This schedule has no run to cancel.",
             ));
         }
-        finish_active_runs(schedule_id, ScheduleStatus::Cancelled, "Cancelled.").await
+        log_files::write(&path, "Cancelled.").await?;
+        finish_active_runs(schedule_id, ScheduleStatus::Cancelled, "Cancelled.").await?;
+        listeners::schedule_changed(schedule_id).await;
+        Ok(())
     })
     .await
 }

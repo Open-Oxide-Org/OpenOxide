@@ -374,10 +374,12 @@ pub async fn delete(
         .delete()
         .await?;
     // Before the agent goes: the other hosts have to drop this one, which no cascade tells them.
-    wireguard::forget_server(&server).await?;
+    // A host that is down would only make each remote step wait to fail.
+    let reachable = server.status != ServerStatus::Offline || agent_service::is_live(&server);
+    wireguard::forget_server(&server, reachable).await?;
     let name = server.name.clone();
     let server_id = server.id;
-    let cleanup = agent_removal::uninstall(&server, authorized_key(user, &server).await).await;
+    let cleanup = agent_removal::uninstall(&server, reachable, authorized_key(user, &server).await).await;
     server.delete().await?;
     registry.disconnect(server_id);
     log_cleanup::remove(logs).await;

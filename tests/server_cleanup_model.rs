@@ -104,8 +104,9 @@ async fn runs_are_finished_and_listed_newest_first(_app: Application) -> laravel
     assert_eq!(finished.trigger, CleanupTrigger::Manual);
     assert_eq!(finished.status, CleanupStatus::Failed);
     assert_eq!(finished.targets.0, CleanupTarget::all());
-    assert_eq!(finished.details.as_ref().unwrap().0["images"], 12);
-    assert_eq!(finished.error.as_deref(), Some("daemon unreachable"));
+    let log = finished.log().await;
+    assert_eq!(log.details.unwrap()["images"], 12);
+    assert_eq!(log.error.as_deref(), Some("daemon unreachable"));
     assert!(finished.finished_at.is_some());
     assert_eq!(list_runs_for_server(server.id, 1).await?.len(), 1);
     // A run of a server without saved settings does not create them.

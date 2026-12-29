@@ -8,6 +8,9 @@ export interface AgentMetrics {
     disk_total: number;
     load1: number;
     containers_running: number;
+    /** Pushed readings only: counters since boot, zero where they are not sampled. */
+    net_rx?: number;
+    net_tx?: number;
 }
 
 export interface AgentOverview {

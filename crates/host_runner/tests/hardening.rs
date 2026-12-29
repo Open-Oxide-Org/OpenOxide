@@ -160,6 +160,7 @@ fn an_upload_cut_off_by_a_stop_leaves_no_temporary_file() {
         let open = Open {
             protocol: PROTOCOL_VERSION,
             stream: StreamKind::UploadFile,
+            accept: Default::default(),
         };
         codec::write_message(&mut send, &open).await.unwrap();
         wire::write_header(&mut send, &header, header.total_size).await.unwrap();

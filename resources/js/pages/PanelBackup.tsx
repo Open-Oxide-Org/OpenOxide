@@ -33,6 +33,7 @@ interface Backup {
     include_app_key: boolean;
     last_status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | null;
     last_output: string | null;
+    last_output_start?: number;
     last_object_key: string | null;
     last_run_at: string | null;
 }
@@ -101,6 +102,7 @@ function StatusCard({ backup, destination }: { backup: Backup | null; destinatio
             </dl>
             {backup?.last_output && (
                 <pre className="mx-5 mb-5 max-h-48 overflow-auto rounded-md bg-muted p-3 font-mono text-xs break-words whitespace-pre-wrap">
+                    {backup.last_output_start ? '… earlier output is not shown\n' : ''}
                     {backup.last_output}
                 </pre>
             )}

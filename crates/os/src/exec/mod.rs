@@ -17,6 +17,7 @@ pub mod advertise_addr;
 pub mod agent;
 pub mod arg_builder;
 pub mod error;
+pub mod live;
 pub mod exec_local;
 pub mod exec_remote;
 pub mod script;

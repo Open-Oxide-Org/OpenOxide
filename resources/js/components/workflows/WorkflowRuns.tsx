@@ -1,6 +1,7 @@
 import { router } from '@inertiajs/react';
 import { Ban, History, ScrollText } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useWorkflowRunLog } from '../../hooks/useWorkflowRunLog';
 import { formatDuration, formatWhen, fullDate } from '../../lib/deployment-format';
 import { ClearFilters, FilterMenu, Toolbar, ToolbarSearch } from '../ListKit';
 import { DotLabel } from '../servers/swarmShared';
@@ -33,35 +34,6 @@ export function cancelRun(runId: number) {
     router.post(`/workflow-runs/${runId}/cancel`, {}, { preserveScroll: true, preserveState: true });
 }
 
-function useRunLog(run: WorkflowRun | undefined) {
-    const [output, setOutput] = useState('');
-    const id = run?.id;
-    const signature = run ? `${run.status}:${run.steps.map((step) => step.status).join()}` : '';
-
-    useEffect(() => {
-        setOutput('');
-    }, [id]);
-
-    useEffect(() => {
-        if (id === undefined) return;
-        let current = true;
-        const load = () =>
-            fetch(`/workflow-runs/${id}/log`, {
-                headers: { Accept: 'application/json' },
-                cache: 'no-store',
-            })
-                .then((response) => (response.ok ? response.json() : null))
-                .then((body: { output?: string } | null) => current && body && setOutput(body.output ?? ''))
-                .catch(() => undefined);
-        void load();
-        return () => {
-            current = false;
-        };
-    }, [id, signature]);
-
-    return output;
-}
-
 /** Searchable, filterable run history of one workflow; a run's output opens in a side sheet. */
 export function WorkflowRuns({ runs, nodeNames }: { runs: WorkflowRun[]; nodeNames: Record<string, string> }) {
     const [search, setSearch] = useState('');
@@ -78,7 +50,7 @@ export function WorkflowRuns({ runs, nodeNames }: { runs: WorkflowRun[]; nodeNam
     );
     const pagination = usePagination(filtered, 'workflow-runs', 25);
     const open = runs.find((run) => run.id === openId);
-    const output = useRunLog(open);
+    const { text: output, older } = useWorkflowRunLog(open);
 
     if (runs.length === 0) {
         return (
@@ -267,6 +239,7 @@ export function WorkflowRuns({ runs, nodeNames }: { runs: WorkflowRun[]; nodeNam
                             <LogViewer
                                 key={open.id}
                                 logs={output}
+                                older={older}
                                 live={isRunActive(open.status)}
                                 emptyText={isRunActive(open.status) ? 'Waiting for output...' : 'No output.'}
                                 className="flex-1"

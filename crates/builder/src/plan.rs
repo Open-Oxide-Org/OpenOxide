@@ -4,9 +4,9 @@
 //! and tested without a host, then run through any `CommandExecutor`. Fetching the source and
 //! running the image belong to the caller.
 
-use crate::lines::LineSplitter;
 use os::docker::BuildProgress;
 use os::exec::{ArgBuilder, CommandExecutor, ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent};
+use os::lines::LineSplitter;
 use platform::utils::setup::{HostTool, RAILPACK_VERSION};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

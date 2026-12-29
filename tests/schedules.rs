@@ -55,7 +55,7 @@ async fn user_can_manage_and_run_schedules(app: Application) -> laravel::Result<
 
     let ran = Schedule::find(schedule.id).await?.unwrap();
     assert_eq!(ran.last_status, Some(ScheduleStatus::Failed));
-    assert!(ran.last_output.as_deref().unwrap_or("").contains("SSH"));
+    assert!(ran.last_output().await.contains("SSH"));
 
     app.post(format!("/api/v1/schedules/{}/run", schedule.id))
         .header("authorization", bearer(&user).await?)
@@ -395,7 +395,7 @@ async fn a_schedule_without_a_server_never_runs(app: Application) -> laravel::Re
     app.job(job("current")).await.assert_succeeded();
     let ran = Schedule::find_or_fail(schedule.id).await?;
     assert_eq!(ran.last_status, Some(ScheduleStatus::Failed));
-    assert!(!ran.last_output.unwrap_or_default().contains("on-the-panel"));
+    assert!(!ran.last_output().await.contains("on-the-panel"));
     Ok(())
 }
 

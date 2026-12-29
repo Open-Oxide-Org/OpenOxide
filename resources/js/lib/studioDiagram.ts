@@ -1,4 +1,4 @@
-/** The whole schema as a graph for the studio's Diagram view, read in one query with one row per table. */
+/** The whole schema as a graph for the studio's Diagram view, read a page of tables at a time, one row per table. */
 import { type StudioEngine, sqlFamily } from './studioCompletion';
 import { type ColumnInfo, type IndexInfo, markKeys, PG_ACTIONS, type StudioRead } from './studioStructure';
 
@@ -52,7 +52,12 @@ export interface SchemaGraph {
 
 export type SqlDialect = ReturnType<typeof sqlFamily>;
 
-const POSTGRES = `SELECT n.nspname, c.relname,
+const POSTGRES_TABLES = `FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'f') AND NOT c.relispartition
+ AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'`;
+
+// The page is cut before the lookups run, so skipped tables cost nothing.
+const postgres = (page: string) => `SELECT c.nspname, c.relname,
  CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint END,
  (SELECT json_agg(json_build_array(a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull,
     (SELECT left(pg_catalog.pg_get_expr(d.adbin, d.adrelid), 80) FROM pg_catalog.pg_attrdef d WHERE d.adrelid = c.oid AND d.adnum = a.attnum)) ORDER BY a.attnum)
@@ -68,16 +73,19 @@ const POSTGRES = `SELECT n.nspname, c.relname,
     JOIN pg_catalog.pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = k.col
     JOIN pg_catalog.pg_attribute fa ON fa.attrelid = f.confrelid AND fa.attnum = k.ref
     WHERE f.conrelid = c.oid AND f.contype = 'f')
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE c.relkind IN ('r', 'p', 'f') AND NOT c.relispartition
- AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+FROM (SELECT c.oid, n.nspname, c.relname, c.reltuples ${POSTGRES_TABLES}
+ ORDER BY n.nspname, c.relname ${page}) c
 ORDER BY 1, 2`;
 
 const mysqlScope = (column: string) =>
     `(${column} = DATABASE() OR DATABASE() IS NULL AND ${column} NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys'))`;
 
-// JSON_ARRAYAGG keeps no order, so every member carries its ordinal.
-const MYSQL = `SELECT t.table_schema, t.table_name, t.table_rows, c.j, i.j, f.j
+const MYSQL_TABLES = `FROM information_schema.tables t
+WHERE t.table_type IN ('BASE TABLE', 'SYSTEM VERSIONED') AND ${mysqlScope('t.table_schema')}`;
+
+// JSON_ARRAYAGG keeps no order, so every member carries its ordinal. Only the outer rows are paged: joining
+// the page inside each aggregate keeps MariaDB from narrowing information_schema and is many times slower.
+const mysql = (page: string) => `SELECT t.table_schema, t.table_name, t.table_rows, c.j, i.j, f.j
 FROM information_schema.tables t
 LEFT JOIN (SELECT table_schema s, table_name n,
    JSON_ARRAYAGG(JSON_ARRAY(ordinal_position, column_name, column_type, is_nullable, LEFT(column_default, 80))) j
@@ -94,17 +102,28 @@ LEFT JOIN (SELECT k.table_schema s, k.table_name n, JSON_ARRAYAGG(JSON_ARRAY(k.o
    WHERE k.referenced_table_name IS NOT NULL AND ${mysqlScope('k.table_schema')} GROUP BY k.table_schema, k.table_name) f
  ON f.s = t.table_schema AND f.n = t.table_name
 WHERE t.table_type IN ('BASE TABLE', 'SYSTEM VERSIONED') AND ${mysqlScope('t.table_schema')}
-ORDER BY 1, 2`;
+ORDER BY 1, 2 ${page}`;
 
-const LIBSQL = `SELECT NULL, m.name, NULL,
+const LIBSQL_TABLES = `FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'`;
+
+const libsql = (page: string) => `SELECT NULL, m.name, NULL,
  (SELECT json_group_array(json_array(cid, name, type, "notnull", substr(dflt_value, 1, 80), pk)) FROM pragma_table_xinfo(m.name)),
  (SELECT json_group_array(json_array(x.seqno, l.name, l."unique", l.origin, x.name, l.partial))
     FROM pragma_index_list(m.name) AS l, pragma_index_info(l.name) AS x),
  (SELECT json_group_array(json_array(seq, id, "from", NULL, "table", "to", on_update, on_delete)) FROM pragma_foreign_key_list(m.name))
-FROM sqlite_master m WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite!_%' ESCAPE '!'
+FROM (SELECT name ${LIBSQL_TABLES} ORDER BY name ${page}) m
 ORDER BY m.name`;
 
-export const SCHEMA_GRAPH_QUERIES: Record<SqlDialect, string> = { postgres: POSTGRES, mysql: MYSQL, libsql: LIBSQL };
+/** Tables asked for at once: under the host's 1,000-row cap, older agents included. */
+export const SCHEMA_PAGE_TABLES = 500;
+
+const PAGES: Record<SqlDialect, (page: string) => string> = { postgres, mysql, libsql };
+const TABLES: Record<SqlDialect, string> = { postgres: POSTGRES_TABLES, mysql: MYSQL_TABLES, libsql: LIBSQL_TABLES };
+
+export const schemaGraphQuery = (dialect: SqlDialect, offset: number, limit = SCHEMA_PAGE_TABLES) =>
+    PAGES[dialect](`LIMIT ${limit} OFFSET ${offset}`);
+
+export const schemaCountQuery = (dialect: SqlDialect) => `SELECT COUNT(*) ${TABLES[dialect]}`;
 
 export const tableId = (schema: string | null, name: string) => JSON.stringify([schema, name]);
 
@@ -315,10 +334,51 @@ export function parseSchemaGraph(dialect: SqlDialect, rows: unknown[][], truncat
     return { tables, relations, truncated };
 }
 
-export async function loadSchemaGraph(engine: StudioEngine, read: StudioRead): Promise<SchemaGraph> {
+export interface SchemaProgress {
+    tables: number;
+    /** `null` when the database would not count them. */
+    total: number | null;
+}
+
+export interface SchemaLoad {
+    onProgress?: (progress: SchemaProgress) => void;
+    /** Once true, no further page is asked for. */
+    cancelled?: () => boolean;
+}
+
+export async function loadSchemaGraph(
+    engine: StudioEngine,
+    read: StudioRead,
+    { onProgress, cancelled }: SchemaLoad = {},
+): Promise<SchemaGraph> {
     const dialect = sqlFamily(engine);
-    const { rows, truncated } = await read(SCHEMA_GRAPH_QUERIES[dialect], 30);
-    return parseSchemaGraph(dialect, rows, truncated);
+    const total = await read(schemaCountQuery(dialect), 30).then(
+        ({ rows }) => Number(rows[0]?.[0] ?? NaN),
+        () => NaN,
+    );
+    const known = Number.isFinite(total) ? total : null;
+    onProgress?.({ tables: 0, total: known });
+
+    // Keyed by table, so one created mid-load cannot shift a page into repeating another.
+    const found = new Map<string, unknown[]>();
+    let size = SCHEMA_PAGE_TABLES;
+    let offset = 0;
+    let incomplete = false;
+    while (!cancelled?.()) {
+        const { rows, truncated } = await read(schemaGraphQuery(dialect, offset, size), 30);
+        for (const row of rows) found.set(tableId(optional(row[0]), text(row[1])), row);
+        offset += rows.length;
+        onProgress?.({ tables: found.size, total: known === null ? null : Math.max(known, found.size) });
+        // A short page is the last one, unless the byte cap cut it: then the rest follows in smaller pages.
+        if (rows.length < size && !truncated) break;
+        if (!rows.length) {
+            // Not even one table fits in a reply.
+            incomplete = true;
+            break;
+        }
+        if (truncated) size = rows.length;
+    }
+    return parseSchemaGraph(dialect, [...found.values()], incomplete);
 }
 
 /** The seed tables, and with `related` their direct foreign key neighbours, with the relations among those shown. */

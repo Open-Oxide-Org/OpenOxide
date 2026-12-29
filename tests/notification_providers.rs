@@ -336,6 +336,7 @@ fn channels_without_toggles_receive_everything_and_toggles_filter() {
             server_status: false,
             schedule_failure: false,
             certificate: false,
+            server_resources: false,
         }),
         ..Default::default()
     };

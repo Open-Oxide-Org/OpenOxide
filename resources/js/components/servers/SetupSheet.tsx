@@ -12,9 +12,11 @@ import { ConfirmDialog } from '../ListKit';
 import { LogViewer } from '../services/LogViewer';
 import { dotOption } from '../shared/OptionIcons';
 import { Button } from '../ui/button';
-import { DotLabel } from '../ui/dot-label';
+import { DOT_CLASS } from '../ui/dot-label';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
+import { useOlderLog } from '../../hooks/useOlderLog';
+import { useInvalidation, useLiveUpdates } from '../../hooks/useLiveUpdates';
 
 const MAX_RECONNECTS = 10;
 const HISTORY_POLL_MS = 3000;
@@ -31,39 +33,101 @@ interface SetupRun extends SetupSummary {
     message: string | null;
 }
 
-/** `logs` only reads, `ask` opens on the confirmation, `run` was already confirmed. */
+/** `logs` only reads, `ask` confirms before the sheet opens, `run` was already confirmed. */
 export interface SetupRequest {
     server: SetupServer;
     intent: 'logs' | 'ask' | 'run';
     key: number;
 }
 
+/** Cuts the job's completion sentence down to its facts; other wording passes through whole. */
+function setupFacts(message: string) {
+    const facts = message
+        .replace(/^Server setup complete \((.*)\)\.$/, '$1')
+        .replace(/Docker version ([^,]+)(, build [^,]+)?/, 'Docker $1')
+        .replace(/agent ([^\s+]+)\+\S+/, 'agent $1')
+        .replace(', see the log', ' (see the log)')
+        .split(', ')
+        .map((fact) => fact.charAt(0).toUpperCase() + fact.slice(1));
+    return { text: facts.join(' · '), tone: facts.some((fact) => / not /.test(fact)) ? 'warning' : 'success' } as const;
+}
+
+const confirmCopy = (server: SetupServer) => ({
+    title: `Set up ${server.name}?`,
+    description: `Installs Docker, Traefik and the OpenOxide host agent on ${server.username}@${server.host} over SSH.`,
+    confirmLabel: 'Run setup',
+    tone: 'default' as const,
+});
+
 export function SetupSheet({ request, onClose }: { request: SetupRequest | null; onClose: () => void }) {
     const shown = useRetained(request);
+    // A ref too: the dialog closes itself in the same tick it confirms.
+    const confirmedRef = useRef<number | null>(null);
+    const [confirmed, setConfirmed] = useState<number | null>(null);
+    const unconfirmed = shown?.intent === 'ask' && shown.key !== confirmed;
+    // Focus rests on the panel: the first field is the log search, which would raise a phone's keyboard.
+    const panel = useRef<HTMLDivElement>(null);
 
     return (
-        <Sheet
-            open={!!request}
-            onOpenChange={(open) => {
-                if (!open) onClose();
-            }}
-        >
-            <SheetContent side="right" className="overflow-hidden p-0 sm:data-[side=right]:max-w-[920px]">
-                {shown && <SetupRuns key={shown.key} server={shown.server} intent={shown.intent} />}
-            </SheetContent>
-        </Sheet>
+        <>
+            {shown && (
+                <ConfirmDialog
+                    open={!!request && unconfirmed}
+                    onClose={() => {
+                        if (confirmedRef.current !== shown.key) onClose();
+                    }}
+                    onConfirm={() => {
+                        confirmedRef.current = shown.key;
+                        setConfirmed(shown.key);
+                    }}
+                    {...confirmCopy(shown.server)}
+                />
+            )}
+            <Sheet
+                open={!!request && !unconfirmed}
+                onOpenChange={(open) => {
+                    if (!open) onClose();
+                }}
+            >
+                <SheetContent
+                    ref={panel}
+                    initialFocus={panel}
+                    side="right"
+                    className="overflow-hidden p-0 outline-none focus-visible:outline-none sm:data-[side=right]:max-w-[920px]"
+                >
+                    {shown && !unconfirmed && (
+                        <SetupRuns key={shown.key} server={shown.server} autoStart={shown.intent !== 'logs'} />
+                    )}
+                </SheetContent>
+            </Sheet>
+        </>
     );
 }
 
-const reloadServers = () => router.reload({ only: ['servers'] });
+const reloadServers = () => router.reload({ only: ['servers', 'server'] });
 
-function SetupRuns({ server, intent }: Omit<SetupRequest, 'key'>) {
+/** The closed picker shows only the label, so the start time is read from the open list. */
+function runOption(run: SetupRun) {
+    const { label, tone } = SETUP_STATUS[run.status];
+    const took = run.finished_at ? ` · ${formatDuration(run.created_at, run.finished_at)}` : '';
+    return {
+        ...dotOption(String(run.id), `#${run.id} · ${label}${took}`, tone, isSettingUp(run)),
+        detail: fullDate(run.created_at),
+    };
+}
+
+function SetupRuns({ server, autoStart }: { server: SetupServer; autoStart: boolean }) {
     const [runs, setRuns] = useState<SetupRun[] | null>(null);
     const [selected, setSelected] = useState<number | null>(null);
     const [logs, setLogs] = useState('');
+    const [logStart, setLogStart] = useState(0);
+    const { head, older } = useOlderLog(
+        selected === null ? null : `/servers/${server.id}/setup/log?setup=${selected}`,
+        logStart,
+    );
     const [problem, setProblem] = useState<string | null>(null);
-    const [confirming, setConfirming] = useState(intent === 'ask');
-    const [starting, setStarting] = useState(intent === 'run');
+    const [confirming, setConfirming] = useState(false);
+    const [starting, setStarting] = useState(autoStart);
     const opened = useRef(false);
 
     const run = runs?.find((r) => r.id === selected);
@@ -106,17 +170,25 @@ function SetupRuns({ server, intent }: Omit<SetupRequest, 'key'>) {
     useEffect(() => {
         if (opened.current) return;
         opened.current = true;
-        void (intent === 'run' ? start() : loadRuns());
-    }, [intent, start, loadRuns]);
+        void (autoStart ? start() : loadRuns());
+    }, [autoStart, start, loadRuns]);
 
+    const live = useLiveUpdates();
+    useInvalidation('servers', (event) => {
+        if (event.id === server.id) void loadRuns();
+    });
+    // Also reads once when the connection drops or returns, which catches up on anything missed.
     useEffect(() => {
         if (!running) return;
+        void loadRuns();
+        if (live) return;
         const timer = window.setInterval(() => void loadRuns(), HISTORY_POLL_MS);
         return () => window.clearInterval(timer);
-    }, [running, loadRuns]);
+    }, [running, live, loadRuns]);
 
     useEffect(() => {
         setLogs('');
+        setLogStart(0);
         if (selected === null) return;
 
         let source: EventSource;
@@ -128,11 +200,13 @@ function SetupRuns({ server, intent }: Omit<SetupRequest, 'key'>) {
             // A new stream replays the run from its start.
             source.onopen = () => {
                 setLogs('');
+                setLogStart(0);
                 setProblem(null);
             };
             source.addEventListener('log', (event) => {
                 attempts = 0;
-                const { text } = JSON.parse((event as MessageEvent).data) as { text?: string };
+                const { text, start } = JSON.parse((event as MessageEvent).data) as { text?: string; start?: number };
+                if (start !== undefined) setLogStart(start);
                 if (text) setLogs((prev) => prev + text);
             });
             source.addEventListener('done', () => {
@@ -164,58 +238,31 @@ function SetupRuns({ server, intent }: Omit<SetupRequest, 'key'>) {
         };
     }, [server.id, selected, loadRuns]);
 
-    const status = run && SETUP_STATUS[run.status];
-    const banner = problem ?? (run && !running ? run.message : null);
+    const failure = problem ?? (run?.status === 'failed' ? run.message : null);
+    const summary = run?.status === 'succeeded' && run.message ? setupFacts(run.message) : null;
     const askRun = () => setConfirming(true);
 
     return (
         <>
-            <SheetHeader className="gap-2.5 pr-14">
+            <SheetHeader className="gap-1.5 px-5 py-4 pr-14">
                 <SheetTitle>Setup — {server.name}</SheetTitle>
                 <SheetDescription className="font-mono">
                     {server.username}@{server.host}:{server.port}
                 </SheetDescription>
+                {summary && (
+                    <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
+                        <span
+                            aria-hidden
+                            className={cn('mt-[5px] size-1.5 shrink-0 rounded-full', DOT_CLASS[summary.tone])}
+                        />
+                        {summary.text}
+                    </p>
+                )}
             </SheetHeader>
 
-            {run && status && (
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-border px-5 py-2.5 text-xs text-muted-foreground">
-                    {runs && runs.length > 1 && (
-                        <SearchSelect
-                            aria-label="Setup run"
-                            className="w-full sm:w-72"
-                            searchPlaceholder="Search runs…"
-                            value={String(run.id)}
-                            onValueChange={(value) => setSelected(Number(value))}
-                            options={runs.map((r) =>
-                                dotOption(
-                                    String(r.id),
-                                    `#${r.id} · ${fullDate(r.created_at)}`,
-                                    SETUP_STATUS[r.status].tone,
-                                    isSettingUp(r),
-                                ),
-                            )}
-                        />
-                    )}
-                    <DotLabel tone={status.tone} pulse={running} className="text-foreground">
-                        {status.label}
-                    </DotLabel>
-                    <span>{fullDate(run.created_at)}</span>
-                    {run.finished_at && (
-                        <span className="tabular-nums">Took {formatDuration(run.created_at, run.finished_at)}</span>
-                    )}
-                </div>
-            )}
-
-            {banner && (
-                <div
-                    className={cn(
-                        'mx-5 my-3 rounded-lg border px-3 py-2 text-xs break-words',
-                        !problem && run?.status === 'succeeded'
-                            ? 'border-success-border bg-success-bg text-success'
-                            : 'border-danger-border bg-danger-bg text-danger',
-                    )}
-                >
-                    {banner}
+            {failure && (
+                <div className="max-h-32 shrink-0 overflow-y-auto border-b border-danger-border bg-danger-bg px-5 py-2 text-xs break-words text-danger">
+                    {failure}
                 </div>
             )}
 
@@ -228,24 +275,42 @@ function SetupRuns({ server, intent }: Omit<SetupRequest, 'key'>) {
                 </div>
             ) : (
                 <LogViewer
-                    logs={logs}
+                    logs={head + logs}
+                    older={older}
                     live={running}
                     className="flex-1"
+                    leading={
+                        run && (
+                            <SearchSelect
+                                aria-label="Setup run"
+                                variant="toolbar"
+                                active
+                                className="min-w-60 rounded-md tabular-nums [&>svg:last-child]:ml-auto"
+                                searchPlaceholder="Search runs…"
+                                value={String(run.id)}
+                                onValueChange={(value) => setSelected(Number(value))}
+                                options={(runs ?? []).map(runOption)}
+                            />
+                        )
+                    }
                     lineClassName={(line) => (line.trimStart().startsWith('==>') ? 'font-medium text-foreground' : '')}
                     emptyText={running || starting ? 'Waiting for SSH output...' : 'No log was saved for this run.'}
                     actions={
                         !busy &&
                         !starting && (
-                            <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                aria-label="Re-run setup"
-                                title="Re-run setup"
-                                onClick={askRun}
-                            >
-                                <RotateCcw className="size-3.5" />
-                            </Button>
+                            <>
+                                <span aria-hidden className="mx-1 h-4 w-px bg-border" />
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    aria-label="Re-run setup"
+                                    title="Re-run setup"
+                                    onClick={askRun}
+                                >
+                                    <RotateCcw className="size-3.5" />
+                                </Button>
+                            </>
                         )
                     }
                 />
@@ -258,10 +323,7 @@ function SetupRuns({ server, intent }: Omit<SetupRequest, 'key'>) {
                     setConfirming(false);
                     void start();
                 }}
-                title="Setup Server?"
-                description={`This installs Docker, Swarm and the tools OpenOxide needs on "${server.name}" over SSH.`}
-                confirmLabel="Setup Server"
-                tone="default"
+                {...confirmCopy(server)}
             />
         </>
     );

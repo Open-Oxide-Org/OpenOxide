@@ -9,10 +9,10 @@ use os::exec::{ExecError, ExecOutput, ExecResult};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-use super::execute::ensure_dir;
 use super::secrets::inline_secrets;
 use crate::jobs::deploy_log::DeployLog;
 use crate::models::{PatchOperation, ServicePatch};
+use host_tasks::ensure_dir;
 
 pub const MAX_PATCH_BYTES: usize = 256 * 1024;
 pub const MAX_SERVICE_PATCH_BYTES: usize = 1024 * 1024;

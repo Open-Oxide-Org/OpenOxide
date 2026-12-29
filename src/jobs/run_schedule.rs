@@ -1,23 +1,26 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use laravel::db;
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
 use os::OsCli;
 use os::docker::query::filter::{ContainerFilter, ContainerStatus};
-use os::exec::script::IntoCommand;
+use os::exec::live::line_buffered_script;
 use os::exec::{CommandExecutor, ExecError, ExecOutput, ExecResult};
 use tokio_util::sync::CancellationToken;
 
 use crate::actions::recovery;
 use crate::actions::schedules::{self, target_server};
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, RunLogSource};
+use crate::listeners;
 use crate::models::{
     InAppNotification, NotificationLevel, Schedule, ScheduleRunRecord, ScheduleScope, ScheduleStatus, Server, Service,
     ServiceKind, User,
 };
 use crate::services::deploy::swarm::task_location::{Cluster, is_running, runs_tasks, service_tasks, stack_of};
-use crate::services::log_files;
+use crate::services::live_log::LiveLog;
+use crate::services::log_files::{self, LogKind};
 use crate::services::notifications::{self, NotificationEvent};
 use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
@@ -131,10 +134,13 @@ impl RunSchedule {
             updated_at: laravel::now(),
         })
         .await?;
+        listeners::schedule_changed(self.schedule_id).await;
         let schedule = Schedule::query().find_or_fail(self.schedule_id).await?;
 
+        let live = live_log(&schedule, &self.run_id).await?;
+
         let outcome = tokio::select! {
-            outcome = Box::pin(run(&schedule, &self.run_id)) => outcome?,
+            outcome = Box::pin(run(&schedule, &self.run_id, &live)) => outcome?,
             never = recovery::run_heartbeat(&self.run_id) => match never {},
         };
         let Some(finished) = outcome else {
@@ -219,8 +225,30 @@ async fn server_executor(server: &Server) -> Result<CommandExecutor, String> {
     ServerExecutor::new(server)?.script_executor().await
 }
 
+/// The logs of the runs now starting, so their pages can read them before they end.
+async fn live_log(schedule: &Schedule, run_id: &str) -> laravel::Result<LiveLog> {
+    let records = ScheduleRunRecord::query()
+        .filter(ScheduleRunRecord::run_id.eq(run_id) & ScheduleRunRecord::status.eq(ScheduleStatus::Running))
+        .get()
+        .await?;
+    let mut paths = Vec::with_capacity(records.len());
+    for record in records {
+        let path = LogKind::ScheduleRun.path(record.id);
+        update!(ScheduleRunRecord::query().filter(ScheduleRunRecord::id.eq(record.id)) {
+            log_path: Some(path.as_str()),
+        })
+        .await?;
+        paths.push(path);
+    }
+    Ok(LiveLog {
+        paths,
+        notice: Some((schedule.user_id, RunLogSource::Schedule, schedule.id)),
+        indent: "",
+    })
+}
+
 /// `None` once cancelled.
-async fn run(schedule: &Schedule, run_id: &str) -> laravel::Result<Option<Finished>> {
+async fn run(schedule: &Schedule, run_id: &str, live: &LiveLog) -> laravel::Result<Option<Finished>> {
     let failed = |reason: String| Ok(Some(Finished::failed(reason)));
     let Some(server) = target_server(schedule).await? else {
         return failed("The schedule has no server to run on.".to_string());
@@ -242,7 +270,7 @@ async fn run(schedule: &Schedule, run_id: &str) -> laravel::Result<Option<Finish
         };
         let all = swarm && schedule.all_replicas;
         let finished = tokio::select! {
-            finished = run_on_targets(&targets, &service, target, schedule, run_id, all) => finished,
+            finished = run_on_targets(&targets, &service, target, schedule, run_id, all, live) => finished,
             () = cancelled(run_id) => {
                 for (_, executor) in &targets {
                     kill_in_container(executor, run_id).await;
@@ -271,7 +299,11 @@ async fn run(schedule: &Schedule, run_id: &str) -> laravel::Result<Option<Finish
     };
     let token = CancellationToken::new();
     let finished = tokio::select! {
-        result = script.execute_cancelled(&executor, &token) => Finished::from_exec(result),
+        result = live.follow(|sender| {
+            let (program, args) = line_buffered_script(script);
+            let (executor, token) = (&executor, &token);
+            async move { executor.run_stream_cancelled(program, args, sender, token).await }
+        }) => Finished::from_exec(result),
         () = cancelled(run_id) => {
             kill_on_host(&executor, &pid_file).await;
             return Ok(None);
@@ -331,10 +363,11 @@ async fn run_on_targets(
     schedule: &Schedule,
     run_id: &str,
     all_replicas: bool,
+    live: &LiveLog,
 ) -> Finished {
     let mut results = Vec::with_capacity(targets.len());
     for (node, executor) in targets {
-        let finished = run_in_containers(executor, service, target, schedule, run_id, all_replicas).await;
+        let finished = follow_containers(executor, service, target, schedule, run_id, all_replicas, live).await;
         results.push((node.clone(), finished));
     }
     if results.len() == 1 {
@@ -386,6 +419,19 @@ pub async fn run_in_containers(
     run_id: &str,
     all: bool,
 ) -> Finished {
+    let live = LiveLog::default();
+    follow_containers(executor, service, target, schedule, run_id, all, &live).await
+}
+
+async fn follow_containers(
+    executor: &CommandExecutor,
+    service: &Service,
+    target: &str,
+    schedule: &Schedule,
+    run_id: &str,
+    all: bool,
+    live: &LiveLog,
+) -> Finished {
     let docker = OsCli::new(executor).docker();
     let label = |key: &str, value: String| ContainerFilter::Label(key.into(), value);
     let containers = docker.containers();
@@ -415,13 +461,13 @@ pub async fn run_in_containers(
 
     let mut results = Vec::with_capacity(chosen.len());
     for container in chosen {
-        let finished = Finished::from_exec(
-            containers
-                .exec(&container.id)
-                .shell_kind(schedule.shell_type.into())
-                .run_tracked(run_marker(run_id), &schedule.command)
-                .await,
-        );
+        let exec = containers.exec(&container.id).shell_kind(schedule.shell_type.into());
+        let finished = Finished::from_exec(if live.paths.is_empty() {
+            exec.run_tracked(run_marker(run_id), &schedule.command).await
+        } else {
+            live.follow(|sender| exec.stream_tracked(run_marker(run_id), &schedule.command, sender))
+                .await
+        });
         results.push((container.id.chars().take(12).collect::<String>(), finished));
     }
     if results.len() == 1 {
@@ -433,15 +479,23 @@ pub async fn run_in_containers(
 /// Records the outcome unless the run was cancelled or a newer one has taken over the schedule.
 async fn record(job: &RunSchedule, finished: &Finished) -> laravel::Result<bool> {
     let output: String = finished.output.chars().take(MAX_OUTPUT_CHARS).collect();
-    let recorded = update!(Schedule::query().filter(
-        Schedule::id.eq(job.schedule_id)
-            & Schedule::run_id.eq(job.run_id.as_str())
-            & Schedule::last_status.is_in(ScheduleStatus::ACTIVE)
-    ) {
-        last_status: Some(finished.status),
-        last_output: Some(output.as_str()),
-        last_run_at: Some(laravel::now()),
-        updated_at: laravel::now(),
+    let path = LogKind::Schedule.path(job.schedule_id);
+    let recorded = db::transaction(async |_| {
+        let recorded = update!(Schedule::query().filter(
+            Schedule::id.eq(job.schedule_id)
+                & Schedule::run_id.eq(job.run_id.as_str())
+                & Schedule::last_status.is_in(ScheduleStatus::ACTIVE)
+        ) {
+            last_status: Some(finished.status),
+            log_path: Some(path.as_str()),
+            last_run_at: Some(laravel::now()),
+            updated_at: laravel::now(),
+        })
+        .await?;
+        if recorded > 0 {
+            log_files::write(&path, &output).await?;
+        }
+        Ok(recorded)
     })
     .await?;
     if recorded == 0 {
@@ -455,6 +509,8 @@ async fn record(job: &RunSchedule, finished: &Finished) -> laravel::Result<bool>
         .await?;
     let log: String = finished.output.chars().take(MAX_LOG_CHARS).collect();
     schedules::finish_runs(active, finished.status, finished.exit_code, &log).await?;
+    // After the runs close, so the page that reloads on this reads them finished.
+    listeners::schedule_changed(job.schedule_id).await;
 
     let oldest_kept = ScheduleRunRecord::query()
         .filter(ScheduleRunRecord::schedule_id.eq(job.schedule_id))

@@ -55,6 +55,7 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { DropdownMenuItem } from '../components/ui/dropdown';
 import { SshKeyIcon, sshKeyOption } from '../components/shared/ResourceIcons';
 import { allOption, dotOption, iconOption } from '../components/shared/OptionIcons';
+import { useLiveUpdates } from '../hooks/useLiveUpdates';
 
 const SERVER_STATUS = {
     online: { tone: 'success', label: 'Online' },
@@ -117,6 +118,7 @@ interface Server {
     swarm_role?: 'manager' | 'worker' | null;
     swarm_state?: string | null;
     latest_setup?: SetupSummary;
+    service_count?: number;
     cpu_percent: number | null;
     memory_percent: number | null;
     mem_used?: number | null;
@@ -176,11 +178,12 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
     const testHttp = useHttp();
 
     const [forceTarget, setForceTarget] = useState<Server | null>(null);
-    const requestDelete = (server: Server) =>
-        // A lost agent alone is no reason to skip the cleanup over SSH.
-        listed.find(({ id }) => id === server.id)?.status === 'offline'
-            ? setForceTarget(server)
-            : setDeleteTarget(server);
+    const requestDelete = (server: Server) => {
+        // The stored row, not the shown one: a lost agent alone is no reason to skip the cleanup over SSH.
+        const stored = listed.find(({ id }) => id === server.id) ?? server;
+        if (stored.status === 'offline' || stored.service_count) setForceTarget(stored);
+        else setDeleteTarget(server);
+    };
 
     // A refused delete offers to force it, whether it was asked for here or on the server page.
     const { blockedServer } = usePage<{ blockedServer: number | null }>().props;
@@ -196,22 +199,12 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
 
     // Cards of running setups catch up even with the sheet closed.
     const settingUp = listed.some((server) => isSettingUp(server.latest_setup));
+    const live = useLiveUpdates();
     useEffect(() => {
-        if (!settingUp) return;
+        if (live || !settingUp) return;
         const timer = window.setInterval(() => router.reload({ only: ['servers'] }), 5000);
         return () => window.clearInterval(timer);
-    }, [settingUp]);
-
-    // The server page links here to re-run the setup of one server.
-    useEffect(() => {
-        const params = new URLSearchParams(window.location.search);
-        const id = Number(params.get('setup'));
-        if (!id) return;
-        const target = listed.find((server) => server.id === id);
-        if (target) askSetup(target);
-        window.history.replaceState(window.history.state, '', '/servers');
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+    }, [settingUp, live]);
 
     const { data, setData, post, patch, processing, reset, errors } = useForm({
         name: '',
@@ -640,7 +633,9 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                                 {sshReady ? (
                                     <div className="flex items-start gap-2 rounded-lg border border-success-border bg-success-bg px-3 py-2.5 text-xs text-success">
                                         <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" />
-                                        <span>SSH connected. Run Setup Server to install Docker, Swarm and tools?</span>
+                                        <span>
+                                            SSH connected. Run setup to install Docker, Traefik and the host agent.
+                                        </span>
                                     </div>
                                 ) : (
                                     <>
@@ -662,11 +657,8 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                                     </>
                                 )}
                             </div>
-                            <SheetFooter className="justify-between">
-                                <Button type="button" variant="ghost" onClick={() => setSheetOpen(false)}>
-                                    {sshReady ? 'Skip for now' : 'Close'}
-                                </Button>
-                                {sshReady && (
+                            {sshReady && (
+                                <SheetFooter>
                                     <Button
                                         type="button"
                                         className="h-10 px-5"
@@ -675,10 +667,10 @@ function ServersPage({ servers: listed, sshKeys }: { servers: Server[]; sshKeys:
                                             openSetup(onboarding, 'run');
                                         }}
                                     >
-                                        <Wrench className="size-3.5" /> Setup Server
+                                        <Wrench className="size-3.5" /> Run setup
                                     </Button>
-                                )}
-                            </SheetFooter>
+                                </SheetFooter>
+                            )}
                         </>
                     ) : sshKeys.length === 0 && !editing?.is_local ? (
                         <div className="p-6">

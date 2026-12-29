@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { cn } from '../../../../lib/utils';
 import { LogViewer } from '../../../services/LogViewer';
 import { Button } from '../../../ui/button';
-import { useInspection } from '../../ServerSections';
+import { useTailedLogs } from './useTailedLogs';
 import { Segments } from '../FirewallControls';
 import {
     CopyJson,
@@ -15,8 +15,6 @@ import {
     useInspectJson,
 } from './InspectSheet';
 import type { ContainerLogs, DockerContainer } from './types';
-
-const LOG_LINES = 500;
 
 export type ContainerSheetTab = 'logs' | 'inspect';
 
@@ -86,13 +84,13 @@ function ContainerPanel({
                 />
                 {tab === 'inspect' && <CopyJson json={inspection.json} />}
             </DockerSheetHeader>
-            {tab === 'logs' ? <Logs url={`${url}/logs?tail=${LOG_LINES}`} /> : <InspectView inspection={inspection} />}
+            {tab === 'logs' ? <Logs url={`${url}/logs`} /> : <InspectView inspection={inspection} />}
         </>
     );
 }
 
 function Logs({ url }: { url: string }) {
-    const { result, loading, reload } = useInspection<ContainerLogs>(url, true);
+    const { result, loading, reload, older } = useTailedLogs<ContainerLogs>(url);
 
     if (result === null) return <Reading />;
     if (result.state === 'unavailable') {
@@ -102,6 +100,7 @@ function Logs({ url }: { url: string }) {
     return (
         <LogViewer
             logs={result.report.logs}
+            older={older(result.report.logs)}
             emptyText="This container has not written anything."
             className="min-h-0 flex-1"
             actions={

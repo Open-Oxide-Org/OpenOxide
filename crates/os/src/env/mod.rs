@@ -5,6 +5,7 @@ pub mod all;
 pub mod exists;
 pub mod get;
 pub mod locale;
+pub mod prompt;
 pub mod set;
 pub mod terminal;
 pub mod unset;

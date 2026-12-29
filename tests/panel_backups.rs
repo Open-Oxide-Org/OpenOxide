@@ -323,14 +323,14 @@ async fn an_encrypted_panel_backup_can_be_downloaded_and_opened(_app: Applicatio
         first.last_status,
         Some(ScheduleStatus::Succeeded),
         "{:?}",
-        first.last_output
+        first.last_output().await
     );
     let second = run(&mut backup, "panel-second").await?;
     assert_eq!(
         second.last_status,
         Some(ScheduleStatus::Succeeded),
         "{:?}",
-        second.last_output
+        second.last_output().await
     );
 
     let key = second.last_object_key.unwrap();
@@ -397,7 +397,7 @@ async fn a_failed_upload_is_recorded_without_secrets(_app: Application) -> larav
     let backup = run(&mut backup, "panel-unreachable").await?;
 
     assert_eq!(backup.last_status, Some(ScheduleStatus::Failed));
-    let output = backup.last_output.unwrap();
+    let output = backup.last_output().await;
     assert!(!output.contains("panel-secret-key"), "{output}");
     assert_eq!(backup.last_object_key, None);
     assert!(!Path::new("storage/app/panel-backups/panel-unreachable").exists());

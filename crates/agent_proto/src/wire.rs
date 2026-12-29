@@ -2,11 +2,15 @@
 //! followed by raw bytes, and replies ending in an explicit `End` so a cut stream is never
 //! mistaken for a finished one.
 
+use futures_core::Stream;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
 
-use crate::codec::{self, CodecError, FrameKind};
+use crate::codec::{self, CodecError, Encoding, FrameKind};
 use crate::status::Status;
 
 /// A message whose bulk bytes are sent raw instead of inside the JSON.
@@ -19,6 +23,20 @@ pub trait Body {
 }
 
 impl Body for () {}
+
+/// The items a host handler sends back.
+pub type Out<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+/// What the panel sends during a two-way call.
+pub struct Inbound<T>(pub mpsc::Receiver<T>);
+
+impl<T> Stream for Inbound<T> {
+    type Item = T;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        self.0.poll_recv(cx)
+    }
+}
 
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -87,12 +105,24 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize + Body,
 {
-    match message.body().filter(|(_, bytes)| !bytes.is_empty()) {
-        Some((kind, bytes)) => {
-            write_header(writer, message, bytes.len() as u64).await?;
-            codec::write_chunks(writer, kind, bytes).await
-        }
-        None => write_header(writer, message, 0).await,
+    write_item_as(writer, message, Encoding::Identity).await
+}
+
+/// [`write_item`] for a reply to a peer that asked for `encoding`.
+pub async fn write_item_as<W, T>(writer: &mut W, message: &T, encoding: Encoding) -> Result<(), CodecError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize + Body,
+{
+    let body = message.body().filter(|(_, bytes)| !bytes.is_empty());
+    let header = Outgoing {
+        message,
+        bytes: body.map_or(0, |(_, bytes)| bytes.len() as u64),
+    };
+    codec::write_message_as(writer, &header, encoding).await?;
+    match body {
+        Some((kind, bytes)) => codec::write_chunks_as(writer, kind, bytes, encoding).await,
+        None => Ok(()),
     }
 }
 

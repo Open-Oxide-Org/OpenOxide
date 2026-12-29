@@ -1,9 +1,7 @@
 use base64::Engine as _;
 use os::docker::DockerCli;
 
-use super::error::DeployError;
 use super::plan::ContainerPlan;
-use super::retry;
 use super::swarm::render::Mount;
 use crate::models::Service;
 
@@ -218,11 +216,10 @@ fn repository(image: &str) -> &str {
 }
 
 const PG_PARENT: &str = "/var/lib/postgresql";
-const PG_DATA: &str = "/var/lib/postgresql/data";
 
 /// `container` with its data directory mounted where its Postgres image keeps it.
 pub(super) async fn with_postgres_data(docker: &DockerCli, container: &ContainerPlan) -> Result<ContainerPlan, String> {
-    let path = postgres_data_path(docker, &container.image).await?;
+    let path = host_tasks::postgres_data_path(docker, &container.image).await?;
     let mut located = container.clone();
     if let Some((source, target)) = &mut located.mount {
         for mount in located.swarm.iter_mut().flat_map(|swarm| &mut swarm.mounts) {
@@ -239,48 +236,6 @@ pub(super) async fn with_postgres_data(docker: &DockerCli, container: &Container
         *target = path;
     }
     Ok(located)
-}
-
-/// The directory to persist for a Postgres image, from the `PGDATA` and `PG_MAJOR` it declares.
-/// Fails rather than guessing, as a wrong mount leaves the database in a throwaway volume.
-async fn postgres_data_path(docker: &DockerCli, image: &str) -> Result<String, String> {
-    let inspected = retry::transient(|| async { docker.image(image).inspect().await })
-        .await
-        .map_err(|source| DeployError::PostgresImage {
-            image: image.to_string(),
-            source,
-        })?;
-    let declared = |name: &str| {
-        inspected
-            .config
-            .env
-            .iter()
-            .find_map(|entry| entry.strip_prefix(name)?.strip_prefix('='))
-    };
-
-    if let Some(data) = declared("PGDATA").map(|data| data.trim_end_matches('/'))
-        && data.starts_with('/')
-    {
-        let within = |dir: &str| {
-            data.strip_prefix(dir)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
-        // The official image keeps its volume at `data` up to 17 and one level up from 18.
-        return Ok(match () {
-            () if within(PG_DATA) => PG_DATA,
-            () if within(PG_PARENT) => PG_PARENT,
-            () => data,
-        }
-        .to_string());
-    }
-    match declared("PG_MAJOR").and_then(|major| major.parse::<u32>().ok()) {
-        Some(18..) => Ok(PG_PARENT.to_string()),
-        Some(_) => Ok(PG_DATA.to_string()),
-        None => Err(format!(
-            "The image {image} declares neither PGDATA nor PG_MAJOR, so where it keeps its data is unknown. \
-             Nothing was started. Use an official-based Postgres image, or one that sets PGDATA."
-        )),
-    }
 }
 
 pub const SQLD_NODES: [&str; 3] = ["standalone", "primary", "replica"];

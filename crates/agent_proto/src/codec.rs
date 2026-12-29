@@ -1,14 +1,34 @@
 //! `[u8 kind][u32 len, big endian][payload]`. Control payloads are JSON; data payloads are raw bytes.
 
-use std::io;
+use std::io::{self, Read, Write};
 
-use serde::Serialize;
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const HEADER_LEN: usize = 5;
 pub const MAX_FRAME_LEN: usize = 1 << 20;
 pub const MAX_DATA_CHUNK: usize = 64 * 1024;
+/// Smaller payloads fit one packet as they are.
+pub const COMPRESS_MIN: usize = 512;
+/// Set on a frame's kind byte when its payload is deflated.
+const DEFLATED: u8 = 0x80;
+
+/// How the frames of a reply may be written. A panel asks for one in `Open`, so a peer that
+/// cannot inflate is never sent a deflated frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    #[default]
+    Identity,
+    Deflate,
+    /// One a newer peer has and this build does not know.
+    #[serde(other)]
+    Unknown,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -60,6 +80,8 @@ pub enum CodecError {
     UnexpectedKind(FrameKind),
     #[error("the stream ended")]
     Closed,
+    #[error("invalid deflated frame")]
+    Inflate,
     #[error("invalid control message: {0}")]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
@@ -70,13 +92,57 @@ pub async fn write_frame<W>(writer: &mut W, kind: FrameKind, payload: &[u8]) -> 
 where
     W: AsyncWrite + Unpin,
 {
+    write_frame_as(writer, kind, payload, Encoding::Identity).await
+}
+
+/// `None` when deflating would not make the payload smaller.
+fn deflate(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = DeflateEncoder::new(Vec::with_capacity(payload.len() / 2), Compression::fast());
+    encoder.write_all(payload).ok()?;
+    encoder.finish().ok().filter(|packed| packed.len() < payload.len())
+}
+
+/// Stops one byte past `limit`, so a small frame cannot expand without bound.
+fn inflate(kind: FrameKind, packed: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let limit = kind.max_len();
+    let mut payload = Vec::new();
+    DeflateDecoder::new(packed)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut payload)
+        .map_err(|_| CodecError::Inflate)?;
+    if payload.len() > limit {
+        return Err(CodecError::TooLarge {
+            kind,
+            len: payload.len(),
+        });
+    }
+    Ok(payload)
+}
+
+pub async fn write_frame_as<W>(
+    writer: &mut W,
+    kind: FrameKind,
+    payload: &[u8],
+    encoding: Encoding,
+) -> Result<(), CodecError>
+where
+    W: AsyncWrite + Unpin,
+{
     let len = payload.len();
     if len > kind.max_len() {
         return Err(CodecError::TooLarge { kind, len });
     }
+    let packed = match encoding {
+        Encoding::Deflate if len >= COMPRESS_MIN => deflate(payload),
+        _ => None,
+    };
+    let (tag, payload) = match &packed {
+        Some(packed) => (kind as u8 | DEFLATED, packed.as_slice()),
+        None => (kind as u8, payload),
+    };
     let mut header = [0; HEADER_LEN];
-    header[0] = kind as u8;
-    header[1..].copy_from_slice(&(len as u32).to_be_bytes());
+    header[0] = tag;
+    header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
     writer.write_all(&header).await?;
     writer.write_all(payload).await?;
     writer.flush().await?;
@@ -88,8 +154,20 @@ pub async fn write_chunks<W>(writer: &mut W, kind: FrameKind, bytes: &[u8]) -> R
 where
     W: AsyncWrite + Unpin,
 {
+    write_chunks_as(writer, kind, bytes, Encoding::Identity).await
+}
+
+pub async fn write_chunks_as<W>(
+    writer: &mut W,
+    kind: FrameKind,
+    bytes: &[u8],
+    encoding: Encoding,
+) -> Result<(), CodecError>
+where
+    W: AsyncWrite + Unpin,
+{
     for chunk in bytes.chunks(kind.max_len()) {
-        write_frame(writer, kind, chunk).await?;
+        write_frame_as(writer, kind, chunk, encoding).await?;
     }
     Ok(())
 }
@@ -105,13 +183,16 @@ where
         return Ok(None);
     }
     reader.read_exact(&mut header[1..]).await?;
-    let kind = FrameKind::try_from(header[0])?;
+    let kind = FrameKind::try_from(header[0] & !DEFLATED)?;
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     if len > kind.max_len() {
         return Err(CodecError::TooLarge { kind, len });
     }
     let mut payload = vec![0; len];
     reader.read_exact(&mut payload).await?;
+    if header[0] & DEFLATED != 0 {
+        payload = inflate(kind, &payload)?;
+    }
     Ok(Some(Frame { kind, payload }))
 }
 
@@ -123,6 +204,14 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
+    write_message_as(writer, message, Encoding::Identity).await
+}
+
+pub async fn write_message_as<W, T>(writer: &mut W, message: &T, encoding: Encoding) -> Result<(), CodecError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
     let bytes = serde_json::to_vec(message)?;
     let mut chunks = bytes.chunks(MAX_FRAME_LEN).peekable();
     while let Some(chunk) = chunks.next() {
@@ -130,7 +219,7 @@ where
             Some(_) => FrameKind::Part,
             None => FrameKind::Control,
         };
-        write_frame(writer, kind, chunk).await?;
+        write_frame_as(writer, kind, chunk, encoding).await?;
     }
     Ok(())
 }

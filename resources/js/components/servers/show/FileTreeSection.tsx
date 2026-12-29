@@ -33,7 +33,9 @@ import { cn } from '../../../lib/utils';
 import { ConfirmDialog, ToolbarButton, ToolbarSearch, useViewMode, ViewToggle } from '../../ListKit';
 import { ExplorerResizeHandle, useExplorerWidth } from '../../services/studio/explorerResize';
 import { ActionButton } from '../../services/studio/RowActions';
+import { TabBar } from '../../ui/tab-bar';
 import { TableEmpty } from '../../ui/table';
+import { DiskUsage } from './DiskUsage';
 import {
     baseName,
     type DirectoryListing,
@@ -85,7 +87,45 @@ export function FileTreeSection({
             />
         );
     }
-    return <FileManager key={serverId} api={api} place="server" active={active} />;
+    return <ServerFiles key={serverId} serverId={serverId} api={api} active={active} />;
+}
+
+const SERVER_VIEWS = [
+    { id: 'files', label: 'Files' },
+    { id: 'usage', label: 'Disk usage' },
+] as const;
+
+type ServerView = (typeof SERVER_VIEWS)[number]['id'];
+
+function ServerFiles({ serverId, api, active }: { serverId: number; api: FilesApi; active: boolean }) {
+    const [view, setView] = useState<ServerView>('files');
+    const [reveal, setReveal] = useState<{ path: string } | null>(null);
+    /** Mounted on first visit, then kept so its scans survive a look at the files. */
+    const [measured, setMeasured] = useState(false);
+    const select = (next: ServerView) => {
+        setView(next);
+        if (next === 'usage') setMeasured(true);
+    };
+
+    return (
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <TabBar size="sm" tabs={[...SERVER_VIEWS]} current={view} onSelect={select} />
+            <div className={view === 'files' ? 'contents' : 'hidden'}>
+                <FileManager api={api} place="server" active={active && view === 'files'} reveal={reveal} />
+            </div>
+            {measured && (
+                <div className={view === 'usage' ? 'contents' : 'hidden'}>
+                    <DiskUsage
+                        serverId={serverId}
+                        onBrowse={(path) => {
+                            setReveal({ path });
+                            setView('files');
+                        }}
+                    />
+                </div>
+            )}
+        </div>
+    );
 }
 
 /** Why a container's files cannot be shown at all, by the status the panel answered with. */
@@ -102,6 +142,7 @@ export function FileManager({
     active,
     leading,
     fullscreenState,
+    reveal,
 }: {
     api: FilesApi;
     place: FilesPlace;
@@ -110,6 +151,8 @@ export function FileManager({
     leading?: ReactNode;
     /** Held by a caller that swaps filesystems, so fullscreen outlasts the remount. */
     fullscreenState?: [boolean, Dispatch<SetStateAction<boolean>>];
+    /** A folder to jump to; a new object jumps again. */
+    reveal?: { path: string } | null;
 }) {
     const [current, setCurrent] = useState('/');
     /** A folder still being listed. The one on show stays, and stays usable, until it answers. */
@@ -197,6 +240,12 @@ export function FileManager({
         started.current = true;
         void open('/');
     }, [active, open]);
+
+    useEffect(() => {
+        if (!reveal) return;
+        started.current = true;
+        void open(reveal.path);
+    }, [reveal, open]);
 
     useEffect(() => {
         if (!fullscreen) return;

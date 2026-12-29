@@ -262,7 +262,7 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                         <div className="flex shrink-0 items-center gap-0.5">
                             <ModeToggle />
                             <AppearanceButton onClick={() => setAppearanceOpen(true)} />
-                            <NotificationInbox />
+                            <NotificationInbox live={realtimeConnected} />
                             <DropdownMenu>
                                 <DropdownMenuTrigger
                                     aria-label="Open user menu"

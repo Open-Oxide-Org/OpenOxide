@@ -27,13 +27,18 @@ pub async fn show(
 ) -> laravel::Result<Json<Snapshot<FirewallReport>>> {
     user.authorize(ServerPolicy::view, &server).await?;
 
+    let administers = user.can(ServerPolicy::administer, &server).await?;
     let inspected = snapshot::read(server.id, Kind::Firewall, reread.forced(), move || {
         let server = server.clone();
         async move { server::inspection::firewall(&server).await }
     })
     .await?;
 
-    Ok(Json(inspected))
+    // The cache is shared by everyone who views the server, so owners are dropped on the way out.
+    Ok(Json(match administers {
+        true => inspected,
+        false => inspected.map(FirewallReport::without_process_owners),
+    }))
 }
 
 pub async fn update(

@@ -3,6 +3,8 @@ pub mod db_metrics;
 pub mod db_studio;
 mod detached;
 pub mod hash;
+mod host_files;
+mod host_reads;
 pub mod identity;
 pub mod link;
 pub mod metrics;

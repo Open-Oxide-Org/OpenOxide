@@ -1,6 +1,7 @@
 //! The Advanced tab's settings, turned into what a deployment applies.
 
-use os::docker::core::{Memory, Mount, Port};
+pub use host_tasks::{Healthcheck, RuntimeOptions};
+use os::docker::core::{Mount, Port};
 use os::docker::handles::RestartPolicy;
 
 use super::engine::{Engine, Sqld};
@@ -14,32 +15,6 @@ use crate::models::{Service, ServiceKind, ServiceMount, ServicePort};
 
 pub const RESTART_POLICIES: [&str; 4] = ["unless-stopped", "always", "on-failure", "no"];
 pub const LOG_DRIVERS: [&str; 5] = ["json-file", "local", "journald", "syslog", "none"];
-
-/// `docker run` settings beyond what every container gets.
-#[derive(Clone, Debug, Default)]
-pub struct RuntimeOptions {
-    pub ports: Vec<Port>,
-    pub mounts: Vec<Mount>,
-    /// A volume or bind mount, whose data two containers must not open at once.
-    pub stateful: bool,
-    /// Host path and content, written before the container starts.
-    pub files: Vec<(String, String)>,
-    pub restart: Option<RestartPolicy>,
-    pub stop_timeout: Option<u32>,
-    pub log_driver: Option<String>,
-    pub labels: Vec<(String, String)>,
-    pub healthcheck: Option<Healthcheck>,
-    pub memory_reservation: Option<Memory>,
-    pub networks: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Healthcheck {
-    pub command: String,
-    pub interval: u32,
-    pub timeout: u32,
-    pub retries: u32,
-}
 
 /// `KEY=value` per line. The panel's own labels cannot be replaced.
 pub fn parse_labels(text: &str) -> Result<Vec<(String, String)>, String> {

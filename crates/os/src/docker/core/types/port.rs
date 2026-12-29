@@ -1,7 +1,7 @@
 use std::fmt;
 
 /// Network protocol for port bindings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Protocol {
     #[default]
     Tcp,
@@ -28,7 +28,7 @@ impl fmt::Display for Protocol {
 /// assert_eq!(Port::udp(53, 53).to_string(), "53:53/udp");
 /// assert_eq!(Port::tcp(80, 80).host_ip("0.0.0.0").to_string(), "0.0.0.0:80:80/tcp");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Port {
     pub host_ip: Option<String>,
     pub host: u16,

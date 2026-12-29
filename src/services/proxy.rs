@@ -1,15 +1,18 @@
 use std::path::Path;
 use std::time::Duration;
 
+use agent_proto::message::Capability;
+use agent_proto::rpc::{HostFileChange, HostFileOp, HostFileRead};
+use host_tasks::{HostTask, ReplaceProxyContainer, Secret, WriteProxyRoute};
 use laravel::model::update;
 use os::OsCli;
 use os::docker::core::types::NodeRole;
 use os::docker::core::{Mount, Port};
-use os::docker::error::is_already_exists;
 use os::docker::handles::RestartPolicy;
 use os::docker::query::filter::{ContainerFilter, TaskDesiredState, TaskFilter};
 use os::docker::{DockerCli, TaskState};
 use os::exec::{ExecError, ExecStreamEvent};
+use os::network::listening::{ListeningSocket, SocketProtocol};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
@@ -19,12 +22,19 @@ use crate::services::agent::types::{
     TRAEFIK_NETWORK, parse_traefik_routes, render_legacy_traefik_config, render_traefik_config,
 };
 use crate::services::server::executor::{Route, ServerExecutor};
+use crate::services::server::host_files;
+use crate::services::server::tasks;
 use crate::services::swarm;
 use crate::services::swarm::stacks::{
     EDGE_NODE_LABEL, TRAEFIK_SERVICE, TRAEFIK_STACK, assert_host_ports, render_traefik_stack, stack_file,
 };
 
 const HOST_TIMEOUT: Duration = Duration::from_secs(20);
+/// The most of one proxy file that is opened.
+const VIEW_BYTES: u64 = 2 << 20;
+const LOG_LINES: usize = 2000;
+const CONFIG_MODE: u32 = 0o644;
+const ACME_MODE: u32 = 0o600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyLifecycle {
@@ -141,17 +151,57 @@ pub async fn create_directory(server: &Server, relative_path: &str) -> Result<St
 
 /// Replaces a file the panel generates under `dynamic/`, which Traefik reloads by itself.
 pub(crate) async fn write_dynamic(executor: &ServerExecutor, name: &str, content: &str) -> Result<(), String> {
+    if write_route_on_host(executor, name, Some(content)).await? {
+        return Ok(());
+    }
+    let ops = vec![mkdir("dynamic"), write_op(&format!("dynamic/{name}"), content, false)];
+    if let Some(changes) = host_files::apply(executor, TRAEFIK_HOST_DIR, ops).await {
+        return changes.map(drop);
+    }
     let dir = format!("{TRAEFIK_HOST_DIR}/dynamic");
     create_dir(executor, &dir).await?;
     replace_file(executor, &format!("{dir}/{name}"), content).await
 }
 
 pub(crate) async fn remove_dynamic(executor: &ServerExecutor, name: &str) -> Result<(), String> {
+    if write_route_on_host(executor, name, None).await? {
+        return Ok(());
+    }
+    let delete = vec![HostFileOp::Delete {
+        path: format!("dynamic/{name}"),
+    }];
+    if let Some(changes) = host_files::apply(executor, TRAEFIK_HOST_DIR, delete).await {
+        return changes.map(drop);
+    }
     let path = format!("{TRAEFIK_HOST_DIR}/dynamic/{name}");
     if exists(executor, &path).await? {
         delete_host_file(executor, &path).await?;
     }
     Ok(())
+}
+
+/// Hands the route change to the host's agent. `false` when it takes no tasks and nothing was done.
+/// The config holds password hashes, so it never goes through the mailbox.
+async fn write_route_on_host(executor: &ServerExecutor, name: &str, content: Option<&str>) -> Result<bool, String> {
+    let task = WriteProxyRoute {
+        dir: format!("{TRAEFIK_HOST_DIR}/dynamic"),
+        file: name.to_string(),
+        config: content.map(Secret::new),
+    };
+    on_host(executor, task.into()).await
+}
+
+async fn on_host(executor: &ServerExecutor, task: HostTask) -> Result<bool, String> {
+    let takes_tasks = executor.route() == Route::Agent
+        && executor
+            .agent_client()
+            .await
+            .is_some_and(|client| client.has(Capability::Script));
+    if !takes_tasks {
+        return Ok(false);
+    }
+    let done = tasks::on_host(executor, &task, laravel::str::random(32), &mut |_| {}).await?;
+    Ok(done.is_some())
 }
 
 /// Removes a user-editable YAML file; the static `traefik.yml` is never deletable.
@@ -161,6 +211,13 @@ pub async fn delete_file(server: &Server, relative_path: &str) -> Result<String,
         return Err("traefik.yml is the proxy's static config and cannot be deleted.".to_string());
     }
     let executor = ServerExecutor::new(server)?;
+    let delete = vec![HostFileOp::Delete { path: clean.clone() }];
+    if let Some(changes) = host_files::apply(&executor, TRAEFIK_HOST_DIR, delete).await {
+        return match changes?.first() {
+            Some(HostFileChange::Unchanged) => Err(format!("{clean} does not exist.")),
+            _ => Ok(clean),
+        };
+    }
     let full_path = format!("{TRAEFIK_HOST_DIR}/{clean}");
     if !exists(&executor, &full_path).await? {
         return Err(format!("{clean} does not exist."));
@@ -171,6 +228,38 @@ pub async fn delete_file(server: &Server, relative_path: &str) -> Result<String,
 
 pub async fn list_files(server: &Server) -> Result<Vec<TraefikFileTreeNode>, String> {
     let executor = ServerExecutor::new(server)?;
+    let entries = match host_files::tree(&executor, TRAEFIK_HOST_DIR, 3).await {
+        Some(entries) => entries?
+            .into_iter()
+            .map(|entry| TreeEntry {
+                path: entry.path,
+                is_directory: entry.is_directory,
+                size: entry.size,
+                modified_at: entry.modified_at,
+            })
+            .collect(),
+        None => find_entries(&executor).await?,
+    };
+    let entries: Vec<TreeEntry> = entries
+        .into_iter()
+        .filter(|entry| {
+            if entry.is_directory {
+                sanitize_traefik_directory(&entry.path).is_ok()
+            } else {
+                sanitize_traefik_path(&entry.path, false).is_ok()
+            }
+        })
+        .collect();
+
+    let mut tree = build_file_tree(entries);
+    if !tree.iter().any(|node| node.name == "dynamic") {
+        tree.insert(0, directory_node("dynamic", "dynamic"));
+    }
+    Ok(tree)
+}
+
+/// The same listing through `find`, for servers whose host has no tree call.
+async fn find_entries(executor: &ServerExecutor) -> Result<Vec<TreeEntry>, String> {
     let exists = executor
         .exec("test", &["-d", TRAEFIK_HOST_DIR], b"", Duration::from_secs(20))
         .await?;
@@ -214,7 +303,7 @@ pub async fn list_files(server: &Server) -> Result<Vec<TraefikFileTreeNode>, Str
         "{}",
         "+",
     ];
-    let stdout = host_tool(&executor, "find", &find).await?;
+    let stdout = host_tool(executor, "find", &find).await?;
     let prefix = format!("{TRAEFIK_HOST_DIR}/");
     let mut entries: Vec<TreeEntry> = Vec::new();
 
@@ -225,14 +314,6 @@ pub async fn list_files(server: &Server) -> Result<Vec<TraefikFileTreeNode>, Str
         let Some(rel) = full_path.strip_prefix(&prefix) else {
             continue;
         };
-        let accessible = if is_directory {
-            sanitize_traefik_directory(rel).is_ok()
-        } else {
-            sanitize_traefik_path(rel, false).is_ok()
-        };
-        if !accessible {
-            continue;
-        }
         let size = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let modified_at = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         entries.push(TreeEntry {
@@ -242,12 +323,7 @@ pub async fn list_files(server: &Server) -> Result<Vec<TraefikFileTreeNode>, Str
             modified_at,
         });
     }
-
-    let mut tree = build_file_tree(entries);
-    if !tree.iter().any(|node| node.name == "dynamic") {
-        tree.insert(0, directory_node("dynamic", "dynamic"));
-    }
-    Ok(tree)
+    Ok(entries)
 }
 
 pub async fn read_file(server: &Server, relative_path: &str) -> Result<TraefikFileContent, String> {
@@ -255,7 +331,26 @@ pub async fn read_file(server: &Server, relative_path: &str) -> Result<TraefikFi
     let executor = ServerExecutor::new(server)?;
     let full_path = format!("{TRAEFIK_HOST_DIR}/{clean}");
     // Access logs grow without bound, so only their tail is shown.
-    let content = if clean.ends_with(".log") {
+    let read = HostFileRead {
+        path: clean.clone(),
+        max_bytes: VIEW_BYTES,
+        from_end: clean.ends_with(".log"),
+        ..Default::default()
+    };
+    let content = if let Some(content) = host_files::read(&executor, TRAEFIK_HOST_DIR, vec![read]).await {
+        let content = content?;
+        let Some((info, bytes)) = content.entries().next().filter(|(info, _)| info.found) else {
+            return Err(format!("{clean} does not exist."));
+        };
+        let text = String::from_utf8_lossy(bytes);
+        if clean.ends_with(".log") {
+            last_lines(&text, LOG_LINES)
+        } else if info.truncated {
+            return Err(format!("{clean} is too large to open."));
+        } else {
+            text.into_owned()
+        }
+    } else if clean.ends_with(".log") {
         host_tool(&executor, "tail", &["-n", "2000", &full_path]).await?
     } else {
         read_host_file(&executor, &full_path).await?
@@ -280,6 +375,16 @@ pub async fn write_file(
     }
     let executor = ServerExecutor::new(server)?;
     let full_path = format!("{TRAEFIK_HOST_DIR}/{clean}");
+    // Input trimming strips the final newline.
+    let text = format!("{}\n", content.trim_end());
+    let parents = clean.rsplit_once('/').map_or("", |(parents, _)| parents);
+    let ops = vec![mkdir(parents), write_op(&clean, &text, create_only)];
+    if let Some(changes) = host_files::apply(&executor, TRAEFIK_HOST_DIR, ops).await {
+        return match changes?.last() {
+            Some(HostFileChange::Exists) => Err(format!("{clean} already exists.")),
+            _ => Ok(()),
+        };
+    }
     if create_only && exists(&executor, &full_path).await? {
         return Err(format!("{clean} already exists."));
     }
@@ -289,14 +394,33 @@ pub async fn write_file(
         .unwrap_or_else(|| TRAEFIK_HOST_DIR.to_string());
 
     create_dir(&executor, &parent_dir).await?;
-    // Input trimming strips the final newline.
-    replace_file(&executor, &full_path, &format!("{}\n", content.trim_end())).await
+    replace_file(&executor, &full_path, &text).await
 }
 
 fn validate_yaml(content: &str) -> Result<(), String> {
     serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content)
         .map(drop)
         .map_err(|error| format!("Invalid YAML: {error}"))
+}
+
+fn mkdir(path: &str) -> HostFileOp {
+    HostFileOp::Mkdir { path: path.to_string() }
+}
+
+/// An atomic write that keeps the previous version as `<file>.bak`.
+fn write_op(path: &str, content: &str, create_only: bool) -> HostFileOp {
+    HostFileOp::Write {
+        path: path.to_string(),
+        content: content.to_string(),
+        mode: CONFIG_MODE,
+        backup: true,
+        create_only,
+    }
+}
+
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    lines[lines.len().saturating_sub(count)..].concat()
 }
 
 async fn exists(executor: &ServerExecutor, path: &str) -> Result<bool, String> {
@@ -623,11 +747,19 @@ async fn has_outdated_config(server: &Server) -> Result<bool, String> {
         return Ok(false);
     }
     let executor = ServerExecutor::new(server)?;
-    let path = format!("{TRAEFIK_HOST_DIR}/traefik.yml");
-    if !exists(&executor, &path).await? {
-        return Ok(false);
-    }
-    let content = read_host_file(&executor, &path).await?;
+    let read = vec![host_files::whole("traefik.yml", VIEW_BYTES)];
+    let content = if let Some(content) = host_files::read(&executor, TRAEFIK_HOST_DIR, read).await {
+        match content?.entries().next() {
+            Some((info, bytes)) if info.found => String::from_utf8_lossy(bytes).into_owned(),
+            _ => return Ok(false),
+        }
+    } else {
+        let path = format!("{TRAEFIK_HOST_DIR}/traefik.yml");
+        if !exists(&executor, &path).await? {
+            return Ok(false);
+        }
+        read_host_file(&executor, &path).await?
+    };
     let (email, https) = (server.proxy_acme_email.as_deref(), server.proxy_https_enabled);
     let swarm = server.traefik_swarm_provider();
     Ok(
@@ -640,17 +772,7 @@ async fn has_outdated_config(server: &Server) -> Result<bool, String> {
 }
 
 pub(crate) async fn ensure_network(docker: &DockerCli) -> Result<(), String> {
-    let networks = docker.networks();
-    match networks.inspect_cmd(TRAEFIK_NETWORK).run().await {
-        Ok(_) => Ok(()),
-        Err(ExecError::CommandFailed { .. }) => match networks.create(TRAEFIK_NETWORK).run().await {
-            Ok(_) => Ok(()),
-            // A concurrent deployment created it between the inspect and the create.
-            Err(error) if is_already_exists(&error) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        },
-        Err(error) => Err(error.to_string()),
-    }
+    host_tasks::ensure_network(docker, TRAEFIK_NETWORK).await
 }
 
 pub async fn apply(
@@ -688,6 +810,25 @@ async fn stage_host_files(executor: &ServerExecutor, config_content: &str) -> Re
     let acme_path = format!("{TRAEFIK_HOST_DIR}/acme.json");
     let dynamic_dir = format!("{TRAEFIK_HOST_DIR}/dynamic");
     ensure_network(&executor.docker(Duration::from_secs(30))).await?;
+    let ops = vec![
+        mkdir("dynamic"),
+        mkdir("logs"),
+        HostFileOp::Write {
+            path: "dynamic/middlewares.yml".to_string(),
+            content: platform::utils::setup::traefik::default_middlewares(),
+            mode: CONFIG_MODE,
+            backup: false,
+            create_only: true,
+        },
+        write_op("traefik.yml", config_content, false),
+        HostFileOp::Touch {
+            path: "acme.json".to_string(),
+            mode: ACME_MODE,
+        },
+    ];
+    if let Some(changes) = host_files::apply(executor, TRAEFIK_HOST_DIR, ops).await {
+        return changes.map(drop);
+    }
     create_dir(executor, &dynamic_dir).await?;
     let middlewares_path = format!("{dynamic_dir}/middlewares.yml");
     if !exists(executor, &middlewares_path).await? {
@@ -703,6 +844,27 @@ async fn stage_host_files(executor: &ServerExecutor, config_content: &str) -> Re
     in_traefik_image(executor, "touch", &[&acme_path]).await?;
     in_traefik_image(executor, "chmod", &["600", &acme_path]).await?;
     Ok(())
+}
+
+/// Runs on the host when its agent can, so that a dropped link cannot leave it without a proxy.
+async fn replace_container(executor: &ServerExecutor, swarm: bool) -> Result<(), String> {
+    let task = HostTask::from(ReplaceProxyContainer {
+        name: TRAEFIK_CONTAINER.to_string(),
+        image: TRAEFIK_IMAGE.to_string(),
+        network: TRAEFIK_NETWORK.to_string(),
+        ports: vec![Port::tcp(80, 80), Port::tcp(443, 443)],
+        mounts: vec![
+            Mount::bind_ro("/var/run/docker.sock", "/var/run/docker.sock"),
+            Mount::bind(TRAEFIK_HOST_DIR, TRAEFIK_CONTAINER_DIR),
+        ],
+        restart: RestartPolicy::UnlessStopped,
+        extra_network: swarm.then(|| SWARM_NETWORK.to_string()),
+    });
+    if on_host(executor, task.clone()).await? {
+        return Ok(());
+    }
+    let commands = executor.builders(Duration::from_secs(90));
+    tasks::from_here(&commands, task, &mut |_| {}).await.map(drop)
 }
 
 /// A missing container is the normal first-run case, so a failed `rm` is not an error.
@@ -734,30 +896,7 @@ async fn apply_container(
     if swarm {
         swarm::ensure_overlay_networks(&executor.docker(Duration::from_secs(60))).await?;
     }
-    remove_container(&executor).await?;
-    let docker = executor.docker(Duration::from_secs(90));
-    docker
-        .containers()
-        .create(TRAEFIK_IMAGE)
-        .detach()
-        .name(TRAEFIK_CONTAINER)
-        .restart(RestartPolicy::UnlessStopped)
-        .network(TRAEFIK_NETWORK)
-        .publish(Port::tcp(80, 80))
-        .publish(Port::tcp(443, 443))
-        .mount(Mount::bind_ro("/var/run/docker.sock", "/var/run/docker.sock"))
-        .mount(Mount::bind(TRAEFIK_HOST_DIR, TRAEFIK_CONTAINER_DIR))
-        .run()
-        .await
-        .map_err(|error| error.to_string())?;
-    if swarm {
-        docker
-            .networks()
-            .connect(SWARM_NETWORK, TRAEFIK_CONTAINER)
-            .run()
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    replace_container(&executor, swarm).await?;
 
     Ok(match executor.route() {
         Route::Agent => "Traefik applied via the agent host.",
@@ -863,6 +1002,11 @@ async fn edge_labelled(docker: &DockerCli, status: &swarm::SwarmStatus) -> bool 
 /// A port 80 or 443 listener left on the host once the old container is gone. `None` when none is
 /// found or the host does not allow looking.
 async fn ports_in_use(executor: &ServerExecutor) -> Option<u16> {
+    // The agent host does not run `ss` as a command, so it reads its own sockets.
+    let sockets = executor.typed(async |client| client.list_listening_sockets().await);
+    if let Some(Ok(list)) = tokio::time::timeout(HOST_TIMEOUT, sockets).await.ok()? {
+        return web_port_taken(&list.sockets);
+    }
     let builders = executor.builders(Duration::from_secs(20));
     let listening = OsCli::new(&builders)
         .network()
@@ -880,6 +1024,15 @@ async fn ports_in_use(executor: &ServerExecutor) -> Option<u16> {
             "443" => Some(443),
             _ => None,
         })
+}
+
+/// The first of the proxy's TCP ports that something already listens on.
+fn web_port_taken(sockets: &[ListeningSocket]) -> Option<u16> {
+    sockets
+        .iter()
+        .filter(|socket| socket.protocol == SocketProtocol::Tcp)
+        .map(|socket| socket.port)
+        .find(|port| matches!(port, 80 | 443))
 }
 
 async fn stage_stack_file(executor: &ServerExecutor, content: &str) -> Result<(), String> {
@@ -1043,3 +1196,7 @@ fn slug(name: &str) -> String {
         .collect::<Vec<_>>()
         .join("-")
 }
+
+#[cfg(test)]
+#[path = "proxy_test.rs"]
+mod tests;

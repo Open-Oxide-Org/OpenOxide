@@ -11,6 +11,13 @@ pub enum UnitProperty {
     SubState,
     Result,
     ExecMainStatus,
+    Id,
+    Names,
+    Description,
+    UnitFileState,
+    MemoryCurrent,
+    NRestarts,
+    ActiveEnterTimestampMonotonic,
 }
 
 impl UnitProperty {
@@ -21,6 +28,13 @@ impl UnitProperty {
             Self::SubState => "SubState",
             Self::Result => "Result",
             Self::ExecMainStatus => "ExecMainStatus",
+            Self::Id => "Id",
+            Self::Names => "Names",
+            Self::Description => "Description",
+            Self::UnitFileState => "UnitFileState",
+            Self::MemoryCurrent => "MemoryCurrent",
+            Self::NRestarts => "NRestarts",
+            Self::ActiveEnterTimestampMonotonic => "ActiveEnterTimestampMonotonic",
         }
     }
 }
@@ -79,6 +93,17 @@ impl<'a> ServiceShowBuilder<'a> {
             executor,
             args: vec!["show".into(), format!("--property={}", names.join(",")), name],
         }
+    }
+
+    pub(crate) fn show_units(
+        executor: &'a CommandExecutor,
+        names: &[super::UnitName],
+        properties: &[UnitProperty],
+    ) -> Self {
+        let properties: Vec<&str> = properties.iter().map(|property| property.name()).collect();
+        let mut args = vec!["show".into(), format!("--property={}", properties.join(","))];
+        args.extend(names.iter().map(|name| name.as_str().to_string()));
+        Self { executor, args }
     }
 
     pub(crate) fn reset_failed(executor: &'a CommandExecutor, name: String) -> Self {

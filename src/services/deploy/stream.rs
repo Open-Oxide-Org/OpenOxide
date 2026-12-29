@@ -10,7 +10,7 @@ use os::exec::{CommandExecutor, ExecError, ExecExitStatus, ExecResult, ExecStrea
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::jobs::deploy_log::DeployLog;
+use crate::jobs::deploy_log::{DeployLog, FLUSH_EVERY};
 
 const ERROR_TAIL_LINES: usize = 40;
 /// An idle limit that never comes.
@@ -59,6 +59,11 @@ where
             () = &mut quiet, if status.is_none() => {
                 return Err(ExecError::Timeout { seconds: idle.as_secs() });
             }
+            // A command that goes silent must not hold back the lines it already printed.
+            () = tokio::time::sleep(FLUSH_EVERY), if log.has_unflushed() => {
+                log.flush_lines().await;
+                continue;
+            }
         };
         quiet.as_mut().reset(tokio::time::Instant::now() + idle);
         for line in lines {
@@ -98,6 +103,7 @@ pub(super) async fn follow_plan(plan: &Plan, executor: &CommandExecutor, log: &m
                 Some(line) => log.output_live(&format!("{line}\n")).await,
                 None => break,
             },
+            () = tokio::time::sleep(FLUSH_EVERY), if log.has_unflushed() => log.flush_lines().await,
         }
     }
     match result {

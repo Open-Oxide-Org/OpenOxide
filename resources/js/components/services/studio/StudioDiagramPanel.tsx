@@ -13,7 +13,7 @@ import {
     type ReactFlowInstance,
     useInternalNode,
     useNodesState,
-    useStoreApi,
+    getViewportForBounds,
     type Viewport,
     ViewportPortal,
 } from '@xyflow/react';
@@ -52,9 +52,8 @@ import {
     type RefObject,
     useCallback,
     useContext,
-    useDeferredValue,
     useEffect,
-    useId,
+    useLayoutEffect,
     useMemo,
     useRef,
     useState,
@@ -65,7 +64,6 @@ import {
     type DiagramColumn,
     type DiagramRelation,
     type DiagramTable,
-    loadSchemaGraph,
     scopedGraph,
     type SchemaGraph,
 } from '../../../lib/studioDiagram';
@@ -91,6 +89,7 @@ import {
     DIVIDER_GAP,
     dividerRow,
     draftRoute,
+    draftRows,
     RING,
     type DiagramPrefs,
     HEADER_HEIGHT,
@@ -99,12 +98,9 @@ import {
     keyRoles,
     type Layout,
     LAYOUTS,
-    layoutTables,
-    MARK,
     type Rect,
     relatedIds,
     type Route,
-    relationRoutes,
     relationTitle,
     ROW_HEIGHT,
     shortType,
@@ -112,11 +108,16 @@ import {
     shownIndexes,
     tableNote,
     tableSummary,
-    trunks,
 } from './diagramLayout';
+import { createJob } from './diagramJobs';
+import { createLightLayer, type Light, type LightLayer, type Lit } from './diagramLights';
 import { lengthOf } from './diagramRouting';
 import { typeFamily, typeParts } from './diagramTypeColor';
+import { arrangement, DIAGRAM_COLORS, type Positions, store, stored } from './diagramPlaces';
+import { RelationDetails } from './RelationDetails';
+import { schemaProgressLabel, useSchemaGraph } from './useSchemaGraph';
 import { ViewToolbar } from './WorkspaceHeader';
+import { type DiagramHandle, WebGLDiagram } from './webgl/WebGLDiagram';
 
 type TableView = 'data' | 'structure';
 
@@ -126,11 +127,13 @@ type TableNodeData = {
     foreignKeys: string[];
 };
 type TableNode = Node<TableNodeData, 'table'>;
-/** `route` holds only while both cards are where it was drawn from. */
+/** `route` holds only while both cards are where it was drawn from; until there is one the line is a plain elbow. */
 type RelationEdge = Edge<
     {
         relation: DiagramRelation;
         route: Route | undefined;
+        /** How far down its card each end leaves, for the elbow. */
+        rows: Route['rows'];
         from: string;
         to: string;
         title: string;
@@ -149,6 +152,8 @@ const GoToTable = createContext<(id: string, relation?: string) => void>(() => {
 
 /** While a new arrangement's lines draw themselves in. */
 const Entering = createContext(false);
+
+const Lighting = createContext<LightLayer | null>(null);
 
 /** Re-renders a card or line only when its own emphasis changes, never because another one moved. */
 function useEmphasis(id: string) {
@@ -427,8 +432,6 @@ const TableCard = memo(function TableCard({ id, data, width, height }: NodeProps
                 data.table.external && 'border-dashed',
                 emphasis === 'focus' && 'border-info ring-2 ring-info/40',
                 emphasis === 'near' && 'border-info/60',
-                // The card stays opaque, so only what is on it fades.
-                emphasis === 'dim' && '*:opacity-45',
             )}
         >
             <CardContent id={id} {...data} />
@@ -477,117 +480,25 @@ function useLinger(active: boolean) {
     return shown;
 }
 
-/** How far apart the lights on one line are, how long one takes to cover that, and how far its tail trails. */
-const LIGHT_GAP = 340;
-const LIGHT_MS = 1900;
-const LIGHT_TAIL = 170;
-/** How much they quicken and ease off within each of those, all of them together: 0 is an even pace. */
-const LIGHT_SURGE = 0.35;
-/** Between these zooms they scale with the canvas; past them they keep their length and pace on screen. */
-const LIGHT_ZOOM = [0.5, 1.25];
-/** The same floor as for widths in the stylesheet, under which everything shrinks with the canvas again. */
-const ZOOM_FLOOR = 0.22;
 /** One light up the line a jump followed. */
 const SURGE_MS = 700;
 
-/** Where the pieces of a line between two distances along it are drawn, given that it is dashed like `.erd-dashed`. */
-function dashesWithin(from: number, to: number, length: number, unit: number) {
-    // Solid at both ends, where the marks are.
-    const pieces = [[0, MARK]];
-    const first = Math.max(0, Math.floor((from - MARK) / (8 * unit)));
-    for (let at = MARK + first * 8 * unit; at < Math.min(to, length - MARK); at += 8 * unit) {
-        pieces.push([at, Math.min(at + 3 * unit, length - MARK)]);
-    }
-    pieces.push([length - MARK, length]);
-    return pieces.map(([a, b]) => [Math.max(a, from), Math.min(b, to)]).filter(([a, b]) => b > a);
+/** Lights a line for as long as it is mounted; turned off, it fades first. */
+function Lights({ on = true, ...light }: Pick<Light, 'd' | 'length' | 'dashed' | 'width' | 'rings'> & LightOptions) {
+    const layer = useContext(Lighting);
+    const { d, length, dashed, rings, width, until = 0, once } = light;
+    const lit = useRef<Lit | null>(null);
+    useEffect(() => {
+        lit.current = layer?.add({ d, length, dashed, rings, once, width: 0, until: 0 }) ?? null;
+        return () => lit.current?.remove();
+    }, [layer, d, length, dashed, rings, once]);
+    // After the one above, so a line just lit gets these too.
+    useEffect(() => lit.current?.set({ width, until }), [width, until, d, length, dashed, rings, once]);
+    useEffect(() => lit.current?.fade(!on), [on, d, length, dashed, rings, once]);
+    return null;
 }
 
-/**
- * Lights running through a line, from the foreign key to the key it refers to. Each is the line itself, as wide
- * and with the same dashes, lit by a gradient that travels with its tip: so it fills the wire and never spills
- * over it, round corners and at any zoom. Every line keeps the same clock and counts from the parent's end, so
- * the lights of a bundle meet in its trunk; `until` is where one gives way to the line that carries it on.
- */
-function Lights({
-    d,
-    length,
-    dashed,
-    until = 0,
-    once,
-}: {
-    d: string;
-    length: number;
-    dashed: boolean;
-    until?: number;
-    once?: number;
-}) {
-    const name = useId();
-    const flow = useStoreApi();
-    const group = useRef<SVGGElement>(null);
-    // As many as fit zoomed all the way in, and one for the tail still running out at the parent's end.
-    const count = once ? 1 : Math.ceil(length / (LIGHT_GAP * 0.6)) + 1;
-    useEffect(() => {
-        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', d);
-        const start = path.getTotalLength();
-        const [end, next] = [path.getPointAtLength(0), path.getPointAtLength(1)];
-        const beams = [...group.current!.querySelectorAll('path')];
-        const gradients = [...group.current!.querySelectorAll('radialGradient')];
-        const began = performance.now();
-        let frame = 0;
-        const draw = (now: number) => {
-            if (!group.current?.checkVisibility()) {
-                frame = requestAnimationFrame(draw);
-                return;
-            }
-            const zoom = Math.max(flow.getState().transform[2], ZOOM_FLOOR);
-            const scale = Math.min(Math.max(zoom, LIGHT_ZOOM[0]), LIGHT_ZOOM[1]) / zoom;
-            // Rounded as `--erd-zoom` is, for the dashes to match.
-            const unit = 1 / Math.max(Math.round(zoom * 50) / 50, ZOOM_FLOOR);
-            const passed = once ? Math.min(1, Math.max(0, now - began) / once) : 0;
-            const beat = once ? passed : (now / LIGHT_MS) % 1;
-            const moved = beat - (LIGHT_SURGE * Math.sin(2 * Math.PI * beat)) / (2 * Math.PI);
-            const tail = LIGHT_TAIL * scale;
-            beams.forEach((beam, index) => {
-                // How far the tip is from the parent's end, and below nothing once it has run into it.
-                const tip = once ? start - (start + tail) * moved : (index - moved) * LIGHT_GAP * scale;
-                const from = Math.max(tip, until);
-                // Longer than the tail: round a corner, the gradient reaches further along the path.
-                const to = Math.min(tip + tail * 1.42, start);
-                const pieces = from >= to ? [] : dashed ? dashesWithin(from, to, start, unit) : [[from, to]];
-                beam.style.visibility = pieces.length ? 'visible' : 'hidden';
-                if (!pieces.length) return;
-                const at = path.getPointAtLength(Math.max(0, tip));
-                const past = Math.min(0, tip);
-                gradients[index].setAttribute('cx', String(at.x + (next.x - end.x) * past));
-                gradients[index].setAttribute('cy', String(at.y + (next.y - end.y) * past));
-                gradients[index].setAttribute('r', String(tail));
-                const dashes = pieces.map(([a, b], piece) => `${b - a} ${(pieces[piece + 1]?.[0] ?? 99999) - b}`);
-                beam.setAttribute('stroke-dasharray', dashes.join(' '));
-                beam.setAttribute('stroke-dashoffset', String(-pieces[0][0]));
-            });
-            if (passed < 1) frame = requestAnimationFrame(draw);
-        };
-        frame = requestAnimationFrame(draw);
-        return () => cancelAnimationFrame(frame);
-    }, [d, dashed, until, count, once, flow]);
-    return (
-        <g ref={group} className="erd-lights">
-            {Array.from({ length: count }, (_, index) => (
-                <Fragment key={index}>
-                    <radialGradient id={`${name}${index}`} gradientUnits="userSpaceOnUse">
-                        <stop offset="0.06" className="erd-light-tip" />
-                        <stop offset="0.3" />
-                        <stop offset="0.6" stopOpacity="0.6" />
-                        <stop offset="1" stopOpacity="0" />
-                    </radialGradient>
-                    <path d={d} stroke={`url(#${name}${index})`} visibility="hidden" />
-                </Fragment>
-            ))}
-        </g>
-    );
-}
+type LightOptions = { until?: number; once?: number; on?: boolean };
 
 /**
  * A line that stands out: it lights up from the end being looked at, then carries light from the foreign key
@@ -630,26 +541,43 @@ const RelationLine = memo(function RelationLine({ id, source, target, data }: Ed
     const emphasis = useEmphasis(id);
     const arrived = useArrival(id);
     const drifting = useSyncExternalStore(highlight.subscribe, () => highlight.driftsAlong(id));
+    const wire = useRef<SVGGElement>(null);
     const active = emphasis === 'near' || emphasis === 'focus';
     const lit = useLinger(active);
     // Only from the parent is all of a bundle lit, and so sure to have the line that carries on.
     const whole = useSyncExternalStore(highlight.subscribe, () => highlight.fromParent(id));
-    if (!parent || !child || !data?.route) return null;
-    const routed = data.from === spot(parent.position) && data.to === spot(child.position);
-    // While a card is being dragged its lines take a plain elbow, and are routed properly on release.
+    // Drawn over the rest, without the stylesheet having to look through every line for the ones that are.
+    useLayoutEffect(() => {
+        const layer = wire.current?.ownerSVGElement;
+        if (!layer) return;
+        if (emphasis) layer.dataset.raise = emphasis;
+        else delete layer.dataset.raise;
+    });
+    if (!parent || !child || !data) return null;
+    const routed = !!data.route && data.from === spot(parent.position) && data.to === spot(child.position);
+    // Before it is routed, and while a card is being dragged, a line takes a plain elbow.
     const from = rectOf(parent);
     const route = routed
-        ? data.route
-        : draftRoute(from, source === target ? from : rectOf(child), data.route.rows, data.relation);
+        ? data.route!
+        : draftRoute(from, source === target ? from : rectOf(child), data.route?.rows ?? data.rows, data.relation);
     const { line, solid, stems, ends, rings } = route;
     const dashed = !data.relation.required;
-    const { points } = data.route;
-    const length = lengthOf(points);
-    // The lights run under the marks too, from one card's edge to the other's.
-    const [first, last] = [points[0], points.at(-1)!];
-    const course = `M${first.x} ${first.y}L${data.route.solid.slice(1)}L${last.x} ${last.y}`;
+    // What a light runs along: the route under the marks too, from one card's edge to the other's.
+    const light = () => {
+        const { points, solid: path, rings: cut } = data.route!;
+        const [first, last] = [points[0], points.at(-1)!];
+        return {
+            d: `M${first.x} ${first.y}L${path.slice(1)}L${last.x} ${last.y}`,
+            length: lengthOf(points),
+            dashed,
+            rings: cut,
+            // As `.erd-wire` widens it.
+            width: emphasis === 'focus' ? 2.75 : emphasis === 'near' ? 2.25 : 1.75,
+        };
+    };
     return (
         <g
+            ref={wire}
             fill="none"
             data-wire={id}
             data-relation={emphasis ?? 'idle'}
@@ -669,24 +597,18 @@ const RelationLine = memo(function RelationLine({ id, source, target, data }: Ed
                 <path d={stems} />
                 <path d={ends} className="group-data-[lod=far]/erd:hidden" />
             </g>
-            {/* Not while a card is moving: repainting then would cost the drag its frames. */}
-            {lit && routed && (
-                <g className="erd-lit" data-on={active}>
-                    <g className="erd-stream">
-                        <Lights d={course} length={length} dashed={dashed} until={whole ? data.trunk : 0} />
-                    </g>
-                </g>
-            )}
-            {drifting && routed && !emphasis && (
-                <Lights d={course} length={length} dashed={dashed} once={Math.min(DRIFT_MS, 900 + length * 2)} />
-            )}
-            {arrived && <Lights d={course} length={length} dashed={dashed} once={SURGE_MS} />}
             {/* Over the lights, which so pass behind them. */}
             <g className="erd-marks">
                 {rings.map(({ x, y }, index) => (
                     <circle key={index} cx={x} cy={y} r={RING} className="group-data-[lod=far]/erd:hidden" />
                 ))}
             </g>
+            {/* Not while a card is moving: its line is only a draft then. */}
+            {lit && routed && <Lights {...light()} until={whole ? data.trunk : 0} on={active} />}
+            {drifting && routed && !emphasis && (
+                <Lights {...light()} once={Math.min(DRIFT_MS, 900 + lengthOf(data.route!.points) * 2)} />
+            )}
+            {arrived && routed && <Lights {...light()} once={SURGE_MS} />}
             <path d={solid} stroke="transparent" strokeWidth={14} />
         </g>
     );
@@ -695,8 +617,13 @@ const RelationLine = memo(function RelationLine({ id, source, target, data }: Ed
 const nodeTypes = { table: TableCard };
 const edgeTypes = { relation: RelationLine };
 const FIT = { padding: 0.08, maxZoom: 1 };
+const MIN_ZOOM = 0.03;
 const PRO_OPTIONS = { hideAttribution: true };
-const MINIMAP_STYLE = { width: 140, height: 90 };
+/** Above the renderer switch in the same corner. */
+const MINIMAP_STYLE = { width: 140, height: 90, marginBottom: 48 };
+/** Past this many tables the diagram is drawn with WebGL2 unless chosen otherwise. */
+const WEBGL_ABOVE = 300;
+const RENDERER_KEY = 'studio-diagram-renderer';
 const FLOW_STYLE = {
     '--xy-background-color': 'var(--erd-canvas)',
     '--xy-controls-button-background-color': 'var(--card)',
@@ -722,8 +649,13 @@ const ENTER_MS = 1700;
 const DRIFT_MS = 2400;
 /** Past this many tables, idle lights cost more frames than they are worth; hover and selection still light up. */
 const AMBIENT_TABLES = 12;
-/** How far the zoom moves, as a ratio's log, before the canvas is restyled mid-gesture. */
-const ZOOM_STEP = 0.2;
+/** How long the zoom rests before the canvas is restyled for it, in case its gesture's end goes unreported. */
+const ZOOM_SETTLE = 160;
+/** How many cards and lines an opening diagram mounts per frame. */
+const CARDS_PER_FRAME = 6;
+const LINES_PER_FRAME = 16;
+/** How many routed lines are handed to the canvas per frame, so that no frame is long. */
+const ROUTES_PER_FRAME = 40;
 /** Below this zoom, rows are too small to read and cards show their name alone. */
 const FAR_ZOOM = 0.45;
 /** The diagram opens at least this close; a larger one opens on its busiest table. */
@@ -749,28 +681,6 @@ const DEFAULTS: DiagramPrefs = {
     hideUnrelated: false,
     minimap: true,
 };
-
-function stored<T extends object>(key: string): T {
-    try {
-        const saved: unknown = JSON.parse(window.localStorage.getItem(key) ?? '{}');
-        return (typeof saved === 'object' && saved ? saved : {}) as T;
-    } catch {
-        return {} as T;
-    }
-}
-
-function store(key: string, value: unknown) {
-    try {
-        window.localStorage.setItem(key, JSON.stringify(value));
-    } catch {
-        // Storage can be unavailable; the choice still holds for this visit.
-    }
-}
-
-/** Where tables were dragged to, per arrangement, since each card size and layout has its own places. */
-type Positions = Record<string, Record<string, { x: number; y: number }>>;
-
-const arrangement = ({ layout, columns, indexes }: DiagramPrefs) => `v5:${layout}:${columns}:${indexes}`;
 
 const TOGGLES: [keyof DiagramPrefs & ('types' | 'keys' | 'indexes' | 'nullability'), string][] = [
     ['types', 'Data types'],
@@ -852,60 +762,10 @@ function Tool({ label, ...props }: React.ComponentProps<typeof Button> & { label
     );
 }
 
-function RelationCard({
-    graph,
-    relation,
-    onGo,
-    onClose,
-}: {
-    graph: SchemaGraph;
-    relation: DiagramRelation;
-    onGo: (table: string) => void;
-    onClose: () => void;
-}) {
-    const nameOf = (id: string) => graph.tables.find((table) => table.id === id)?.name ?? '';
-    const ends = [
-        [relation.child, relation.columns],
-        [relation.parent, relation.parentColumns],
-    ] as const;
+function RelationCard(props: React.ComponentProps<typeof RelationDetails>) {
     return (
-        <Panel
-            position="top-center"
-            className="!m-2 w-max max-w-[calc(100%-1rem)] rounded-lg border border-border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-lg"
-        >
-            <div role="dialog" aria-label="Relation" className="flex flex-col gap-1.5">
-                <div className="flex items-start gap-3">
-                    <p className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 font-mono">
-                        {ends.map(([table, columns], index) => (
-                            <Fragment key={index}>
-                                {index > 0 && <span className="text-info">→</span>}
-                                <button
-                                    type="button"
-                                    title={`Go to ${nameOf(table)}`}
-                                    onClick={() => onGo(table)}
-                                    className="cursor-pointer rounded break-all outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/50"
-                                >
-                                    <span className="font-semibold">{nameOf(table)}</span>.{columns.join(', ')}
-                                </button>
-                            </Fragment>
-                        ))}
-                    </p>
-                    <button
-                        type="button"
-                        aria-label="Close relation"
-                        title="Close"
-                        onClick={onClose}
-                        className="cursor-pointer text-muted-foreground hover:text-foreground"
-                    >
-                        <X className="size-3.5" />
-                    </button>
-                </div>
-                <p className="text-muted-foreground">
-                    {relation.unique ? 'One to one' : 'Many to one'}, {relation.required ? 'required' : 'optional'} · On
-                    delete {relation.onDelete.toLowerCase()} · On update {relation.onUpdate.toLowerCase()}
-                </p>
-                <p className="font-mono text-[10.5px] break-all text-muted-foreground">{relation.constraint}</p>
-            </div>
+        <Panel position="top-center" className="!m-2 w-max max-w-[calc(100%-1rem)]">
+            <RelationDetails {...props} />
         </Panel>
     );
 }
@@ -928,6 +788,11 @@ interface CanvasProps {
     onOpen: (table: DiagramTable, view: TableView) => void;
 }
 
+const transformOf = (instance: ReactFlowInstance<TableNode, RelationEdge>): [number, number, number] => {
+    const { x, y, zoom } = instance.getViewport();
+    return [x, y, zoom];
+};
+
 /** Holds the node positions, so dragging re-renders the canvas alone and none of the studio around it. */
 const DiagramCanvas = memo(function DiagramCanvas({
     graph,
@@ -943,14 +808,24 @@ const DiagramCanvas = memo(function DiagramCanvas({
     onOpen,
 }: CanvasProps) {
     const [nodes, setNodes, onNodesChange] = useNodesState<TableNode>([]);
+    const [edges, setEdges] = useState<RelationEdge[]>([]);
     const [gliding, setGliding] = useState(false);
     const [entering, setEntering] = useState(true);
     const laidOut = useRef<string | null>(null);
     const container = useRef<HTMLDivElement>(null);
     const lastArranged = useRef(arranged);
     /** Where the cards rest; lines are routed from these, so only a finished move reroutes them. */
-    const [placed, setPlaced] = useState<Map<string, Rect>>(() => new Map());
+    const [placed, setPlaced] = useState<{ graph: SchemaGraph; shape: DiagramPrefs; rects: Map<string, Rect> } | null>(
+        null,
+    );
     const [picked, setPicked] = useState<string | null>(null);
+    /** Whether every line is on the canvas, ready to be given its route. */
+    const mounted = useRef(false);
+    const [layoutJob] = useState(() => createJob());
+    const [lights] = useState(() =>
+        createLightLayer(() => (flow.current?.viewportInitialized ? transformOf(flow.current) : [0, 0, 1])),
+    );
+    const [routeJob] = useState(() => createJob());
     // Its card would otherwise stay as an unseen dialog, which holds Escape from the studio.
     if (!visible && picked !== null) setPicked(null);
     // Only what changes a table's size or place lays the diagram out again.
@@ -968,66 +843,196 @@ const DiagramCanvas = memo(function DiagramCanvas({
             delete positions[slot];
             if (positionsKey !== null) store(positionsKey, positions);
         }
-        const rects = layoutTables(graph, shape);
-        setEntering(true);
-        // Glide between arrangements of the same canvas, not on the first one.
-        const glide = laidOut.current !== null && graph.tables.length <= LARGE_SCHEMA;
-        setGliding(glide);
-        const first = laidOut.current === null;
-        laidOut.current = slot;
-        const next = graph.tables.map((table): TableNode => {
-            const { x, y, width, height } = rects.get(table.id)!;
-            const foreignKeys = graph.relations
-                .filter((relation) => relation.child === table.id)
-                .map((relation) => {
-                    const parent = graph.tables.find((entry) => entry.id === relation.parent);
-                    return JSON.stringify([relation.columns[0], relation.id, relation.parent, parent?.name ?? '']);
-                });
-            return {
-                id: table.id,
-                type: 'table',
-                position: positions[slot]?.[table.id] ?? { x, y },
-                width,
-                height,
-                data: { table, prefs: shape, foreignKeys },
+        const timers: number[] = [];
+        let frame = 0;
+        const apply = (rects: Map<string, Rect>) => {
+            const instance = flow.current;
+            // The canvas reports itself ready a beat after it mounts.
+            if (!instance) {
+                timers.push(window.setTimeout(() => apply(rects), 16));
+                return;
+            }
+            const first = laidOut.current === null;
+            // Glide between arrangements of the same canvas, not on the first one.
+            const glide = !first && graph.tables.length <= LARGE_SCHEMA;
+            laidOut.current = slot;
+            const names = new Map(graph.tables.map((table) => [table.id, table.name]));
+            const keysOf = new Map<string, string[]>();
+            for (const relation of graph.relations) {
+                const key = JSON.stringify([
+                    relation.columns[0],
+                    relation.id,
+                    relation.parent,
+                    names.get(relation.parent) ?? '',
+                ]);
+                const found = keysOf.get(relation.child);
+                if (found) found.push(key);
+                else keysOf.set(relation.child, [key]);
+            }
+            const next = graph.tables.map((table): TableNode => {
+                const { x, y, width, height } = rects.get(table.id)!;
+                return {
+                    id: table.id,
+                    type: 'table',
+                    position: positions[slot]?.[table.id] ?? { x, y },
+                    width,
+                    height,
+                    data: { table, prefs: shape, foreignKeys: keysOf.get(table.id) ?? [] },
+                };
+            });
+            const resting = new Map(next.map((node) => [node.id, rectOf(node)]));
+
+            // Aimed before the cards reach the canvas, so only those in view are ever mounted.
+            let focus = { x: 0, y: 0 };
+            const size = container.current;
+            if (size?.clientWidth && !(first && viewport.current)) {
+                const all = [...resting.values()];
+                const left = Math.min(...all.map((rect) => rect.x));
+                const top = Math.min(...all.map((rect) => rect.y));
+                const bounds = {
+                    x: left,
+                    y: top,
+                    width: Math.max(...all.map((rect) => rect.x + rect.width)) - left,
+                    height: Math.max(...all.map((rect) => rect.y + rect.height)) - top,
+                };
+                const fit = getViewportForBounds(
+                    bounds,
+                    size.clientWidth,
+                    size.clientHeight,
+                    MIN_ZOOM,
+                    FIT.maxZoom,
+                    FIT.padding,
+                );
+                const duration = glide ? 250 : 0;
+                if (fit.zoom >= OPEN_ZOOM) void instance.setViewport(fit, { duration });
+                else {
+                    // Too small to read whole: open close on the table most others meet at.
+                    const links = adjacency(graph.tables, graph.relations);
+                    const hub = next.reduce((best, node) =>
+                        links.get(node.id)!.size > links.get(best.id)!.size ? node : best,
+                    );
+                    // Leaning toward its neighbours, so they share the view with it.
+                    const centre = (node: TableNode) => node.position.x + node.width! / 2;
+                    const around = next.filter((node) => links.get(hub.id)!.has(node.id));
+                    const lean = around.reduce((sum, node) => sum + centre(node), 0) / (around.length || 1);
+                    focus = {
+                        x: (centre(hub) + (around.length ? lean : centre(hub))) / 2,
+                        y: hub.position.y + hub.height! / 2,
+                    };
+                    void instance.setCenter(focus.x, focus.y, { zoom: OPEN_ZOOM + 0.05, duration });
+                }
+            }
+
+            const rows = draftRows(graph, resting, shape);
+            const lefts = graph.relations.map((relation) => resting.get(relation.parent)?.x ?? 0);
+            const left = Math.min(...lefts);
+            const across = Math.max(...lefts) - left || 1;
+            setGliding(glide);
+            // A wave of hundreds of lines drawing themselves in costs more frames than it is worth.
+            setEntering(graph.tables.length <= LARGE_SCHEMA);
+            const lines = graph.relations.map((relation, index): RelationEdge => ({
+                id: relation.id,
+                type: 'relation',
+                source: relation.parent,
+                target: relation.child,
+                data: {
+                    relation,
+                    route: undefined,
+                    rows: rows.get(relation.id)!,
+                    from: '',
+                    to: '',
+                    title: relationTitle(relation, names),
+                    trunk: 0,
+                    delay: Math.round(((lefts[index] - left) / across) * WAVE_MS),
+                },
+            }));
+            // Routed while the cards are still mounting.
+            setPlaced({ graph, shape, rects: resting });
+            const finish = () => {
+                mounted.current = true;
+                timers.push(
+                    window.setTimeout(() => setGliding(false), 350),
+                    window.setTimeout(() => setEntering(false), ENTER_MS),
+                );
             };
-        });
-        setNodes(next);
-        setPlaced(new Map(next.map((node) => [node.id, rectOf(node)])));
-        // Wait for the new nodes to reach the canvas before fitting them.
-        const fit = window.setTimeout(
-            async () => {
-                if (first && viewport.current) return;
-                const instance = flow.current;
-                await instance?.fitView({ ...FIT, duration: glide ? 250 : 0 });
-                if (!instance || instance.getZoom() >= OPEN_ZOOM) return;
-                // Too small to read whole: open close on the table most others meet at.
-                const links = adjacency(graph.tables, graph.relations);
-                const hub = next.reduce((best, node) =>
-                    links.get(node.id)!.size > links.get(best.id)!.size ? node : best,
-                );
-                // Leaning toward its neighbours, so they share the view with it.
-                const centre = (node: TableNode) => node.position.x + node.width! / 2;
-                const around = next.filter((node) => links.get(hub.id)!.has(node.id));
-                const lean = around.reduce((sum, node) => sum + centre(node), 0) / (around.length || 1);
-                void instance.setCenter(
-                    (centre(hub) + (around.length ? lean : centre(hub))) / 2,
-                    hub.position.y + hub.height! / 2,
-                    {
-                        zoom: OPEN_ZOOM + 0.05,
-                    },
-                );
-            },
-            glide ? 30 : 60,
-        );
-        const settle = window.setTimeout(() => setGliding(false), 350);
-        const entered = window.setTimeout(() => setEntering(false), ENTER_MS);
-        return () => {
-            window.clearTimeout(fit);
-            window.clearTimeout(settle);
-            window.clearTimeout(entered);
+            if (!first || graph.tables.length <= LARGE_SCHEMA) {
+                setNodes(next);
+                setEdges(lines);
+                finish();
+                return;
+            }
+            // Mounting a large schema at once would hold the page: cards nearest the view first, then the lines.
+            const away = (node: TableNode) =>
+                Math.hypot(node.position.x + node.width! / 2 - focus.x, node.position.y + node.height! / 2 - focus.y);
+            const nearest = [...next].sort((a, b) => away(a) - away(b));
+            const wanted = new Set<string>();
+            let shown = 0;
+            const mount = () => {
+                if (wanted.size < nearest.length) {
+                    for (const node of nearest.slice(wanted.size, wanted.size + CARDS_PER_FRAME)) wanted.add(node.id);
+                    setNodes((before) => {
+                        const kept = new Map(before.map((node) => [node.id, node]));
+                        return next.filter((node) => wanted.has(node.id)).map((node) => kept.get(node.id) ?? node);
+                    });
+                } else {
+                    shown += LINES_PER_FRAME;
+                    setEdges(lines.slice(0, shown));
+                    if (shown >= lines.length) return finish();
+                }
+                frame = requestAnimationFrame(mount);
+            };
+            mounted.current = false;
+            setEdges([]);
+            mount();
         };
-    }, [graph, shape, arranged, positionsKey, flow, viewport, setNodes]);
+        layoutJob.run({ kind: 'layout', graph, prefs: shape }, apply);
+        return () => {
+            layoutJob.stop();
+            cancelAnimationFrame(frame);
+            timers.forEach((timer) => window.clearTimeout(timer));
+        };
+    }, [graph, shape, arranged, positionsKey, flow, viewport, setNodes, layoutJob]);
+
+    // Routing a large schema takes a while, so lines are elbows until it answers.
+    useEffect(() => {
+        if (!placed) return;
+        const { rects } = placed;
+        const at = (id: string) => (rects.has(id) ? spot(rects.get(id)!) : '');
+        let frame = 0;
+        routeJob.run({ kind: 'routes', graph: placed.graph, rects, prefs: placed.shape }, ({ routes, trunks }) => {
+            let done = 0;
+            const hand = () => {
+                if (!mounted.current) {
+                    frame = requestAnimationFrame(hand);
+                    return;
+                }
+                const [start, end] = [done, (done += ROUTES_PER_FRAME)];
+                setEdges((before) =>
+                    before.map((edge, index) => {
+                        if (index < start || index >= end) return edge;
+                        const data = edge.data!;
+                        const route = routes.get(edge.id);
+                        const [from, to] = [at(edge.source), at(edge.target)];
+                        const trunk = trunks.get(edge.id) ?? 0;
+                        const same =
+                            data.from === from &&
+                            data.to === to &&
+                            data.trunk === trunk &&
+                            data.route?.line === route?.line &&
+                            data.route?.stems === route?.stems &&
+                            data.route?.ends === route?.ends;
+                        return same ? edge : { ...edge, data: { ...data, route, from, to, trunk } };
+                    }),
+                );
+                if (done < placed.graph.relations.length) frame = requestAnimationFrame(hand);
+            };
+            hand();
+        });
+        return () => {
+            routeJob.stop();
+            cancelAnimationFrame(frame);
+        };
+    }, [placed, routeJob]);
 
     const wasExpanded = useRef(expanded);
     useEffect(() => {
@@ -1038,40 +1043,13 @@ const DiagramCanvas = memo(function DiagramCanvas({
         return () => window.clearTimeout(timer);
     }, [expanded, flow]);
 
-    // Routing a large schema takes a while, so a dropped card paints with its elbows first.
-    const settled = useDeferredValue(placed);
-    const routes = useMemo(() => relationRoutes(graph, settled, shape), [graph, settled, shape]);
-    const edges = useMemo<RelationEdge[]>(() => {
-        const at = (id: string) => (settled.has(id) ? spot(settled.get(id)!) : '');
-        const names = new Map(graph.tables.map((table) => [table.id, table.name]));
-        const shared = trunks(routes);
-        // The lines draw in as a wave across the canvas, from wherever each one starts.
-        const starts = [...routes.values()].map((route) => route.points[0].x);
-        const left = Math.min(...starts);
-        const across = Math.max(...starts) - left || 1;
-        return graph.relations.map((relation) => ({
-            id: relation.id,
-            type: 'relation',
-            source: relation.parent,
-            target: relation.child,
-            data: {
-                relation,
-                route: routes.get(relation.id),
-                from: at(relation.parent),
-                to: at(relation.child),
-                title: relationTitle(relation, names),
-                trunk: shared.get(relation.id) ?? 0,
-                delay: Math.round((((routes.get(relation.id)?.points[0].x ?? left) - left) / across) * WAVE_MS),
-            },
-        }));
-    }, [graph, settled, routes]);
-
     // At rest a few lines at a time carry a light, one setting out after another; more when all are in view.
     useEffect(() => {
         if (!visible || entering || graph.tables.length > AMBIENT_TABLES) return;
         if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
         let turn = 0;
         const timer = window.setInterval(() => {
+            if (highlight.focusing()) return;
             const view = container.current?.getBoundingClientRect();
             if (!view || document.hidden) return;
             if (turn++ % 2 && container.current!.dataset.lod !== 'far') return;
@@ -1093,12 +1071,13 @@ const DiagramCanvas = memo(function DiagramCanvas({
     }, [visible, entering, graph, highlight]);
 
     const isolated = useMemo(() => {
+        if (!placed || placed.graph !== graph) return null;
         const related = relatedIds(graph.relations);
-        const loose = graph.tables.filter((table) => !related.has(table.id) && placed.has(table.id));
+        const loose = graph.tables.filter((table) => !related.has(table.id) && placed.rects.has(table.id));
         // Only the trees and the grid gather them in one place a heading can name.
         const gathered = shape.layout === 'LR' || shape.layout === 'TB';
         if (!gathered || !loose.length || loose.length === graph.tables.length) return null;
-        const rects = loose.map((table) => placed.get(table.id)!);
+        const rects = loose.map((table) => placed.rects.get(table.id)!);
         return {
             count: loose.length,
             x: Math.min(...rects.map((rect) => rect.x)),
@@ -1106,17 +1085,37 @@ const DiagramCanvas = memo(function DiagramCanvas({
         };
     }, [graph, placed, shape]);
 
-    // Zoom reaches the cards as CSS, so zooming never re-renders them. Every element inherits it, so a
-    // gesture restyles the canvas in steps rather than on each frame.
-    const applied = useRef(0);
+    // What fades is named once on the container, so standing something out renders only that.
+    useEffect(() => {
+        const mark = () => {
+            const element = container.current;
+            const focusing = highlight.focusing();
+            if (!element || element.dataset.focusing === (focusing ?? undefined)) return;
+            if (focusing) element.dataset.focusing = focusing;
+            else delete element.dataset.focusing;
+        };
+        mark();
+        return highlight.subscribe(mark);
+    }, [highlight]);
+
+    // Zoom reaches the cards as CSS, so zooming never re-renders them. Every element inherits it, so the
+    // canvas is restyled when a gesture ends, and during it only on crossing into or out of the far view.
+    const settling = useRef<number | undefined>(undefined);
     const zoomed = useCallback((zoom: number, settled = true) => {
         const element = container.current;
         if (!element) return;
-        element.dataset.lod = zoom < FAR_ZOOM ? 'far' : 'near';
-        if (!settled && Math.abs(Math.log(zoom / applied.current)) < ZOOM_STEP) return;
-        applied.current = zoom;
-        element.style.setProperty('--erd-zoom', String(Math.round(zoom * 50) / 50 || 0.02));
+        window.clearTimeout(settling.current);
+        const lod = zoom < FAR_ZOOM ? 'far' : 'near';
+        const crossed = element.dataset.lod !== lod;
+        if (crossed) element.dataset.lod = lod;
+        const apply = () => {
+            const value = String(Math.round(zoom * 50) / 50 || 0.02);
+            if (element.style.getPropertyValue('--erd-zoom') !== value) element.style.setProperty('--erd-zoom', value);
+        };
+        if (settled || crossed) apply();
+        else settling.current = window.setTimeout(apply, ZOOM_SETTLE);
     }, []);
+    useEffect(() => () => window.clearTimeout(settling.current), []);
 
     const dismiss = useCallback(() => {
         setPicked(null);
@@ -1143,7 +1142,13 @@ const DiagramCanvas = memo(function DiagramCanvas({
                 for (const node of moved) positions[slot][node.id] = node.position;
                 store(positionsKey, positions);
             }
-            setPlaced((before) => new Map([...before, ...moved.map((node) => [node.id, rectOf(node)] as const)]));
+            setPlaced(
+                (before) =>
+                    before && {
+                        ...before,
+                        rects: new Map([...before.rects, ...moved.map((node) => [node.id, rectOf(node)] as const)]),
+                    },
+            );
         },
         [shape, positionsKey, highlight],
     );
@@ -1197,93 +1202,128 @@ const DiagramCanvas = memo(function DiagramCanvas({
             <OpenTable.Provider value={onOpen}>
                 <GoToTable.Provider value={goTo}>
                     <Entering.Provider value={entering}>
-                        <div
-                            ref={container}
-                            className="erd-canvas group/erd size-full [--erd-canvas:color-mix(in_srgb,var(--foreground)_5%,var(--background))] [--erd-card:var(--card)] [--erd-pk:var(--st-warning-fg)] [--erd-header:color-mix(in_srgb,var(--foreground)_6%,var(--card))] dark:[--erd-canvas:var(--background)] dark:[--erd-card:color-mix(in_srgb,var(--foreground)_8%,var(--background))] dark:[--erd-header:color-mix(in_srgb,var(--foreground)_14%,var(--background))]"
-                            onKeyDown={(event) => {
-                                if (event.key === 'Escape') dismiss();
-                            }}
-                        >
-                            <ReactFlow<TableNode, RelationEdge>
-                                nodes={nodes}
-                                edges={edges}
-                                nodeTypes={nodeTypes}
-                                edgeTypes={edgeTypes}
-                                onNodesChange={onNodesChange}
-                                onInit={onInit}
-                                onMove={onMove}
-                                defaultViewport={viewport.current ?? undefined}
-                                onMoveStart={onMoveStart}
-                                onMoveEnd={onMoveEnd}
-                                onNodeDragStart={onNodeDragStart}
-                                onNodeDragStop={remember}
-                                onNodeClick={onNodeClick}
-                                onEdgeClick={onEdgeClick}
-                                onEdgeMouseEnter={onHover}
-                                onEdgeMouseLeave={onUnhover}
-                                onNodeDoubleClick={onNodeDoubleClick}
-                                onNodeMouseEnter={onHover}
-                                onNodeMouseLeave={onUnhover}
-                                onPaneClick={dismiss}
-                                onError={onFlowError}
-                                nodesConnectable={false}
-                                selectNodesOnDrag={false}
-                                zoomOnDoubleClick={false}
-                                onlyRenderVisibleElements={graph.tables.length > VIRTUALIZE_ABOVE}
-                                minZoom={0.03}
-                                maxZoom={2}
-                                proOptions={PRO_OPTIONS}
-                                className={cn(
-                                    '[&_.react-flow\\_\\_controls]:overflow-hidden [&_.react-flow\\_\\_controls]:rounded-lg [&_.react-flow\\_\\_node:focus-visible>div]:ring-2 [&_.react-flow\\_\\_node:focus-visible>div]:ring-info',
-                                    gliding &&
-                                        '[&_.react-flow\\_\\_node]:transition-transform [&_.react-flow\\_\\_node]:duration-250 motion-reduce:[&_.react-flow\\_\\_node]:transition-none',
-                                )}
-                                style={FLOW_STYLE}
+                        <Lighting.Provider value={lights}>
+                            <div
+                                ref={container}
+                                data-large={graph.tables.length > LARGE_SCHEMA || undefined}
+                                className={cn('erd-canvas group/erd size-full', DIAGRAM_COLORS)}
+                                onKeyDown={(event) => {
+                                    if (event.key === 'Escape') dismiss();
+                                }}
                             >
-                                <Background gap={24} />
-                                <Controls position="bottom-left" showInteractive={false} fitViewOptions={FIT} />
-                                {isolated && (
-                                    <ViewportPortal>
-                                        <p
-                                            className="absolute bottom-0 left-0 font-semibold whitespace-nowrap text-muted-foreground"
-                                            style={{
-                                                fontSize: 'min(calc(12px / var(--erd-zoom, 1)), 36px)',
-                                                transform: `translate(${isolated.x}px, ${isolated.y - 10}px)`,
-                                            }}
-                                        >
-                                            No relations ({isolated.count})
-                                        </p>
-                                    </ViewportPortal>
-                                )}
-                                {relation && (
-                                    <RelationCard
-                                        graph={graph}
-                                        relation={relation}
-                                        onClose={dismiss}
-                                        onGo={(id) => goTo(id)}
+                                <ReactFlow<TableNode, RelationEdge>
+                                    nodes={nodes}
+                                    edges={edges}
+                                    nodeTypes={nodeTypes}
+                                    edgeTypes={edgeTypes}
+                                    onNodesChange={onNodesChange}
+                                    onInit={onInit}
+                                    onMove={onMove}
+                                    defaultViewport={viewport.current ?? undefined}
+                                    onMoveStart={onMoveStart}
+                                    onMoveEnd={onMoveEnd}
+                                    onNodeDragStart={onNodeDragStart}
+                                    onNodeDragStop={remember}
+                                    onNodeClick={onNodeClick}
+                                    onEdgeClick={onEdgeClick}
+                                    onEdgeMouseEnter={onHover}
+                                    onEdgeMouseLeave={onUnhover}
+                                    onNodeDoubleClick={onNodeDoubleClick}
+                                    onNodeMouseEnter={onHover}
+                                    onNodeMouseLeave={onUnhover}
+                                    onPaneClick={dismiss}
+                                    onError={onFlowError}
+                                    nodesConnectable={false}
+                                    selectNodesOnDrag={false}
+                                    zoomOnDoubleClick={false}
+                                    onlyRenderVisibleElements={graph.tables.length > VIRTUALIZE_ABOVE}
+                                    minZoom={MIN_ZOOM}
+                                    maxZoom={2}
+                                    proOptions={PRO_OPTIONS}
+                                    className={cn(
+                                        '[&_.react-flow\\_\\_controls]:overflow-hidden [&_.react-flow\\_\\_controls]:rounded-lg [&_.react-flow\\_\\_node:focus-visible>div]:ring-2 [&_.react-flow\\_\\_node:focus-visible>div]:ring-info',
+                                        gliding &&
+                                            '[&_.react-flow\\_\\_node]:transition-transform [&_.react-flow\\_\\_node]:duration-250 motion-reduce:[&_.react-flow\\_\\_node]:transition-none',
+                                    )}
+                                    style={FLOW_STYLE}
+                                >
+                                    <Background gap={24} />
+                                    <canvas
+                                        ref={lights.attach}
+                                        aria-hidden
+                                        className="erd-lights absolute inset-0 z-4 size-full"
                                     />
-                                )}
-                                {prefs.minimap && (
-                                    <MiniMap
-                                        pannable
-                                        zoomable
-                                        ariaLabel="Diagram minimap"
-                                        position="bottom-right"
-                                        style={MINIMAP_STYLE}
-                                        className="overflow-hidden rounded-lg border border-border max-sm:hidden"
-                                        bgColor="var(--card)"
-                                        maskColor="color-mix(in srgb, var(--foreground) 10%, transparent)"
-                                        nodeColor="color-mix(in srgb, var(--foreground) 40%, transparent)"
-                                    />
-                                )}
-                            </ReactFlow>
-                        </div>
+                                    <Controls position="bottom-left" showInteractive={false} fitViewOptions={FIT} />
+                                    {isolated && (
+                                        <ViewportPortal>
+                                            <p
+                                                className="absolute bottom-0 left-0 font-semibold whitespace-nowrap text-muted-foreground"
+                                                style={{
+                                                    fontSize: 'min(calc(12px / var(--erd-zoom, 1)), 36px)',
+                                                    transform: `translate(${isolated.x}px, ${isolated.y - 10}px)`,
+                                                }}
+                                            >
+                                                No relations ({isolated.count})
+                                            </p>
+                                        </ViewportPortal>
+                                    )}
+                                    {relation && (
+                                        <RelationCard
+                                            graph={graph}
+                                            relation={relation}
+                                            onClose={dismiss}
+                                            onGo={(id) => goTo(id)}
+                                        />
+                                    )}
+                                    {prefs.minimap && (
+                                        <MiniMap
+                                            pannable
+                                            zoomable
+                                            ariaLabel="Diagram minimap"
+                                            position="bottom-right"
+                                            style={MINIMAP_STYLE}
+                                            className="overflow-hidden rounded-lg border border-border max-sm:hidden"
+                                            bgColor="var(--card)"
+                                            maskColor="color-mix(in srgb, var(--foreground) 10%, transparent)"
+                                            nodeColor="color-mix(in srgb, var(--foreground) 40%, transparent)"
+                                        />
+                                    )}
+                                </ReactFlow>
+                            </div>
+                        </Lighting.Provider>
                     </Entering.Provider>
                 </GoToTable.Provider>
             </OpenTable.Provider>
         </Highlight.Provider>
     );
 });
+
+/** Temporary, while the WebGL2 renderer is being tried out. */
+function RendererSwitch({ webgl, onChoose }: { webgl: boolean; onChoose: (use: 'flow' | 'webgl') => void }) {
+    return (
+        <div
+            role="radiogroup"
+            aria-label="Diagram renderer (test)"
+            className="absolute right-3 bottom-3 z-10 flex rounded-lg border border-border bg-popover p-0.5 text-xs shadow-lg"
+        >
+            {(['flow', 'webgl'] as const).map((use) => (
+                <button
+                    key={use}
+                    type="button"
+                    role="radio"
+                    aria-checked={webgl === (use === 'webgl')}
+                    onClick={() => onChoose(use)}
+                    className={cn(
+                        'h-6 cursor-pointer rounded-md px-2 font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+                        webgl === (use === 'webgl') ? 'bg-accent text-foreground' : 'text-muted-foreground',
+                    )}
+                >
+                    {use === 'flow' ? 'React Flow' : 'WebGL2'}
+                </button>
+            ))}
+        </div>
+    );
+}
 
 export interface DiagramSubset {
     tables: StudioItem[];
@@ -1331,35 +1371,9 @@ export const StudioDiagramPanel = memo(function StudioDiagramPanel({
 }: DiagramProps) {
     const storageKey = `studio-diagram:${scope}`;
     const [saved, setSaved] = useState(() => stored<Partial<DiagramPrefs>>(storageKey));
-    const [graph, setGraph] = useState<SchemaGraph | null>(null);
-    const [error, setError] = useState<string | null>(null);
-    const [loading, setLoading] = useState(false);
     const [reloads, setReloads] = useState(0);
-    const loaded = useRef<string | null>(null);
-    /** The load the graph on screen came from. */
-    const [current, setCurrent] = useState<string | null>(null);
     const wanted = `${version}:${reloads}`;
-
-    useEffect(() => {
-        if (!visible || loaded.current === wanted) return;
-        loaded.current = wanted;
-        setLoading(true);
-        setError(null);
-        loadSchemaGraph(engine, read).then(
-            (next) => {
-                if (loaded.current !== wanted) return;
-                setGraph(next);
-                setCurrent(wanted);
-                setLoading(false);
-            },
-            (failure: unknown) => {
-                if (loaded.current !== wanted) return;
-                setGraph(null);
-                setError(failure instanceof Error ? failure.message : 'The schema could not be read.');
-                setLoading(false);
-            },
-        );
-    }, [visible, wanted, engine, read]);
+    const { graph, error, loading, progress, current } = useSchemaGraph(engine, read, visible, wanted);
 
     const prefs = useMemo<DiagramPrefs>(() => ({ ...DEFAULTS, ...saved }), [saved]);
     const change = (next: Partial<DiagramPrefs>) => {
@@ -1389,6 +1403,13 @@ export const StudioDiagramPanel = memo(function StudioDiagramPanel({
     }, [subset, seeds, current, wanted, onSubset]);
 
     const flow = useRef<ReactFlowInstance<TableNode, RelationEdge> | null>(null);
+    const drawnOnCanvas = useRef<DiagramHandle | null>(null);
+    const [choice, setChoice] = useState(() => stored<{ use?: 'flow' | 'webgl' }>(RENDERER_KEY).use);
+    const webgl = choice ? choice === 'webgl' : (shown?.tables.length ?? 0) > WEBGL_ABOVE;
+    const choose = (use: 'flow' | 'webgl') => {
+        setChoice(use);
+        store(RENDERER_KEY, { use });
+    };
     const canvas = useRef<HTMLDivElement>(null);
     // Each scope starts from its own fit, not the last one's pan and zoom.
     const viewport = useMemo<{ current: Viewport | null; subset: DiagramSubset | null }>(
@@ -1411,6 +1432,7 @@ export const StudioDiagramPanel = memo(function StudioDiagramPanel({
 
     const centre = useCallback((ids: string[]) => {
         if (!ids.length) return;
+        drawnOnCanvas.current?.focus(ids);
         void flow.current?.fitView({
             nodes: ids.map((id) => ({ id })),
             padding: 0.2,
@@ -1451,7 +1473,8 @@ export const StudioDiagramPanel = memo(function StudioDiagramPanel({
 
     const save = (format: 'svg' | 'png') => {
         if (!shown) return;
-        const rects = new Map(flow.current?.getNodes().map((node) => [node.id, rectOf(node)]));
+        const rects =
+            drawnOnCanvas.current?.rects() ?? new Map(flow.current?.getNodes().map((node) => [node.id, rectOf(node)]));
         const theme = canvas.current?.querySelector('[data-lod]');
         if (!rects.size || !theme) return;
         exportDiagram(format, `${name}-schema`, shown, rects, prefs, theme).catch((failure: unknown) =>
@@ -1640,7 +1663,7 @@ export const StudioDiagramPanel = memo(function StudioDiagramPanel({
                 ) : !graph ? (
                     <div role="status" className="flex items-center gap-2 p-4 text-xs text-muted-foreground">
                         <Loader2 className="size-4 animate-spin" />
-                        Reading the schema…
+                        {schemaProgressLabel(progress)}
                     </div>
                 ) : empty ? (
                     <TableEmpty
@@ -1654,7 +1677,21 @@ export const StudioDiagramPanel = memo(function StudioDiagramPanel({
                         }
                     />
                 ) : (
-                    drawn && (
+                    drawn &&
+                    (webgl ? (
+                        <WebGLDiagram
+                            handle={drawnOnCanvas}
+                            graph={shown!}
+                            prefs={prefs}
+                            positionsKey={subset ? null : `${storageKey}:positions`}
+                            arranged={arranged}
+                            expanded={expanded}
+                            viewport={viewport}
+                            highlight={highlight}
+                            onSelect={highlight.select}
+                            onOpen={open}
+                        />
+                    ) : (
                         <DiagramCanvas
                             visible={visible}
                             graph={shown!}
@@ -1668,8 +1705,9 @@ export const StudioDiagramPanel = memo(function StudioDiagramPanel({
                             onSelect={highlight.select}
                             onOpen={open}
                         />
-                    )
+                    ))
                 )}
+                {drawn && !empty && !error && <RendererSwitch webgl={webgl} onChoose={choose} />}
             </div>
         </div>
     );

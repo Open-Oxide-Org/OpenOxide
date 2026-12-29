@@ -21,10 +21,9 @@ import {
     usePagination,
 } from '../../../ui/table';
 import { useInspection } from '../../ServerSections';
+import { useTailedLogs } from './useTailedLogs';
 import { DockerSheet, DockerSheetHeader, Reading, Unreadable } from './InspectSheet';
 import type { ContainerLogs, DockerList, SwarmServiceRow, SwarmServiceTask } from './types';
-
-const LOG_LINES = 500;
 
 /** One service's tasks in the place of the services list; a task's logs open beside them. */
 export function SwarmServicePane({
@@ -84,10 +83,7 @@ export function SwarmServicePane({
                                 {shown.current_state}
                             </DotLabel>
                         </DockerSheetHeader>
-                        <Logs
-                            key={shown.id}
-                            url={`${url}/logs?tail=${LOG_LINES}&task=${encodeURIComponent(shown.id)}`}
-                        />
+                        <Logs key={shown.id} url={`${url}/logs?task=${encodeURIComponent(shown.id)}`} />
                     </>
                 )}
             </DockerSheet>
@@ -224,7 +220,7 @@ function Tasks({
 }
 
 function Logs({ url }: { url: string }) {
-    const { result, loading, reload } = useInspection<ContainerLogs>(url, true);
+    const { result, loading, reload, older } = useTailedLogs<ContainerLogs>(url);
 
     if (result === null) return <Reading />;
     if (result.state === 'unavailable') {
@@ -234,6 +230,7 @@ function Logs({ url }: { url: string }) {
     return (
         <LogViewer
             logs={result.report.logs}
+            older={older(result.report.logs)}
             emptyText="This task has not written anything."
             className="min-h-0 flex-1"
             actions={

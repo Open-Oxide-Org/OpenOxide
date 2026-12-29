@@ -1,5 +1,7 @@
 //! Packages whose removal would take the host, the way into it, or the panel's runtime with it.
 
+use host_tasks::{NamePattern, ProtectedMatch};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Matcher {
     Exact(&'static str),
@@ -147,4 +149,21 @@ pub fn protection(name: &str) -> Option<ProtectedGroup> {
     ProtectedGroup::ALL
         .into_iter()
         .find(|group| group.matchers().iter().any(|matcher| matcher.matches(&name)))
+}
+
+/// The whole list, for a host that checks a package change itself.
+pub fn rules() -> Vec<ProtectedMatch> {
+    ProtectedGroup::ALL
+        .into_iter()
+        .flat_map(|group| {
+            group.matchers().iter().map(move |matcher| ProtectedMatch {
+                pattern: match *matcher {
+                    Exact(text) => NamePattern::Exact(text.to_string()),
+                    Prefix(text) => NamePattern::Prefix(text.to_string()),
+                    Suffix(text) => NamePattern::Suffix(text.to_string()),
+                },
+                group: group.label().to_string(),
+            })
+        })
+        .collect()
 }

@@ -4,8 +4,9 @@ use laravel::model::{Created, Deleted, Updated};
 use crate::events::{DashboardInvalidated, DashboardScope};
 use crate::models::{
     AuditLog, Certificate, CertificateRenewal, Deployment, Destination, Environment, GitProvider, MailProvider,
-    NotificationChannel, Project, Registry, Schedule, Server, Service, ServiceBackup, ServiceDomain, ServiceMount,
-    ServicePatch, ServicePort, ServiceRedirect, ServiceSecurity, SshKey, Tag, User, VaultProvider, WireguardNetwork,
+    NotificationChannel, Project, Registry, Schedule, Server, ServerSetup, Service, ServiceBackup, ServiceDomain,
+    ServiceMount, ServicePatch, ServicePort, ServiceRedirect, ServiceSecurity, SshKey, Tag, User, VaultProvider,
+    WireguardNetwork,
 };
 
 macro_rules! invalidate_on {
@@ -167,4 +168,39 @@ async fn invalidate_schedule(schedule: &Schedule) {
         }
     }
     event.after_commit().await;
+}
+
+#[listener]
+async fn server_setup_created(event: Event<Created<ServerSetup>>) {
+    setup_changed(event.model.server_id).await;
+}
+
+/// A running setup saves its output many times; only its progress changes what a page lists.
+#[listener]
+async fn server_setup_updated(event: Event<Updated<ServerSetup>>) {
+    if event.changes.columns().any(|column| column == "status") {
+        setup_changed(event.model.server_id).await;
+    }
+}
+
+// Query-builder writes fire no model event, so their callers publish with these.
+
+pub async fn setup_changed(server_id: u64) {
+    if let Ok(Some(server)) = Server::find(server_id).await {
+        DashboardInvalidated::new(server.user_id, DashboardScope::Servers, Some(server.id))
+            .after_commit()
+            .await;
+    }
+}
+
+pub async fn schedule_changed(schedule_id: u64) {
+    if let Ok(Some(schedule)) = Schedule::find(schedule_id).await {
+        invalidate_schedule(&schedule).await;
+    }
+}
+
+pub async fn backup_changed(backup_id: u64) {
+    if let Ok(Some(backup)) = ServiceBackup::find(backup_id).await {
+        invalidate_service_resource(backup.service_id, DashboardScope::Backups, backup.id).await;
+    }
 }

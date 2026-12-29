@@ -626,7 +626,7 @@ async fn a_backup_step_stores_a_real_dump_and_reports_a_real_failure(app: Applic
     })
     .await?;
     let (run, log) = one(&app, &owner, "backup", backup.clone()).await?;
-    let why = ServiceBackup::find_or_fail(good.id).await?.last_output;
+    let why = ServiceBackup::find_or_fail(good.id).await?.last_output().await;
     assert_eq!(run.status, WorkflowRunStatus::Succeeded, "{log}\n{why:?}\n{started}");
     let stored = ServiceBackup::find_or_fail(good.id).await?;
     assert_eq!(stored.last_status, Some(ScheduleStatus::Succeeded));

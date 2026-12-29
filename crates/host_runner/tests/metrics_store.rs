@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agent_proto::Code;
+use agent_proto::api::HostApi;
 use agent_proto::message::Capability;
 use agent_proto::rpc::{ContainerHistoryPoint, GetMetricsHistoryRequest, MetricsRange, ServerHistoryPoint};
 use host_runner::capabilities::exec::Policy;

@@ -1,9 +1,11 @@
+use axum::extract::Path;
 use laravel::http::Json;
 use laravel::prelude::*;
 
+use crate::http::dto::log_chunks::LogChunkQuery;
 use crate::http::dto::pagination::{PageQuery, ResultList};
 use crate::models::{Schedule, SchedulePolicy, ScheduleRunRecord, User};
-use crate::services::log_files;
+use crate::services::log_files::{self, LogChunk};
 
 pub async fn index(
     Authenticated(user): Authenticated<User>,
@@ -27,4 +29,20 @@ pub async fn index(
         results,
         next_page_token,
     }))
+}
+
+/// Part of one run's output.
+pub async fn show(
+    Authenticated(user): Authenticated<User>,
+    Path((schedule_id, run_id)): Path<(u64, u64)>,
+    Query(q): Query<LogChunkQuery>,
+) -> laravel::Result<Json<LogChunk>> {
+    let schedule = Schedule::find_or_fail(schedule_id).await?;
+    user.authorize(SchedulePolicy::view, &schedule).await?;
+    let run = ScheduleRunRecord::query()
+        .filter(ScheduleRunRecord::schedule_id.eq(schedule.id))
+        .find_or_fail(run_id)
+        .await?;
+
+    Ok(Json(log_files::chunk(run.log_path.as_deref(), q.at()).await))
 }

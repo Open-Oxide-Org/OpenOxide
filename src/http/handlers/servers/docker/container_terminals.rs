@@ -40,5 +40,8 @@ pub async fn store(
 
     let (ticket, ws_port) =
         opened.map_err(|error| ApiError::response(StatusCode::BAD_GATEWAY, "terminal_failed", error))?;
-    Ok(Json(json!({ "ticket": ticket, "ws_port": ws_port })))
+    let transport = terminal::transport_of(&ticket);
+    Ok(Json(
+        json!({ "ticket": ticket, "ws_port": ws_port, "transport": transport }),
+    ))
 }

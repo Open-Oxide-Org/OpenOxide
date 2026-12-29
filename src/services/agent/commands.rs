@@ -55,6 +55,10 @@ pub enum CommandKind {
         #[serde(default)]
         stdin: Option<String>,
     },
+    /// A `host_tasks` task as JSON, for `RunTask`; never accepted from a request.
+    Task {
+        task: String,
+    },
 }
 
 /// One program invocation: `(program, args, stdin)`.
@@ -73,6 +77,7 @@ impl CommandKind {
             Self::GitPull { .. } => "git_pull",
             Self::Exec { .. } => "exec",
             Self::Script { .. } => "script",
+            Self::Task { .. } => "task",
         }
     }
 
@@ -125,6 +130,8 @@ impl CommandKind {
             Self::Exec { program, args, stdin } => (program, args, stdin),
             // The dispatcher sends these as `RunScript`; `ExecTask` would refuse the shell.
             Self::Script { script, stdin } => ("sh".to_string(), vec!["-c".to_string(), script], stdin),
+            // Sent as `RunTask`; no program of this name is allow-listed.
+            Self::Task { task } => ("run_task".to_string(), Vec::new(), Some(task)),
         }
     }
 }

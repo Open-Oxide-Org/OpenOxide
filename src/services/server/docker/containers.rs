@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use os::docker::DockerCli;
+use os::docker::inventory::{InventoryKind, ROW_FORMAT, inspect_lines};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::ownership::{ContainerLock, Facts, Ownership};
-use super::{DockerFailure, DockerObjectId, IDS_PER_COMMAND, mask_env};
+use super::{DockerFailure, DockerObjectId, IDS_PER_COMMAND, mask_env, read_inventory};
 use crate::http::dto::docker::{
     ContainerHealth, ContainerOperation, ContainerState, ContainerStats, DockerContainer, DockerItem,
 };
@@ -15,8 +16,6 @@ use crate::models::Server;
 
 pub const DEFAULT_LOG_LINES: usize = 500;
 pub const MAX_LOG_LINES: usize = 2_000;
-/// Only what a row shows: a whole inspect report would be cut by the agent mailbox.
-const ROW_FORMAT: &str = r#"{"id":{{json .ID}},"name":{{json .Name}},"state":{{json .State.Status}},"health":{{with .State.Health}}{{json .Status}}{{else}}""{{end}},"image":{{json .Config.Image}},"started_at":{{json .State.StartedAt}},"ports":{{json .NetworkSettings.Ports}},"service_label":{{json (index .Config.Labels "openoxide.service_id")}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"working_dir":{{json (index .Config.Labels "com.docker.compose.project.working_dir")}},"stack":{{json (index .Config.Labels "com.docker.stack.namespace")}},"swarm_task":{{json (index .Config.Labels "com.docker.swarm.task.id")}}}"#;
 const MEMORY_FORMAT: &str = "{{.ID}}|{{.HostConfig.Memory}}";
 
 #[derive(Debug, Deserialize)]
@@ -87,42 +86,14 @@ fn ports(ports: BTreeMap<String, Option<Vec<Binding>>>) -> Vec<String> {
         .collect()
 }
 
-async fn ids(docker: &DockerCli, all: bool) -> Result<Vec<String>, DockerFailure> {
-    let containers = docker.containers();
-    let query = containers.ps();
-    let query = if all { query.all() } else { query };
-    let listed = query.quiet().run().await?.stdout;
+async fn running_ids(docker: &DockerCli) -> Result<Vec<String>, DockerFailure> {
+    let listed = docker.containers().ps().quiet().run().await?.stdout;
     Ok(listed.split_whitespace().map(str::to_string).collect())
 }
 
-/// One output line per container, a hundred containers per command.
-async fn inspect_lines(docker: &DockerCli, ids: &[String], format: &str) -> Result<Vec<String>, DockerFailure> {
-    let mut lines = Vec::new();
-    for chunk in ids.chunks(IDS_PER_COMMAND) {
-        let output = docker
-            .containers()
-            .inspect_cmd(chunk[0].as_str())
-            .containers(chunk[1..].iter().map(String::as_str))
-            .format(format)
-            .run()
-            .await?;
-        lines.extend(output.stdout.lines().map(str::to_string));
-    }
-    Ok(lines)
-}
-
-async fn rows(docker: &DockerCli) -> Result<Vec<Row>, DockerFailure> {
-    let ids = ids(docker, true).await?;
-    let lines = inspect_lines(docker, &ids, ROW_FORMAT).await?;
-    Ok(lines.iter().filter_map(|line| Row::parse(line)).collect())
-}
-
 pub async fn list(server: &Server, docker: &DockerCli) -> Result<Vec<DockerContainer>, DockerFailure> {
-    // A container can be removed between listing it and reading it, which fails the whole command.
-    let rows = match rows(docker).await {
-        Err(DockerFailure::NotFound) => rows(docker).await,
-        result => result,
-    }?;
+    let lines = read_inventory(server, docker, InventoryKind::Containers).await?.rows;
+    let rows: Vec<Row> = lines.iter().filter_map(|line| Row::parse(line)).collect();
     let facts: Vec<Facts> = rows.iter().map(|row| row.facts.clone()).collect();
     let ownership = load_ownership(server, &facts).await?;
     Ok(rows.into_iter().map(|row| row.view(&ownership)).collect())
@@ -227,7 +198,7 @@ pub async fn stats(docker: &DockerCli) -> Result<Vec<ContainerStats>, DockerFail
 }
 
 async fn stats_once(docker: &DockerCli) -> Result<Vec<ContainerStats>, DockerFailure> {
-    let running = ids(docker, false).await?;
+    let running = running_ids(docker).await?;
     let limits: HashMap<String, u64> = inspect_lines(docker, &running, MEMORY_FORMAT)
         .await?
         .iter()

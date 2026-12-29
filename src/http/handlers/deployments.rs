@@ -8,10 +8,11 @@ use laravel::prelude::*;
 use crate::actions;
 use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope};
 use crate::http::dto::deployments::{
-    ClearDeploymentsQuery, DeleteDeployments, DeployInput, DeploymentHistoryQuery, DeploymentLogQuery,
-    DeploymentOperation, DeploymentSummary, ListDeploymentsQuery,
+    ClearDeploymentsQuery, DeleteDeployments, DeployInput, DeploymentHistoryQuery, DeploymentOperation,
+    DeploymentSummary, ListDeploymentsQuery,
 };
 use crate::http::dto::errors::ApiError;
+use crate::http::dto::log_chunks::LogChunkQuery;
 use crate::http::dto::pagination::{ResultList, page_size};
 use crate::http::guards::ApiAccess;
 use crate::models::{Deployment, Project, Service, ServicePolicy, TokenScope, User, Workspace};
@@ -89,11 +90,11 @@ pub async fn show(Authenticated(user): Authenticated<User>, deployment: Deployme
     ))
 }
 
-/// The log text past byte `from`, so a follower fetches only what is new.
+/// Part of the log: the tail, what followed `from`, or what came before `before`.
 pub async fn logs(
     Authenticated(user): Authenticated<User>,
     deployment: Deployment,
-    Query(q): Query<DeploymentLogQuery>,
+    Query(q): Query<LogChunkQuery>,
 ) -> laravel::Result<Json<serde_json::Value>> {
     let service = Service::query()
         .with(Service::project)
@@ -102,10 +103,11 @@ pub async fn logs(
     user.authorize(ServicePolicy::view, &service).await?;
 
     let deployment = Deployment::query().find_or_fail(deployment.id).await?;
-    let (text, offset) = log_files::read_from(deployment.log_path.as_deref(), q.from.unwrap_or(0)).await;
+    let chunk = log_files::chunk(deployment.log_path.as_deref(), q.at()).await;
     Ok(Json(serde_json::json!({
-        "text": text,
-        "offset": offset,
+        "text": chunk.text,
+        "start": chunk.start,
+        "offset": chunk.offset,
         "done": deployment.status.is_finished(),
     })))
 }

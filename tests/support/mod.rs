@@ -114,6 +114,16 @@ pub async fn spawn_host_with_history(
     spawn(panel, server_id, instance, config, Policy::default(), Some(metrics)).await
 }
 
+/// A host whose only roots are under `root`.
+pub async fn spawn_host_rooted(panel: PanelAt, server_id: u64, instance: &str, root: std::path::PathBuf) -> Host {
+    let policy = Policy {
+        tee_prefixes: vec![root.clone()],
+        fs_roots: vec![root],
+        ..Default::default()
+    };
+    spawn(panel, server_id, instance, HostConfig::default(), policy, None).await
+}
+
 /// A host that finds programs only under `bin_dirs`, so a test can leave one missing.
 pub async fn spawn_host_finding(
     panel: PanelAt,

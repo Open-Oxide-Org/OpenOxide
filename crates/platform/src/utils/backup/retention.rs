@@ -38,7 +38,7 @@ pub async fn prune(
     Ok(deleted)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoredObject {
     pub key: String,
     pub size: u64,

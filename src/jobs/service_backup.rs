@@ -1,6 +1,11 @@
 use std::time::Duration;
 
+use host_tasks::{
+    BackupStore, DiscardBackup, DownloadVolume, ListBackups, LoadDatabaseDump, LogicalDump, PrepareVolumeTransfer,
+    PruneBackups, UploadDatabaseDump, UploadVolume,
+};
 use laravel::cache;
+use laravel::db;
 use laravel::db::Condition;
 use laravel::model::update;
 use laravel::prelude::*;
@@ -9,16 +14,15 @@ use os::OsCli;
 use os::docker::DockerCli;
 use os::docker::query::filter::{ContainerFilter, ContainerStatus, VolumeFilter};
 use os::exec::CommandExecutor;
-use platform::utils::backup::database::{BackupRunner, DatabaseDumper, ENCRYPTED_SUFFIX, S3Destination};
-use platform::utils::backup::retention::{self, StoredObject};
-use platform::utils::backup::volume::{VolumeBackup, VolumeBackupRunner, VolumeServiceTarget, VolumeSource};
-use platform::utils::setup::HostTool;
+use platform::utils::backup::database::{DatabaseDumper, ENCRYPTED_SUFFIX, S3Destination};
+use platform::utils::backup::retention::StoredObject;
+use platform::utils::backup::volume::VolumeSource;
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
 
 use crate::actions::backups::{logical_dump, target, volume_source};
 use crate::actions::deployments::operation_lock;
 use crate::events::BackupFailed;
+use crate::listeners;
 use crate::models::{
     Deployment, DeploymentStatus, InAppNotification, NotificationLevel, Project, ScheduleStatus, Server, Service,
     ServiceBackup, ServiceBackupRun, ServiceKind, SwarmTarget,
@@ -29,11 +33,10 @@ use crate::services::deploy::swarm::task_location::{Cluster, is_running, service
 use crate::services::log_files::{self, LogKind};
 use crate::services::notifications::{self, NotificationEvent};
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::tasks;
 use crate::services::swarm;
 
 const MAX_OUTPUT_CHARS: usize = 4000;
-/// Shorter than the job timeout, so containers stopped for a transfer are always started again.
-const TRANSFER_LIMIT: Duration = Duration::from_secs(25 * 60);
 const SWARM_SERVICE_LABEL: &str = "com.docker.swarm.service.name";
 const TASK_STOP_CHECKS: u32 = 60;
 const TASK_STOP_INTERVAL: Duration = Duration::from_secs(1);
@@ -59,6 +62,8 @@ enum Stopped {
 pub struct Hosts<'a> {
     pub control: &'a CommandExecutor,
     pub data: &'a CommandExecutor,
+    /// The data host's own link, over which its agent can carry out a transfer itself.
+    pub link: Option<&'a ServerExecutor>,
 }
 
 impl<'a> From<&'a CommandExecutor> for Hosts<'a> {
@@ -66,6 +71,7 @@ impl<'a> From<&'a CommandExecutor> for Hosts<'a> {
         Self {
             control: executor,
             data: executor,
+            link: None,
         }
     }
 }
@@ -162,6 +168,7 @@ impl RunServiceBackup {
             updated_at: laravel::now(),
         })
         .await?;
+        listeners::backup_changed(self.backup_id).await;
 
         let chosen_destination = run.as_ref().and_then(|run| run.destination_id);
         let (server, destination) = match target(&backup, chosen_destination).await? {
@@ -220,6 +227,7 @@ impl RunServiceBackup {
             let hosts = Hosts {
                 control: control.as_ref().unwrap_or(&executor),
                 data: &executor,
+                link: Some(&server),
             };
             let s3 = destination.s3();
             destination.readable(&object_key)?;
@@ -228,10 +236,10 @@ impl RunServiceBackup {
             // container, which is also how old `.tar` backups of a database stay restorable.
             let warning = match (self.operation, &dump) {
                 (BackupOperation::Backup, Some(Ok(dump))) if logical => {
-                    dump_database(&executor, dump, &s3, &object_key, keep_latest).await?
+                    dump_database(hosts, dump, &s3, &object_key, keep_latest).await?
                 }
                 (BackupOperation::Restore, Some(Ok(dump))) if logical => {
-                    restore_database(&executor, dump, &s3, &object_key).await?;
+                    restore_database(hosts, dump, &s3, &object_key).await?;
                     None
                 }
                 (_, Some(Err(reason))) if logical => return Err(reason.clone()),
@@ -264,7 +272,13 @@ impl RunServiceBackup {
             // Sizes and what retention removed are only history, so a failed listing is not an error.
             let stored = match object_key.rsplit_once('/') {
                 Some((directory, _)) if self.operation == BackupOperation::Backup => {
-                    retention::list(&executor, &s3, directory).await.unwrap_or_default()
+                    let list = ListBackups {
+                        store: BackupStore(s3.clone()),
+                        directory: directory.to_string(),
+                    };
+                    tasks::run_over(Some(&server), &executor, list)
+                        .await
+                        .unwrap_or_default()
                 }
                 _ => Vec::new(),
             };
@@ -360,6 +374,7 @@ impl RunServiceBackup {
         let hosts = Hosts {
             control: control.as_ref().unwrap_or(&data),
             data: &data,
+            link: None,
         };
         restart_stopped(hosts, backup.service_id, volume).await
     }
@@ -392,18 +407,27 @@ impl RunServiceBackup {
         // History goes first, so the page that reloads on the rule's change already sees it.
         self.record_history(status, &output, used_key.as_deref(), &stored)
             .await?;
-        let recorded = update!(ServiceBackup::query().filter(
-            ServiceBackup::id.eq(self.backup_id)
-                & ServiceBackup::run_id.eq(self.run_id.as_str())
-                & ServiceBackup::last_status.is_in(ScheduleStatus::ACTIVE)
-        ) {
-            last_status: Some(status),
-            last_output: Some(output.as_str()),
-            last_object_key: last_object_key.as_deref(),
-            last_run_at: Some(laravel::now()),
-            updated_at: laravel::now(),
+        let path = LogKind::ServiceBackup.path(self.backup_id);
+        let recorded = db::transaction(async |_| {
+            let recorded = update!(ServiceBackup::query().filter(
+                ServiceBackup::id.eq(self.backup_id)
+                    & ServiceBackup::run_id.eq(self.run_id.as_str())
+                    & ServiceBackup::last_status.is_in(ScheduleStatus::ACTIVE)
+            ) {
+                last_status: Some(status),
+                log_path: Some(path.as_str()),
+                last_object_key: last_object_key.as_deref(),
+                last_run_at: Some(laravel::now()),
+                updated_at: laravel::now(),
+            })
+            .await?;
+            if recorded > 0 {
+                log_files::write(&path, &output).await?;
+            }
+            Ok(recorded)
         })
         .await?;
+        listeners::backup_changed(self.backup_id).await;
         if recorded > 0 {
             self.announce(backup, status, &output).await?;
         }
@@ -540,91 +564,73 @@ pub async fn back_up<'a>(
 ) -> Result<Option<String>, String> {
     let operation = BackupOperation::Backup;
     let hosts = hosts.into();
-    let executor = hosts.data;
     let copied = transfer(hosts, operation, service_id, volume, destination, object_key, turn_off);
     if let Err(error) = copied.await {
         // A broken stream can still upload a truncated object, which retention would count as a backup...
-        let _ = retention::delete(executor, destination, object_key).await;
+        let discard = DiscardBackup {
+            store: BackupStore(destination.clone()),
+            object_key: object_key.to_string(),
+        };
+        let _ = tasks::run_over(hosts.link, hosts.data, discard).await;
         return Err(error);
     }
-    let Some((directory, _)) = object_key.rsplit_once('/') else {
-        return Ok(None);
-    };
-
-    Ok(
-        retention::prune(executor, destination, directory, object_key, keep_latest)
-            .await
-            .err()
-            .map(|error| format!("Old backups were not pruned: {error}")),
-    )
+    Ok(prune(hosts, destination, object_key, keep_latest).await)
 }
 
-async fn staged_runner<'a>(
-    executor: &'a CommandExecutor,
-    dump: &'a DatabaseDump,
-    destination: &'a S3Destination,
-) -> BackupRunner<'a> {
-    let runner = dump.runner(executor, destination);
-    match dump.located_scratch(executor).await {
-        Some(scratch) => runner.staged_through(scratch),
-        None => runner,
+/// A pruning failure is a warning, as the new backup is already stored.
+async fn prune(hosts: Hosts<'_>, destination: &S3Destination, object_key: &str, keep_latest: usize) -> Option<String> {
+    let (directory, _) = object_key.rsplit_once('/')?;
+    let task = PruneBackups {
+        store: BackupStore(destination.clone()),
+        directory: directory.to_string(),
+        current: object_key.to_string(),
+        keep_latest,
+    };
+    tasks::run_over(hosts.link, hosts.data, task)
+        .await
+        .err()
+        .map(|error| format!("Old backups were not pruned: {error}"))
+}
+
+async fn logical(executor: &CommandExecutor, dump: &DatabaseDump) -> LogicalDump {
+    LogicalDump {
+        dumper: dump.dumper.clone(),
+        scratch: dump.located_scratch(executor).await,
+        compose: dump.compose.clone(),
     }
 }
 
 /// Streams a live logical dump of the database to S3, then applies retention like any other backup.
-pub async fn dump_database(
-    executor: &CommandExecutor,
+pub async fn dump_database<'a>(
+    hosts: impl Into<Hosts<'a>>,
     dump: &DatabaseDump,
     destination: &S3Destination,
     object_key: &str,
     keep_latest: usize,
 ) -> Result<Option<String>, String> {
-    let cancel = CancellationToken::new();
-    // A failed dump has already removed its partial object.
-    match tokio::time::timeout(TRANSFER_LIMIT, async {
-        staged_runner(executor, dump, destination)
-            .await
-            .run(object_key, &cancel)
-            .await
-    })
-    .await
-    {
-        Ok(done) => done.map(drop).map_err(|e| format!("Backup failed: {e}"))?,
-        Err(_) => {
-            let _ = retention::delete(executor, destination, object_key).await;
-            return Err("The dump did not finish in time.".to_string());
-        }
-    }
-    let Some((directory, _)) = object_key.rsplit_once('/') else {
-        return Ok(None);
+    let hosts = hosts.into();
+    let task = UploadDatabaseDump {
+        dump: logical(hosts.data, dump).await,
+        store: BackupStore(destination.clone()),
+        object_key: object_key.to_string(),
     };
-
-    Ok(
-        retention::prune(executor, destination, directory, object_key, keep_latest)
-            .await
-            .err()
-            .map(|error| format!("Old backups were not pruned: {error}")),
-    )
+    tasks::run_over(hosts.link, hosts.data, task).await?;
+    Ok(prune(hosts, destination, object_key, keep_latest).await)
 }
 
-pub async fn restore_database(
-    executor: &CommandExecutor,
+pub async fn restore_database<'a>(
+    hosts: impl Into<Hosts<'a>>,
     dump: &DatabaseDump,
     destination: &S3Destination,
     object_key: &str,
 ) -> Result<(), String> {
-    let cancel = CancellationToken::new();
-    match tokio::time::timeout(TRANSFER_LIMIT, async {
-        staged_runner(executor, dump, destination)
-            .await
-            .run_restore(object_key, &cancel)
-            .await
-    })
-    .await
-    {
-        Ok(done) => done.map(drop).map_err(|e| format!("Restore failed: {e}")),
-        Err(_) => Err("The restore did not finish in time.".to_string()),
-    }
+    let hosts = hosts.into();
+    let task = LoadDatabaseDump {
+        dump: logical(hosts.data, dump).await,
+        store: BackupStore(destination.clone()),
+        object_key: object_key.to_string(),
+    };
+    tasks::run_over(hosts.link, hosts.data, task).await
 }
 
 fn is_redis(dump: &DatabaseDump) -> bool {
@@ -686,37 +692,13 @@ pub async fn transfer<'a>(
     let Hosts {
         control,
         data: executor,
+        link,
     } = hosts.into();
     let source = volume_source(service_id, volume)?;
     let cli = OsCli::new(executor);
-    // The agent host has no shell here; its transport installs rclone when the host lacks it.
-    let available = match executor {
-        CommandExecutor::Agent(_) => executor.run("rclone", ["version"]).await.map(|out| out.success()),
-        _ => HostTool::Rclone.ensure(executor).await.map(|()| true),
-    };
-    if !matches!(available, Ok(true)) {
-        return Err(
-            "rclone is not available on this server and could not be installed. Run server setup again.".to_string(),
-        );
-    }
-    // Mounting a missing source would create an empty one and report an empty backup as a success.
     let docker = cli.docker();
-    match &source {
-        VolumeSource::Volume(name) => docker
-            .volume(name)
-            .inspect_raw()
-            .await
-            .map(drop)
-            .map_err(|e| format!("Docker volume {name} was not found: {e}"))?,
-        VolumeSource::Directory(path) => cli
-            .dir_api()
-            .dir(path.as_str())
-            .exists()
-            .run()
-            .await
-            .map(drop)
-            .map_err(|e| format!("Database directory {path} was not found: {e}"))?,
-    }
+    let prepare = PrepareVolumeTransfer { source: source.clone() };
+    tasks::run_over(link, executor, prepare).await?;
 
     let users = match &source {
         VolumeSource::Volume(_) if operation == BackupOperation::Backup && !turn_off => None,
@@ -738,14 +720,6 @@ pub async fn transfer<'a>(
             .map_err(|e| format!("Could not list containers using {volume}: {e}"))?,
         None => Vec::new(),
     };
-
-    let backup = VolumeBackup {
-        source,
-        service: VolumeServiceTarget::Standalone,
-        turn_off: false,
-    };
-    let runner = VolumeBackupRunner::new(executor, &backup, destination);
-    let cancel = CancellationToken::new();
 
     let managers = OsCli::new(control).docker();
     // Files must not change underneath a process while they are copied or overwritten.
@@ -771,21 +745,25 @@ pub async fn transfer<'a>(
         }
     }
     if result.is_ok() {
-        let run = async {
-            match operation {
-                BackupOperation::Backup => runner
-                    .run(object_key, &cancel)
-                    .await
-                    .map_err(|e| format!("Backup failed: {e}")),
-                BackupOperation::Restore => runner
-                    .run_restore(object_key, &cancel)
-                    .await
-                    .map_err(|e| format!("Restore failed: {e}")),
+        let store = BackupStore(destination.clone());
+        let object_key = object_key.to_string();
+        result = match operation {
+            BackupOperation::Backup => {
+                let upload = UploadVolume {
+                    source,
+                    store,
+                    object_key,
+                };
+                tasks::run_over(link, executor, upload).await
             }
-        };
-        result = match tokio::time::timeout(TRANSFER_LIMIT, run).await {
-            Ok(done) => done.map(drop),
-            Err(_) => Err("The transfer did not finish in time.".to_string()),
+            BackupOperation::Restore => {
+                let download = DownloadVolume {
+                    source,
+                    store,
+                    object_key,
+                };
+                tasks::run_over(link, executor, download).await
+            }
         };
     }
     if let Err(e) = start_again(&managers, &docker, std::mem::take(&mut stopped.stopped)).await {

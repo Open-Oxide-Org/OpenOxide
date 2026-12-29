@@ -2,6 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use os::disk::usage::{FolderUsage, Inodes, MountUsage, UsageEntry, UsageKind};
+pub use os::docker::inventory::{Inventory, InventoryKind};
+pub use os::firewall::{FirewallProbe, FirewalldProbe};
+pub use os::journal::{JournalEntry, JournalPage, JournalPriority, JournalQuery, JournalSince, JournalSource};
+pub use os::network::listening::{ListeningSocket, SocketProtocol};
+pub use os::package::PackageCandidate;
+pub use os::service::{UnitDetail, UnitDetails, UnitInventory, UnitKind, UnitName, UnitTextKind, UnitVerb};
+
+pub use os::process::table::{
+    ProcessEntry, ProcessScope, ProcessSignal, ProcessState, ProcessTable, Protection, SignalTarget,
+};
+
 use crate::codec::FrameKind;
 use crate::wire::Body;
 
@@ -67,6 +79,18 @@ pub struct ExecTaskRequest {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTaskRequest {
+    /// The task as JSON, which only `host_tasks` reads.
+    #[serde(skip)]
+    pub stdin: Vec<u8>,
+    pub timeout_seconds: u32,
+    /// The host runs each id at most once.
+    pub command_id: String,
+    /// Keep running when the stream drops, for `AttachExec` to rejoin.
+    pub detach: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunScriptRequest {
     pub script: String,
     #[serde(skip)]
@@ -89,7 +113,7 @@ macro_rules! stdin_body {
         }
     )*};
 }
-stdin_body!(ExecTaskRequest, RunScriptRequest);
+stdin_body!(ExecTaskRequest, RunScriptRequest, RunTaskRequest);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -557,3 +581,257 @@ pub struct DbQueryEntry {
     /// Unix seconds.
     pub at: Option<i64>,
 }
+
+impl Body for ProcessTable {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalProcessRequest {
+    pub target: SignalTarget,
+    pub signal: ProcessSignal,
+}
+
+impl Body for SignalProcessRequest {}
+
+impl Body for JournalQuery {}
+impl Body for JournalPage {}
+impl Body for UnitInventory {}
+impl Body for UnitDetails {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalUnitList {
+    pub units: Vec<String>,
+}
+
+impl Body for JournalUnitList {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListUnitsRequest {
+    pub kind: UnitKind,
+    /// A host that predates it reads everything.
+    #[serde(default)]
+    pub detail: UnitDetail,
+}
+
+impl Body for ListUnitsRequest {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupUnitRequest {
+    pub name: UnitName,
+}
+
+impl Body for LookupUnitRequest {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadUnitRequest {
+    pub name: UnitName,
+    pub text: UnitTextKind,
+}
+
+impl Body for ReadUnitRequest {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitText {
+    pub text: String,
+}
+
+impl Body for UnitText {}
+
+/// The host does not judge the unit; the panel has refused critical ones before it asks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActOnUnitRequest {
+    pub name: UnitName,
+    pub verb: UnitVerb,
+}
+
+impl Body for ActOnUnitRequest {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountList {
+    pub mounts: Vec<MountUsage>,
+}
+
+impl Body for MountList {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanFolderRequest {
+    pub path: String,
+}
+
+impl Body for ScanFolderRequest {}
+impl Body for FolderUsage {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningSocketList {
+    pub sockets: Vec<ListeningSocket>,
+}
+
+impl Body for ListeningSocketList {}
+
+/// Files read together, all confined to `root`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadHostFilesRequest {
+    pub root: String,
+    pub files: Vec<HostFileRead>,
+}
+
+impl Body for ReadHostFilesRequest {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFileRead {
+    /// Relative to the request's root.
+    pub path: String,
+    pub from_byte: u64,
+    pub max_bytes: u64,
+    /// Read the last `max_bytes` and ignore `from_byte`.
+    pub from_end: bool,
+}
+
+/// One entry per requested file, in order; their bytes follow one another in `data`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFilesContent {
+    pub files: Vec<HostFileInfo>,
+    #[serde(skip)]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFileInfo {
+    /// A regular file exists there and resolves inside the root.
+    pub found: bool,
+    pub size: u64,
+    pub length: u64,
+    /// More of the file follows what was returned.
+    pub truncated: bool,
+}
+
+impl HostFilesContent {
+    /// Each file's info with its bytes.
+    pub fn entries(&self) -> impl Iterator<Item = (HostFileInfo, &[u8])> {
+        let mut rest = self.data.as_slice();
+        self.files.iter().map(move |info| {
+            let length = usize::try_from(info.length).unwrap_or(usize::MAX).min(rest.len());
+            let (bytes, after) = rest.split_at(length);
+            rest = after;
+            (*info, bytes)
+        })
+    }
+}
+
+impl Body for HostFilesContent {
+    fn body(&self) -> Option<(FrameKind, &[u8])> {
+        Some((FrameKind::Data, &self.data))
+    }
+
+    fn set_body(&mut self, _: FrameKind, bytes: Vec<u8>) {
+        self.data = bytes;
+    }
+}
+
+/// Changes applied in order under `root`; the first failure stops the rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyHostFilesRequest {
+    pub root: String,
+    pub ops: Vec<HostFileOp>,
+}
+
+impl Body for ApplyHostFilesRequest {}
+
+/// Paths are relative to the request's root; an empty one is the root itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HostFileOp {
+    Mkdir {
+        path: String,
+    },
+    /// Renamed into place. An existing file keeps its mode and owner; `mode` is for a new one.
+    Write {
+        path: String,
+        content: String,
+        mode: u32,
+        /// Keep the previous version as `<path>.bak`.
+        backup: bool,
+        create_only: bool,
+    },
+    /// Creates the file if missing and sets its mode.
+    Touch {
+        path: String,
+        mode: u32,
+    },
+    Delete {
+        path: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostFileChange {
+    Changed,
+    /// Already as asked.
+    Unchanged,
+    /// A `create_only` write found the file.
+    Exists,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFileChanges {
+    pub changes: Vec<HostFileChange>,
+}
+
+impl Body for HostFileChanges {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListHostTreeRequest {
+    pub root: String,
+    pub max_depth: u32,
+}
+
+impl Body for ListHostTreeRequest {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTree {
+    /// Directories and regular files; symlinks are left out.
+    pub entries: Vec<HostTreeEntry>,
+}
+
+impl Body for HostTree {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTreeEntry {
+    /// Relative to the root.
+    pub path: String,
+    pub is_directory: bool,
+    pub size: u64,
+    /// Unix seconds.
+    pub modified_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPackagesRequest {
+    pub query: String,
+}
+
+impl Body for SearchPackagesRequest {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageMatchList {
+    pub packages: Vec<PackageCandidate>,
+}
+
+impl Body for PackageMatchList {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadDockerRequest {
+    pub kind: InventoryKind,
+}
+
+impl Body for ReadDockerRequest {}
+impl Body for Inventory {}
+
+/// The firewall and the sockets it guards, read together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallReading {
+    pub probe: FirewallProbe,
+    pub sockets: Vec<ListeningSocket>,
+}
+
+impl Body for FirewallReading {}

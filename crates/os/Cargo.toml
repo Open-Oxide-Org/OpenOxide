@@ -24,10 +24,11 @@ serde_with = "3"
 tracing = "0.1.44"
 ssh-key = { version = "0.7.0-rc.11", features = ["ed25519", "rsa", "rand_core"], optional = true }
 tokio-util = "0.7.11"
+futures-util = "0.3"
 thiserror = "2.0.18"
 strum = { version = "0.28", features = ["derive"] }
 tempfile = "3.27.0"
-ipnet = "2.12"
+ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
 getrandom = "0.3"
 curve25519-dalek = "4.1"

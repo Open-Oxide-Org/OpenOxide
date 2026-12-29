@@ -11,15 +11,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::codec::{self, FrameKind, MAX_MESSAGE_LEN};
-use crate::message::{Capability, HostHello, Open, StreamKind};
-use crate::rpc::*;
+use crate::message::{Capability, Encoding, HostHello, Open, StreamKind};
 use crate::status::{Code, Status};
 use crate::transport::CloseCode;
 use crate::wire::{self, Body, Reply};
 use crate::{EndpointId, PROTOCOL_VERSION};
-
-/// A week of metrics for a few thousand containers.
-const HISTORY_LIMIT: usize = 32 << 20;
 
 #[derive(Debug, Clone)]
 pub struct AgentClient {
@@ -65,6 +61,7 @@ impl AgentClient {
         let open = Open {
             protocol: PROTOCOL_VERSION,
             stream,
+            accept: Encoding::Deflate,
         };
         codec::write_message(&mut send, &open).await.map_err(lost)?;
         Ok((send, recv))
@@ -79,7 +76,7 @@ impl AgentClient {
         Ok(recv)
     }
 
-    async fn unary<Q, R>(&self, stream: StreamKind, request: &Q, limit: usize) -> Result<R, Status>
+    pub(crate) async fn unary<Q, R>(&self, stream: StreamKind, request: &Q, limit: usize) -> Result<R, Status>
     where
         Q: Serialize + Body,
         R: DeserializeOwned + Body,
@@ -88,7 +85,7 @@ impl AgentClient {
         answer(&mut recv, limit).await
     }
 
-    async fn streaming<Q, R>(&self, stream: StreamKind, request: &Q) -> Result<Streaming<R>, Status>
+    pub(crate) async fn streaming<Q, R>(&self, stream: StreamKind, request: &Q) -> Result<Streaming<R>, Status>
     where
         Q: Serialize + Body,
         R: DeserializeOwned + Body + Send + 'static,
@@ -97,57 +94,19 @@ impl AgentClient {
         Streaming::accepted(recv, None).await
     }
 
-    pub async fn get_server_metrics(&self) -> Result<ServerMetricsResponse, Status> {
-        self.unary(StreamKind::GetServerMetrics, &(), MAX_MESSAGE_LEN).await
-    }
-
-    pub async fn stream_server_metrics(&self) -> Result<Streaming<ServerMetricPoint>, Status> {
-        self.streaming(StreamKind::StreamServerMetrics, &()).await
-    }
-
-    pub async fn get_metrics_history(
+    /// `input` is sent until it closes or the returned stream is dropped.
+    pub(crate) async fn bidi<Q, T>(
         &self,
-        request: GetMetricsHistoryRequest,
-    ) -> Result<GetMetricsHistoryResponse, Status> {
-        self.unary(StreamKind::GetMetricsHistory, &request, HISTORY_LIMIT).await
-    }
-
-    pub async fn stream_container_stats(&self, request: StreamStatsRequest) -> Result<Streaming<StatsFrame>, Status> {
-        self.streaming(StreamKind::StreamContainerStats, &request).await
-    }
-
-    pub async fn get_container_states(&self) -> Result<ContainerStatesResponse, Status> {
-        self.unary(StreamKind::GetContainerStates, &(), MAX_MESSAGE_LEN).await
-    }
-
-    pub async fn watch_container_states(&self) -> Result<Streaming<ContainerStatesResponse>, Status> {
-        self.streaming(StreamKind::WatchContainerStates, &()).await
-    }
-
-    pub async fn exec_task(&self, request: ExecTaskRequest) -> Result<Streaming<ExecTaskOutput>, Status> {
-        self.streaming(StreamKind::ExecTask, &request).await
-    }
-
-    pub async fn run_script(&self, request: RunScriptRequest) -> Result<Streaming<ExecTaskOutput>, Status> {
-        self.streaming(StreamKind::RunScript, &request).await
-    }
-
-    pub async fn attach_exec(&self, request: AttachExecRequest) -> Result<Streaming<ExecTaskOutput>, Status> {
-        self.streaming(StreamKind::AttachExec, &request).await
-    }
-
-    pub async fn cancel_exec(&self, request: CancelExecRequest) -> Result<(), Status> {
-        self.unary(StreamKind::CancelExec, &request, MAX_MESSAGE_LEN).await
-    }
-
-    /// Terminal input is taken from `input` until it closes or the returned stream is dropped.
-    pub async fn shell(
-        &self,
-        open: ShellOpen,
-        mut input: mpsc::Receiver<ShellMessage>,
-    ) -> Result<Streaming<ShellMessage>, Status> {
-        let (mut send, recv) = self.open(StreamKind::Shell).await?;
-        wire::write_header(&mut send, &open, 0).await.map_err(lost)?;
+        stream: StreamKind,
+        open: &Q,
+        mut input: mpsc::Receiver<T>,
+    ) -> Result<Streaming<T>, Status>
+    where
+        Q: Serialize,
+        T: Serialize + DeserializeOwned + Body + Send + Sync + 'static,
+    {
+        let (mut send, recv) = self.open(stream).await?;
+        wire::write_header(&mut send, open, 0).await.map_err(lost)?;
         let pump = tokio::spawn(async move {
             while let Some(message) = input.recv().await {
                 if wire::write_item(&mut send, &message).await.is_err() {
@@ -159,16 +118,7 @@ impl AgentClient {
         Streaming::accepted(recv, Some(pump)).await
     }
 
-    /// Writes `bytes` to the header's destination on the host.
-    pub async fn upload_file(&self, header: FileUploadHeader, bytes: &[u8]) -> Result<FileUploadResult, Status> {
-        self.upload(StreamKind::UploadFile, &header, bytes).await
-    }
-
-    pub async fn apply_update(&self, header: UpdateHeader, bytes: &[u8]) -> Result<UpdateResult, Status> {
-        self.upload(StreamKind::ApplyUpdate, &header, bytes).await
-    }
-
-    async fn upload<Q, R>(&self, stream: StreamKind, header: &Q, bytes: &[u8]) -> Result<R, Status>
+    pub(crate) async fn upload<Q, R>(&self, stream: StreamKind, header: &Q, bytes: &[u8]) -> Result<R, Status>
     where
         Q: Serialize,
         R: DeserializeOwned + Body,
@@ -180,14 +130,6 @@ impl AgentClient {
         }
         let _ = send.finish();
         answer(&mut recv, MAX_MESSAGE_LEN).await
-    }
-
-    pub async fn db_studio(&self, request: DbStudioRequest) -> Result<DbStudioResponse, Status> {
-        self.unary(StreamKind::DbStudio, &request, HISTORY_LIMIT).await
-    }
-
-    pub async fn db_insights(&self, request: DbInsightsRequest) -> Result<DbInsightsResponse, Status> {
-        self.unary(StreamKind::DbInsights, &request, MAX_MESSAGE_LEN).await
     }
 }
 

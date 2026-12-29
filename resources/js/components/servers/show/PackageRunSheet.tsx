@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useEventSource } from '../../../hooks/useEventSource';
 import { formatDuration, formatWhen } from '../../../lib/deployment-format';
+import { useOlderLog } from '../../../hooks/useOlderLog';
 import { errorMessage } from '../../../lib/errorMessage';
 import { toast } from '../../../lib/toast';
 import { LogViewer } from '../../services/LogViewer';
@@ -57,6 +58,7 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
     const events = useEventSource();
     const [run, setRun] = useState<PackageRun | null>(null);
     const [log, setLog] = useState('');
+    const [logStart, setLogStart] = useState(0);
     const [open, setOpen] = useState(false);
     const offset = useRef(0);
     const retry = useRef<number | undefined>(undefined);
@@ -65,10 +67,13 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
 
     const follow = useCallback(
         (id: number, live: boolean) => {
-            events.open(`${base}/${id}/stream?offset=${offset.current}`, {
+            // With no offset the panel starts at the end of the log and says where that is.
+            const from = offset.current > 0 ? `?offset=${offset.current}` : '';
+            events.open(`${base}/${id}/stream${from}`, {
                 events: {
                     log: (event) => {
-                        const data = JSON.parse(event.data) as { text: string; offset: number };
+                        const data = JSON.parse(event.data) as { text: string; offset: number; start?: number };
+                        if (data.start !== undefined) setLogStart(data.start);
                         offset.current = data.offset;
                         setLog((current) => current + data.text);
                     },
@@ -102,6 +107,7 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
             window.clearTimeout(retry.current);
             offset.current = 0;
             setLog('');
+            setLogStart(0);
             setRun(next);
             follow(next.id, isActive(next));
         },
@@ -122,14 +128,19 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
     const start = (
         operation: PackageOperation,
         packages: string[] = [],
-        options: { onStarted?: () => void; onInvalid?: (message: string) => void } = {},
+        options: {
+            onStarted?: () => void;
+            onInvalid?: (message: string) => void;
+            /** Leaves the log closed; the caller shows the progress itself. */
+            quiet?: boolean;
+        } = {},
     ) => {
         starter.transform(() => ({ operation, packages }) as never);
         void starter.post(base, {
             onSuccess: (response) => {
                 options.onStarted?.();
                 show(response);
-                setOpen(true);
+                if (!options.quiet) setOpen(true);
             },
             onError: (errors: Record<string, unknown>) => {
                 const [first] = Object.values(errors).flat();
@@ -144,7 +155,12 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
         });
     };
 
-    return { run, log, open, setOpen, start, starting: starter.processing };
+    const openLog = (past: PackageRun) => {
+        if (past.id !== run?.id) show(past);
+        setOpen(true);
+    };
+
+    return { run, log, logStart, base, open, setOpen, openLog, start, starting: starter.processing };
 }
 
 /** What the header says under the title: how the run went, then the packages, which may be cut short. */
@@ -160,7 +176,7 @@ function describe(run: PackageRun, named: boolean): string {
 }
 
 export function PackageRunSheet({ runs }: { runs: ReturnType<typeof usePackageRuns> }) {
-    const { run, log, open, setOpen } = runs;
+    const { run, log, logStart, base, open, setOpen } = runs;
     const panel = useRef<HTMLDivElement>(null);
 
     return (
@@ -173,13 +189,14 @@ export function PackageRunSheet({ runs }: { runs: ReturnType<typeof usePackageRu
                 showCloseButton={false}
                 className="overflow-hidden bg-card outline-none data-[side=right]:h-[calc(100dvh-1.5rem)] data-[side=right]:w-[calc(100%-1.5rem)] sm:data-[side=right]:max-w-4xl"
             >
-                {run && <PackageRunLog key={run.id} run={run} log={log} />}
+                {run && <PackageRunLog key={run.id} run={run} log={log} logStart={logStart} base={base} />}
             </SheetContent>
         </Sheet>
     );
 }
 
-function PackageRunLog({ run, log }: { run: PackageRun; log: string }) {
+function PackageRunLog({ run, log, logStart, base }: { run: PackageRun; log: string; logStart: number; base: string }) {
+    const { head, older } = useOlderLog(`${base}/${run.id}/log`, logStart);
     const live = isActive(run);
     const status = RUN_STATUS[run.status];
     const named = (run.operation === 'install' || run.operation === 'remove') && run.packages.length === 1;
@@ -215,7 +232,8 @@ function PackageRunLog({ run, log }: { run: PackageRun; log: string }) {
                 </p>
             )}
             <LogViewer
-                logs={log}
+                logs={head + log}
+                older={older}
                 live={live}
                 emptyText={live ? 'Waiting for output…' : 'This run left no output.'}
                 className="min-h-0 flex-1"

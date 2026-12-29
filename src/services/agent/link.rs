@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use agent_proto::message::Capability;
 use agent_proto::rpc::{
-    AttachExecRequest, ExecTaskOutput, ExecTaskOutputKind, ExecTaskRequest, RunScriptRequest, ServerMetricPoint,
-    StreamStatsRequest,
+    AttachExecRequest, ExecTaskOutput, ExecTaskOutputKind, ExecTaskRequest, RunScriptRequest, RunTaskRequest,
+    ServerMetricPoint, StreamStatsRequest,
 };
-use agent_proto::transport::{HostSession, Network, PanelListener, RelayChoice, TransportError};
+use agent_proto::transport::{HostSession, LinkPath, Network, PanelListener, RelayChoice, TransportError};
 use agent_proto::{AgentClient, Code, EndpointId, Status, Streaming};
 use laravel::context::Context;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -31,7 +31,7 @@ use crate::config::agent::Agent;
 use crate::config::timeouts::Timeouts;
 use crate::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server};
 use crate::services::server;
-use crate::services::server::executor::{SCRIPTS_UNSUPPORTED, is_link_error};
+use crate::services::server::executor::{SCRIPTS_UNSUPPORTED, TASKS_UNSUPPORTED, is_link_error};
 use wasm_monitor::docker_stats::ContainerHealth;
 
 /// `servers.agent_protocol` of a server whose host links over `iroh`.
@@ -191,7 +191,7 @@ pub async fn run_session(server: Server, link: HostSession) {
     drop(transition);
 
     let (events_tx, mut events) = mpsc::channel::<Event>(64);
-    let heartbeat = spawn_heartbeat(link, events_tx.clone());
+    let heartbeat = spawn_heartbeat(session.server_id(), link, events_tx.clone());
     // Their own tasks: a half-polled future here could hold a database connection that another
     // branch of the session loop is waiting for.
     let live_containers = Context::current()
@@ -294,14 +294,27 @@ pub async fn run_session(server: Server, link: HostSession) {
     session.finish(revoked).await;
 }
 
+/// Logs when the link starts or changes between a direct path and a relay.
+fn log_path(server: u64, connection: &iroh::endpoint::Connection, last: &mut Option<LinkPath>) {
+    let Some((path, rtt)) = LinkPath::selected(connection) else {
+        return;
+    };
+    if last.as_ref() != Some(&path) {
+        tracing::info!(server, rtt_ms = rtt.as_millis() as u64, "host_runner link is {path}");
+        *last = Some(path);
+    }
+}
+
 /// Pings the host, and reports the link lost as soon as either the ping or the connection fails.
-fn spawn_heartbeat(mut link: HostSession, events: mpsc::Sender<Event>) -> AbortHandle {
+fn spawn_heartbeat(server: u64, mut link: HostSession, events: mpsc::Sender<Event>) -> AbortHandle {
     tokio::spawn(async move {
         let connection = link.connection().clone();
+        let mut path = None;
         let reason = loop {
             if let Err(error) = link.ping().await {
                 break error.to_string();
             }
+            log_path(server, &connection, &mut path);
             if events.send(Event::Beat).await.is_err() {
                 return;
             }
@@ -551,6 +564,23 @@ fn start_command(
                 Ok(stream) => relay(stream, id, detach, &events).await,
                 Err(status) if status.code() == Code::Unimplemented => {
                     Event::Done(id, 1, Some(SCRIPTS_UNSUPPORTED.to_string()))
+                }
+                Err(status) => failed_to_start(id, detach, &status),
+            };
+            let _ = events.send(done).await;
+        })
+    } else if let CommandKind::Task { task } = kind {
+        let request = RunTaskRequest {
+            stdin: task.into_bytes(),
+            timeout_seconds,
+            command_id,
+            detach,
+        };
+        tokio::spawn(async move {
+            let done = match client.run_task(request).await {
+                Ok(stream) => relay(stream, id, detach, &events).await,
+                Err(status) if status.code() == Code::Unimplemented => {
+                    Event::Done(id, 1, Some(TASKS_UNSUPPORTED.to_string()))
                 }
                 Err(status) => failed_to_start(id, detach, &status),
             };

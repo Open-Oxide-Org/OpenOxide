@@ -4,9 +4,10 @@
 use std::fmt;
 use std::time::Duration;
 
+use host_tasks::{ArmFirewall, ConfirmFirewall, EditFirewall, FirewallBackendKind, FirewallEdit};
 use os::OsCli;
-use os::exec::{CommandExecutor, ExecError};
-use os::firewall::{FirewallRuleSpec, NetworkProtocol, PortSpec, RichRule, RuleAction, RuleSource};
+use os::exec::CommandExecutor;
+use os::firewall::{FirewallRuleSpec, NetworkProtocol, PortSpec, RuleAction, RuleSource};
 
 use crate::actions::server_leases;
 use crate::config::agent::Agent;
@@ -15,13 +16,11 @@ use crate::models::{ProxyStatus, Server, ServerTransport};
 use crate::services::firewall;
 use crate::services::firewall::guard::{Change, PortPurpose, Refusal, RequiredPort, Verdict};
 use crate::services::firewall::model::{FirewallKind, ModelRule, Removal};
-use crate::services::server;
 use crate::services::server::executor::ServerExecutor;
 use crate::services::server::inspection::Snapshot;
+use crate::services::server::{self, tasks};
 
 const LEASE_SECONDS: i64 = 300;
-const ROLLBACK_UNIT: &str = "openoxide-fw-rollback";
-const ROLLBACK_TIMER: &str = "openoxide-fw-rollback.timer";
 const ROLLBACK_AFTER: Duration = Duration::from_secs(60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -296,115 +295,49 @@ pub fn required_ports(server: &Server, snapshot: &Snapshot) -> Result<Vec<Requir
 }
 
 async fn execute(server: &Server, executor: &CommandExecutor, snapshot: &Snapshot, step: Step) -> Result<(), String> {
-    let failed = |error: ExecError| server::inspection::failure(&error);
-    let os = OsCli::new(executor);
-    let ufw = os.firewall().ufw();
-    let firewalld = os.firewall().firewalld();
-    let zone = snapshot.default_zone.as_str();
-    let kind = snapshot.model.kind;
-
-    match step {
-        Step::Enable { open } => enable(server, executor, snapshot, &open).await,
-        Step::Disable => match kind {
-            FirewallKind::Ufw => os.firewall().disable().run().await,
-            _ => os.service_api().service("firewalld").disable().now().run().await,
-        }
-        .map(drop)
-        .map_err(failed),
-        Step::Add(spec) => {
-            if kind == FirewallKind::Ufw {
-                let add = ufw.add(spec);
-                // ufw has no first position to prepend to in an empty list.
-                let add = if snapshot.has_rules() { add.prepend() } else { add };
-                return add.run().await.map(drop).map_err(failed);
-            }
-            let (Some(port), Some(protocol)) = (spec.port, spec.protocol) else {
-                return Err("firewalld needs a port and a protocol.".into());
-            };
-            // Both the running and the saved firewall, without a reload that drops others' rules.
-            for permanent in [false, true] {
-                let change = if spec.action == RuleAction::Allow && spec.source == RuleSource::Any {
-                    firewalld.add_port(zone, port, protocol)
-                } else {
-                    let rule = RichRule::from_spec(&spec).ok_or("That rule cannot be written for firewalld.")?;
-                    firewalld.add_rich(zone, &rule)
-                };
-                change.permanent(permanent).run().await.map_err(failed)?;
-            }
-            Ok(())
-        }
-        Step::Remove(removal) => {
-            if let Removal::Ufw(spec) = removal {
-                return ufw.delete(spec).run().await.map(drop).map_err(failed);
-            }
-            for permanent in [false, true] {
-                let change = match &removal {
-                    Removal::Port { zone, port, protocol } => firewalld.remove_port(zone, *port, *protocol),
-                    Removal::Service { zone, name } => firewalld.remove_service(zone, name),
-                    Removal::Rich { zone, rule } => firewalld.remove_rich(zone, rule),
-                    Removal::Ufw(_) => return Ok(()),
-                };
-                change.permanent(permanent).run().await.map_err(failed)?;
-            }
-            Ok(())
-        }
-    }
+    let link = ServerExecutor::new(server)?;
+    let backend = match snapshot.model.kind {
+        FirewallKind::Ufw => FirewallBackendKind::Ufw,
+        _ => FirewallBackendKind::Firewalld,
+    };
+    let edit = match step {
+        Step::Enable { open } => return enable(server, &link, executor, snapshot, backend, open).await,
+        Step::Disable => FirewallEdit::Disable,
+        Step::Add(spec) => FirewallEdit::Add {
+            spec,
+            has_rules: snapshot.has_rules(),
+        },
+        Step::Remove(Removal::Ufw(spec)) => FirewallEdit::DeleteUfw { spec },
+        Step::Remove(Removal::Port { zone, port, protocol }) => FirewallEdit::RemovePort { zone, port, protocol },
+        Step::Remove(Removal::Service { zone, name }) => FirewallEdit::RemoveService { zone, name },
+        Step::Remove(Removal::Rich { zone, rule }) => FirewallEdit::RemoveRich { zone, rule },
+    };
+    let task = EditFirewall {
+        backend,
+        zone: snapshot.default_zone.clone(),
+        edit,
+    };
+    tasks::run_over(Some(&link), executor, task).await
 }
 
+/// The host arms a rollback before turning the firewall on; only a new connection from here
+/// disarms it.
 async fn enable(
     server: &Server,
+    link: &ServerExecutor,
     executor: &CommandExecutor,
     snapshot: &Snapshot,
-    open: &[FirewallRuleSpec],
+    backend: FirewallBackendKind,
+    open: Vec<FirewallRuleSpec>,
 ) -> Result<(), String> {
-    let failed = |error: ExecError| server::inspection::failure(&error);
-    let os = OsCli::new(executor);
-    let is_ufw = snapshot.model.kind == FirewallKind::Ufw;
-
-    let mut has_rules = snapshot.has_rules();
-    for spec in open {
-        if is_ufw {
-            let add = os.firewall().ufw().add(*spec);
-            let add = if has_rules { add.prepend() } else { add };
-            add.run().await.map_err(failed)?;
-            has_rules = true;
-        } else if let (Some(port), Some(protocol)) = (spec.port, spec.protocol) {
-            os.firewall()
-                .firewalld()
-                .offline_add_port(&snapshot.default_zone, port, protocol)
-                .run()
-                .await
-                .map_err(failed)?;
-        }
-    }
-
-    // A timer left by an earlier attempt would keep the new one from being created.
-    let _ = os.service_api().service(ROLLBACK_TIMER).stop().run().await;
-    let (program, args): (&str, &[&str]) = if is_ufw {
-        ("ufw", &["disable"])
-    } else {
-        ("systemctl", &["disable", "--now", "firewalld"])
+    let arm = ArmFirewall {
+        backend,
+        zone: snapshot.default_zone.clone(),
+        open,
+        has_rules: snapshot.has_rules(),
+        rollback_secs: ROLLBACK_AFTER.as_secs(),
     };
-    os.service_api()
-        .transient(ROLLBACK_UNIT, program)
-        .args(args.iter().copied())
-        .on_active(ROLLBACK_AFTER)
-        .collect()
-        .run()
-        .await
-        .map_err(|error| {
-            format!(
-                "The firewall was left off: no rollback timer could be set ({})",
-                failed(error)
-            )
-        })?;
-
-    if is_ufw {
-        os.firewall().enable().run().await
-    } else {
-        os.service_api().service("firewalld").enable().now().run().await
-    }
-    .map_err(failed)?;
+    tasks::run_over(Some(link), executor, arm).await?;
 
     verify(server).await.map_err(|reason| {
         format!(
@@ -413,18 +346,7 @@ async fn enable(
         )
     })?;
 
-    os.service_api()
-        .service(ROLLBACK_TIMER)
-        .stop()
-        .run()
-        .await
-        .map(drop)
-        .map_err(|error| {
-            format!(
-                "The firewall is on, but its rollback timer could not be stopped and will turn it off: {}",
-                failed(error)
-            )
-        })
+    tasks::run_over(Some(link), executor, ConfirmFirewall {}).await
 }
 
 /// What [`open_port`] did.

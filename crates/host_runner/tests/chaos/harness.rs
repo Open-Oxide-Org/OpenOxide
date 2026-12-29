@@ -325,6 +325,7 @@ pub async fn raw_upload(daemon: &Daemon, destination: &str, data: &[u8], declare
     let open = Open {
         protocol: PROTOCOL_VERSION,
         stream: StreamKind::UploadFile,
+        accept: Default::default(),
     };
     codec::write_message(&mut send, &open).await.unwrap();
     let header = FileUploadHeader {

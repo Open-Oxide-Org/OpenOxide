@@ -94,6 +94,27 @@ async fn running_a_backup_queues_it_once(app: Application) -> laravel::Result<()
 }
 
 #[laravel::test]
+async fn queueing_a_backup_is_pushed_to_the_open_page(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (user, backup) = fixture().await?;
+    let broadcasts = laravel::broadcast::fake();
+
+    app.post(format!("/service-backups/{}/run", backup.id))
+        .acting_as(&user)
+        .await
+        .assert_redirect_to(format!("/services/{}", backup.service_id));
+
+    let pushed = broadcasts.broadcast_named("dashboard.invalidated");
+    assert!(pushed.iter().any(|record| {
+        record.payload["scope"] == "backups"
+            && record.payload["id"] == backup.id
+            && record.payload["service_id"] == backup.service_id
+    }));
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn restoring_needs_a_successful_backup_and_ownership(app: Application) -> laravel::Result<()> {
     let queue = queue::fake();
     let (user, mut backup) = fixture().await?;
@@ -145,7 +166,7 @@ async fn a_server_without_an_ssh_key_records_a_failed_run(_app: Application) -> 
 
     let backup = ServiceBackup::find_or_fail(backup.id).await?;
     assert_eq!(backup.last_status, Some(ScheduleStatus::Failed));
-    assert!(backup.last_output.is_some_and(|output| output.contains("SSH key")));
+    assert!(backup.last_output().await.contains("SSH key"));
     assert_eq!(backup.last_object_key, None);
 
     Ok(())
@@ -176,11 +197,7 @@ async fn a_multi_replica_swarm_service_is_refused_a_backup(_app: Application) ->
 
     let backup = ServiceBackup::find_or_fail(backup.id).await?;
     assert_eq!(backup.last_status, Some(ScheduleStatus::Failed));
-    assert!(
-        backup
-            .last_output
-            .is_some_and(|output| output.contains("single replica"))
-    );
+    assert!(backup.last_output().await.contains("single replica"));
 
     Ok(())
 }

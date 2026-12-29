@@ -6,6 +6,7 @@ use crate::exec::{CommandExecutor, ExecResult};
 pub mod action;
 pub mod builder;
 pub mod command;
+pub mod table;
 
 pub use action::ProcessActionBuilder;
 pub use builder::{PkillBuilder, ProcessBuilder};

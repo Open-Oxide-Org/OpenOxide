@@ -70,6 +70,7 @@ import { requestId } from '../lib/requestId';
 import type { WorkspaceSharedProps } from '../components/workspace/settings-shared';
 import { canManageWorkspace } from '../types/workspace';
 import { ServiceIcon } from '../components/shared/ServiceIcon';
+import { useLiveUpdates } from '../hooks/useLiveUpdates';
 
 interface ServiceShowProps {
     project: ProjectItem;
@@ -218,12 +219,13 @@ export default function ServiceShow({
         ...dependency,
         status: dependencyStatus(dependency) as ServiceDependency['status'],
     }));
-    // Builds and failures only reach the recorded status, so keep it fresh while neighbours are shown.
+    // Builds and failures only reach the recorded status, which is polled while nothing pushes it.
+    const live = useLiveUpdates();
     useEffect(() => {
-        if (recordedDependencies.length === 0) return;
+        if (live || recordedDependencies.length === 0) return;
         const timer = setInterval(() => router.reload({ only: ['dependencies'] }), 10_000);
         return () => clearInterval(timer);
-    }, [recordedDependencies.length]);
+    }, [live, recordedDependencies.length]);
     const containers = containersFor(loadedService);
     const tasks = tasksFor(loadedService.id);
     const usage = usageFor(loadedService);

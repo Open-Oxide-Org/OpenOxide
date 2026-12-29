@@ -11,10 +11,9 @@ import {
     ShieldBan,
     ShieldCheck,
     ShieldOff,
-    TriangleAlert,
     X,
 } from 'lucide-react';
-import { type ComponentProps, Fragment, useState } from 'react';
+import { type ComponentProps, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '../../../lib/utils';
 import { ConfirmDialog, FilterMenu, ToolbarButton, ToolbarSearch } from '../../ListKit';
@@ -36,8 +35,8 @@ import { JailSheet } from './fail2ban/JailSheet';
 import { JailsTable } from './fail2ban/JailsTable';
 import type { Fail2banReport } from './fail2ban/types';
 import { useFail2banChanges } from './fail2ban/useFail2banChanges';
-import { Segments } from './FirewallControls';
 import { isActive, PackageRunSheet, usePackageRuns } from './PackageRunSheet';
+import { TablePane, TablePanes } from './TablePane';
 
 interface ServerFacts {
     serverId: number;
@@ -46,8 +45,6 @@ interface ServerFacts {
     /** Where the page header takes this section's primary action. */
     headerSlot: HTMLElement | null;
 }
-
-type View = 'banned' | 'jails';
 
 const ALL_JAILS: string = 'all';
 
@@ -128,9 +125,9 @@ function Fail2BanView({
     loading: boolean;
     onReload: () => void;
 }) {
-    const [view, setView] = useState<View>('banned');
     const [search, setSearch] = useState('');
     const [jail, setJail] = useState(ALL_JAILS);
+    const [jailSearch, setJailSearch] = useState('');
     /** The jail the ban sheet opens on; null while it is closed. */
     const [banning, setBanning] = useState<string | null>(null);
     const [inspecting, setInspecting] = useState<string | null>(null);
@@ -147,7 +144,7 @@ function Fail2BanView({
     const query = search.trim().toLowerCase();
     const chosen = (name: string) => jail === ALL_JAILS || jail === name;
     const rows = banned.filter((row) => chosen(row.jail) && `${row.ip} ${row.jail}`.toLowerCase().includes(query));
-    const jailRows = jails.filter((entry) => chosen(entry.name) && entry.name.toLowerCase().includes(query));
+    const jailRows = jails.filter((entry) => entry.name.toLowerCase().includes(jailSearch.trim().toLowerCase()));
     const filtered = search !== '' || jail !== ALL_JAILS;
     const canBan = running && jails.length > 0;
     const whitelisted = jails.every((entry) => entry.panel_whitelisted);
@@ -161,71 +158,35 @@ function Fail2BanView({
     return (
         // The negative margin leaves room for focus rings inside the scroll box.
         <div className="@container -m-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-1">
-            <StatusLine
-                report={report}
-                busy={changes.processing}
-                onWhitelist={canWhitelist ? () => changes.send({ kind: 'whitelist' }) : undefined}
-            />
-
-            {/* One row when there is room; otherwise search and the filter drop to a second line. */}
-            <div className="flex shrink-0 flex-wrap items-center gap-2 @3xl:flex-nowrap">
-                <Segments<View>
-                    label="View"
-                    value={view}
-                    onChange={setView}
-                    className="h-8"
-                    buttonClassName="px-2.5 sm:px-3"
-                    options={[
-                        {
-                            value: 'banned',
-                            label: <Counted label="Banned" count={running ? banned.length : undefined} />,
-                        },
-                        { value: 'jails', label: <Counted label="Jails" count={running ? jails.length : undefined} /> },
-                    ]}
-                />
-                <div className="order-last flex min-w-0 basis-full flex-wrap items-center gap-2 @3xl:order-none @3xl:flex-1 @3xl:basis-0 [&>label]:min-w-32 [&>label]:basis-32">
-                    <ToolbarSearch
-                        value={search}
-                        onChange={setSearch}
-                        placeholder={view === 'banned' ? 'Search addresses…' : 'Search jails…'}
-                        hint={false}
-                    />
-                    <FilterMenu title="Jail" value={jail} options={jailOptions} onChange={setJail} searchable />
-                    {filtered && (
-                        <IconButton
-                            icon={X}
-                            label="Clear filters"
-                            onClick={() => {
-                                setSearch('');
-                                setJail(ALL_JAILS);
-                            }}
-                        />
-                    )}
-                </div>
-                <div className="ml-auto flex items-center">
-                    <IconButton
-                        icon={RefreshCw}
-                        label="Refresh"
-                        spinning={loading}
-                        disabled={loading}
-                        onClick={onReload}
-                    />
-                </div>
-            </div>
-
-            {report !== null &&
-                report.service !== 'missing' &&
-                server.headerSlot &&
+            {server.headerSlot &&
                 createPortal(
-                    <HeaderActions
-                        running={running}
-                        canBan={canBan}
-                        busy={changes.processing}
-                        onBan={() => setBanning(jail === ALL_JAILS ? jails[0].name : jail)}
-                        onWhitelist={canWhitelist ? () => changes.send({ kind: 'whitelist' }) : undefined}
-                        onStart={() => changes.send({ kind: 'running', running: true })}
-                        onStop={() => setStopping(true)}
-                    />,
+                    <>
+                        {/* The tables carry their own Refresh; without them it sits here. */}
+                        {!(running && jails.length > 0) && (
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                aria-label="Refresh"
+                                title="Refresh"
+                                disabled={loading}
+                                onClick={onReload}
+                            >
+                                <RefreshCw className={cn('size-4', loading && 'animate-spin')} />
+                            </Button>
+                        )}
+                        {report !== null && report.service !== 'missing' && (
+                            <HeaderActions
+                                running={running}
+                                canBan={canBan}
+                                busy={changes.processing}
+                                onBan={() => setBanning(jail === ALL_JAILS ? jails[0].name : jail)}
+                                onWhitelist={canWhitelist ? () => changes.send({ kind: 'whitelist' }) : undefined}
+                                onStart={() => changes.send({ kind: 'running', running: true })}
+                                onStop={() => setStopping(true)}
+                            />
+                        )}
+                    </>,
                     server.headerSlot,
                 )}
 
@@ -286,16 +247,82 @@ function Fail2BanView({
                         </div>
                     }
                 />
-            ) : view === 'banned' ? (
-                <BannedTable rows={rows} total={banned.length} busy={changes.processing} onUnban={setUnbanning} />
             ) : (
-                <JailsTable
-                    jails={jailRows}
-                    total={jails.length}
-                    panelKnown={report.panel_ips.length > 0}
-                    onOpen={setInspecting}
-                    onBan={setBanning}
-                />
+                <TablePanes>
+                    <TablePane
+                        title="Banned"
+                        count={banned.length}
+                        status={{
+                            tone: canWhitelist ? 'attention' : 'ok',
+                            label: canWhitelist ? 'Panel IP can be banned' : 'fail2ban active',
+                            hint: report.version ? `fail2ban v${report.version}` : undefined,
+                        }}
+                        actions={
+                            <IconButton
+                                icon={RefreshCw}
+                                label="Refresh"
+                                spinning={loading}
+                                disabled={loading}
+                                onClick={onReload}
+                            />
+                        }
+                        toolbar={
+                            <>
+                                <ToolbarSearch
+                                    value={search}
+                                    onChange={setSearch}
+                                    placeholder="Search addresses…"
+                                    hint={false}
+                                />
+                                <FilterMenu
+                                    title="Jail"
+                                    value={jail}
+                                    options={jailOptions}
+                                    onChange={setJail}
+                                    searchable
+                                />
+                                {filtered && (
+                                    <IconButton
+                                        icon={X}
+                                        label="Clear filters"
+                                        onClick={() => {
+                                            setSearch('');
+                                            setJail(ALL_JAILS);
+                                        }}
+                                    />
+                                )}
+                            </>
+                        }
+                    >
+                        <BannedTable
+                            rows={rows}
+                            total={banned.length}
+                            busy={changes.processing}
+                            onUnban={setUnbanning}
+                        />
+                    </TablePane>
+                    <TablePane
+                        title="Jails"
+                        count={jails.length}
+                        toolbar={
+                            <ToolbarSearch
+                                value={jailSearch}
+                                onChange={setJailSearch}
+                                placeholder="Search jails…"
+                                shortcut={false}
+                                clearable
+                            />
+                        }
+                    >
+                        <JailsTable
+                            jails={jailRows}
+                            total={jails.length}
+                            panelKnown={report.panel_ips.length > 0}
+                            onOpen={setInspecting}
+                            onBan={setBanning}
+                        />
+                    </TablePane>
+                </TablePanes>
             )}
 
             <BanSheet
@@ -343,91 +370,6 @@ function Fail2BanView({
                 description={changes.question?.message ?? ''}
             />
             <PackageRunSheet runs={runs} />
-        </div>
-    );
-}
-
-function Counted({ label, count }: { label: string; count?: number }) {
-    return (
-        <>
-            <span>{label}</span>{' '}
-            {count !== undefined && (
-                <span className="font-normal text-muted-foreground tabular-nums">{count.toLocaleString()}</span>
-            )}
-        </>
-    );
-}
-
-/** Whether it is running, and a way out when it could ban the panel. */
-function StatusLine({
-    report,
-    busy,
-    onWhitelist,
-}: {
-    report: Fail2banReport | null;
-    busy: boolean;
-    onWhitelist?: () => void;
-}) {
-    const running = report?.service === 'running';
-    const status = !report
-        ? 'fail2ban unavailable'
-        : report.service === 'missing'
-          ? 'fail2ban not installed'
-          : `fail2ban ${running ? 'active' : 'stopped'}`;
-    const banned = report?.jails.reduce((sum, jail) => sum + jail.currently_banned, 0) ?? 0;
-    const unverified = running && report.jails.length > 0 && report.panel_ips.length === 0;
-    const notes = [
-        report?.version && `v${report.version}`,
-        running && `${report.jails.length} ${report.jails.length === 1 ? 'jail' : 'jails'}`,
-        running && `${banned.toLocaleString()} banned`,
-    ].filter(Boolean);
-
-    return (
-        <div className="flex min-h-6 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 text-xs/5 text-muted-foreground tabular-nums">
-            <p className="flex min-w-0 items-baseline gap-2">
-                <span className="flex h-3 items-center">
-                    <span
-                        aria-hidden
-                        className={cn(
-                            'size-1.5 shrink-0 rounded-full',
-                            running ? 'bg-success-solid' : 'bg-muted-foreground/40',
-                        )}
-                    />
-                </span>
-                <span className="min-w-0">
-                    <span aria-live="polite" className="font-medium text-foreground">
-                        {status}
-                    </span>
-                    {notes.map((note) => (
-                        <Fragment key={String(note)}>
-                            <span aria-hidden className="mx-1.5 text-muted-foreground/60">
-                                ·
-                            </span>
-                            {note}
-                        </Fragment>
-                    ))}
-                </span>
-            </p>
-            {(onWhitelist || unverified) && (
-                <span className="flex items-center gap-2">
-                    <TriangleAlert aria-hidden className="size-3 shrink-0 text-warning" />
-                    <span className="text-foreground">
-                        {onWhitelist ? 'Panel IP can be banned' : 'Panel IP could not be verified'}
-                    </span>
-                    {onWhitelist && (
-                        <Button
-                            type="button"
-                            variant="outline"
-                            size="xs"
-                            title={`Never ban ${report?.panel_ips.join(', ')}`}
-                            disabled={busy}
-                            onClick={onWhitelist}
-                        >
-                            Whitelist
-                        </Button>
-                    )}
-                </span>
-            )}
         </div>
     );
 }

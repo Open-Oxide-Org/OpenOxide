@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
+use agent_proto::rpc::HostFileRead;
 use builder::utils::builder::shared::traefik::to_punycode;
 use laravel::cache;
 use laravel::db::{self, col, values};
@@ -21,6 +22,7 @@ use crate::services::analytics::access_log::{self, Entry};
 use crate::services::analytics::geo::Geo;
 use crate::services::analytics::geoip_database;
 use crate::services::server::executor::{Route, ServerExecutor};
+use crate::services::server::host_files;
 
 /// Below the 256 KiB an agent mailbox keeps of a command's output.
 pub const CHUNK_BYTES: u64 = 192 * 1024;
@@ -410,7 +412,22 @@ pub async fn ingest(server_id: u64, path: &str, chunk: &[u8]) -> laravel::Result
     Ok(Ingested { requests, more })
 }
 
-async fn read_chunk(executor: &ServerExecutor, path: &str, from: u64) -> Result<Option<String>, String> {
+async fn read_chunk(executor: &ServerExecutor, path: &str, from: u64) -> Result<Option<Vec<u8>>, String> {
+    if let Some((directory, name)) = path.rsplit_once('/') {
+        let read = HostFileRead {
+            path: name.to_string(),
+            from_byte: from,
+            max_bytes: CHUNK_BYTES,
+            from_end: false,
+        };
+        if let Some(content) = host_files::read(executor, directory, vec![read]).await {
+            return Ok(content?
+                .entries()
+                .next()
+                .filter(|(info, _)| info.found)
+                .map(|(_, bytes)| bytes.to_vec()));
+        }
+    }
     let builders = executor.builders(TIMEOUT);
     let os = OsCli::new(&builders);
     match os.file(path).exists().run().await {
@@ -422,7 +439,7 @@ async fn read_chunk(executor: &ServerExecutor, path: &str, from: u64) -> Result<
     let read = os.file(path).read().from_byte(from).max_bytes(CHUNK_BYTES);
     let output = match executor.route() {
         Route::Ssh => read.execute().await,
-        // The agent host does not run `dd`, so it runs in the Traefik image instead.
+        // An agent without the file calls does not run `dd`, so it runs in the Traefik image instead.
         Route::Agent => {
             let (program, args) = read.command();
             let directory = Path::new(path).parent().and_then(Path::to_str).unwrap_or("/");
@@ -439,7 +456,7 @@ async fn read_chunk(executor: &ServerExecutor, path: &str, from: u64) -> Result<
         }
     };
     output
-        .map(|output| Some(output.stdout))
+        .map(|output| Some(output.stdout.into_bytes()))
         .map_err(|error| error.to_string())
 }
 
@@ -454,7 +471,7 @@ async fn collect_log(executor: &ServerExecutor, server_id: u64, path: &str) -> R
         let Some(chunk) = read_chunk(executor, path, from).await? else {
             return Ok(None);
         };
-        let ingested = ingest(server_id, path, chunk.as_bytes())
+        let ingested = ingest(server_id, path, &chunk)
             .await
             .map_err(|error| error.to_string())?;
         requests += ingested.requests;

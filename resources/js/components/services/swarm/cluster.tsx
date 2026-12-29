@@ -282,10 +282,12 @@ export function useRunningNodes(
 }
 
 export function RunningOn({ nodes }: { nodes: RunningNode[] }) {
+    if (!nodes.length) return null;
+
     return (
         <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <Server className="size-3.5 shrink-0" />
-            {nodes.length ? 'Running on' : 'No task is running on any node.'}
+            Running on
             {nodes.map((node) => (
                 <span key={node.name} className="font-medium text-foreground">
                     {node.name}

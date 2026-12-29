@@ -29,7 +29,12 @@ pub fn endpoint_id() -> Result<EndpointId, String> {
 pub async fn remember_relay(listener: &PanelListener) -> laravel::Result<()> {
     let address = listener.endpoint().addr();
     if let Some(url) = address.relay_urls().next() {
-        cache::put(RELAY_KEY, url.to_string(), 7.days()).await?;
+        let url = url.to_string();
+        let known: Option<String> = cache::get(RELAY_KEY).await?;
+        if known.as_ref() != Some(&url) {
+            tracing::info!(relay = %url, "Panel home relay selected");
+        }
+        cache::put(RELAY_KEY, url, 7.days()).await?;
     }
     Ok(())
 }

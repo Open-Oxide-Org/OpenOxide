@@ -3,7 +3,7 @@ use ipnet::IpNet;
 use super::NetworkProtocol;
 
 /// A port or an inclusive port range; never port 0, and a range always ascends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PortSpec {
     Single(u16),
     Range(u16, u16),
@@ -42,7 +42,7 @@ impl PortSpec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RuleAction {
     Allow,
     Deny,
@@ -66,7 +66,7 @@ impl RuleAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RuleSource {
     Any,
     Cidr(IpNet),
@@ -99,7 +99,7 @@ impl RuleSource {
 }
 
 /// One firewall rule. `port: None` means every port, which needs a source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FirewallRuleSpec {
     pub action: RuleAction,
     pub port: Option<PortSpec>,

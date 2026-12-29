@@ -102,6 +102,8 @@ pub struct ContainerLogsQuery {
     pub container: Option<String>,
     /// A Swarm replica, by slot number or task id; every replica's lines when empty.
     pub replica: Option<String>,
+    /// How many of the newest lines to read.
+    pub tail: Option<usize>,
 }
 
 #[derive(Serialize)]

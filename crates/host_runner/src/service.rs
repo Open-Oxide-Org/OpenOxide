@@ -10,14 +10,18 @@ use crate::metrics;
 use crate::metrics_store::MetricsStore;
 use crate::pty::{Pty, PtyEvent};
 use crate::update::{Layout, Supervisor};
+use crate::{host_files, host_reads};
+use agent_proto::api::HostApi;
 use agent_proto::message::{Capability, HostHello};
 use agent_proto::rpc::*;
+use agent_proto::wire::{Inbound, Out};
 use agent_proto::{MAX_UPDATE_BYTES, PROTOCOL_VERSION, Status};
+use host_tasks::HostTask;
 use os::docker::handles::containers::{ContainerSocketExecStream, ExecEvent, ExecInput};
 use os::exec::{CommandExecutor, LocalExecutor};
+use os::process::table::{ProcFs, ProcSample, SignalError};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -26,8 +30,6 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use wasm_monitor::docker_stats::{Container, Reading};
-
-pub(crate) type Out<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 #[derive(Clone)]
 pub struct HostConfig {
@@ -86,9 +88,26 @@ pub struct HostService {
     snapshot_listings: Arc<Semaphore>,
     container_count: ContainerCount,
     host_reading: HostReading,
+    processes: ProcessSampler,
     metrics: Arc<OnceLock<Arc<MetricsStore>>>,
     jobs: Arc<Jobs>,
     updater: Option<Updater>,
+}
+
+/// The readings later process tables measure CPU against, oldest first; taken only when a table is
+/// asked for.
+#[derive(Default)]
+struct ProcessSampler(tokio::sync::Mutex<VecDeque<(Instant, ProcSample)>>);
+
+/// Closer readings are too coarse to measure, and older ones average over too long.
+const BASELINE_AGE: std::ops::RangeInclusive<Duration> = Duration::from_millis(500)..=Duration::from_secs(10);
+/// Long enough for the reply to a signal aimed at the agent to leave first.
+const SELF_SIGNAL_DELAY: Duration = Duration::from_millis(500);
+
+async fn sample_processes() -> Result<ProcSample, Status> {
+    blocking(|| ProcFs::default().sample())
+        .await?
+        .map_err(|e| Status::internal(format!("processes: {e}")))
 }
 
 struct Updater {
@@ -118,6 +137,7 @@ impl HostService {
             snapshot_listings: Arc::new(Semaphore::new(PARALLEL_SNAPSHOT_LISTINGS)),
             container_count: ContainerCount::default(),
             host_reading: HostReading::default(),
+            processes: ProcessSampler::default(),
             metrics: Arc::default(),
             jobs: Arc::default(),
             updater: None,
@@ -214,7 +234,7 @@ impl HostService {
         self
     }
 
-    fn policy(&self) -> Policy {
+    pub(crate) fn policy(&self) -> Policy {
         self.policy.clone()
     }
 }
@@ -547,6 +567,7 @@ impl HostService {
         .chain(history.then_some(Capability::MetricsHistory))
         .chain(history.then_some(Capability::DbMetrics))
         .chain(self.updater.is_some().then_some(Capability::ApplyUpdate))
+        .chain(self.config.allow_shell.then_some(Capability::Script))
         .collect();
         HostHello {
             protocol: PROTOCOL_VERSION,
@@ -556,8 +577,11 @@ impl HostService {
             capabilities,
         }
     }
+}
 
-    pub async fn get_server_metrics(&self) -> Result<ServerMetricsResponse, Status> {
+/// Every call a panel makes.
+impl HostApi for HostService {
+    async fn get_server_metrics(&self) -> Result<ServerMetricsResponse, Status> {
         let (mut point, host) = self.host_reading.get(read_host()).await?;
         point.containers_running = running_containers(self.policy(), self.container_count.clone()).await;
         Ok(ServerMetricsResponse {
@@ -566,7 +590,7 @@ impl HostService {
         })
     }
 
-    pub async fn get_metrics_history(
+    async fn get_metrics_history(
         &self,
         request: GetMetricsHistoryRequest,
     ) -> Result<GetMetricsHistoryResponse, Status> {
@@ -595,7 +619,7 @@ impl HostService {
         .map_err(|e| Status::internal(format!("metrics history: {e}")))
     }
 
-    pub async fn db_insights(&self, request: DbInsightsRequest) -> Result<DbInsightsResponse, Status> {
+    async fn db_insights(&self, request: DbInsightsRequest) -> Result<DbInsightsResponse, Status> {
         let view = match request.view {
             DbInsightsView::Unspecified => return Err(Status::invalid_argument("unknown view")),
             view => view,
@@ -618,7 +642,134 @@ impl HostService {
         Ok(db_metrics::insights::insights(&database, view).await)
     }
 
-    pub async fn stream_server_metrics(&self) -> Result<Out<ServerMetricPoint>, Status> {
+    async fn get_container_states(&self) -> Result<ContainerStatesResponse, Status> {
+        let out = list_states(self.policy(), self.state_listings.clone()).await?;
+        Ok(parse_states(&out.stdout))
+    }
+
+    async fn cancel_exec(&self, request: CancelExecRequest) -> Result<(), Status> {
+        if let Some(job) = self.jobs.get(&request.command_id) {
+            job.cancel();
+        }
+        Ok(())
+    }
+
+    /// Never waits: with no usable earlier reading the CPU shares are marked pending.
+    async fn list_processes(&self) -> Result<ProcessTable, Status> {
+        let mut readings = self.processes.0.lock().await;
+        let now = sample_processes().await?;
+        let earlier = readings
+            .iter()
+            .rev()
+            .find(|(at, _)| BASELINE_AGE.contains(&at.elapsed()));
+        let mut table = now.table(earlier.map_or(&now, |(_, sample)| sample));
+        table.cpu_pending = earlier.is_none();
+        // Spaced apart, so that a second viewer does not push out the only reading old enough.
+        if readings
+            .back()
+            .is_none_or(|(at, _)| at.elapsed() >= *BASELINE_AGE.start())
+        {
+            readings.push_back((Instant::now(), now));
+            if readings.len() > 2 {
+                readings.pop_front();
+            }
+        }
+        Ok(table)
+    }
+
+    async fn signal_process(&self, request: SignalProcessRequest) -> Result<(), Status> {
+        let refused = |error: SignalError| match error {
+            SignalError::Protected(..) => Status::permission_denied(error.to_string()),
+            SignalError::Gone(_) => Status::not_found(error.to_string()),
+            SignalError::Changed(_) => Status::failed_precondition(error.to_string()),
+            SignalError::Failed(_) => Status::internal(error.to_string()),
+        };
+        let SignalProcessRequest { target, signal } = request;
+        // Stopping the agent itself would cut off its own reply, so that one signal follows it.
+        if target.pid == std::process::id() {
+            blocking(move || ProcFs::default().verify(&target).map(|()| target))
+                .await?
+                .map_err(refused)
+                .map(|target| {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SELF_SIGNAL_DELAY).await;
+                        if let Err(error) = ProcFs::default().signal(&target, signal) {
+                            tracing::warn!(%error, "could not signal the agent");
+                        }
+                    });
+                })
+        } else {
+            blocking(move || ProcFs::default().signal(&target, signal))
+                .await?
+                .map_err(refused)
+        }
+    }
+
+    async fn db_studio(&self, request: DbStudioRequest) -> Result<DbStudioResponse, Status> {
+        crate::db_studio::wire::serve(request).await
+    }
+
+    async fn search_packages(&self, request: SearchPackagesRequest) -> Result<PackageMatchList, Status> {
+        host_reads::search_packages(request).await
+    }
+
+    async fn read_journal(&self, query: JournalQuery) -> Result<JournalPage, Status> {
+        host_reads::read_journal(query).await
+    }
+
+    async fn list_journal_units(&self) -> Result<JournalUnitList, Status> {
+        host_reads::list_journal_units().await
+    }
+
+    async fn read_docker(&self, request: ReadDockerRequest) -> Result<Inventory, Status> {
+        host_reads::read_docker(request).await
+    }
+
+    async fn read_firewall(&self) -> Result<FirewallReading, Status> {
+        host_reads::read_firewall().await
+    }
+
+    async fn list_units(&self, request: ListUnitsRequest) -> Result<UnitInventory, Status> {
+        host_reads::list_units(request).await
+    }
+
+    async fn lookup_unit(&self, request: LookupUnitRequest) -> Result<UnitDetails, Status> {
+        host_reads::lookup_unit(request).await
+    }
+
+    async fn read_unit(&self, request: ReadUnitRequest) -> Result<UnitText, Status> {
+        host_reads::read_unit(request).await
+    }
+
+    async fn act_on_unit(&self, request: ActOnUnitRequest) -> Result<(), Status> {
+        host_reads::act_on_unit(request).await
+    }
+
+    async fn list_mounts(&self) -> Result<MountList, Status> {
+        host_reads::list_mounts().await
+    }
+
+    async fn scan_folder(&self, request: ScanFolderRequest) -> Result<FolderUsage, Status> {
+        host_reads::scan_folder(request).await
+    }
+
+    async fn list_listening_sockets(&self) -> Result<ListeningSocketList, Status> {
+        host_reads::list_listening_sockets().await
+    }
+
+    async fn read_host_files(&self, request: ReadHostFilesRequest) -> Result<HostFilesContent, Status> {
+        host_files::read_host_files(self.policy(), request).await
+    }
+
+    async fn apply_host_files(&self, request: ApplyHostFilesRequest) -> Result<HostFileChanges, Status> {
+        host_files::apply_host_files(self.policy(), request).await
+    }
+
+    async fn list_host_tree(&self, request: ListHostTreeRequest) -> Result<HostTree, Status> {
+        host_files::list_host_tree(self.policy(), request).await
+    }
+
+    async fn stream_server_metrics(&self) -> Result<Out<ServerMetricPoint>, Status> {
         let (policy, shared) = (self.policy(), self.container_count.clone());
         let (tx, rx) = mpsc::channel(2);
         tokio::spawn(async move {
@@ -656,12 +807,7 @@ impl HostService {
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
-    pub async fn get_container_states(&self) -> Result<ContainerStatesResponse, Status> {
-        let out = list_states(self.policy(), self.state_listings.clone()).await?;
-        Ok(parse_states(&out.stdout))
-    }
-
-    pub async fn watch_container_states(&self) -> Result<Out<ContainerStatesResponse>, Status> {
+    async fn watch_container_states(&self) -> Result<Out<ContainerStatesResponse>, Status> {
         let (tx, rx) = mpsc::channel(4);
         let (policy, limit) = (self.policy(), self.state_listings.clone());
         tokio::spawn(async move {
@@ -691,11 +837,7 @@ impl HostService {
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
-    pub async fn shell(
-        &self,
-        open: ShellOpen,
-        mut inbound: impl Stream<Item = ShellMessage> + Send + Unpin + 'static,
-    ) -> Result<Out<ShellMessage>, Status> {
+    async fn shell(&self, open: ShellOpen, mut inbound: Inbound<ShellMessage>) -> Result<Out<ShellMessage>, Status> {
         if !self.config.allow_shell {
             return Err(Status::permission_denied("shell capability is disabled on this host"));
         }
@@ -771,7 +913,7 @@ impl HostService {
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
-    pub async fn exec_task(&self, r: ExecTaskRequest) -> Result<Out<ExecTaskOutput>, Status> {
+    async fn exec_task(&self, r: ExecTaskRequest) -> Result<Out<ExecTaskOutput>, Status> {
         let words = split_words(&r.command).ok_or_else(|| Status::invalid_argument("unbalanced quotes in command"))?;
         let Some((program, rest)) = words.split_first() else {
             return Err(Status::invalid_argument("empty command"));
@@ -820,7 +962,20 @@ impl HostService {
         })
     }
 
-    pub async fn attach_exec(&self, r: AttachExecRequest) -> Result<Out<ExecTaskOutput>, Status> {
+    async fn run_task(&self, r: RunTaskRequest) -> Result<Out<ExecTaskOutput>, Status> {
+        if !self.config.allow_shell {
+            return Err(Status::permission_denied("shell capability is disabled on this host"));
+        }
+        let task: HostTask =
+            serde_json::from_slice(&r.stdin).map_err(|_| Status::unimplemented("this host does not know that task"))?;
+        let timeout = command_timeout(r.timeout_seconds);
+        let runtime = tokio::runtime::Handle::current();
+        self.run_command(r.command_id, r.detach, move |sink| {
+            runtime.block_on(drive_task(task, timeout, sink))
+        })
+    }
+
+    async fn attach_exec(&self, r: AttachExecRequest) -> Result<Out<ExecTaskOutput>, Status> {
         let job = self
             .jobs
             .get(&r.command_id)
@@ -828,14 +983,7 @@ impl HostService {
         Ok(Box::pin(job.attach(r.after_seq)))
     }
 
-    pub async fn cancel_exec(&self, request: CancelExecRequest) -> Result<(), Status> {
-        if let Some(job) = self.jobs.get(&request.command_id) {
-            job.cancel();
-        }
-        Ok(())
-    }
-
-    pub async fn run_script(&self, r: RunScriptRequest) -> Result<Out<ExecTaskOutput>, Status> {
+    async fn run_script(&self, r: RunScriptRequest) -> Result<Out<ExecTaskOutput>, Status> {
         if !self.config.allow_shell {
             return Err(Status::permission_denied("shell capability is disabled on this host"));
         }
@@ -849,11 +997,7 @@ impl HostService {
         })
     }
 
-    pub async fn apply_update(
-        &self,
-        header: UpdateHeader,
-        data: impl Stream<Item = Result<Vec<u8>, Status>> + Send + Unpin,
-    ) -> Result<UpdateResult, Status> {
+    async fn apply_update(&self, header: UpdateHeader, data: Out<Vec<u8>>) -> Result<UpdateResult, Status> {
         let Some(updater) = &self.updater else {
             return Err(Status::failed_precondition("this host cannot replace its own binary"));
         };
@@ -880,7 +1024,7 @@ impl HostService {
         Ok(UpdateResult { sha256: expected })
     }
 
-    pub async fn stream_container_stats(&self, r: StreamStatsRequest) -> Result<Out<StatsFrame>, Status> {
+    async fn stream_container_stats(&self, r: StreamStatsRequest) -> Result<Out<StatsFrame>, Status> {
         let policy = Arc::new(self.policy());
         let cache = self.containers.clone();
         let (tx, rx) = mpsc::channel(16);
@@ -901,11 +1045,7 @@ impl HostService {
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
-    pub async fn upload_file(
-        &self,
-        header: FileUploadHeader,
-        data: impl Stream<Item = Result<Vec<u8>, Status>> + Send + Unpin,
-    ) -> Result<FileUploadResult, Status> {
+    async fn upload_file(&self, header: FileUploadHeader, data: Out<Vec<u8>>) -> Result<FileUploadResult, Status> {
         if header.total_size > self.config.max_upload_bytes {
             return Err(Status::resource_exhausted("file exceeds max_upload_bytes"));
         }
@@ -933,10 +1073,6 @@ impl HostService {
             bytes_written: written,
             destination: dest.display().to_string(),
         })
-    }
-
-    pub async fn db_studio(&self, request: DbStudioRequest) -> Result<DbStudioResponse, Status> {
-        crate::db_studio::wire::serve(request).await
     }
 }
 
@@ -979,6 +1115,44 @@ async fn receive_file(
 /// At most an hour; a minute when the caller names none.
 fn command_timeout(seconds: u32) -> Duration {
     Duration::from_secs(u64::from(if seconds == 0 { 60 } else { seconds.min(3600) }))
+}
+
+const TASK_CANCEL_CHECK_EVERY: Duration = Duration::from_millis(100);
+
+/// Runs a task to its end, one JSON line per event. Cancelling or running out of time drops the
+/// task, which kills the command it is running.
+async fn drive_task(task: HostTask, timeout: Duration, sink: &mut dyn exec::Sink) -> Result<i32, exec::ExecError> {
+    let deadline = Instant::now() + timeout;
+    sink.set_deadline(deadline);
+    // Contained: nothing a task runs reaches the journal.
+    let executor = CommandExecutor::Local(LocalExecutor::contained());
+    let (events, mut emitted) = mpsc::unbounded_channel();
+    let run = async move { host_tasks::dispatch(task, &executor, &events).await };
+    tokio::pin!(run);
+    let mut running = true;
+    let mut check = tokio::time::interval(TASK_CANCEL_CHECK_EVERY);
+    loop {
+        tokio::select! {
+            biased;
+            event = emitted.recv() => {
+                let Some(event) = event else { return Ok(0) };
+                let mut line = serde_json::to_vec(&event).map_err(|e| exec::ExecError::Spawn(e.to_string()))?;
+                line.push(b'\n');
+                if !sink.chunk(exec::Pipe::Stdout, &line) {
+                    return Err(exec::ExecError::Cancelled);
+                }
+            }
+            () = &mut run, if running => running = false,
+            _ = check.tick() => {
+                if sink.cancelled() {
+                    return Err(exec::ExecError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(exec::ExecError::Timeout);
+                }
+            }
+        }
+    }
 }
 
 fn closing_frame(result: Result<i32, exec::ExecError>) -> ExecTaskOutput {

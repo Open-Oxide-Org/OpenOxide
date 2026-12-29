@@ -1,5 +1,6 @@
 pub mod mail;
 pub mod providers;
+pub mod resources;
 
 use laravel::notification::{self, ReceivesSlack};
 use laravel::slack::{self, Message, Route, Section};
@@ -18,6 +19,7 @@ pub enum NotificationEvent {
     ServerStatus,
     ScheduleFailure,
     Certificate,
+    ServerResources,
 }
 
 impl NotificationEvent {
@@ -30,6 +32,7 @@ impl NotificationEvent {
             Self::ServerStatus => "server_status",
             Self::ScheduleFailure => "schedule_failure",
             Self::Certificate => "certificate",
+            Self::ServerResources => "server_resources",
         }
     }
 }
@@ -58,6 +61,8 @@ pub struct NotificationEvents {
     pub schedule_failure: bool,
     #[serde(default = "enabled")]
     pub certificate: bool,
+    #[serde(default = "enabled")]
+    pub server_resources: bool,
 }
 
 impl Default for NotificationEvents {
@@ -70,6 +75,7 @@ impl Default for NotificationEvents {
             server_status: true,
             schedule_failure: true,
             certificate: true,
+            server_resources: true,
         }
     }
 }
@@ -84,6 +90,7 @@ impl NotificationEvents {
             NotificationEvent::ServerStatus => self.server_status,
             NotificationEvent::ScheduleFailure => self.schedule_failure,
             NotificationEvent::Certificate => self.certificate,
+            NotificationEvent::ServerResources => self.server_resources,
         }
     }
 }

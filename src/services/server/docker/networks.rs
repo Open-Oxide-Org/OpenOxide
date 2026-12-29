@@ -2,13 +2,14 @@
 
 use std::net::IpAddr;
 
+use os::docker::inventory::InventoryKind;
 use os::docker::{DockerCli, NetworkDriver as Driver, NetworkInspect};
 use serde_json::Value;
 
 use super::ownership::{ContainerLock, Facts};
 use super::prune::{Guard, Listed, ensure_removable};
 use super::usage::{Attachment, attachments, labelled, load_ownership, owner_by_use, users};
-use super::{CHANGE_TIMEOUT, DockerFailure, DockerObjectId, IDS_PER_COMMAND, LIST_TIMEOUT, cli, containers};
+use super::{CHANGE_TIMEOUT, DockerFailure, DockerObjectId, LIST_TIMEOUT, cli, containers, read_inventory};
 use crate::http::dto::docker::{DockerItem, DockerNetwork, DockerOwner, NetworkDriver, StoreNetwork};
 use crate::models::Server;
 use crate::services::agent::types::{SWARM_INTERNAL_NETWORK, SWARM_NETWORK, TRAEFIK_NETWORK};
@@ -20,22 +21,6 @@ const BUILT_IN: [&str; 5] = ["bridge", "host", "none", "ingress", "docker_gwbrid
 const PANEL: [&str; 3] = [TRAEFIK_NETWORK, SWARM_NETWORK, SWARM_INTERNAL_NETWORK];
 const BUILT_IN_REASON: &str = "Docker's own network.";
 const PANEL_REASON: &str = "OpenOxide routes traffic over this network.";
-
-async fn inspected(docker: &DockerCli) -> Result<Vec<NetworkInspect>, DockerFailure> {
-    let listed = docker.networks().list().no_trunc().list().await?;
-    let ids: Vec<String> = listed.into_iter().map(|network| network.id).collect();
-    let mut networks = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(IDS_PER_COMMAND) {
-        let batch = docker
-            .networks()
-            .inspect_cmd(chunk[0].as_str())
-            .networks(chunk[1..].iter().map(String::as_str))
-            .list()
-            .await?;
-        networks.extend(batch);
-    }
-    Ok(networks)
-}
 
 fn subnets(network: &NetworkInspect) -> Vec<String> {
     network
@@ -49,12 +34,9 @@ fn subnets(network: &NetworkInspect) -> Vec<String> {
 }
 
 pub(super) async fn read(server: &Server, docker: &DockerCli) -> Result<Vec<Listed<DockerNetwork>>, DockerFailure> {
-    // A network can be removed between listing it and reading it.
-    let networks = match inspected(docker).await {
-        Err(DockerFailure::NotFound) => inspected(docker).await,
-        result => result,
-    }?;
-    let attachments = attachments(docker).await?;
+    let mut inventory = read_inventory(server, docker, InventoryKind::Networks).await?;
+    let attachments = attachments(&inventory)?;
+    let networks = std::mem::take(&mut inventory.networks);
     let mut facts: Vec<Facts> = attachments.iter().map(|attachment| attachment.facts.clone()).collect();
     facts.extend(networks.iter().map(|network| labelled(&network.name, &network.labels)));
     let ownership = load_ownership(server, &facts).await?;

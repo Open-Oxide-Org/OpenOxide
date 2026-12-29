@@ -23,6 +23,7 @@ pub mod decode;
 pub mod disk_usage;
 pub mod error;
 pub mod handles;
+pub mod inventory;
 pub mod macros;
 pub mod query;
 pub mod types;

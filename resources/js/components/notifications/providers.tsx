@@ -29,6 +29,7 @@ export interface NotificationEvents {
     server_status: boolean;
     schedule_failure: boolean;
     certificate: boolean;
+    server_resources: boolean;
 }
 
 /** Settings the server returns for editing. Secrets are always absent; see `secrets_set`. */
@@ -192,6 +193,7 @@ export const EVENTS: {
     { key: 'database_backup', label: 'Database backups' },
     { key: 'volume_backup', label: 'Volume backups' },
     { key: 'server_status', label: 'Server online / offline' },
+    { key: 'server_resources', label: 'Server disk & memory' },
     { key: 'schedule_failure', label: 'Schedule failures' },
     { key: 'certificate', label: 'Certificates' },
 ];
@@ -204,6 +206,7 @@ export const ALL_EVENTS: NotificationEvents = {
     server_status: true,
     schedule_failure: true,
     certificate: true,
+    server_resources: true,
 };
 
 /** The provider's logo from thesvg.org, or a branded badge when it has none. */

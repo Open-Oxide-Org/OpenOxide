@@ -32,7 +32,7 @@ pub const ENCRYPTED_SUFFIX: &str = ".bin";
 /// test uses it too, so that it cannot pass for an address backups do not use.
 pub const FORCE_PATH_STYLE: bool = true;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct S3Destination {
     pub access_key: String,
     pub secret_key: String,

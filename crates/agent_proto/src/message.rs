@@ -2,35 +2,17 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::api::StreamKind;
+pub use crate::codec::Encoding;
+
 /// The first frame of every stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
     pub protocol: u16,
     pub stream: StreamKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamKind {
-    Control,
-    GetServerMetrics,
-    StreamServerMetrics,
-    GetMetricsHistory,
-    StreamContainerStats,
-    GetContainerStates,
-    WatchContainerStates,
-    ExecTask,
-    RunScript,
-    AttachExec,
-    CancelExec,
-    Shell,
-    UploadFile,
-    DbStudio,
-    DbInsights,
-    ApplyUpdate,
-    /// One a newer panel has and this build does not know.
-    #[serde(other)]
-    Unknown,
+    /// How the replies may be written; a host that predates it answers plainly.
+    #[serde(default)]
+    pub accept: Encoding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +28,8 @@ pub enum Capability {
     DbMetrics,
     DetachedExec,
     ApplyUpdate,
+    /// The host runs `RunScript` (`OPENOXIDE_ALLOW_SHELL=1`), so the panel need not probe for it.
+    Script,
     /// One a newer host has and this build does not know.
     #[serde(other)]
     Unknown,

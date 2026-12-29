@@ -12,19 +12,19 @@ use os::{
     exec::script::{ScriptPipeline, sh},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DbCredentials {
     pub user: String,
     pub password: String,
     pub database: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContainerTarget {
     pub service_name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DatabaseDumper {
     Postgres {
         creds: DbCredentials,

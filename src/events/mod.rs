@@ -4,6 +4,8 @@ mod dashboard;
 mod deployment_finished;
 mod deployment_log;
 mod inbox;
+mod pairing;
+mod run_log;
 mod swarm;
 mod workflow;
 
@@ -16,6 +18,8 @@ pub use dashboard::{DashboardInvalidated, DashboardScope, WorkspaceRevoked};
 pub use deployment_finished::DeploymentFinished;
 pub use deployment_log::DeploymentLogAppended;
 pub use inbox::NotificationPushed;
+pub use pairing::PairingChanged;
+pub use run_log::{RunLogAppended, RunLogSource};
 pub use swarm::{
     ClusterSnapshot, SwarmAction, SwarmFailureCode, SwarmOperationChanged, SwarmPhase, SwarmServerState,
     SwarmSnapshotsChanged,

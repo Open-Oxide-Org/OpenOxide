@@ -7,7 +7,7 @@ use crate::models::{Deployment, DeploymentStatus};
 use crate::services::log_files::{self, LogKind};
 
 const MASK: &str = "********";
-const FLUSH_EVERY: Duration = Duration::from_millis(250);
+pub(crate) const FLUSH_EVERY: Duration = Duration::from_millis(250);
 const FLUSH_BYTES: usize = 4096;
 /// Keeps each broadcast small, whatever a step printed at once.
 const EVENT_BYTES: usize = 4096;
@@ -94,6 +94,16 @@ impl DeployLog {
     /// Saves everything so far and broadcasts what subscribers have not seen.
     pub async fn flush(&mut self) {
         self.settle_partial();
+        self.flush_lines().await;
+    }
+
+    /// Whether whole lines are waiting for a save.
+    pub(crate) fn has_unflushed(&self) -> bool {
+        self.unflushed > 0
+    }
+
+    /// Saves and broadcasts the whole lines, leaving a line still being written for later.
+    pub(crate) async fn flush_lines(&mut self) {
         self.save().await;
         self.last_flush = Instant::now();
         self.unflushed = 0;

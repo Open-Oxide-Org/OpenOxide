@@ -3,13 +3,16 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
+use laravel::db;
 use laravel::model::update;
 use laravel::prelude::*;
 
 use crate::actions::schedules::finish_runs;
 use crate::config::timeouts::Timeouts;
 use crate::jobs::{deploy_service, run_schedule};
+use crate::listeners;
 use crate::models::{Deployment, DeploymentStatus, Schedule, ScheduleRunRecord, ScheduleStatus};
+use crate::services::log_files::{self, LogKind};
 
 /// How often a running job marks its row as alive.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
@@ -121,17 +124,26 @@ async fn recover_schedule_runs() -> laravel::Result<()> {
         };
         let (schedule_id, run_id) = (run.schedule_id, run.run_id.clone());
         finish_runs(vec![run], ScheduleStatus::Failed, None, reason).await?;
-        let released = update!(Schedule::query().filter(
-            Schedule::id.eq(schedule_id)
-                & Schedule::run_id.eq(run_id.as_str())
-                & Schedule::last_status.is_in(ScheduleStatus::ACTIVE)
-        ) {
-            last_status: Some(ScheduleStatus::Failed),
-            last_output: Some(reason),
-            last_run_at: Some(laravel::now()),
-            updated_at: laravel::now(),
+        let path = LogKind::Schedule.path(schedule_id);
+        let released = db::transaction(async |_| {
+            let released = update!(Schedule::query().filter(
+                Schedule::id.eq(schedule_id)
+                    & Schedule::run_id.eq(run_id.as_str())
+                    & Schedule::last_status.is_in(ScheduleStatus::ACTIVE)
+            ) {
+                last_status: Some(ScheduleStatus::Failed),
+                log_path: Some(path.as_str()),
+                last_run_at: Some(laravel::now()),
+                updated_at: laravel::now(),
+            })
+            .await?;
+            if released > 0 {
+                log_files::write(&path, reason).await?;
+            }
+            Ok(released)
         })
         .await?;
+        listeners::schedule_changed(schedule_id).await;
         if released > 0
             && let Some(schedule) = Schedule::find(schedule_id).await?
         {

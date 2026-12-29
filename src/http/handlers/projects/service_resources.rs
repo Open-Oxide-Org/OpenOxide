@@ -1,5 +1,6 @@
 use laravel::auth::Authenticated;
 use laravel::hash;
+use laravel::http::Json;
 use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::validation::invalid;
@@ -7,6 +8,7 @@ use laravel::validation::invalid;
 use crate::actions;
 use crate::actions::domains::sync_routes;
 use crate::events::AuditRecorded;
+use crate::http::dto::log_chunks::LogChunkQuery;
 use crate::http::dto::schedules::SetEnabled;
 use crate::http::dto::services::{
     SaveServiceBackup, SaveServiceDomain, SaveServiceMount, SaveServicePort, SaveServiceRedirect, SaveServiceSchedule,
@@ -18,6 +20,7 @@ use crate::models::{
     ServicePolicy, ServicePort, ServiceRedirect, ServiceSecurity, User,
 };
 use crate::services::dns::Dns;
+use crate::services::log_files::{self, LogChunk};
 
 async fn load_service_for_update(user: &User, service_id: u64) -> laravel::Result<Service> {
     let service = Service::query().with(Service::project).find_or_fail(service_id).await?;
@@ -534,4 +537,20 @@ pub async fn destroy_schedule(
     AuditRecorded::emit(&user, "schedule.deleted", "deployments", "schedule", Some(&name), None).await;
 
     Ok(redirect!(service_handlers::show, &service).with("status", "Cron job deleted."))
+}
+
+/// Part of the last run's output.
+pub async fn backup_log(
+    Authenticated(user): Authenticated<User>,
+    backup: ServiceBackup,
+    Query(q): Query<LogChunkQuery>,
+) -> laravel::Result<Json<LogChunk>> {
+    let backup = ServiceBackup::find_or_fail(backup.id).await?;
+    let service = Service::query()
+        .with(Service::project)
+        .find_or_fail(backup.service_id)
+        .await?;
+    user.authorize(ServicePolicy::view, &service).await?;
+
+    Ok(Json(log_files::chunk(backup.log_path.as_deref(), q.at()).await))
 }

@@ -2,6 +2,7 @@
 //! each is authorized and audited here.
 
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use laravel::cache;
 use laravel::db;
@@ -502,8 +503,11 @@ pub async fn device_config(user: &User, network: &WireguardNetwork, peer_id: u64
     })
 }
 
+/// A host that stops answering must not keep its server from being deleted.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Before a server is deleted: take it out of its mesh and off the other hosts.
-pub async fn forget_server(server: &Server) -> laravel::Result<()> {
+pub async fn forget_server(server: &Server, reachable: bool) -> laravel::Result<()> {
     let Some(peer) = WireguardPeer::query()
         .filter(WireguardPeer::server_id.eq(Some(server.id)))
         .first()
@@ -517,9 +521,15 @@ pub async fn forget_server(server: &Server) -> laravel::Result<()> {
     let port = sync::port_of(&network, &peer);
     let opened = peer.firewall_rule_added;
     // Best effort: an unreachable or busy host must not keep the server from being deleted.
-    let held = server_leases::holding(server.id, 300, apply::teardown(server, port, opened)).await?;
-    if let Some(Err(error)) = held {
-        tracing::warn!(server = server.id, ?error, "The mesh was not removed from the host");
+    if reachable {
+        let teardown = tokio::time::timeout(TEARDOWN_TIMEOUT, apply::teardown(server, port, opened));
+        match server_leases::holding(server.id, 300, teardown).await? {
+            Some(Ok(Err(error))) => {
+                tracing::warn!(server = server.id, ?error, "The mesh was not removed from the host");
+            }
+            Some(Err(_)) => tracing::warn!(server = server.id, "Removing the mesh from the host timed out"),
+            _ => {}
+        }
     }
     changing(network.id, async {
         peer.delete().await?;

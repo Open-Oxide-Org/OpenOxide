@@ -23,6 +23,9 @@ pub struct ServerMetricsUpdated {
     pub disk_total: u64,
     pub load1: f64,
     pub containers_running: u32,
+    /// Counters since boot, zero where they are not sampled.
+    pub net_rx: u64,
+    pub net_tx: u64,
     pub recorded_at: String,
 }
 

@@ -23,7 +23,8 @@ pub async fn index(
     .await?;
 
     let query = search.query.unwrap_or_default();
-    Ok(Json(
-        installed.map(|packages| server::packages::search(packages, &query)),
-    ))
+    Ok(Json(installed.map(|packages| match &search.names {
+        Some(names) => server::packages::named(packages, names),
+        None => server::packages::search(packages, &query),
+    })))
 }

@@ -10,7 +10,7 @@ use std::str::FromStr;
 /// assert_eq!(Cpu::milliscores(500).to_string(), "0.50");
 /// assert_eq!(Cpu::cores(0.004).to_string(), "0.004");
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct Cpu(f64);
 
 impl Cpu {
