@@ -85,6 +85,19 @@ function ResourceType({ type }: { type: string }) {
     );
 }
 
+const CATEGORIES = [
+    ['all', 'All', Layers],
+    ['access', 'Access', ShieldCheck],
+    ['deployments', 'Deployments', Rocket],
+    ['infrastructure', 'Infrastructure', Server],
+    ['settings', 'Settings', ClipboardList],
+] as const;
+
+function CategoryIcon({ category }: { category: string }) {
+    const Icon = CATEGORIES.find(([value]) => value === category)?.[2];
+    return Icon ? <Icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" /> : null;
+}
+
 type PeriodKey = 'all' | '24h' | '7d' | '30d';
 
 const PERIOD_LABELS: Record<PeriodKey, string> = {
@@ -674,15 +687,7 @@ export default function AuditLogs({
                         title="Category"
                         value={category}
                         onChange={setCategory}
-                        options={(
-                            [
-                                ['all', 'All', Layers],
-                                ['access', 'Access', ShieldCheck],
-                                ['deployments', 'Deployments', Rocket],
-                                ['infrastructure', 'Infrastructure', Server],
-                                ['settings', 'Settings', ClipboardList],
-                            ] as const
-                        ).map(([value, label, CIcon]) => ({
+                        options={CATEGORIES.map(([value, label, CIcon]) => ({
                             value: value as string,
                             label: `${label} (${categoryCounts[value] ?? 0})`,
                             icon: <CIcon className="size-4 shrink-0 text-muted-foreground" />,
@@ -787,6 +792,7 @@ export default function AuditLogs({
                                             </span>
                                         </Td>
                                         <Td className="max-sm:hidden">
+                                            <CategoryIcon category={ev.category} />
                                             <span className="truncate text-muted-foreground capitalize">
                                                 {ev.category}
                                             </span>

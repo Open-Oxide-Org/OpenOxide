@@ -7,7 +7,7 @@ import { ClearFilters, FilterMenu, SlidingGroup, Toolbar, ToolbarMenu, ToolbarSe
 import { DataTable, TableEmpty, Td, Th, Tr } from '../ui/table';
 import { DatabaseTabLayout, useDatabaseSource } from './databaseSource';
 import type { StudioTargetState } from './studio/target';
-import { type Choices, filterQueries, NO_CHOICES } from './queryFilters';
+import { type Choices, facetMark, filterQueries, NO_CHOICES } from './queryFilters';
 import { HighlightedQuery } from './queryHighlight';
 import { EmptyState } from './ServiceMonitoringTab';
 import type { DatabaseEngine, ServiceDetail } from './types';
@@ -210,10 +210,13 @@ function Entries({
             {rows.map((entry) => (
                 <Tr key={keys.get(entry)}>
                     <Td first height={44}>
+                        {facetMark('operation', entry.query, engine)}
                         <QueryText text={entry.query} engine={engine} />
                     </Td>
                     {columns.map((column) => (
                         <Td key={column.key} muted height={44} align={column.right ? 'right' : undefined}>
+                            {(column.key === 'state' || column.key === 'user' || column.key === 'database') &&
+                                facetMark(column.key, entry[column.key], engine)}
                             <span className="truncate tabular-nums">{column.show(entry)}</span>
                         </Td>
                     ))}

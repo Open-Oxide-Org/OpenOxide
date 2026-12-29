@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::deployments::DeploymentSummary;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::mcp::{
@@ -489,15 +489,9 @@ impl Tool {
         } else {
             let result = outcome.as_ref().map_or_else(Refusal::code, |_| "ok");
             let detail = format!("{}{}: {result}", self.name(), target.unwrap_or_default());
-            AuditRecorded::emit(
-                user,
-                "mcp.tool_called",
-                "access",
-                "api_token",
-                Some(&access.token_name),
-                Some(&detail),
-            )
-            .await;
+            AuditRecorded::on(user, "mcp.tool_called", (AuditResource::ApiToken, &access.token_name))
+                .detail(&detail)
+                .await;
         }
         outcome
     }

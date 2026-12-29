@@ -1,7 +1,6 @@
 import {
     Loader2,
     Lock,
-    MoreVertical,
     Package,
     Play,
     Plus,
@@ -19,13 +18,6 @@ import { cn } from '../../../lib/utils';
 import { ConfirmDialog, FilterMenu, ToolbarButton, ToolbarSearch } from '../../ListKit';
 import { allOption, iconOption } from '../../shared/OptionIcons';
 import { Button } from '../../ui/button';
-import {
-    DropdownMenu,
-    DropdownMenuContent,
-    DropdownMenuItem,
-    DropdownMenuSeparator,
-    DropdownMenuTrigger,
-} from '../../ui/dropdown';
 import { TableEmpty } from '../../ui/table';
 import { useInspection } from '../ServerSections';
 import { CopyCommand } from '../SshKeyInstall';
@@ -102,7 +94,8 @@ function Fail2BanInspection({ active, server }: { active: boolean; server: Serve
 
     return (
         <Fail2BanView
-            server={server}
+            // A hidden tab stays mounted and must leave the shared page header alone.
+            server={active ? server : { ...server, headerSlot: null }}
             report={result.state === 'ready' ? result.report : null}
             problem={result.state === 'unavailable' ? result.reason : null}
             loading={loading}
@@ -392,47 +385,34 @@ function HeaderActions({
     onStart: () => void;
     onStop: () => void;
 }) {
+    const power = running ? 'Stop Fail2Ban' : 'Start Fail2Ban';
+
     return (
         <>
-            <DropdownMenu>
-                <DropdownMenuTrigger
-                    render={
-                        <Button
-                            type="button"
-                            variant="outline"
-                            size="icon"
-                            aria-label="More actions"
-                            title="More actions"
-                        >
-                            <MoreVertical className="size-4" />
-                        </Button>
-                    }
-                />
-                <DropdownMenuContent align="end" className="w-52">
-                    {onWhitelist && (
-                        <>
-                            <DropdownMenuItem className="gap-2 text-xs" disabled={busy} onClick={onWhitelist}>
-                                <ShieldCheck className="size-3.5" /> Whitelist panel IP
-                            </DropdownMenuItem>
-                            <DropdownMenuSeparator />
-                        </>
-                    )}
-                    {running ? (
-                        <DropdownMenuItem
-                            variant="destructive"
-                            className="gap-2 text-xs"
-                            disabled={busy}
-                            onClick={onStop}
-                        >
-                            <Power className="size-3.5" /> Stop Fail2Ban
-                        </DropdownMenuItem>
-                    ) : (
-                        <DropdownMenuItem className="gap-2 text-xs" disabled={busy} onClick={onStart}>
-                            <Play className="size-3.5" /> Start Fail2Ban
-                        </DropdownMenuItem>
-                    )}
-                </DropdownMenuContent>
-            </DropdownMenu>
+            {onWhitelist && (
+                <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    aria-label="Whitelist panel IP"
+                    title="Whitelist panel IP"
+                    disabled={busy}
+                    onClick={onWhitelist}
+                >
+                    <ShieldCheck className="size-4" />
+                </Button>
+            )}
+            <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                aria-label={power}
+                title={power}
+                disabled={busy}
+                onClick={running ? onStop : onStart}
+            >
+                {busy ? <Loader2 className="size-4 animate-spin" /> : <Power className="size-4" />}
+            </Button>
             {running && (
                 <Button
                     type="button"

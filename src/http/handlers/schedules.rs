@@ -6,7 +6,7 @@ use laravel::model::update;
 use laravel::prelude::*;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::schedules::{SaveSchedule, ScheduleRun, ScheduleServerOption, SetEnabled, UpdateSchedule};
 use crate::http::guards::ApiAccess;
@@ -128,16 +128,9 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "schedule.updated",
-        "deployments",
-        "schedule",
-        Some(&schedule.name),
-        None,
-        AuditChange::between(&before, &schedule).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "schedule.updated", &schedule)
+        .changes(AuditChange::between(&before, &schedule).await)
+        .await;
 
     Ok(landing(&schedule).with("status", "Schedule updated."))
 }
@@ -232,7 +225,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, schedule: Schedul
     schedule.delete().await?;
     actions::log_cleanup::remove(logs).await;
 
-    AuditRecorded::emit(&user, "schedule.deleted", "deployments", "schedule", Some(&name), None).await;
+    AuditRecorded::on(&user, "schedule.deleted", (AuditResource::Schedule, &name)).await;
 
     Ok(redirect.with("status", "Schedule deleted."))
 }

@@ -5,7 +5,7 @@ use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::mail_providers::{StoreMailProvider, TestMailProviderInput, UpdateMailProvider};
 use crate::models::{AuditChange, MailProvider, MailProviderPolicy, NotificationChannel, User, Workspace};
@@ -55,13 +55,10 @@ pub async fn store(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "mail_provider.created",
-        "settings",
-        "mail_provider",
-        Some(&form.name),
-        None,
+        (AuditResource::MailProvider, &form.name),
     )
     .await;
 
@@ -106,15 +103,12 @@ pub async fn update(
         .await?;
     }
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         &user,
         "mail_provider.updated",
-        "settings",
-        "mail_provider",
-        Some(&provider.name),
-        None,
-        AuditChange::between(&before, &provider).await,
+        (AuditResource::MailProvider, &provider.name),
     )
+    .changes(AuditChange::between(&before, &provider).await)
     .await;
 
     Ok(redirect!(index).with("status", "Mail provider updated."))
@@ -185,15 +179,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, provider: MailPro
     let name = provider.name.clone();
     provider.delete().await?;
 
-    AuditRecorded::emit(
-        &user,
-        "mail_provider.deleted",
-        "settings",
-        "mail_provider",
-        Some(&name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "mail_provider.deleted", (AuditResource::MailProvider, &name)).await;
 
     Ok(redirect!(index).with("status", "Mail provider deleted."))
 }

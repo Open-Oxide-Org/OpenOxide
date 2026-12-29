@@ -7,7 +7,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::actions::account_sessions::{owned_sessions, revoke};
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::models::User;
 
 #[derive(db::FromRow)]
@@ -97,7 +97,7 @@ pub async fn destroy_others(Authenticated(user): Authenticated<User>, request: R
 
 /// Neither the session ID nor its key is recorded.
 async fn record(user: &User, action: &str) {
-    AuditRecorded::emit(user, action, "access", "user", Some(&user.email), None).await;
+    AuditRecorded::on(user, action, (AuditResource::User, &user.email)).await;
 }
 
 pub(crate) fn session_key(id: &str) -> String {

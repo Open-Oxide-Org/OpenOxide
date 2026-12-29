@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use app::actions::services::delete;
+use app::actions::services::{DeleteMode, UnreachableHosts, delete};
 use app::jobs::DeployService;
 use app::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, DeployMode, Deployment, DeploymentStatus, Project, Server,
@@ -332,8 +332,17 @@ async fn deployed_database() -> laravel::Result<Fixture> {
 #[laravel::test]
 async fn deleting_with_volumes_clears_secrets_configs_and_worker_volumes(_app: Application) -> laravel::Result<()> {
     let f = deployed_database().await?;
-    let warnings = answering(&f, delete(f.service.clone(), true)).await??;
-    assert_eq!(warnings, Ok(Vec::new()));
+    let warnings = answering(
+        &f,
+        delete(
+            f.service.clone(),
+            true,
+            DeleteMode::HostCleanup,
+            &mut UnreachableHosts::default(),
+        ),
+    )
+    .await??;
+    assert_eq!(warnings.expect("deleted").warnings, Vec::<String>::new());
 
     let (control, target) = (sent_to(&f.manager).await?, sent_to(&f.worker).await?);
     for (object, name) in [
@@ -357,7 +366,18 @@ async fn volumes_that_cannot_be_reached_are_reported(_app: Application) -> larav
     let mut f = deployed_database().await?;
     f.cluster.extra_node = true;
     f.cluster.worker_answers = false;
-    let warnings = answering(&f, delete(f.service.clone(), true)).await??.expect("deleted");
+    let warnings = answering(
+        &f,
+        delete(
+            f.service.clone(),
+            true,
+            DeleteMode::HostCleanup,
+            &mut UnreachableHosts::default(),
+        ),
+    )
+    .await??
+    .expect("deleted")
+    .warnings;
 
     let all = warnings.join("\n");
     assert!(all.contains("worker-1"), "{all}");

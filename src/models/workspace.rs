@@ -164,13 +164,6 @@ impl WorkspaceInvitation {
 }
 
 impl WorkspaceMember {
-    pub async fn count_owners(workspace_id: u64) -> laravel::Result<u64> {
-        WorkspaceMember::query()
-            .filter(WorkspaceMember::workspace_id.eq(workspace_id) & WorkspaceMember::role.eq(WorkspaceRole::Owner))
-            .count()
-            .await
-    }
-
     /// Stars or unstars this membership. Starring takes the star off the user's other workspaces.
     pub async fn star(mut self, starred: bool) -> laravel::Result<()> {
         db::transaction(async |_| {

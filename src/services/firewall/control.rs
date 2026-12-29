@@ -20,6 +20,7 @@ use crate::services::server::executor::ServerExecutor;
 use crate::services::server::inspection::Snapshot;
 use crate::services::server::{self, tasks};
 
+const DEFAULT_AGENT_PORT: u16 = 7443;
 const LEASE_SECONDS: i64 = 300;
 const ROLLBACK_AFTER: Duration = Duration::from_secs(60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -44,6 +45,7 @@ pub enum Refused {
     SshNotAllowed(Vec<u16>),
     SshRestricted(Vec<u16>),
     UnknownRule(String),
+    Protected,
 }
 
 impl fmt::Display for Refused {
@@ -52,6 +54,9 @@ impl fmt::Display for Refused {
             Self::Busy => f.write_str("Another operation is running on this server. Try again when it finishes."),
             Self::Unavailable(reason) | Self::ReadOnly(reason) => f.write_str(reason),
             Self::NoChange(reason) | Self::Invalid(reason) => f.write_str(reason),
+            Self::Protected => f.write_str(
+                "This port is protected (SSH / OpenOxide UDP / Docker Swarm) and cannot be removed or blocked.",
+            ),
             Self::RulesChanged => f.write_str("The rules changed since this page read them. Refresh and try again."),
             Self::SshNotAllowed(ports) => write!(f, "This would lock out port {}. Allow it first.", list(ports)),
             Self::SshRestricted(ports) => {
@@ -119,6 +124,9 @@ async fn run(server: &Server, operation: Operation, acknowledged: bool) -> Resul
     } else {
         let required = required_ports(server, &snapshot).map_err(Refused::Unavailable)?;
         let (step, changes, detail) = plan(&snapshot, operation, &required)?;
+        if firewall::guard::touches_protected(&snapshot.model, &changes, &required) {
+            return Err(Refused::Protected);
+        }
         match firewall::guard::check(&snapshot.model, &changes, &required) {
             Verdict::Safe { warnings: found } => warnings = found,
             Verdict::Restricted { ports, warnings: found } => {
@@ -154,24 +162,14 @@ fn plan(
             if model.active {
                 return Err(Refused::NoChange("The firewall is already enabled."));
             }
-            let open: Vec<FirewallRuleSpec> = if allow_ssh {
-                required
-                    .iter()
-                    .filter(|need| need.purpose.is_essential())
-                    .filter_map(|need| {
-                        Some(FirewallRuleSpec {
-                            action: RuleAction::Allow,
-                            port: Some(PortSpec::single(need.port)?),
-                            protocol: Some(need.protocol),
-                            source: RuleSource::Any,
-                        })
-                    })
-                    // Only what the current rules leave shut.
-                    .filter(|spec| shut(snapshot, spec, required))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // Protected ports are opened unasked; `allow_ssh` adds the panel's own.
+            let open: Vec<FirewallRuleSpec> = required
+                .iter()
+                .filter(|need| need.purpose.is_protected() || (allow_ssh && need.purpose.is_essential()))
+                // Only what the current rules leave shut.
+                .filter(|need| shut(snapshot, need))
+                .filter_map(|need| inbound(need.port, need.protocol))
+                .collect();
             let mut changes: Vec<Change> = open.iter().map(|spec| add_change(snapshot, spec)).collect();
             changes.push(Change::Enable);
             let detail = open.iter().fold("firewall enabled".to_string(), |detail, spec| {
@@ -211,14 +209,9 @@ fn plan(
 }
 
 /// Whether the current rules leave this essential port closed once the firewall is on.
-fn shut(snapshot: &Snapshot, spec: &FirewallRuleSpec, required: &[RequiredPort]) -> bool {
-    let need: Vec<RequiredPort> = required
-        .iter()
-        .filter(|need| Some(need.port) == spec.port.map(|port| port.bounds().0))
-        .copied()
-        .collect();
+fn shut(snapshot: &Snapshot, need: &RequiredPort) -> bool {
     matches!(
-        firewall::guard::check(&snapshot.model, &[Change::Enable], &need),
+        firewall::guard::check(&snapshot.model, &[Change::Enable], &[*need]),
         Verdict::Refused(Refusal::LocksOut(_))
     )
 }
@@ -247,9 +240,8 @@ fn describe_removal(removal: &Removal) -> String {
     }
 }
 
-pub fn required_ports(server: &Server, snapshot: &Snapshot) -> Result<Vec<RequiredPort>, String> {
-    let server_port = u16::try_from(server.port).map_err(|_| "The server's SSH port is invalid.".to_string())?;
-    let listening: Vec<u16> = snapshot.listening_tcp();
+/// SSH, the port hosts dial the panel on, and Swarm's ports while the server is in one.
+pub fn protected_ports(server: &Server, sshd_ports: &[u16]) -> Vec<RequiredPort> {
     let tcp = |port, purpose| RequiredPort {
         port,
         protocol: NetworkProtocol::Tcp,
@@ -260,36 +252,50 @@ pub fn required_ports(server: &Server, snapshot: &Snapshot) -> Result<Vec<Requir
         protocol: NetworkProtocol::Udp,
         purpose,
     };
-    let mut required: Vec<RequiredPort> = firewall::guard::ssh_ports(&snapshot.sshd_ports, server_port, &listening)?
-        .into_iter()
-        .map(|port| tcp(port, PortPurpose::Ssh))
-        .collect();
+    let mut ssh = sshd_ports.to_vec();
+    ssh.extend(u16::try_from(server.port));
+    ssh.sort_unstable();
+    ssh.dedup();
+    let mut ports: Vec<RequiredPort> = ssh.into_iter().map(|port| tcp(port, PortPurpose::Ssh)).collect();
 
-    // Remote agents dial out; only the panel's own host takes connections for them.
-    if server.is_local == Some(true) {
-        let panel = laravel::config().section::<Servers>().panel_port;
-        required.push(tcp(panel, PortPurpose::Panel));
-        let agents = laravel::config()
-            .section::<Agent>()
-            .iroh_bind
-            .as_deref()
-            .and_then(|listen| listen.trim().rsplit_once(':')?.1.parse().ok());
-        required.extend(agents.map(|port| RequiredPort {
-            port,
-            protocol: NetworkProtocol::Udp,
-            purpose: PortPurpose::AgentLink,
-        }));
-    }
-    if server.proxy_status == ProxyStatus::Running {
-        required.extend([tcp(80, PortPurpose::Proxy), tcp(443, PortPurpose::Proxy)]);
-    }
-    if server.swarm_state.as_deref() == Some("active") {
-        required.extend([
+    let agents = laravel::config()
+        .section::<Agent>()
+        .iroh_bind
+        .as_deref()
+        .and_then(|listen| listen.trim().rsplit_once(':')?.1.parse().ok())
+        .unwrap_or(DEFAULT_AGENT_PORT);
+    ports.push(udp(agents, PortPurpose::AgentLink));
+
+    if server.swarm_state.as_deref() == Some("active") || server.swarm_role.is_some() {
+        ports.extend([
             tcp(2377, PortPurpose::Swarm),
             tcp(7946, PortPurpose::Swarm),
             udp(7946, PortPurpose::Swarm),
             udp(4789, PortPurpose::Swarm),
         ]);
+    }
+    ports
+}
+
+/// The protected ports, plus what else the server serves.
+pub fn required_ports(server: &Server, snapshot: &Snapshot) -> Result<Vec<RequiredPort>, String> {
+    let server_port = u16::try_from(server.port).map_err(|_| "The server's SSH port is invalid.".to_string())?;
+    let listening: Vec<u16> = snapshot.listening_tcp();
+    // Refuses a change when nothing shows where SSH listens.
+    firewall::guard::ssh_ports(&snapshot.sshd_ports, server_port, &listening)?;
+    let mut required = protected_ports(server, &snapshot.sshd_ports);
+
+    let tcp = |port, purpose| RequiredPort {
+        port,
+        protocol: NetworkProtocol::Tcp,
+        purpose,
+    };
+    if server.is_local == Some(true) {
+        let panel = laravel::config().section::<Servers>().panel_port;
+        required.push(tcp(panel, PortPurpose::Panel));
+    }
+    if server.proxy_status == ProxyStatus::Running {
+        required.extend([tcp(80, PortPurpose::Proxy), tcp(443, PortPurpose::Proxy)]);
     }
     Ok(required)
 }

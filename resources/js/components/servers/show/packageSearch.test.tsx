@@ -64,7 +64,6 @@ describe('package search', () => {
                 onPick={() => {}}
                 onInstall={() => {}}
                 onDismiss={() => {}}
-                onOpenLog={() => {}}
             />,
         );
         expect(html).toContain('process viewer');

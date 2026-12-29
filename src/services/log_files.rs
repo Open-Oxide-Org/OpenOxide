@@ -90,7 +90,9 @@ pub async fn append(log_path: &str, text: &str) -> io::Result<()> {
         fs::create_dir_all(parent).await?;
     }
     let mut handle = fs::OpenOptions::new().create(true).append(true).open(file).await?;
-    handle.write_all(text.as_bytes()).await
+    handle.write_all(text.as_bytes()).await?;
+    // Tokio writes behind; readers are told only once it is in the file.
+    handle.flush().await
 }
 
 /// The whole log; empty when there is no path or the file is gone.
@@ -145,6 +147,45 @@ pub struct LogChunk {
     pub offset: u64,
 }
 
+/// The span of a `size` byte log that `at` asks for, and a position before it that is known to be
+/// a boundary.
+pub fn bounds(size: u64, at: ChunkAt) -> (u64, u64, u64) {
+    match at {
+        ChunkAt::Before { before, after } => {
+            let end = before.min(size);
+            let after = after.min(end);
+            (end.saturating_sub(OLDER_BYTES).max(after), end, after)
+        }
+        ChunkAt::From(from) if size.saturating_sub(from) <= OLDER_BYTES => (from.min(size), size, from.min(size)),
+        ChunkAt::Tail | ChunkAt::From(_) => (size.saturating_sub(TAIL_BYTES), size, 0),
+    }
+}
+
+/// The chunk in `bytes`, which begin one byte before `start` when `start` is past `floor`.
+pub fn piece(bytes: &[u8], start: u64, floor: u64) -> LogChunk {
+    let lead = u64::from(start > floor);
+    let skip = if lead == 0 {
+        0
+    } else {
+        match bytes.iter().position(|byte| *byte == b'\n') {
+            Some(newline) if newline + 1 < bytes.len() => newline + 1,
+            _ => {
+                1 + bytes
+                    .iter()
+                    .skip(1)
+                    .take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000)
+                    .count()
+            }
+        }
+    };
+    let skip = skip.min(bytes.len());
+    LogChunk {
+        text: String::from_utf8_lossy(&bytes[skip..]).into_owned(),
+        start: start - lead + skip as u64,
+        offset: start - lead + bytes.len() as u64,
+    }
+}
+
 /// A bounded piece of the log. One that starts mid-file starts on a line, unless a single line
 /// is longer than the whole piece.
 pub async fn chunk(log_path: Option<&str>, at: ChunkAt) -> LogChunk {
@@ -154,40 +195,13 @@ pub async fn chunk(log_path: Option<&str>, at: ChunkAt) -> LogChunk {
     let read = async {
         let mut handle = fs::File::open(file).await?;
         let size = handle.metadata().await?.len();
-        // `floor` is a position the caller already knows to be a boundary.
-        let (start, end, floor) = match at {
-            ChunkAt::Before { before, after } => {
-                let end = before.min(size);
-                let after = after.min(end);
-                (end.saturating_sub(OLDER_BYTES).max(after), end, after)
-            }
-            ChunkAt::From(from) if size.saturating_sub(from) <= OLDER_BYTES => (from.min(size), size, from.min(size)),
-            ChunkAt::Tail | ChunkAt::From(_) => (size.saturating_sub(TAIL_BYTES), size, 0),
-        };
+        let (start, end, floor) = bounds(size, at);
         // One byte early shows whether `start` already begins a line.
         let lead = u64::from(start > floor);
         handle.seek(io::SeekFrom::Start(start - lead)).await?;
         let mut bytes = Vec::new();
         handle.take(end - start + lead).read_to_end(&mut bytes).await?;
-        let skip = if lead == 0 {
-            0
-        } else {
-            match bytes.iter().position(|byte| *byte == b'\n') {
-                Some(newline) if newline + 1 < bytes.len() => newline + 1,
-                _ => {
-                    1 + bytes[1..]
-                        .iter()
-                        .take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000)
-                        .count()
-                }
-            }
-        };
-        let skip = skip.min(bytes.len());
-        Ok::<_, io::Error>(LogChunk {
-            text: String::from_utf8_lossy(&bytes[skip..]).into_owned(),
-            start: start - lead + skip as u64,
-            offset: start - lead + bytes.len() as u64,
-        })
+        Ok::<_, io::Error>(piece(&bytes, start, floor))
     };
     read.await.unwrap_or_default()
 }

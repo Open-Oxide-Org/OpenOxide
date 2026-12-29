@@ -11,9 +11,9 @@ use crate::http::dto::api::servers::ServerSetupResource;
 use crate::http::dto::log_chunks::LogChunkQuery;
 use crate::http::dto::servers::SetupRun;
 use crate::models::{Server, ServerPolicy, ServerSetup, ServerSetupStatus, User};
-use crate::services::log_files::{self, ChunkAt, LogChunk};
+use crate::services::log_files::{self, ChunkAt, LogChunk, LogKind};
+use crate::services::log_watch;
 
-const POLL: Duration = Duration::from_millis(400);
 const MAX_STREAM: Duration = Duration::from_secs(900);
 const HISTORY_RUNS: u64 = 20;
 
@@ -88,6 +88,7 @@ pub async fn show(
         };
 
         let deadline = tokio::time::Instant::now() + MAX_STREAM;
+        let mut changes = log_watch::changes(&LogKind::ServerSetup.path(setup.id)).await;
         let mut sent = None;
 
         loop {
@@ -124,7 +125,7 @@ pub async fn show(
             if tokio::time::Instant::now() >= deadline {
                 return Ok(());
             }
-            tokio::time::sleep(POLL).await;
+            changes.wait().await;
         }
     }))
 }

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use os::system::sshd;
 
 use crate::models::Server;
+use crate::services::firewall::guard::RequiredPort;
 use crate::services::firewall::model::{
     Entry, FirewallModel, IncomingPolicy, Removal, RuleKind, Zone, parse_ufw_added, parse_ufw_default, parse_zone,
 };
@@ -39,6 +40,9 @@ pub struct FirewallRule {
     pub from: String,
     /// Names the rule for deleting it; absent for rules the panel cannot write again.
     pub fingerprint: Option<String>,
+    /// Keeps SSH, the agent link or Swarm open, so the panel will not delete it.
+    #[serde(default)]
+    pub protected: bool,
 }
 
 /// A deletable line of a firewalld zone.
@@ -49,6 +53,8 @@ pub struct ZoneRule {
     /// As the zone listing writes it.
     pub value: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub protected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Enum)]
@@ -208,14 +214,14 @@ async fn inspect_firewall(server: &Server) -> Result<FirewallReport, String> {
         let snapshot = read_firewall_with(&executor, sockets)
             .await
             .map_err(|error| failure(&error))?;
-        let mut report = snapshot.report();
+        let mut report = snapshot.report(&firewall::control::protected_ports(server, &snapshot.sshd_ports));
         firewall::listening::resolve_owners(server, &executor, &mut report.listening, holders).await;
         return Ok(report);
     };
     let reading = reading.map_err(|status| status.message().to_owned())?;
     let mut snapshot = Snapshot::from_probe(reading.probe);
     snapshot.listening = reading.sockets.into_iter().map(ListeningPort::from).collect();
-    let mut report = snapshot.report();
+    let mut report = snapshot.report(&firewall::control::protected_ports(server, &snapshot.sshd_ports));
     let executor = executor(server).await?;
     firewall::listening::resolve_owners(server, &executor, &mut report.listening, holders).await;
     Ok(report)
@@ -287,7 +293,7 @@ impl Snapshot {
             .cloned()
     }
 
-    fn report(&self) -> FirewallReport {
+    fn report(&self, protected: &[RequiredPort]) -> FirewallReport {
         let read_only_reason = self.read_only_reason();
         let editable = read_only_reason.is_none();
         FirewallReport {
@@ -297,7 +303,10 @@ impl Snapshot {
                 .rules
                 .iter()
                 .cloned()
-                .map(|mut rule| {
+                // ufw's rules and the model's entries are read one for one.
+                .zip(self.model.zones.iter().flat_map(|zone| &zone.entries))
+                .map(|(mut rule, entry)| {
+                    rule.protected = firewall::guard::holds_open(&self.model, "", entry, protected);
                     rule.fingerprint = rule.fingerprint.filter(|_| editable);
                     rule
                 })
@@ -313,6 +322,10 @@ impl Snapshot {
                     kind: *kind,
                     value: value.clone(),
                     fingerprint: removal.fingerprint(),
+                    protected: removal
+                        .model_entry()
+                        .1
+                        .is_some_and(|entry| firewall::guard::holds_open(&self.model, zone, &entry, protected)),
                 })
                 .collect(),
             listening: self.listening.clone(),
@@ -399,6 +412,7 @@ fn read_ufw(status: &str, added: &str, snapshot: &mut Snapshot) {
             action: rule.action.as_str().to_uppercase(),
             from,
             fingerprint: removal.as_ref().map(Removal::fingerprint),
+            protected: false,
         });
         if let Some(removal) = removal {
             snapshot

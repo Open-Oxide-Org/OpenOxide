@@ -1,6 +1,8 @@
 //! The lockout guard and the parsers that feed it, with no host involved.
 
-use app::services::firewall::guard::{Change, PortPurpose, Refusal, RequiredPort, Verdict, check, ssh_ports};
+use app::services::firewall::guard::{
+    Change, PortPurpose, Refusal, RequiredPort, Verdict, check, holds_open, ssh_ports, touches_protected,
+};
 use app::services::firewall::model::{
     FirewallKind, FirewallModel, IncomingPolicy, ModelRule, Zone, parse_active_zones, parse_ufw_added,
     parse_ufw_default, parse_zone,
@@ -304,4 +306,70 @@ fn ufw_listings_keep_order_and_say_what_can_be_deleted() {
     let status = "Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n";
     assert_eq!(parse_ufw_default(status), Some(IncomingPolicy::Deny));
     assert_eq!(parse_ufw_default("Status: inactive\n"), None);
+}
+
+fn protected() -> Vec<RequiredPort> {
+    let udp = |port, purpose| RequiredPort {
+        port,
+        protocol: NetworkProtocol::Udp,
+        purpose,
+    };
+    vec![
+        need(22, PortPurpose::Ssh),
+        udp(7443, PortPurpose::AgentLink),
+        need(2377, PortPurpose::Swarm),
+        need(7946, PortPurpose::Swarm),
+        udp(7946, PortPurpose::Swarm),
+        udp(4789, PortPurpose::Swarm),
+    ]
+}
+
+#[test]
+fn a_protected_port_cannot_be_denied_from_anywhere_or_one_address() {
+    let model = ufw(true, "ufw allow 22/tcp\n");
+    for port in ["22/tcp", "7443/udp", "2377/tcp", "7946/tcp", "7946/udp", "4789/udp"] {
+        for rule in [format!("ufw deny {port}"), format!("ufw reject {port}")] {
+            let parsed = parse_ufw_added(&rule).pop().unwrap().spec.unwrap();
+            assert!(touches_protected(&model, &[add(parsed)], &protected()), "{rule}");
+        }
+    }
+    let banned = add(spec(RuleAction::Deny, PortSpec::Single(22), "203.0.113.7"));
+    assert!(touches_protected(&model, &[banned], &protected()));
+    let database = add(spec(RuleAction::Deny, PortSpec::Single(5432), ""));
+    assert!(!touches_protected(&model, &[database], &protected()));
+}
+
+#[test]
+fn the_rules_holding_protected_ports_cannot_be_removed() {
+    let added = "ufw allow 22/tcp\nufw allow 22\nufw allow 7443/udp\nufw allow 4789/udp\nufw allow 80/tcp\nufw allow 7000:7500/udp\n";
+    let model = ufw(true, added);
+
+    for rule in [
+        "ufw allow 22/tcp",
+        "ufw allow 22",
+        "ufw allow 7443/udp",
+        "ufw allow 4789/udp",
+    ] {
+        assert!(touches_protected(&model, &[remove(rule)], &protected()), "{rule}");
+    }
+    // A wider rule over a port that has its own allow is free to go, as is an unrelated one.
+    for rule in ["ufw allow 80/tcp", "ufw allow 7000:7500/udp"] {
+        assert!(!touches_protected(&model, &[remove(rule)], &protected()), "{rule}");
+    }
+}
+
+#[test]
+fn the_only_rule_for_a_protected_port_is_held_even_when_narrowed() {
+    let model = ufw(true, "ufw allow from 10.0.0.0/8 to any port 2377 proto tcp\n");
+    let entry = &model.zones[0].entries[0];
+
+    assert!(holds_open(&model, "", entry, &protected()));
+}
+
+#[test]
+fn swarm_ports_narrowed_to_the_cluster_are_accepted() {
+    let model = ufw(false, "ufw allow from 10.0.0.0/8 to any port 2377 proto tcp\n");
+    let required = [need(2377, PortPurpose::Swarm)];
+
+    assert_eq!(check(&model, &[Change::Enable], &required), safe());
 }

@@ -892,8 +892,3 @@ struct SecretOut {
     source: String,
     target: String,
 }
-
-/// Re-exported for callers validating names before building `Mount`/`SecretRef`.
-pub fn valid_name(name: &str) -> bool {
-    is_token(name)
-}

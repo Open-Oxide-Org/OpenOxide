@@ -65,6 +65,7 @@ export function BannedTable({
                         </span>
                     </Td>
                     <Td muted height={44}>
+                        <ShieldBan aria-hidden className="size-3.5 shrink-0" />
                         <span className="truncate" title={row.jail}>
                             {row.jail}
                         </span>

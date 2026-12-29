@@ -3,7 +3,7 @@
 use laravel::model::{create, update};
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::services::SaveServicePort;
 use crate::models::{AuditChange, Service, ServicePort, User};
 
@@ -32,15 +32,9 @@ pub async fn create(user: &User, service: &Service, form: &SaveServicePort) -> l
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.port_added",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(&format!("{}:{}", form.published_port, form.target_port)),
-    )
-    .await;
+    AuditRecorded::on(user, "service.port_added", service)
+        .detail(&format!("{}:{}", form.published_port, form.target_port))
+        .await;
 
     Ok(port)
 }
@@ -57,15 +51,15 @@ pub async fn update(user: &User, mut port: ServicePort, form: &SaveServicePort) 
     })
     .await?;
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         user,
         "service.port_updated",
-        "deployments",
-        "service_port",
-        Some(&format!("{}:{}", form.published_port, form.target_port)),
-        None,
-        AuditChange::between(&before, &port).await,
+        (
+            AuditResource::ServicePort,
+            &format!("{}:{}", form.published_port, form.target_port),
+        ),
     )
+    .changes(AuditChange::between(&before, &port).await)
     .await;
 
     Ok(port)
@@ -75,15 +69,7 @@ pub async fn delete(user: &User, port: ServicePort) -> laravel::Result<()> {
     let summary = format!("{}:{}", port.published_port, port.target_port);
     port.delete().await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.port_deleted",
-        "deployments",
-        "service_port",
-        Some(&summary),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "service.port_deleted", (AuditResource::ServicePort, &summary)).await;
 
     Ok(())
 }

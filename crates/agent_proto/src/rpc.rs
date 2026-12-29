@@ -167,6 +167,36 @@ pub struct CancelExecRequest {
 
 impl Body for CancelExecRequest {}
 
+/// Where the panel's transient units write their output, as `<unit>.log`.
+pub const UNIT_LOG_DIR: &str = "/var/log/openoxide";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailUnitLogRequest {
+    pub unit: String,
+    /// The first byte wanted.
+    pub from: u64,
+}
+
+impl Body for TailUnitLogRequest {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitLogChunk {
+    #[serde(skip)]
+    pub data: Vec<u8>,
+    /// Where in the file `data` starts.
+    pub offset: u64,
+}
+
+impl Body for UnitLogChunk {
+    fn body(&self) -> Option<(FrameKind, &[u8])> {
+        Some((FrameKind::Data, &self.data))
+    }
+
+    fn set_body(&mut self, _: FrameKind, bytes: Vec<u8>) {
+        self.data = bytes;
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamStatsRequest {
     pub container_ids: Vec<String>,

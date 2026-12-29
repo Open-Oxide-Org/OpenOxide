@@ -369,6 +369,7 @@ export default function Mail({ providers }: { providers: MailProviderItem[] }) {
                                             />
                                         </Td>
                                         <Td className="max-md:hidden">
+                                            <BrandIcon brand={kindBrand(item.kind)} className="size-3.5" />
                                             <Chip>{item.kind === 'resend' ? 'Resend' : 'SMTP'}</Chip>
                                         </Td>
                                         <Td mono muted className="max-lg:hidden">

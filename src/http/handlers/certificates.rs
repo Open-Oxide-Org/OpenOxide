@@ -8,7 +8,7 @@ use laravel::prelude::*;
 use laravel::validation::invalid;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::certificates::{
     CertificateServerOption, CertificateView, RenewCertificate, StoreCertificate, UpdateCertificate,
 };
@@ -152,15 +152,7 @@ pub async fn store(
         actions::certificates::queue_install(certificate.id).await?;
     }
 
-    AuditRecorded::emit(
-        &user,
-        "certificate.created",
-        "infrastructure",
-        "certificate",
-        Some(name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "certificate.created", (AuditResource::Certificate, &name)).await;
 
     Ok(redirect!(index).with("status", "Certificate saved."))
 }
@@ -256,16 +248,9 @@ pub async fn update(
         actions::certificates::queue_install(certificate.id).await?;
     }
 
-    AuditRecorded::emit_changed(
-        &user,
-        "certificate.updated",
-        "infrastructure",
-        "certificate",
-        Some(&name),
-        None,
-        AuditChange::between(&before, &certificate).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "certificate.updated", (AuditResource::Certificate, &name))
+        .changes(AuditChange::between(&before, &certificate).await)
+        .await;
 
     Ok(redirect!(index).with("status", "Certificate updated."))
 }
@@ -282,15 +267,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, certificate: Cert
         removal.dispatch().await?;
     }
 
-    AuditRecorded::emit(
-        &user,
-        "certificate.deleted",
-        "infrastructure",
-        "certificate",
-        Some(&name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "certificate.deleted", (AuditResource::Certificate, &name)).await;
 
     Ok(redirect!(index).with("status", "Certificate deleted."))
 }
@@ -348,16 +325,9 @@ pub async fn store_renewal(
     .await?;
     actions::certificates::queue_install(cert_id).await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "certificate.renewed",
-        "infrastructure",
-        "certificate",
-        Some(&cert_name),
-        None,
-        AuditChange::between(&before, &certificate).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "certificate.renewed", (AuditResource::Certificate, &cert_name))
+        .changes(AuditChange::between(&before, &certificate).await)
+        .await;
 
     Ok((StatusCode::CREATED, Json(renewal)))
 }

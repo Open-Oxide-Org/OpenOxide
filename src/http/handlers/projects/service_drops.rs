@@ -81,16 +81,9 @@ pub async fn store(
         }
     }
 
-    AuditRecorded::emit_changed(
-        &user,
-        "service.drop_saved",
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-        AuditChange::between(&before, &service).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "service.drop_saved", &service)
+        .changes(AuditChange::between(&before, &service).await)
+        .await;
 
     Ok(redirect!(services::show, &service).with("status", "Archive saved. Deploy to publish it."))
 }
@@ -112,16 +105,9 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, service: Service)
         .await?;
         forget(&path).await;
 
-        AuditRecorded::emit_changed(
-            &user,
-            "service.drop_removed",
-            "deployments",
-            "service",
-            Some(&service.name),
-            None,
-            AuditChange::between(&before, &service).await,
-        )
-        .await;
+        AuditRecorded::on(&user, "service.drop_removed", &service)
+            .changes(AuditChange::between(&before, &service).await)
+            .await;
     }
 
     Ok(redirect!(services::show, &service).with("status", "Archive removed."))

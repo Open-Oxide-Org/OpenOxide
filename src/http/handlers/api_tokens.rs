@@ -4,7 +4,7 @@ use laravel::model::create;
 use laravel::prelude::*;
 use serde_json::json;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::api_tokens::{IssuedApiToken, StoreApiToken};
 use crate::http::dto::errors::ApiError;
 use crate::models::{ApiToken, TokenKind, TokenScope, User, Workspace};
@@ -67,15 +67,9 @@ pub async fn store(
     })
     .await?;
 
-    AuditRecorded::emit(
-        &user,
-        "api_token.created",
-        "access",
-        "api_token",
-        Some(&record.name),
-        detail.as_deref(),
-    )
-    .await;
+    AuditRecorded::on(&user, "api_token.created", (AuditResource::ApiToken, &record.name))
+        .maybe_detail(detail.as_deref())
+        .await;
 
     Ok((StatusCode::CREATED, Json(IssuedApiToken { token, record })))
 }
@@ -93,7 +87,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
     let name = token.name.clone();
     token.delete().await?;
 
-    AuditRecorded::emit(&user, "api_token.revoked", "access", "api_token", Some(&name), None).await;
+    AuditRecorded::on(&user, "api_token.revoked", (AuditResource::ApiToken, &name)).await;
 
     Ok(StatusCode::NO_CONTENT)
 }

@@ -14,7 +14,12 @@ full = ["os/ssh", "dep:chrono", "dep:jsonwebtoken", "dep:reqwest", "dep:rig-core
 os = { package = "oxos", path = "../os", default-features = false }
 chrono = { version = "0.4.45", features = ["serde"], optional = true }
 jsonwebtoken = { version = "10", optional = true, default-features = false, features = ["rust_crypto", "use_pem"] }
-reqwest = { version = "0.13.4", optional = true, default-features = false, features = ["json", "query", "form", "rustls-no-provider"] }
+reqwest = { version = "0.13.4", optional = true, default-features = false, features = [
+    "json",
+    "query",
+    "form",
+    "rustls-no-provider",
+] }
 rig-core = { version = "0.41.0", optional = true, default-features = false, features = ["derive", "reqwest"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -10,7 +10,7 @@ use crate::metrics;
 use crate::metrics_store::MetricsStore;
 use crate::pty::{Pty, PtyEvent};
 use crate::update::{Layout, Supervisor};
-use crate::{host_files, host_reads};
+use crate::{host_files, host_reads, unit_log};
 use agent_proto::api::HostApi;
 use agent_proto::message::{Capability, HostHello};
 use agent_proto::rpc::*;
@@ -37,6 +37,8 @@ pub struct HostConfig {
     pub upload_roots: Vec<PathBuf>,
     pub max_upload_bytes: u64,
     pub instance_id: String,
+    /// Where `TailUnitLog` reads.
+    pub unit_log_dir: PathBuf,
 }
 
 impl Default for HostConfig {
@@ -46,6 +48,7 @@ impl Default for HostConfig {
             upload_roots: vec!["/opt/openoxide".into(), "/var/lib/openoxide".into()],
             max_upload_bytes: 256 << 20,
             instance_id: format!("{:x}", std::process::id()),
+            unit_log_dir: UNIT_LOG_DIR.into(),
         }
     }
 }
@@ -995,6 +998,10 @@ impl HostApi for HostService {
             let stdin = (!r.stdin.is_empty()).then_some(r.stdin.as_slice());
             exec::run_script(&r.script, stdin, timeout, sink)
         })
+    }
+
+    async fn tail_unit_log(&self, r: TailUnitLogRequest) -> Result<Out<UnitLogChunk>, Status> {
+        unit_log::tail(&self.config.unit_log_dir, r)
     }
 
     async fn apply_update(&self, header: UpdateHeader, data: Out<Vec<u8>>) -> Result<UpdateResult, Status> {

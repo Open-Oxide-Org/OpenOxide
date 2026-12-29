@@ -45,16 +45,9 @@ pub async fn store(
         }
     }
 
-    AuditRecorded::emit_changed(
-        &user,
-        "service.updated",
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-        AuditChange::between(&before, &service).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "service.updated", &service)
+        .changes(AuditChange::between(&before, &service).await)
+        .await;
 
     Ok(redirect!(crate::http::handlers::projects::show, service.project_id)
         .with("status", "Services linked. Redeploy to apply."))

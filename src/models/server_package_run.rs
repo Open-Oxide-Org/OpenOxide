@@ -69,6 +69,10 @@ pub struct ServerPackageRun {
     #[serde(skip)]
     #[default]
     pub host_offset: i64,
+    /// The output stays in the host's log and is read from there, never copied to the panel.
+    #[serde(skip)]
+    #[default]
+    pub log_on_host: bool,
     pub exit_code: Option<i32>,
     pub message: Option<String>,
     #[serde(skip)]

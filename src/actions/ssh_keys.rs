@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use laravel::validation::invalid;
 
 use crate::actions::servers::Conflict;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::ssh_keys::{StoreSshKey, UpdateSshKey};
 use crate::models::{AuditChange, GitProvider, Server, SshKey, SshKeyPolicy, User, Workspace};
 
@@ -70,15 +70,7 @@ pub async fn create(user: &User, form: &StoreSshKey) -> laravel::Result<SshKey> 
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "ssh_key.created",
-        "infrastructure",
-        "ssh_key",
-        Some(&form.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "ssh_key.created", (AuditResource::SshKey, &form.name)).await;
 
     Ok(key)
 }
@@ -135,16 +127,9 @@ pub async fn update(user: &User, mut key: SshKey, form: &UpdateSshKey) -> larave
         update!(key { name: &form.name }).await?;
     }
 
-    AuditRecorded::emit_changed(
-        user,
-        "ssh_key.updated",
-        "infrastructure",
-        "ssh_key",
-        Some(&form.name),
-        None,
-        AuditChange::between(&before, &key).await,
-    )
-    .await;
+    AuditRecorded::on(user, "ssh_key.updated", (AuditResource::SshKey, &form.name))
+        .changes(AuditChange::between(&before, &key).await)
+        .await;
 
     Ok(key)
 }
@@ -170,7 +155,7 @@ pub async fn delete(user: &User, key: SshKey) -> laravel::Result<Result<(), Conf
     let name = key.name.clone();
     key.delete().await?;
 
-    AuditRecorded::emit(user, "ssh_key.deleted", "infrastructure", "ssh_key", Some(&name), None).await;
+    AuditRecorded::on(user, "ssh_key.deleted", (AuditResource::SshKey, &name)).await;
 
     Ok(Ok(()))
 }

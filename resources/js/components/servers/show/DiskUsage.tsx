@@ -1,12 +1,40 @@
-import { ChevronRight, File, Folder, FolderOpen, HardDrive, Link2, RefreshCw, Square } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+    ArrowUp,
+    ChevronRight,
+    Copy,
+    FolderOpen,
+    HardDrive,
+    Link2,
+    Loader2,
+    RefreshCw,
+    Square,
+    TriangleAlert,
+} from 'lucide-react';
+import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { copyText } from '../../../lib/clipboard';
+import { toast } from '../../../lib/toast';
 import { cn } from '../../../lib/utils';
+import { ConfirmDialog } from '../../ListKit';
 import { ActionButton } from '../../services/studio/RowActions';
-import { formatBytes } from '../../shared/serviceStats';
+import { GaugeRing, textTone } from '../../shared/GaugeRing';
+import { formatBytes, formatMemoryPair } from '../../shared/serviceStats';
 import { Button } from '../../ui/button';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuSeparator,
+    DropdownMenuTrigger,
+} from '../../ui/dropdown';
 import { TableEmpty } from '../../ui/table';
-import { FileRequestError, joinPath, parentPath, send } from './files/api';
-import { CARD } from './SectionHeader';
+import { Tooltip } from '../../ui/tooltip';
+import { deleteBlock, withoutDeleted } from './diskDelete';
+import { FileRequestError, filesApi, joinPath, parentPath, send } from './files/api';
+import { DeleteItem } from './files/EntryMenu';
+import type { MenuAnchor } from './files/EntryViews';
+import { EntryIcon } from './files/glyphs';
+import { PathTrail } from './files/PathBar';
 
 interface Mount {
     path: string;
@@ -35,94 +63,237 @@ interface FolderUsage {
 const percent = (used: number, available: number) =>
     used + available > 0 ? Math.ceil((used / (used + available)) * 100) : 0;
 
-const fill = (value: number) => (value >= 90 ? 'bg-red-500' : value >= 75 ? 'bg-amber-500' : 'bg-primary/70');
+const share = (size: number, total: number) => (total > 0 ? Math.min((size / total) * 100, 100) : 0);
 
-function Meter({ label, value, className }: { label: string; value: number; className?: string }) {
+/** The mount a folder lives on: the deepest one above it. */
+const mountOf = (path: string, mounts: Mount[]) =>
+    mounts
+        .filter((mount) => mount.path === '/' || path === mount.path || path.startsWith(`${mount.path}/`))
+        .toSorted((a, b) => b.path.length - a.path.length)
+        .at(0);
+
+const inodePercent = ({ inodes }: Mount) => (inodes ? Math.ceil(share(inodes.used, inodes.total)) : 0);
+
+const formatShare = (value: number) =>
+    value === 0 ? '0%' : value < 0.1 ? '<0.1%' : `${value >= 10 ? Math.round(value) : value.toFixed(1)}%`;
+
+/** How many mounts the header shows; the rest wait in a menu. */
+const GAUGES = 3;
+
+function MountDetails({ mount }: { mount: Mount }) {
+    const rows = [
+        ['Used', `${formatBytes(mount.used)} of ${formatBytes(mount.size)}`],
+        ['Free', formatBytes(mount.available)],
+        [
+            'Inodes',
+            mount.inodes
+                ? `${mount.inodes.used.toLocaleString()} of ${mount.inodes.total.toLocaleString()} (${inodePercent(mount)}%)`
+                : 'No limit',
+        ],
+        ['Type', mount.filesystem],
+        ['Device', mount.device],
+    ];
     return (
-        <div
-            role="meter"
-            aria-label={label}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(value)}
-            className={cn('h-1.5 overflow-hidden rounded-full bg-muted', className)}
-        >
-            <div className={cn('h-full rounded-full', fill(value))} style={{ width: `${Math.min(value, 100)}%` }} />
-        </div>
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 font-normal tabular-nums">
+            {rows.map(([term, value]) => (
+                <Fragment key={term}>
+                    <dt className="text-muted-foreground">{term}</dt>
+                    <dd className="text-right wrap-anywhere">{value}</dd>
+                </Fragment>
+            ))}
+        </dl>
     );
 }
 
-function Mounts({ mounts, onScan }: { mounts: Mount[]; onScan: (path: string) => void }) {
+function MountGauge({ mount, onScan }: { mount: Mount; onScan: (path: string) => void }) {
+    const space = percent(mount.used, mount.available);
+    const inodes = inodePercent(mount);
     return (
-        <div className={cn(CARD, 'shrink-0 overflow-x-auto')}>
-            <table className="w-full text-xs whitespace-nowrap tabular-nums">
-                <thead className="text-left text-muted-foreground">
-                    <tr>
-                        {['Mount', 'Type', 'Space', 'Used', 'Size', 'Free', 'Inodes', 'Inodes used'].map((heading) => (
-                            <th key={heading} className="px-3 py-2 font-medium">
-                                {heading}
-                            </th>
+        <Tooltip side="bottom" align="end" className="px-3 py-2.5" content={<MountDetails mount={mount} />}>
+            <button
+                type="button"
+                aria-label={`Scan ${mount.path}, ${space}% used, ${formatBytes(mount.available)} free`}
+                onClick={() => onScan(mount.path)}
+                className="group flex min-w-15 cursor-pointer items-center gap-2 rounded-full text-left whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:gap-2.5"
+            >
+                <GaugeRing value={space} />
+                <span className="flex min-w-0 flex-col">
+                    <span className="max-w-32 truncate font-mono text-xs/4 font-medium text-foreground/85 transition-colors group-hover:text-foreground">
+                        {mount.path}
+                    </span>
+                    {inodes >= 75 ? (
+                        <span className={cn('truncate text-[11px]/4 tabular-nums', textTone(inodes))}>
+                            {inodes}% inodes
+                        </span>
+                    ) : (
+                        <span className="truncate text-[11px]/4 text-muted-foreground tabular-nums max-sm:hidden">
+                            {formatMemoryPair(mount.used, mount.size)}
+                        </span>
+                    )}
+                </span>
+            </button>
+        </Tooltip>
+    );
+}
+
+function MountGauges({ mounts, onScan }: { mounts: Mount[]; onScan: (path: string) => void }) {
+    const strain = (mount: Mount) =>
+        mount.path === '/' ? Infinity : Math.max(percent(mount.used, mount.available), inodePercent(mount));
+    const shown = new Set(mounts.toSorted((a, b) => strain(b) - strain(a)).slice(0, GAUGES));
+    const rest = mounts.filter((mount) => !shown.has(mount));
+    return (
+        <>
+            {mounts
+                .filter((mount) => shown.has(mount))
+                .map((mount) => (
+                    <MountGauge key={mount.path} mount={mount} onScan={onScan} />
+                ))}
+            {rest.length > 0 && (
+                <DropdownMenu>
+                    <DropdownMenuTrigger
+                        render={
+                            <button
+                                type="button"
+                                aria-label={`${rest.length} more mounts`}
+                                className="size-10 shrink-0 cursor-pointer rounded-full border border-border/70 text-xs text-muted-foreground tabular-nums transition-colors outline-none hover:border-foreground/25 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+                            >
+                                +{rest.length}
+                            </button>
+                        }
+                    />
+                    <DropdownMenuContent align="end" className="max-w-[calc(100vw-2rem)] min-w-64">
+                        {rest.map((mount) => (
+                            <DropdownMenuItem
+                                key={mount.path}
+                                className="gap-4 text-xs tabular-nums"
+                                onClick={() => onScan(mount.path)}
+                            >
+                                <span className="min-w-0 flex-1 truncate font-mono">{mount.path}</span>
+                                <span className="text-muted-foreground">
+                                    {formatMemoryPair(mount.used, mount.size)}
+                                </span>
+                                <span className={textTone(percent(mount.used, mount.available))}>
+                                    {percent(mount.used, mount.available)}%
+                                </span>
+                            </DropdownMenuItem>
                         ))}
-                    </tr>
-                </thead>
-                <tbody>
-                    {mounts.map((mount) => {
-                        const space = percent(mount.used, mount.available);
-                        const inodes = mount.inodes ? (mount.inodes.used / mount.inodes.total) * 100 : null;
-                        return (
-                            <tr key={mount.path} className="border-t border-border/60">
-                                <td className="max-w-64 px-3 py-2">
-                                    <button
-                                        type="button"
-                                        title={`Scan ${mount.path} (${mount.device})`}
-                                        className="block max-w-full cursor-pointer truncate font-mono hover:underline"
-                                        onClick={() => onScan(mount.path)}
-                                    >
-                                        {mount.path}
-                                    </button>
-                                </td>
-                                <td className="px-3 py-2 text-muted-foreground">{mount.filesystem}</td>
-                                <td className="px-3 py-2">
-                                    <div className="flex items-center gap-2">
-                                        <Meter label={`Space used on ${mount.path}`} value={space} className="w-24" />
-                                        <span>{space}%</span>
-                                    </div>
-                                </td>
-                                <td className="px-3 py-2">{formatBytes(mount.used)}</td>
-                                <td className="px-3 py-2">{formatBytes(mount.size)}</td>
-                                <td className="px-3 py-2">{formatBytes(mount.available)}</td>
-                                <td className="px-3 py-2">
-                                    {inodes === null ? (
-                                        <span className="text-muted-foreground">—</span>
-                                    ) : (
-                                        <div className="flex items-center gap-2">
-                                            <Meter
-                                                label={`Inodes used on ${mount.path}`}
-                                                value={inodes}
-                                                className="w-16"
-                                            />
-                                            <span>{Math.ceil(inodes)}%</span>
-                                        </div>
-                                    )}
-                                </td>
-                                <td className="px-3 py-2 text-muted-foreground">
-                                    {mount.inodes
-                                        ? `${mount.inodes.used.toLocaleString()} / ${mount.inodes.total.toLocaleString()}`
-                                        : '—'}
-                                </td>
-                            </tr>
-                        );
-                    })}
-                </tbody>
-            </table>
-        </div>
+                    </DropdownMenuContent>
+                </DropdownMenu>
+            )}
+        </>
     );
 }
 
-const ICONS = { directory: Folder, file: File, symlink: Link2 };
+const ROW =
+    'grid grid-cols-[1rem_minmax(0,1fr)_3rem_4.25rem] items-center gap-x-3 px-4 @2xl:grid-cols-[1rem_minmax(0,1fr)_3.5rem_5rem_1rem] @2xl:gap-x-4';
+
+interface MenuTarget {
+    /** The folder the entry was listed in. */
+    parent: string;
+    path: string;
+    entry: UsageEntry;
+    anchor: MenuAnchor;
+}
+
+function EntryRow({
+    entry,
+    total,
+    selected,
+    deleting,
+    onOpen,
+    onMenu,
+}: {
+    entry: UsageEntry;
+    total: number | null;
+    /** Its menu is open. */
+    selected: boolean;
+    deleting: boolean;
+    onOpen: () => void;
+    onMenu: (anchor: MenuAnchor) => void;
+}) {
+    const folder = entry.kind === 'directory';
+    return (
+        <li className="border-b border-border/40 last:border-b-0">
+            <button
+                type="button"
+                title={folder ? `Open ${entry.name}` : `Show ${entry.name} in Files`}
+                aria-haspopup="menu"
+                disabled={deleting}
+                onClick={onOpen}
+                onContextMenu={(event) => {
+                    event.preventDefault();
+                    const { clientX, clientY } = event;
+                    onMenu({ getBoundingClientRect: () => new DOMRect(clientX, clientY, 0, 0) });
+                }}
+                className={cn(
+                    ROW,
+                    'group w-full cursor-pointer py-2 text-left text-[13px] transition-colors outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset disabled:cursor-default disabled:opacity-50',
+                    selected && 'bg-muted/40',
+                )}
+            >
+                {/* A scan does not say where a link leads, so it cannot be drawn as what it points to. */}
+                {entry.kind === 'symlink' ? (
+                    <Link2 aria-hidden strokeWidth={1.75} className="size-4 text-muted-foreground" />
+                ) : (
+                    <EntryIcon entry={{ name: entry.name, type: entry.kind, target_type: null, mode: '' }} />
+                )}
+                <span className="truncate text-foreground">{entry.name}</span>
+                <span className="text-right text-xs text-muted-foreground tabular-nums">
+                    {total === null ? '—' : formatShare(share(entry.size, total))}
+                </span>
+                <span
+                    className={cn(
+                        'text-right whitespace-nowrap tabular-nums',
+                        entry.size === 0 ? 'text-muted-foreground' : 'text-foreground',
+                    )}
+                >
+                    {formatBytes(entry.size)}
+                </span>
+                {deleting ? (
+                    <Loader2 aria-label="Deleting" className="size-4 animate-spin @max-2xl:hidden" />
+                ) : (
+                    <ChevronRight
+                        aria-hidden
+                        className={cn(
+                            'size-4 text-muted-foreground/40 transition-colors group-hover:text-foreground @max-2xl:hidden',
+                            !folder && 'invisible',
+                        )}
+                    />
+                )}
+            </button>
+        </li>
+    );
+}
+
+function Notice({ warning, children }: { warning?: boolean; children: ReactNode }) {
+    return (
+        <p className="flex items-baseline gap-2 border-b border-border/60 px-4 py-2.5 text-xs text-muted-foreground">
+            <span
+                aria-hidden
+                className={cn(
+                    'size-1.5 shrink-0 -translate-y-px rounded-full',
+                    warning ? 'bg-warning' : 'bg-muted-foreground/40',
+                )}
+            />
+            <span>{children}</span>
+        </p>
+    );
+}
+
+const FLUSH = 'min-h-full border-0! bg-transparent!';
 
 /** Mounts and one folder at a time of what fills them. The host is asked only on a click. */
-export function DiskUsage({ serverId, onBrowse }: { serverId: number; onBrowse: (folder: string) => void }) {
+export function DiskUsage({
+    serverId,
+    headerSlot,
+    onBrowse,
+}: {
+    serverId: number;
+    /** Where the mounts go: the page header, while this view is on show. */
+    headerSlot: HTMLElement | null;
+    /** Shows a folder in Files, and opens `file` in it when given. */
+    onBrowse: (folder: string, file?: string) => void;
+}) {
     const base = `/servers/${serverId}`;
     const [mounts, setMounts] = useState<Mount[] | null>(null);
     const [mountsError, setMountsError] = useState<string | null>(null);
@@ -132,6 +303,10 @@ export function DiskUsage({ serverId, onBrowse }: { serverId: number; onBrowse: 
     const [scanning, setScanning] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const busy = useRef(false);
+    const [doomed, setDoomed] = useState<{ path: string; entry: UsageEntry } | null>(null);
+    const [deleting, setDeleting] = useState<ReadonlySet<string>>(new Set());
+    const [menu, setMenu] = useState<MenuTarget | null>(null);
+    const [menuOpen, setMenuOpen] = useState(false);
 
     const loadMounts = useCallback(async () => {
         setLoadingMounts(true);
@@ -177,46 +352,80 @@ export function DiskUsage({ serverId, onBrowse }: { serverId: number; onBrowse: 
 
     const stop = () => void send(`${base}/disk-usage`, 'DELETE').catch((failure: Error) => setError(failure.message));
 
+    const remove = async () => {
+        if (!doomed || deleteBlock(doomed.path, mounts ?? [])) return;
+        const { path: target, entry } = doomed;
+        setDeleting((paths) => new Set(paths).add(target));
+        try {
+            await filesApi(`${base}/files`).remove(target);
+            setFolders((all) => withoutDeleted(all, target, entry.size));
+            toast.success(`Deleted ${entry.name}`);
+        } catch (failure) {
+            toast.error((failure as Error).message);
+        } finally {
+            setDeleting((paths) => new Set([...paths].filter((each) => each !== target)));
+            void loadMounts();
+        }
+    };
+
+    const copyPath = async (target: string) => {
+        if (await copyText(target)) toast.success('Path copied');
+    };
+
+    const openInFiles = (parent: string, entry: UsageEntry) => {
+        const target = joinPath(parent, entry.name);
+        if (entry.kind === 'directory') onBrowse(target);
+        else onBrowse(parent, entry.kind === 'file' ? target : undefined);
+    };
+
     const usage = path === null ? undefined : folders[path];
-    const largest = usage?.entries[0]?.size ?? 0;
-    const parts = path?.split('/').filter(Boolean) ?? [];
-    const crumbs = ['/', ...parts.map((_, index) => `/${parts.slice(0, index + 1).join('/')}`)];
+    const folder = usage?.path ?? path;
+    const disk = mountOf(folder ?? '/', mounts ?? []);
+    const inside = disk !== undefined && folder !== null && folder !== disk.path;
 
     return (
-        <div data-testid="disk-usage" className="flex min-h-0 flex-1 flex-col gap-3">
-            {mounts && mounts.length > 0 && <Mounts mounts={mounts} onScan={open} />}
-            {mountsError && <p className="text-xs text-destructive">{mountsError}</p>}
+        <div data-testid="disk-usage" className="@container flex min-h-0 flex-1 flex-col gap-3">
+            {headerSlot && mounts && createPortal(<MountGauges mounts={mounts} onScan={open} />, headerSlot)}
+            {mountsError && (
+                <p role="alert" className="text-xs text-destructive">
+                    {mountsError}
+                </p>
+            )}
 
-            <div className="flex min-h-[320px] flex-1 flex-col overflow-hidden rounded-xl border border-border/60 bg-card">
-                <div className="flex h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-muted/30 px-1.5">
-                    <nav
-                        aria-label="Scanned folder"
-                        className="flex min-w-0 flex-1 items-center overflow-x-auto px-1.5"
-                    >
+            <section
+                aria-label="Folder sizes"
+                className="flex min-h-[320px] flex-1 flex-col overflow-hidden rounded-xl border border-border/60 bg-card"
+            >
+                <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border/60 pr-2 pl-3">
+                    {folder !== null && folder !== '/' && (
+                        <ActionButton label="Up one folder" onClick={() => open(parentPath(folder))}>
+                            <ArrowUp />
+                        </ActionButton>
+                    )}
+                    <nav aria-label="Scanned folder" className="flex min-w-0 flex-1 items-center">
                         {path === null ? (
-                            <span className="text-xs text-muted-foreground">No folder scanned</span>
+                            <span className="px-1 text-xs text-muted-foreground">No folder scanned</span>
                         ) : (
-                            crumbs.map((crumb, index) => (
-                                <span key={crumb} className="flex shrink-0 items-center">
-                                    {index > 0 && <ChevronRight className="size-3 text-muted-foreground" />}
-                                    <button
-                                        type="button"
-                                        className="cursor-pointer rounded px-1 font-mono text-xs hover:underline"
-                                        onClick={() => open(crumb)}
-                                    >
-                                        {index === 0 ? '/' : parts[index - 1]}
-                                    </button>
-                                </span>
-                            ))
+                            <PathTrail path={path} onOpen={open} />
                         )}
                     </nav>
-                    {usage?.total != null && (
-                        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                            {formatBytes(usage.total)}
-                        </span>
-                    )}
-                    {path !== null && (
-                        <ActionButton label="Open in Files" onClick={() => onBrowse(usage?.path ?? path)}>
+                    <p className="flex shrink-0 items-center gap-4 px-2 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+                        {(inside || !disk) && scanning === null && usage?.total != null && (
+                            <span>
+                                <span className="@max-2xl:hidden">This folder </span>
+                                <span className="font-medium text-foreground">{formatBytes(usage.total)}</span>
+                            </span>
+                        )}
+                        {disk && (
+                            <span className={cn(inside && '@max-2xl:hidden')}>
+                                <span className="@max-2xl:hidden">Total used </span>
+                                <span className="font-medium text-foreground">{formatBytes(disk.used)}</span> of{' '}
+                                {formatBytes(disk.size)}
+                            </span>
+                        )}
+                    </p>
+                    {folder !== null && (
+                        <ActionButton label="Open in Files" onClick={() => onBrowse(folder)}>
                             <FolderOpen />
                         </ActionButton>
                     )}
@@ -238,19 +447,24 @@ export function DiskUsage({ serverId, onBrowse }: { serverId: number; onBrowse: 
                     )}
                 </div>
 
-                <div className="min-h-0 flex-1 overflow-auto" aria-busy={scanning !== null}>
+                <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto" aria-busy={scanning !== null}>
                     {scanning !== null ? (
                         <TableEmpty
-                            className="border-0! bg-transparent!"
-                            icon={<RefreshCw className="size-6 animate-spin" strokeWidth={1.5} />}
-                            title={`Scanning ${scanning}…`}
+                            className={cn(FLUSH, 'wrap-anywhere')}
+                            icon={<Loader2 className="size-6 animate-spin" strokeWidth={1.5} />}
+                            title={`Scanning ${scanning}`}
                             hint="It runs at low priority and stops after 45 seconds."
                         />
                     ) : error ? (
-                        <TableEmpty className="border-0! bg-transparent!" title="Scan did not finish" hint={error} />
+                        <TableEmpty
+                            className={cn(FLUSH, 'wrap-anywhere')}
+                            icon={<TriangleAlert className="size-7" strokeWidth={1.5} />}
+                            title="Scan did not finish"
+                            hint={error}
+                        />
                     ) : !usage ? (
                         <TableEmpty
-                            className="border-0! bg-transparent!"
+                            className={FLUSH}
                             icon={<HardDrive className="size-8" strokeWidth={1.5} />}
                             title="See what fills the disk"
                             hint="A scan reads a lot from the disk, so it starts only when you ask."
@@ -263,73 +477,112 @@ export function DiskUsage({ serverId, onBrowse }: { serverId: number; onBrowse: 
                     ) : (
                         <>
                             {(usage.total === null || usage.truncated) && (
-                                <p className="border-b border-border/60 px-3 py-1.5 text-xs text-amber-600 dark:text-amber-400">
+                                <Notice warning>
                                     {usage.total === null
                                         ? 'Partial result: the time limit was reached, so some folders are missing.'
                                         : `Only the ${usage.entries.length} largest entries are listed.`}
-                                </p>
+                                </Notice>
                             )}
                             {(usage.path === '/var/lib/docker' || usage.path.startsWith('/var/lib/docker/')) && (
-                                <p className="border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
+                                <Notice>
                                     Docker owns these files. Free space with{' '}
-                                    <a href="#cleanup" className="underline">
+                                    <a href="#cleanup" className="text-foreground underline underline-offset-2">
                                         Docker cleanup
                                     </a>
                                     , not by deleting them.
-                                </p>
+                                </Notice>
                             )}
                             {usage.entries.length === 0 && usage.total !== null && (
-                                <TableEmpty className="border-0! bg-transparent!" title="This folder is empty" />
+                                <TableEmpty
+                                    className={FLUSH}
+                                    icon={<FolderOpen className="size-8" strokeWidth={1.5} />}
+                                    title="This folder is empty"
+                                />
                             )}
-                            <ul>
-                                {usage.entries.map((entry) => {
-                                    const Icon = ICONS[entry.kind];
-                                    const share = largest > 0 ? (entry.size / largest) * 100 : 0;
-                                    const folder = entry.kind === 'directory';
-                                    return (
-                                        <li key={entry.name} className="border-b border-border/40">
-                                            <button
-                                                type="button"
-                                                title={folder ? `Open ${entry.name}` : `Show ${entry.name} in Files`}
-                                                onClick={() =>
-                                                    folder
-                                                        ? open(joinPath(usage.path, entry.name))
-                                                        : onBrowse(usage.path)
-                                                }
-                                                className="grid w-full cursor-pointer grid-cols-[1rem_minmax(0,2fr)_minmax(0,3fr)_5rem] items-center gap-3 px-3 py-1.5 text-left text-xs hover:bg-muted/40"
-                                            >
-                                                <Icon className="size-4 text-muted-foreground" />
-                                                <span className="truncate">{entry.name}</span>
-                                                <span
-                                                    aria-hidden
-                                                    className="h-1.5 overflow-hidden rounded-full bg-muted"
-                                                >
-                                                    <span
-                                                        className="block h-full rounded-full bg-primary/60"
-                                                        style={{ width: `${share}%` }}
-                                                    />
-                                                </span>
-                                                <span className="text-right tabular-nums">
-                                                    {formatBytes(entry.size)}
-                                                </span>
-                                            </button>
-                                        </li>
-                                    );
-                                })}
-                            </ul>
-                            {usage.path !== '/' && (
-                                <button
-                                    type="button"
-                                    className="cursor-pointer px-3 py-2 text-xs text-muted-foreground hover:underline"
-                                    onClick={() => open(parentPath(usage.path))}
-                                >
-                                    Up one folder
-                                </button>
+                            {usage.entries.length > 0 && (
+                                <>
+                                    <div
+                                        aria-hidden
+                                        className={cn(
+                                            ROW,
+                                            'sticky top-0 z-10 h-9 border-b border-border/60 bg-(--card) text-xs text-muted-foreground',
+                                        )}
+                                    >
+                                        <span className="col-span-2">Name</span>
+                                        <span className="text-right">Share</span>
+                                        <span className="text-right">Size</span>
+                                    </div>
+                                    <ul>
+                                        {usage.entries.map((entry) => {
+                                            const target = joinPath(usage.path, entry.name);
+                                            return (
+                                                <EntryRow
+                                                    key={entry.name}
+                                                    entry={entry}
+                                                    total={usage.total}
+                                                    selected={menuOpen && menu?.path === target}
+                                                    deleting={deleting.has(target)}
+                                                    onOpen={() =>
+                                                        entry.kind === 'directory' ? open(target) : onBrowse(usage.path)
+                                                    }
+                                                    onMenu={(anchor) => {
+                                                        setMenu({ parent: usage.path, path: target, entry, anchor });
+                                                        setMenuOpen(true);
+                                                    }}
+                                                />
+                                            );
+                                        })}
+                                    </ul>
+                                </>
                             )}
                         </>
                     )}
                 </div>
-            </div>
+            </section>
+            <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+                <DropdownMenuContent anchor={menu?.anchor} align="start" className="min-w-40">
+                    {menu && (
+                        <>
+                            <DropdownMenuItem onClick={() => openInFiles(menu.parent, menu.entry)}>
+                                <FolderOpen />
+                                Open in Files
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => void copyPath(menu.path)}>
+                                <Copy />
+                                Copy path
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            <DeleteItem
+                                blocked={deleteBlock(menu.path, mounts ?? [])}
+                                onClick={() => setDoomed({ path: menu.path, entry: menu.entry })}
+                            />
+                        </>
+                    )}
+                </DropdownMenuContent>
+            </DropdownMenu>
+            <ConfirmDialog
+                open={doomed !== null}
+                onClose={() => setDoomed(null)}
+                onConfirm={() => void remove()}
+                title={doomed?.entry.kind === 'directory' ? 'Delete this folder?' : 'Delete this file?'}
+                description={
+                    doomed?.entry.kind === 'directory'
+                        ? 'The folder and everything in it will be removed from the server. This cannot be undone.'
+                        : 'It will be removed from the server. This cannot be undone.'
+                }
+                typeToConfirm={doomed?.entry.kind === 'directory' ? doomed.entry.name : undefined}
+            >
+                {doomed && (
+                    <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">
+                        <dt className="text-muted-foreground">Path</dt>
+                        <dd className="font-mono wrap-anywhere">{doomed.path}</dd>
+                        <dt className="text-muted-foreground">Type</dt>
+                        <dd>{{ directory: 'Folder', file: 'File', symlink: 'Link' }[doomed.entry.kind]}</dd>
+                        <dt className="text-muted-foreground">Size</dt>
+                        <dd className="tabular-nums">{formatBytes(doomed.entry.size)}</dd>
+                    </dl>
+                )}
+            </ConfirmDialog>
         </div>
     );
 }

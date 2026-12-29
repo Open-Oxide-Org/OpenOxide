@@ -228,6 +228,7 @@ export default function Notifications({
                                         />
                                     </Td>
                                     <Td className="max-md:hidden">
+                                        <ProviderIcon kind={channel.kind} />
                                         <Chip>{meta.label}</Chip>
                                     </Td>
                                     <Td muted className="max-md:hidden">

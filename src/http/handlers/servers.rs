@@ -27,7 +27,6 @@ pub mod package_removals;
 pub mod package_runs;
 pub mod package_search;
 pub mod packages;
-pub mod pressure;
 pub mod process_signals;
 pub mod processes;
 pub mod reboots;

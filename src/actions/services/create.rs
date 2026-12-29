@@ -9,7 +9,7 @@ use laravel::validation::{Sometimes, invalid};
 
 use super::definition::*;
 use super::update::{validate_definition, validate_runtime, validate_scale, validate_sqld};
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::services::{StoreService, UpdateService};
 use crate::models::{DeployMode, Project, Service, ServiceKind, ServiceStatus, SwarmTarget, User};
@@ -170,15 +170,7 @@ async fn insert(user: &User, project: &Project, new: NewService) -> laravel::Res
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.created",
-        "deployments",
-        "service",
-        Some(&form.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "service.created", (AuditResource::Service, &form.name)).await;
 
     Ok(service)
 }

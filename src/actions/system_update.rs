@@ -12,10 +12,12 @@ use os::docker::core::Mount;
 use os::docker::handles::RestartPolicy;
 use os::exec::{CommandExecutor, LocalExecutor};
 use os::file::FileMode;
+use tokio::time::Instant;
 
 use crate::actions::server_leases;
+use crate::config::timeouts::Timeouts;
 use crate::config::update::Update;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::models::{AgentStatus, Deployment, DeploymentStatus, Server, SshKey, User};
 use crate::services::agent::{self, releases};
 use crate::services::server::executor::ServerExecutor;
@@ -32,7 +34,7 @@ use crate::services::update::{AgentOutcome, AgentState, Phase, Run, Store, curre
 const UPDATER: &str = "openoxide-update";
 const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 const PANEL_STORAGE: &str = "/app/storage";
-const AGENT_RECONNECT: Duration = Duration::from_secs(90);
+const OFFLINE_SKIPPED: &str = "The host is offline; skipped. It is updated after it reconnects.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -126,15 +128,9 @@ pub async fn start(user: &User, version: &str) -> laravel::Result<Run> {
     store.save(&run)?;
     // Before the updater starts, which restarts the panel.
     let versions = serde_json::json!({ "from": current, "to": manifest.version }).to_string();
-    AuditRecorded::emit(
-        user,
-        "panel.update_requested",
-        "settings",
-        "panel",
-        None,
-        Some(&versions),
-    )
-    .await;
+    AuditRecorded::on(user, "panel.update_requested", AuditResource::Panel)
+        .detail(&versions)
+        .await;
 
     if let Err(error) = launch(&store, &run, &manifest, token).await {
         run.phase = Phase::Failed;
@@ -147,18 +143,25 @@ pub async fn start(user: &User, version: &str) -> laravel::Result<Run> {
     Ok(run)
 }
 
+/// The hosts with an agent; those already offline are settled as skipped rather than waited for.
 async fn connected_agents() -> laravel::Result<Vec<AgentOutcome>> {
     Ok(Server::query()
-        .filter(Server::agent_status.eq(AgentStatus::Connected))
+        .filter(Server::agent_status.eq(AgentStatus::Connected) | Server::agent_status.eq(AgentStatus::Unreachable))
         .order_by(Server::id.asc())
         .get()
         .await?
         .into_iter()
-        .map(|server| AgentOutcome {
-            server_id: server.id,
-            name: server.name,
-            state: AgentState::Pending,
-            detail: None,
+        .map(|server| {
+            let (state, detail) = match agent::is_live(&server) {
+                true => (AgentState::Pending, None),
+                false => (AgentState::Skipped, Some(OFFLINE_SKIPPED.to_string())),
+            };
+            AgentOutcome {
+                server_id: server.id,
+                name: server.name,
+                state,
+                detail,
+            }
         })
         .collect())
 }
@@ -532,6 +535,7 @@ pub async fn update_agents(store: &Store, root: &Path) -> laravel::Result<()> {
         return Ok(());
     };
 
+    let reconnect_by = Instant::now() + laravel::config().section::<Timeouts>().agent_reconnect();
     for index in 0..run.agents.len() {
         if !matches!(run.agents[index].state, AgentState::Pending | AgentState::Updating) {
             continue;
@@ -540,7 +544,7 @@ pub async fn update_agents(store: &Store, root: &Path) -> laravel::Result<()> {
         run.note(format!("Updating the agent on {}.", run.agents[index].name));
         store.save(&run)?;
 
-        let (state, detail) = update_agent(run.agents[index].server_id, root)
+        let (state, detail) = update_agent(run.agents[index].server_id, root, reconnect_by)
             .await
             .unwrap_or_else(|error| (AgentState::Failed, Some(error.to_string())));
         run.agents[index].state = state;
@@ -548,21 +552,45 @@ pub async fn update_agents(store: &Store, root: &Path) -> laravel::Result<()> {
         store.save(&run)?;
     }
 
-    let failed = run.agents.iter().filter(|a| a.state == AgentState::Failed).count();
+    let count = |state| run.agents.iter().filter(|a| a.state == state).count();
+    let (failed, skipped) = (count(AgentState::Failed), count(AgentState::Skipped));
     run.phase = Phase::Completed;
-    run.note(if failed == 0 {
-        "Update complete.".to_string()
-    } else {
-        format!("Update complete; {failed} agent(s) failed and kept their previous version.")
-    });
+    let mut message = "Update complete".to_string();
+    if failed > 0 {
+        message.push_str(&format!("; {failed} agent(s) failed and kept their previous version"));
+    }
+    if skipped > 0 {
+        message.push_str(&format!("; {skipped} agent(s) were skipped"));
+    }
+    run.note(format!("{message}."));
     store.save(&run)?;
     Ok(())
 }
 
-async fn update_agent(server_id: u64, root: &Path) -> laravel::Result<(AgentState, Option<String>)> {
+/// Waits for a heartbeat: a host that died keeps reading `Connected` until it is marked stale.
+async fn wait_until_live(server_id: u64, deadline: Instant) -> laravel::Result<bool> {
+    loop {
+        if Server::find(server_id)
+            .await?
+            .is_some_and(|server| agent::is_live(&server))
+        {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn update_agent(
+    server_id: u64,
+    root: &Path,
+    reconnect_by: Instant,
+) -> laravel::Result<(AgentState, Option<String>)> {
     let skipped = |reason: &str| Ok((AgentState::Skipped, Some(reason.to_string())));
-    if !agent::wait_until_connected(server_id, AGENT_RECONNECT).await {
-        return skipped("The host did not reconnect to the new panel.");
+    if !wait_until_live(server_id, reconnect_by).await? {
+        return skipped(OFFLINE_SKIPPED);
     }
     let server = Server::query().find_or_fail(server_id).await?;
     let Some(arch) = server.agent_arch.clone() else {
@@ -581,11 +609,16 @@ async fn update_agent(server_id: u64, root: &Path) -> laravel::Result<(AgentStat
     if server.agent_held_version.as_deref() == Some(release.version.as_str()) {
         return skipped("This build was rolled back on the host and is held.");
     }
+    let limit = laravel::config().section::<Timeouts>().agent_install();
     if agent::update::available(server.id).await? {
-        let apply = agent::update::apply(&server, &release);
+        let apply = tokio::time::timeout(limit, agent::update::apply(&server, &release));
         return Ok(match server_leases::holding(server.id, 900, apply).await? {
-            Some(Ok(())) => (AgentState::Updated, Some(release.version.clone())),
-            Some(Err(error)) => (AgentState::Failed, Some(error)),
+            Some(Ok(Ok(()))) => (AgentState::Updated, Some(release.version.clone())),
+            Some(Ok(Err(error))) => (AgentState::Failed, Some(error)),
+            Some(Err(_)) => (
+                AgentState::Failed,
+                Some("The host stopped responding during the update.".into()),
+            ),
             None => (
                 AgentState::Failed,
                 Some("Another operation was running on the host.".into()),
@@ -599,7 +632,7 @@ async fn update_agent(server_id: u64, root: &Path) -> laravel::Result<(AgentStat
 
     let install = async {
         let session = ssh_agent::connect(&server, &key).await?;
-        ssh_agent::install(&session, &server, None).await
+        ssh_agent::install_until(&session, &server, None, Some(Instant::now() + limit)).await
     };
     Ok(match server_leases::holding(server.id, 900, install).await? {
         Some(Ok(installed)) => (AgentState::Updated, Some(installed.version)),

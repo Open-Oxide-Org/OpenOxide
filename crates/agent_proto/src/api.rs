@@ -89,6 +89,11 @@ pub trait HostApi: Send + Sync {
     #[rpc(stream)]
     async fn attach_exec(&self, request: AttachExecRequest) -> Result<ExecTaskOutput, Status>;
 
+    /// Follows a panel unit's log file as it grows, from a byte on. It never ends by itself: the
+    /// panel drops it. `Unimplemented` from a host that predates it.
+    #[rpc(stream)]
+    async fn tail_unit_log(&self, request: TailUnitLogRequest) -> Result<UnitLogChunk, Status>;
+
     /// Terminal input is taken until it closes or the returned stream is dropped.
     #[rpc(bidi)]
     async fn shell(&self, open: ShellOpen) -> Result<ShellMessage, Status>;

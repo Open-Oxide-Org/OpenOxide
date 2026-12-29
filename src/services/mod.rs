@@ -9,6 +9,7 @@ pub mod firewall;
 pub mod git;
 pub mod live_log;
 pub mod log_files;
+pub mod log_watch;
 pub mod notifications;
 pub mod panel_backup;
 pub mod proxy;

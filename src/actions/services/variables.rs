@@ -8,7 +8,7 @@ use laravel::model::update;
 use laravel::prelude::*;
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::models::{EnvKeyChanges, Service, User};
 use crate::services::deploy::EnvFile;
 use crate::services::vault;
@@ -100,7 +100,15 @@ async fn record(user: &User, service: &Service, before: &str) {
     let metadata = keys.map(|keys| serde_json::json!(keys).to_string());
     let name = Some(service.name.as_str());
     match metadata.as_deref() {
-        Some(keys) => AuditRecorded::emit(user, ACTION, "deployments", "service", name, Some(keys)).await,
-        None => AuditRecorded::emit_changed(user, ACTION, "deployments", "service", name, None, Vec::new()).await,
+        Some(keys) => {
+            AuditRecorded::on(user, ACTION, (AuditResource::Service, name))
+                .detail(keys)
+                .await
+        }
+        None => {
+            AuditRecorded::on(user, ACTION, (AuditResource::Service, name))
+                .changes(Vec::new())
+                .await
+        }
     }
 }

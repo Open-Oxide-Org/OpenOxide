@@ -1,14 +1,19 @@
 //! Project changes, shared by every surface. Callers authorize the project first.
 
+use std::collections::BTreeSet;
+use std::fmt;
+
 use laravel::db;
 use laravel::http::StatusCode;
 use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::validation::invalid;
 use serde::Serialize;
+use serde_json::json;
 
 use crate::actions;
-use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope};
+use crate::actions::services::{DeleteMode, DeleteRefusal, UnreachableHosts};
+use crate::events::{AuditRecorded, AuditResource, DashboardInvalidated, DashboardScope};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::projects::SaveProject;
 use crate::models::{ActiveWorkspace, AuditChange, Environment, Project, Scope, Service, Tag, User};
@@ -114,15 +119,7 @@ pub async fn create(user: &User, workspace: &ActiveWorkspace, form: &SaveProject
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "project.created",
-        "deployments",
-        "project",
-        Some(created.project.name.as_str()),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "project.created", (AuditResource::Project, &created.project.name)).await;
 
     Ok(created)
 }
@@ -161,24 +158,41 @@ pub async fn update(
 
     let mut changes = AuditChange::between(&before, &project).await;
     changes.extend(AuditChange::tags(&tags_before, &project.tags().get().await?));
-    AuditRecorded::emit_changed(
-        user,
-        "project.updated",
-        "deployments",
-        "project",
-        Some(project.name.as_str()),
-        None,
-        changes,
-    )
-    .await;
+    AuditRecorded::on(user, "project.updated", (AuditResource::Project, &project.name))
+        .changes(changes)
+        .await;
 
     Ok(project)
 }
 
+#[derive(Debug, Default)]
+pub struct DeletedProject {
+    /// One per unreachable server a forced delete left uncleared.
+    pub warnings: Vec<String>,
+}
+
+/// Why the project was kept: the first service that could not be deleted.
+#[derive(Debug)]
+pub struct ProjectRefusal {
+    pub service: String,
+    pub reason: DeleteRefusal,
+}
+
+impl fmt::Display for ProjectRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Delete failed for {}: {}", self.service, self.reason)
+    }
+}
+
 /// Deletes the project. Without `cascade`, one that still has services answers 409
-/// `project_not_empty`. With it, each service is taken off its host first; `Err` is the reason one
+/// `project_not_empty`. With it, each service is taken off its host first; `Err` says which one
 /// could not be, and the project stays.
-pub async fn delete(user: &User, project: Project, cascade: bool) -> laravel::Result<Result<(), String>> {
+pub async fn delete(
+    user: &User,
+    project: Project,
+    cascade: bool,
+    mode: DeleteMode,
+) -> laravel::Result<Result<DeletedProject, ProjectRefusal>> {
     let services = Service::query()
         .filter(Service::project_id.eq(project.id))
         .get()
@@ -192,16 +206,48 @@ pub async fn delete(user: &User, project: Project, cascade: bool) -> laravel::Re
     }
 
     let name = project.name.clone();
+    let mut unreachable = UnreachableHosts::default();
+    let mut skipped_services = Vec::new();
+    let mut skipped_hosts = BTreeSet::new();
     // The database cascade would drop the services and leave their containers running.
     for service in services {
         let service_name = service.name.clone();
-        if let Err(reason) = actions::services::delete(service, false).await? {
-            return Ok(Err(format!("Delete failed for {service_name}: {reason}")));
+        match actions::services::delete(service, false, mode, &mut unreachable).await? {
+            Ok(deleted) => {
+                if let Some(server) = deleted.skipped_host {
+                    skipped_services.push(service_name);
+                    skipped_hosts.insert(server);
+                }
+            }
+            Err(reason) => {
+                // Forced deletions before this one are already gone; keep them on record.
+                if !skipped_services.is_empty() {
+                    record_deletion(user, "project.services_force_deleted", &name, &skipped_services).await;
+                }
+                return Ok(Err(ProjectRefusal {
+                    service: service_name,
+                    reason,
+                }));
+            }
         }
     }
     project.delete().await?;
 
-    AuditRecorded::emit(user, "project.deleted", "deployments", "project", Some(&name), None).await;
+    record_deletion(user, "project.deleted", &name, &skipped_services).await;
 
-    Ok(Ok(()))
+    Ok(Ok(DeletedProject {
+        warnings: skipped_hosts
+            .iter()
+            .map(|server| actions::services::skipped_warning(server))
+            .collect(),
+    }))
+}
+
+async fn record_deletion(user: &User, action: &str, project: &str, skipped_services: &[String]) {
+    let mut audit = AuditRecorded::on(user, action, (AuditResource::Project, project));
+    if !skipped_services.is_empty() {
+        let metadata = json!({ "forced": true, "skipped_host_cleanup": skipped_services });
+        audit = audit.detail(metadata.to_string());
+    }
+    audit.await;
 }

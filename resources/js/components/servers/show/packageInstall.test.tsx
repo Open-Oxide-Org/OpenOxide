@@ -19,7 +19,6 @@ function render(state: InstallState, busy = false) {
             onPick={ignore}
             onInstall={ignore}
             onDismiss={ignore}
-            onOpenLog={ignore}
         />,
     );
 }
@@ -40,14 +39,14 @@ describe('package install cards', () => {
         expect(failureReason('nothing useful\n', EXITED)).toBe(EXITED);
     });
 
-    it('shows progress in place of the button', () => {
-        const html = render({ kind: 'installing', line: 'Unpacking htop' }, true);
+    it('shows progress in place of the button and leaves the output to the package view', () => {
+        const html = render({ kind: 'installing' }, true);
         expect(html).toContain('Installing…');
-        expect(html).toContain('Unpacking htop');
+        expect(html).not.toContain('role="log"');
         expect(html).not.toContain('Install htop');
     });
 
-    it('opens the reason and the log on a failure', () => {
+    it('gives the reason and a retry on a failure', () => {
         const html = render({
             kind: 'failed',
             failure: {
@@ -66,8 +65,7 @@ describe('package install cards', () => {
             },
         });
         expect(html).toContain('Could not get lock');
-        expect(html).toContain('Reading package lists...');
+        expect(html).not.toContain('Reading package lists...');
         expect(html).toContain('aria-label="Retry htop"');
-        expect(html).toContain('aria-label="Open full log"');
     });
 });

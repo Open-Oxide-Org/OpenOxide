@@ -2,6 +2,7 @@ import { Link, router } from '@inertiajs/react';
 import { formatWhen, fullDate } from '../../lib/deployment-format';
 import { DotLabel, type DotTone } from '../servers/swarmShared';
 import type { StatusTone } from '../services/serviceStatus';
+import { serviceType, TYPE_ICONS } from './ServiceListControls';
 import type { LiveContainer } from '../shared/liveContainers';
 import { ServerRef } from '../shared/ResourceIcons';
 import { ServiceIcon } from '../shared/ServiceIcon';
@@ -105,6 +106,7 @@ export function ServiceTable<T extends ServiceCardItem>({
                             />
                         </Td>
                         <Td muted className="max-md:hidden">
+                            {TYPE_ICONS[serviceType(service)]}
                             <span className="truncate capitalize">{summary.typeLabel}</span>
                         </Td>
                         <Td mono muted className="max-lg:hidden">

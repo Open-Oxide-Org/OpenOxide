@@ -19,6 +19,7 @@ use crate::models::{
 };
 use crate::services::deploy::swarm::task_location::runs_tasks;
 use crate::services::log_files::{self, LogKind};
+use crate::services::log_watch;
 use crate::services::server::executor::REATTACH_GRACE;
 
 /// Renewed on every heartbeat, so only a dead owner lets it lapse.
@@ -450,6 +451,7 @@ impl Session {
         if let Err(error) = finished {
             tracing::error!(command_id = id, exit, %error, "Could not record the command result");
         }
+        log_watch::touch(&LogKind::AgentCommand.path(id)).await;
     }
 
     /// `revoked` links leave nothing behind to be rejoined.

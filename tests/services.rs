@@ -1171,3 +1171,40 @@ async fn a_deployed_service_is_kept_when_its_host_cannot_be_cleared(app: Applica
 
     Ok(())
 }
+
+#[laravel::test]
+async fn a_service_page_lists_the_services_of_its_environment(app: Application) -> laravel::Result<()> {
+    let (user, project) = owner_with_project("switcher@example.com").await?;
+    let staging = create!(Environment {
+        project_id: project.id,
+        name: "staging",
+    })
+    .await?;
+    let web = create!(Service {
+        project_id: project.id,
+        name: "web",
+    })
+    .await?;
+    create!(Service {
+        project_id: project.id,
+        name: "Api",
+    })
+    .await?;
+    create!(Service {
+        project_id: project.id,
+        environment_id: Some(staging.id),
+        name: "preview",
+    })
+    .await?;
+
+    app.get(format!("/services/{}", web.id))
+        .acting_as(&user)
+        .await
+        .assert_inertia()
+        .component("ServiceShow")
+        .equals("siblings.0.name", "Api")
+        .equals("siblings.1.name", "web")
+        .missing("siblings.2");
+
+    Ok(())
+}

@@ -20,6 +20,7 @@ pub mod dns_record_syncs;
 pub mod dns_records;
 pub mod dns_zone_syncs;
 pub mod dns_zones;
+mod file_manager;
 pub mod git_provider_oauth;
 pub mod git_providers;
 pub mod infra;

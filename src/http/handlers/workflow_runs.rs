@@ -42,15 +42,7 @@ pub async fn cancel(Authenticated(user): Authenticated<User>, run: WorkflowRun) 
 
     actions::workflows::cancel_run(run.id).await?;
 
-    AuditRecorded::emit(
-        &user,
-        "workflow.cancelled",
-        "deployments",
-        "workflow",
-        Some(&workflow.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "workflow.cancelled", &workflow).await;
 
     Ok(Redirect::back().with("status", "Workflow run cancelled."))
 }

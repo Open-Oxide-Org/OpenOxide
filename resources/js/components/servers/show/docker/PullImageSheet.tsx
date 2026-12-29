@@ -1,16 +1,18 @@
+import { Cpu, Server } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { cn } from '../../../../lib/utils';
+import { iconOption } from '../../../shared/OptionIcons';
 import { SHEET_INPUT_CLS, SheetField } from '../../../shared/SheetFields';
 import { Button } from '../../../ui/button';
 import { SearchSelect } from '../../../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../../../ui/sheet';
 import type { ImagePlatform } from './types';
 
-const PLATFORMS: { value: ImagePlatform; label: string }[] = [
-    { value: 'default', label: 'Server default' },
-    { value: 'linux/amd64', label: 'linux/amd64' },
-    { value: 'linux/arm64', label: 'linux/arm64' },
-    { value: 'linux/arm/v7', label: 'linux/arm/v7' },
+const PLATFORMS = [
+    iconOption<ImagePlatform>('default', 'Server default', Server),
+    iconOption<ImagePlatform>('linux/amd64', 'linux/amd64', Cpu),
+    iconOption<ImagePlatform>('linux/arm64', 'linux/arm64', Cpu),
+    iconOption<ImagePlatform>('linux/arm/v7', 'linux/arm/v7', Cpu),
 ];
 
 /** Hands the reference back; the table shows the pull while it runs. */

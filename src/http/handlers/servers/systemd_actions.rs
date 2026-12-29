@@ -26,15 +26,9 @@ pub async fn store(
         .chars()
         .take(200)
         .collect();
-    AuditRecorded::emit(
-        &user,
-        "server.unit_changed",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(&detail),
-    )
-    .await;
+    AuditRecorded::on(&user, "server.unit_changed", &server)
+        .detail(&detail)
+        .await;
 
     Ok(StatusCode::NO_CONTENT)
 }

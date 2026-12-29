@@ -4,7 +4,7 @@ use laravel::inertia::{self, Page, props};
 use laravel::model::{create, update};
 use laravel::prelude::*;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::notifications::{
     MailProviderChoice, NotificationChannelView, StoreNotificationChannel, TestNotificationChannelInput,
@@ -165,14 +165,12 @@ pub async fn store(
         clear_other_defaults(&channel).await?;
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "notification.channel_created",
-        "settings",
-        "notification_channel",
-        Some(name),
-        Some(&format!("Created {kind} notification channel")),
+        (AuditResource::NotificationChannel, &name),
     )
+    .detail(&format!("Created {kind} notification channel"))
     .await;
 
     Ok(redirect!(index).with("status", "Notification channel added."))
@@ -215,15 +213,12 @@ pub async fn update(
         clear_other_defaults(&channel).await?;
     }
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         &user,
         "notification.channel_updated",
-        "settings",
-        "notification_channel",
-        Some(&channel.name),
-        None,
-        AuditChange::between(&before, &channel).await,
+        (AuditResource::NotificationChannel, &channel.name),
     )
+    .changes(AuditChange::between(&before, &channel).await)
     .await;
 
     Ok(redirect!(index).with("status", "Notification channel updated."))
@@ -288,13 +283,10 @@ pub async fn destroy(
     let name = channel.name.clone();
     channel.delete().await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "notification.channel_deleted",
-        "settings",
-        "notification_channel",
-        Some(&name),
-        None,
+        (AuditResource::NotificationChannel, &name),
     )
     .await;
 

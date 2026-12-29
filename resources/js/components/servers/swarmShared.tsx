@@ -1,5 +1,5 @@
 import { useHttp, usePage } from '@inertiajs/react';
-import { Check, Copy, Loader2, LogOut, Pencil, Trash2 } from 'lucide-react';
+import { Box, Check, Copy, Loader2, LogOut, Pencil, ShieldCheck, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useContext } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { errorMessage } from '../../lib/errorMessage';
@@ -86,14 +86,19 @@ export const PENDING_COPY: Record<
 export const AVAILABILITY_TONE: Record<string, DotTone> = {
     active: 'success',
     pause: 'warning',
-    drain: 'info',
+    drain: 'danger',
 };
 
 export function NodeRole({ node }: { node: SwarmNode }) {
     return (
-        <DotLabel className="capitalize" tone={node.role === 'manager' ? 'info' : 'muted'}>
-            {node.leader ? 'leader' : node.role}
-        </DotLabel>
+        <span className="inline-flex min-w-0 items-center gap-1.5 capitalize">
+            {node.role === 'manager' ? (
+                <ShieldCheck aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+                <Box aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+            <span className="truncate">{node.leader ? 'leader' : node.role}</span>
+        </span>
     );
 }
 

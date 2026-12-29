@@ -67,16 +67,9 @@ pub async fn store(
         proxy_last_checked_at: Some(laravel::now()),
     })
     .await?;
-    AuditRecorded::emit_changed(
-        &user,
-        "infra.proxy_mode_changed",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-        AuditChange::between(&before, &server).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "infra.proxy_mode_changed", &server)
+        .changes(AuditChange::between(&before, &server).await)
+        .await;
 
     Ok(Json(json!({ "mode": mode, "message": message })))
 }

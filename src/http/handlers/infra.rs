@@ -136,15 +136,7 @@ pub async fn delete_file_content(
     user.authorize(ServerPolicy::update, &server).await?;
 
     let path = proxy::delete_file(&server, &query.path).await.map_err(failed)?;
-    AuditRecorded::emit(
-        &user,
-        "infra.traefik_file_deleted",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "infra.traefik_file_deleted", &server).await;
 
     Ok((StatusCode::OK, Json(json!({ "ok": true, "path": path }))))
 }
@@ -166,15 +158,7 @@ async fn write_file(
         })
         .await?;
     }
-    AuditRecorded::emit(
-        user,
-        "infra.traefik_file_updated",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "infra.traefik_file_updated", &server).await;
 
     Ok(())
 }
@@ -216,16 +200,9 @@ pub async fn apply(
                 proxy_last_checked_at: Some(laravel::now()),
             })
             .await?;
-            AuditRecorded::emit_changed(
-                &user,
-                "infra.proxy_applied",
-                "infrastructure",
-                "server",
-                Some(&server.name),
-                None,
-                AuditChange::between(&before, &server).await,
-            )
-            .await;
+            AuditRecorded::on(&user, "infra.proxy_applied", &server)
+                .changes(AuditChange::between(&before, &server).await)
+                .await;
             "Traefik proxy applied and running.".to_string()
         }
         Err(err) => {
@@ -278,16 +255,9 @@ pub async fn update_config(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "infra.proxy_config_updated",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-        AuditChange::between(&before, &server).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "infra.proxy_config_updated", &server)
+        .changes(AuditChange::between(&before, &server).await)
+        .await;
 
     Ok(redirect!(index)
         .with_query([("server", server.id)])
@@ -385,15 +355,7 @@ async fn run_lifecycle(
                 proxy_last_checked_at: Some(laravel::now()),
             })
             .await?;
-            AuditRecorded::emit(
-                &user,
-                audit_action,
-                "infrastructure",
-                "server",
-                Some(&server.name),
-                None,
-            )
-            .await;
+            AuditRecorded::on(&user, audit_action, &server).await;
             ok_msg.to_string()
         }
         Err(err) => format!("Traefik {} failed: {err}", action.as_str()),

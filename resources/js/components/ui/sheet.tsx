@@ -55,7 +55,7 @@ function SheetContent({
                 data-side={side}
                 className={cn(
                     // Base chrome: popover surface, hairline edge, layered shadow matching the Geist modal recipe.
-                    'fixed z-50 flex flex-col gap-0 bg-popover bg-clip-padding text-sm text-popover-foreground shadow-[0_1px_1px_rgba(0,0,0,0.02),0_8px_24px_rgba(0,0,0,0.12),0_24px_64px_rgba(0,0,0,0.24)] transition-[translate,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] data-[ending-style]:duration-200 motion-reduce:transition-none',
+                    'fixed z-50 flex flex-col gap-0 overflow-hidden bg-popover bg-clip-padding text-sm text-popover-foreground shadow-[0_1px_1px_rgba(0,0,0,0.02),0_8px_24px_rgba(0,0,0,0.12),0_24px_64px_rgba(0,0,0,0.24)] transition-[translate,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] data-[ending-style]:duration-200 motion-reduce:transition-none',
                     // Side placement + slide.
                     // Right panel floats: inset from the top/right/bottom edges,
                     // fully bordered, with a FIXED px radius so the global

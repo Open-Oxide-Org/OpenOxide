@@ -35,16 +35,9 @@ pub async fn store(
     update!(workspace { photo_path: Some(path) }).await?;
     forget(previous).await;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "workspace.photo_updated",
-        "access",
-        "workspace",
-        Some(&workspace.name),
-        None,
-        AuditChange::between(&before, &workspace).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "workspace.photo_updated", &workspace)
+        .changes(AuditChange::between(&before, &workspace).await)
+        .await;
 
     Ok(Redirect::back().with("status", "Workspace photo updated."))
 }
@@ -63,16 +56,9 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
     .await?;
     forget(previous).await;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "workspace.photo_removed",
-        "access",
-        "workspace",
-        Some(&workspace.name),
-        None,
-        AuditChange::between(&before, &workspace).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "workspace.photo_removed", &workspace)
+        .changes(AuditChange::between(&before, &workspace).await)
+        .await;
 
     Ok(Redirect::back().with("status", "Workspace photo removed."))
 }

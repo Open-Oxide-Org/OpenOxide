@@ -15,9 +15,14 @@ pub enum PortPurpose {
 }
 
 impl PortPurpose {
-    /// Losing one of these cuts the panel off; losing another only breaks a service.
+    /// Losing one of these cuts the panel or the cluster off; losing another only breaks a service.
     pub fn is_essential(self) -> bool {
-        matches!(self, Self::Ssh | Self::Panel | Self::AgentLink)
+        matches!(self, Self::Ssh | Self::Panel | Self::AgentLink | Self::Swarm)
+    }
+
+    /// System ports whose rules the panel will not remove or block, and always opens on enable.
+    pub fn is_protected(self) -> bool {
+        matches!(self, Self::Ssh | Self::AgentLink | Self::Swarm)
     }
 
     pub fn label(self) -> &'static str {
@@ -126,7 +131,11 @@ pub fn check(current: &FirewallModel, changes: &[Change], required: &[RequiredPo
             }
         } else if lost {
             closed.push(need.port);
-        } else if after == Reach::Restricted && (enabling || before == Reach::Open) {
+        // Cluster ports are meant to be narrowed to the other nodes.
+        } else if after == Reach::Restricted
+            && need.purpose != PortPurpose::Swarm
+            && (enabling || before == Reach::Open)
+        {
             restricted.push(need.port);
         }
     }
@@ -145,6 +154,45 @@ pub fn check(current: &FirewallModel, changes: &[Change], required: &[RequiredPo
     } else {
         Verdict::Safe { warnings }
     }
+}
+
+/// Whether this rule is one that keeps a protected port open: the plain allow for it, or any rule
+/// whose removal would leave the port harder to reach.
+pub fn holds_open(model: &FirewallModel, zone: &str, entry: &Entry, required: &[RequiredPort]) -> bool {
+    let Entry::Rule(rule) = entry else {
+        return false;
+    };
+    if !rule.action.lets_in() {
+        return false;
+    }
+    let without = apply(
+        model,
+        &[Change::Remove {
+            zone: zone.to_string(),
+            entry: Some(entry.clone()),
+        }],
+    );
+    required.iter().filter(|need| need.purpose.is_protected()).any(|need| {
+        let names_it = rule.source == RuleSource::Any && rule.ports.as_deref() == Some(&[(need.port, need.port)][..]);
+        rule.covers(need.port, need.protocol) && (names_it || reach(&without, need) < reach(model, need))
+    })
+}
+
+/// Whether any of `changes` removes a protected port's rule or blocks the port.
+pub fn touches_protected(current: &FirewallModel, changes: &[Change], required: &[RequiredPort]) -> bool {
+    changes.iter().any(|change| match change {
+        Change::Add { rule, .. } => {
+            !rule.action.lets_in()
+                && required
+                    .iter()
+                    .any(|need| need.purpose.is_protected() && rule.covers(need.port, need.protocol))
+        }
+        Change::Remove {
+            zone,
+            entry: Some(entry),
+        } => holds_open(current, zone, entry, required),
+        _ => false,
+    })
 }
 
 fn apply(current: &FirewallModel, changes: &[Change]) -> FirewallModel {

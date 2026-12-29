@@ -13,7 +13,7 @@ import { type ConfigSheet, ServiceConfigSheets } from './ServiceConfigSheets';
 import { TerminalCard } from './TerminalCard';
 import { loadSwarmTasks, taskSlot } from './swarm/api';
 import { ScalePopover } from './swarm/ScalePopover';
-import { RunningOn, serverSelectOption, useClusterNodes, useRunningNodes } from './swarm/cluster';
+import { serverSelectOption, useClusterNodes } from './swarm/cluster';
 import {
     type DeploymentItem,
     type GitProviderItem,
@@ -61,7 +61,6 @@ export function GeneralTab({
 
     const server = useMemo(() => servers.find((s) => s.id === service.server_id) ?? null, [servers, service.server_id]);
     const onSwarm = service.deploy_mode === 'swarm' && service.kind !== 'compose';
-    const runningNodes = useRunningNodes(service.id, onSwarm, servers, service.status);
     const clusterNodes = useClusterNodes(servers, service.server_id === null);
     const [terminalTasks, setTerminalTasks] = useState<{ id: string; label: string }[]>([]);
 
@@ -138,8 +137,6 @@ export function GeneralTab({
                     </Button>
                 </div>
             )}
-
-            {runningNodes && <RunningOn nodes={runningNodes} />}
 
             {/* Production Architecture summary card */}
             <ArchitecturePreviewCard

@@ -8,7 +8,7 @@ use laravel::prelude::*;
 use laravel::task;
 use std::future::Future;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::files::{
     DirectoryListing, FileChanged, FileEntry, FilePathQuery, FileType, StoreEntry, file_error,
 };
@@ -88,20 +88,9 @@ where
     // Spawned so leaving the page does not abandon a change halfway.
     let outcome = task::spawn(operation(bucket)).await?;
 
-    let detail = match &outcome {
-        Ok(_) => detail,
-        Err(error) => format!("{detail} (failed: {error})"),
-    };
-    let detail: String = detail.chars().take(500).collect();
-    AuditRecorded::emit(
-        &user,
-        action,
-        "infrastructure",
-        "destination",
-        Some(&destination.name),
-        Some(&detail),
-    )
-    .await;
+    AuditRecorded::on(&user, action, (AuditResource::Destination, &destination.name))
+        .outcome(detail, outcome.as_ref().err())
+        .await;
 
     outcome.map_err(file_error)
 }

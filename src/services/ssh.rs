@@ -16,6 +16,23 @@ use crate::models::{Server, ServerTransport, SshKey};
 use crate::services::agent;
 use crate::services::ssh_agent::{self, emit_log};
 
+/// Time enough for a healthy host to answer, short enough to hold a request for.
+const REACH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fails fast, before any work is queued or attempted, when the host's SSH port does not answer.
+pub async fn ensure_reachable(server: &Server) -> Result<(), String> {
+    let port = u16::try_from(server.port).map_err(|_| "Invalid SSH port".to_string())?;
+    capture_fingerprint(&server.host, port, REACH_TIMEOUT)
+        .await
+        .map(drop)
+        .map_err(|_| {
+            format!(
+                "{} is unreachable: SSH on {}:{port} did not answer. Check that the server is online.",
+                server.name, server.host
+            )
+        })
+}
+
 pub struct ServerProbe {
     pub via: &'static str,
     pub host_fingerprint: Option<String>,

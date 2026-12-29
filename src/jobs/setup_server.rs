@@ -12,6 +12,7 @@ use crate::events::AuditRecorded;
 use crate::listeners;
 use crate::models::{ProxyStatus, Server, ServerSetup, ServerSetupStatus, ServerStatus, SshKey, User};
 use crate::services::log_files::{self, LogKind};
+use crate::services::log_watch;
 use crate::services::{agent, proxy, server, ssh, swarm};
 
 const AGENT_CONNECT_WAIT: Duration = Duration::from_secs(25);
@@ -174,15 +175,7 @@ impl SetupServer {
             "Traefik not running"
         };
 
-        AuditRecorded::emit(
-            &user,
-            "server.setup",
-            "infrastructure",
-            "server",
-            Some(&server.name),
-            Some(&docker),
-        )
-        .await;
+        AuditRecorded::on(&user, "server.setup", &server).detail(&docker).await;
 
         let message = format!("Server setup complete ({docker}, {agent_note}, {proxy_note}).");
         finish(setup, ServerSetupStatus::Succeeded, &message).await
@@ -312,6 +305,7 @@ async fn finish(setup: &mut ServerSetup, status: ServerSetupStatus, message: &st
         finished_at: Some(laravel::now()),
     })
     .await?;
+    log_watch::touch(&LogKind::ServerSetup.path(setup.id)).await;
 
     Ok(())
 }

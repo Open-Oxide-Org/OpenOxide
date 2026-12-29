@@ -1,9 +1,10 @@
-//! Runs a package change in a systemd unit of its own and copies its output back. The unit is not
+//! Runs a package change in a systemd unit of its own and follows it to its end. The unit is not
 //! a child of the agent or the SSH session, so nothing that happens to the panel can stop apt or
 //! dnf half way; a worker that comes back finds the unit by name and carries on following it.
 
 use std::time::Duration;
 
+use agent_proto::rpc::UNIT_LOG_DIR;
 use host_tasks::{PackageLaunch, PlanPackageChange, StartPackageUnit};
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
@@ -16,12 +17,11 @@ use crate::events::AuditRecorded;
 use crate::models::{PackageRunStatus, Server, ServerPackageRun, User};
 use crate::services::agent;
 use crate::services::log_files::{self, LogKind};
+use crate::services::log_watch;
 use crate::services::server::executor::ServerExecutor;
 use crate::services::server::inspection::failure;
-use crate::services::server::snapshot;
-use crate::services::server::{self, tasks};
+use crate::services::server::{self, package_tail, snapshot, tasks};
 
-const HOST_LOG_DIR: &str = "/var/log/openoxide";
 const CHUNK: u64 = 64 * 1024;
 const POLL: Duration = Duration::from_millis(400);
 /// The wait after an unanswered look, doubling while the host stays away.
@@ -94,7 +94,7 @@ impl RunPackageOperation {
 }
 
 fn host_log(run: &ServerPackageRun) -> String {
-    format!("{HOST_LOG_DIR}/{}.log", run.unit)
+    format!("{UNIT_LOG_DIR}/{}.log", run.unit)
 }
 
 fn service_name(run: &ServerPackageRun) -> String {
@@ -159,7 +159,7 @@ async fn start(server: &Server, run: &mut ServerPackageRun) -> laravel::Result<b
     note(run, &format!("$ {} {shown}\n", launch.program)).await?;
     let task = StartPackageUnit {
         unit: run.unit.clone(),
-        log_dir: HOST_LOG_DIR.to_string(),
+        log_dir: UNIT_LOG_DIR.to_string(),
         launch,
     };
     if let Err(error) = tasks::run_over(Some(&link), &executor, task).await {
@@ -202,9 +202,14 @@ fn flushable(chunk: &str, ended: bool) -> usize {
     }
 }
 
-/// Copies what the host's log has gained.
+/// Copies what the host's log has gained, for a host the panel cannot read the log from later.
 async fn drain(executor: &CommandExecutor, run: &mut ServerPackageRun, ended: bool) -> laravel::Result<()> {
+    if run.log_on_host {
+        return Ok(());
+    }
     loop {
+        // An open page's tail copies too.
+        run.host_offset = ServerPackageRun::query().find_or_fail(run.id).await?.host_offset;
         let read = OsCli::new(executor)
             .file(host_log(run))
             .read()
@@ -222,17 +227,13 @@ async fn drain(executor: &CommandExecutor, run: &mut ServerPackageRun, ended: bo
             return Ok(());
         }
         let next = run.host_offset + i64::try_from(keep).unwrap_or(i64::MAX);
-        let moved = update!(ServerPackageRun::query().filter(
-            ServerPackageRun::id.eq(run.id) & ServerPackageRun::host_offset.eq(run.host_offset)
-        ) {
-            host_offset: next,
-        })
-        .await?;
-        if moved == 0 {
+        if !package_tail::copy(run.id, run.host_offset, next, &output.stdout[..keep]).await? {
+            // The rest of an ended unit's log is about to be deleted with it.
+            if ended {
+                continue;
+            }
             return Ok(());
         }
-        run.host_offset = next;
-        note(run, &output.stdout[..keep]).await?;
         if !full {
             return Ok(());
         }
@@ -310,7 +311,9 @@ async fn clean_up(executor: &CommandExecutor, run: &ServerPackageRun) {
     let _ = os.service(service_name(run)).stop().run().await;
     // Only a failed unit is still loaded here; for any other this has nothing to do.
     let _ = os.service(service_name(run)).reset_failed().run().await;
-    let _ = os.file(host_log(run)).delete().run().await;
+    if !run.log_on_host {
+        let _ = os.file(host_log(run)).delete().run().await;
+    }
 }
 
 async fn finish(
@@ -334,6 +337,7 @@ async fn finish(
         return Ok(());
     }
     run.status = status;
+    log_watch::touch(&LogKind::PackageRun.path(run.id)).await;
     server_leases::release(run.server_id, &lease_owner(run.id)).await?;
     snapshot::invalidate(run.server_id).await?;
 

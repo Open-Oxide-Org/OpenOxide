@@ -84,16 +84,9 @@ pub async fn store(Authenticated(user): Authenticated<User>, service: Service) -
         replicas: replicas.unwrap_or(service.replicas),
     })
     .await?;
-    AuditRecorded::emit_changed(
-        &user,
-        "service.swarm_rolled_back",
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-        AuditChange::between(&before, &service).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "service.swarm_rolled_back", &service)
+        .changes(AuditChange::between(&before, &service).await)
+        .await;
 
     Ok(Json(
         json!({ "state": state, "converged": progress == RollbackProgress::Completed }),

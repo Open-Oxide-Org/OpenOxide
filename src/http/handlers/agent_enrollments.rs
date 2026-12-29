@@ -64,15 +64,7 @@ pub async fn store(registry: Inject<AgentRegistry>, Valid(input): Valid<EnrollAg
     let env = ssh_agent::host_env_file(&agent_token, Some(&panel), allow_shell);
 
     let owner = User::query().find_or_fail(server.user_id).await?;
-    AuditRecorded::emit(
-        &owner,
-        "server.agent_enrolled",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&owner, "server.agent_enrolled", &server).await;
 
     Ok(EnrollmentBundle {
         env: &env,

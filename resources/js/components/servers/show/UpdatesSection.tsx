@@ -33,8 +33,7 @@ import {
 } from '../../ui/dropdown';
 import { DataTable, TableEmpty, Td, Th, Tr } from '../../ui/table';
 import { useInspection } from '../ServerSections';
-import { DotLabel } from '../swarmShared';
-import { InstalledPackages, useInstalledPackages } from './InstalledPackages';
+import { InstalledPackages, useInstalledPackages, useRemovalQueue } from './InstalledPackages';
 import { InstallPackageSheet } from './InstallPackageSheet';
 import { type Category, CATEGORY_ICON, CATEGORY_LABEL, type Family, familyOf, PackageIcon } from './packageFamily';
 import { isActive, OPERATION_LABEL, type PackageOperation, PackageRunSheet, usePackageRuns } from './PackageRunSheet';
@@ -192,7 +191,8 @@ function UpdatesView({
     const filtered = search !== '' || type !== 'all' || source !== ALL_SOURCES;
 
     const canChange = canAdminister && report !== null && report.read_only_reason === null;
-    const busy = runs.starting || isActive(runs.run);
+    const removals = useRemovalQueue(runs);
+    const busy = runs.starting || isActive(runs.run) || removals.running;
     const picked = [...new Set(packages.filter((pkg) => selected.has(pkg.name)).map((pkg) => pkg.name))];
     const pick = (names: string[], on: boolean) =>
         setSelected((current) => {
@@ -372,6 +372,7 @@ function UpdatesView({
                         canChange={canChange}
                         busy={busy}
                         onRemove={(name) => runs.start('remove', [name])}
+                        queue={removals}
                     />
                 </TablePane>
             </TablePanes>
@@ -686,9 +687,14 @@ function PendingTable({
                         </span>
                     </Td>
                     <Td height={44} muted={!pkg.security}>
-                        <DotLabel tone={pkg.security ? 'danger' : 'muted'} className="text-xs">
-                            {pkg.security ? 'Security' : 'Regular'}
-                        </DotLabel>
+                        {pkg.security ? (
+                            <>
+                                <ShieldAlert aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                                <span className="text-xs">Security</span>
+                            </>
+                        ) : (
+                            <span className="pl-5 text-xs">Regular</span>
+                        )}
                     </Td>
                     {showCurrent && (
                         <Td mono muted height={44} className="@max-3xl:hidden">
@@ -709,7 +715,14 @@ function PendingTable({
                         </span>
                     </Td>
                     <Td muted height={44} className="@max-3xl:hidden">
-                        {pkg.source ?? '—'}
+                        {pkg.source ? (
+                            <>
+                                <Package aria-hidden className="size-3.5 shrink-0" />
+                                <span className="truncate">{pkg.source}</span>
+                            </>
+                        ) : (
+                            '—'
+                        )}
                     </Td>
                 </Tr>
             ))}

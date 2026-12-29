@@ -12,7 +12,7 @@ use laravel::prelude::*;
 use os::wireguard::{WireGuardKeypair, WireGuardPeerBuilder};
 
 use crate::actions::server_leases;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::wireguard::{DeviceConfig, StoreNetwork, StorePeer, UpdateNetwork, UpdatePeer};
 use crate::jobs::SyncWireguardNetwork;
@@ -35,7 +35,9 @@ fn invalid(field: &str, message: impl Into<String>) -> laravel::Error {
 }
 
 async fn audit(user: &User, action: &str, network: &WireguardNetwork, detail: Option<&str>) {
-    AuditRecorded::emit(user, action, "infrastructure", "network", Some(&network.name), detail).await;
+    AuditRecorded::on(user, action, (AuditResource::Network, &network.name))
+        .maybe_detail(detail)
+        .await;
 }
 
 fn keypair() -> laravel::Result<WireGuardKeypair> {
@@ -159,7 +161,7 @@ pub async fn delete_network(user: &User, network: WireguardNetwork) -> laravel::
         }
         let name = network.name.clone();
         network.delete().await?;
-        AuditRecorded::emit(user, "network.deleted", "infrastructure", "network", Some(&name), None).await;
+        AuditRecorded::on(user, "network.deleted", (AuditResource::Network, &name)).await;
         Ok(())
     })
     .await

@@ -7,7 +7,7 @@ use laravel::validation::{InvalidInput, invalid};
 use platform::utils::backup::database::S3Destination;
 
 use crate::actions::servers::Conflict;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::destinations::{StoreDestination, TestDestinationInput, UpdateDestination};
 use crate::models::{AuditChange, Destination, DestinationPolicy, PanelBackup, ServiceBackup, User, Workspace};
@@ -35,15 +35,7 @@ pub async fn create(user: &User, form: &StoreDestination) -> laravel::Result<Des
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "destination.created",
-        "infrastructure",
-        "destination",
-        Some(&form.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "destination.created", (AuditResource::Destination, &form.name)).await;
 
     Ok(destination)
 }
@@ -120,15 +112,12 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         user,
         "destination.updated",
-        "infrastructure",
-        "destination",
-        Some(&destination.name),
-        None,
-        AuditChange::between(&before, &destination).await,
+        (AuditResource::Destination, &destination.name),
     )
+    .changes(AuditChange::between(&before, &destination).await)
     .await;
 
     Ok(destination)
@@ -157,15 +146,7 @@ pub async fn delete(user: &User, destination: Destination) -> laravel::Result<Re
     let name = destination.name.clone();
     destination.delete().await?;
 
-    AuditRecorded::emit(
-        user,
-        "destination.deleted",
-        "infrastructure",
-        "destination",
-        Some(&name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "destination.deleted", (AuditResource::Destination, &name)).await;
 
     Ok(Ok(()))
 }

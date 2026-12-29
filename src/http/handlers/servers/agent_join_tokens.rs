@@ -12,15 +12,7 @@ pub async fn store(Authenticated(user): Authenticated<User>, server: Server) -> 
     user.authorize(ServerPolicy::update, &server).await?;
 
     let issued = enrollment::issue(&server).await?;
-    AuditRecorded::emit(
-        &user,
-        "server.agent_join_token_created",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "server.agent_join_token_created", &server).await;
 
     Ok(Json(json!({
         "token": issued.token,
@@ -38,15 +30,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, server: Server) -
     user.authorize(ServerPolicy::update, &server).await?;
 
     enrollment::revoke(&server).await?;
-    AuditRecorded::emit(
-        &user,
-        "server.agent_join_token_revoked",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "server.agent_join_token_revoked", &server).await;
 
     Ok(Json(json!({ "revoked": true })))
 }

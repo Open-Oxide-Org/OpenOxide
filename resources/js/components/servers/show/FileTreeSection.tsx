@@ -72,10 +72,12 @@ export function FileTreeSection({
     serverId,
     canAdminister,
     active,
+    headerSlot,
 }: {
     serverId: number;
     canAdminister: boolean;
     active: boolean;
+    headerSlot: HTMLElement | null;
 }) {
     const api = useMemo(() => filesApi(`/servers/${serverId}/files`), [serverId]);
     if (!canAdminister) {
@@ -87,7 +89,7 @@ export function FileTreeSection({
             />
         );
     }
-    return <ServerFiles key={serverId} serverId={serverId} api={api} active={active} />;
+    return <ServerFiles key={serverId} serverId={serverId} api={api} active={active} headerSlot={headerSlot} />;
 }
 
 const SERVER_VIEWS = [
@@ -97,9 +99,19 @@ const SERVER_VIEWS = [
 
 type ServerView = (typeof SERVER_VIEWS)[number]['id'];
 
-function ServerFiles({ serverId, api, active }: { serverId: number; api: FilesApi; active: boolean }) {
+function ServerFiles({
+    serverId,
+    api,
+    active,
+    headerSlot,
+}: {
+    serverId: number;
+    api: FilesApi;
+    active: boolean;
+    headerSlot: HTMLElement | null;
+}) {
     const [view, setView] = useState<ServerView>('files');
-    const [reveal, setReveal] = useState<{ path: string } | null>(null);
+    const [reveal, setReveal] = useState<{ path: string; file?: string } | null>(null);
     /** Mounted on first visit, then kept so its scans survive a look at the files. */
     const [measured, setMeasured] = useState(false);
     const select = (next: ServerView) => {
@@ -117,8 +129,9 @@ function ServerFiles({ serverId, api, active }: { serverId: number; api: FilesAp
                 <div className={view === 'usage' ? 'contents' : 'hidden'}>
                     <DiskUsage
                         serverId={serverId}
-                        onBrowse={(path) => {
-                            setReveal({ path });
+                        headerSlot={view === 'usage' ? headerSlot : null}
+                        onBrowse={(path, file) => {
+                            setReveal({ path, file });
                             setView('files');
                         }}
                     />
@@ -151,8 +164,8 @@ export function FileManager({
     leading?: ReactNode;
     /** Held by a caller that swaps filesystems, so fullscreen outlasts the remount. */
     fullscreenState?: [boolean, Dispatch<SetStateAction<boolean>>];
-    /** A folder to jump to; a new object jumps again. */
-    reveal?: { path: string } | null;
+    /** A folder to jump to, and a file in it to open; a new object jumps again. */
+    reveal?: { path: string; file?: string } | null;
 }) {
     const [current, setCurrent] = useState('/');
     /** A folder still being listed. The one on show stays, and stays usable, until it answers. */
@@ -244,7 +257,7 @@ export function FileManager({
     useEffect(() => {
         if (!reveal) return;
         started.current = true;
-        void open(reveal.path);
+        void open(reveal.path).then(() => reveal.file && setOpened(reveal.file));
     }, [reveal, open]);
 
     useEffect(() => {
@@ -563,7 +576,9 @@ export function FileManager({
                 onDownload={(entry) =>
                     void api.download(pathOf(entry)).catch((failure: Error) => toast.error(failure.message))
                 }
-                onCopyPath={(entry) => void copyText(pathOf(entry))}
+                onCopyPath={(entry) =>
+                    void copyText(pathOf(entry)).then((copied) => copied && toast.success('Path copied'))
+                }
                 onRename={(entry) => setNaming({ kind: 'rename', path: pathOf(entry) })}
                 onDelete={(entry) => setDoomed({ path: pathOf(entry), entry })}
             />

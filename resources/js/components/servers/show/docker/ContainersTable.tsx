@@ -20,7 +20,7 @@ import { ClearFilters, ConfirmDialog, FilterMenu, RowMenu, ToolbarSearch } from 
 import type { ContainerTarget } from '../../../ServerTerminalModal';
 import { formatUptime, useNow } from '../../../services/containerStates';
 import { cn } from '../../../../lib/utils';
-import { allOption, dotOption } from '../../../shared/OptionIcons';
+import { allOption, dotOption, iconOption } from '../../../shared/OptionIcons';
 import { ServiceIcon } from '../../../shared/ServiceIcon';
 import { formatContainerMemory, formatCpu } from '../../../shared/serviceStats';
 import { Checkbox } from '../../../ui/checkbox';
@@ -45,7 +45,7 @@ import { ContainerSheet, type ContainerSheetTarget } from './ContainerSheet';
 import type { DockerViewProps } from './DockerSection';
 import { filesApi } from '../files/api';
 import { FilesPane } from './FilesPane';
-import { OwnerName } from './resourceParts';
+import { OWNER_META, OwnerName } from './resourceParts';
 import type {
     ContainerHealth,
     ContainerOperation,
@@ -70,10 +70,9 @@ const STATE_FILTERS = [
 
 const OWNER_FILTERS: ReturnType<typeof allOption<OwnerFilter>>[] = [
     allOption<OwnerFilter>('all', 'All owners'),
-    { value: 'service', label: 'Services' },
-    { value: 'system', label: 'OpenOxide' },
-    { value: 'orphan', label: 'Orphan' },
-    { value: 'external', label: 'External' },
+    ...(['service', 'system', 'orphan', 'external'] as const).map((kind) =>
+        iconOption<OwnerFilter>(kind, OWNER_META[kind].filterLabel, OWNER_META[kind].icon),
+    ),
 ];
 
 const STATES: Record<ContainerState, { tone: DotTone; label: string }> = {

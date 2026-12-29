@@ -1,31 +1,16 @@
 import { router } from '@inertiajs/react';
 import {
-    Ban,
-    CircleCheck,
-    CircleDashed,
-    CircleDot,
-    CirclePlay,
-    CirclePlus,
-    CircleX,
     Clock,
     Container,
-    Download,
     Layers,
     Loader2,
-    type LucideIcon,
-    MapPin,
-    Power,
     RefreshCw,
-    Rocket,
     ScrollText,
     Search,
     Server,
     Terminal,
-    ThumbsUp,
-    Trash2,
     TriangleAlert,
     Undo2,
-    Unlink,
 } from 'lucide-react';
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { toast } from '../../lib/toast';
@@ -35,6 +20,7 @@ import { ServerTerminalModal } from '../lazy';
 import { ServerOptionIcon } from '../OsLogo';
 import { DotLabel, type DotTone } from '../ui/dot-label';
 import { terminalTarget } from '../shared/compose';
+import { StatusDot } from '../shared/OptionIcons';
 import { Button } from '../ui/button';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
 import { loadSwarmTasks, rollbackSwarm, type SwarmTask, taskSlot } from './swarm/api';
@@ -44,44 +30,31 @@ import { SwarmTaskFeed } from '../shared/swarmTaskFeed';
 const POLL_MS = 5000;
 
 /** Docker's task states in lifecycle order, which is also the filter's order. */
-const TASK_STATES: Record<string, { icon: LucideIcon; tone: DotTone }> = {
-    new: { icon: CirclePlus, tone: 'muted' },
-    pending: { icon: Clock, tone: 'warning' },
-    assigned: { icon: MapPin, tone: 'warning' },
-    accepted: { icon: ThumbsUp, tone: 'warning' },
-    preparing: { icon: Download, tone: 'warning' },
-    ready: { icon: CircleDot, tone: 'warning' },
-    starting: { icon: Rocket, tone: 'warning' },
-    running: { icon: CirclePlay, tone: 'success' },
-    complete: { icon: CircleCheck, tone: 'success' },
-    shutdown: { icon: Power, tone: 'muted' },
-    failed: { icon: CircleX, tone: 'danger' },
-    rejected: { icon: Ban, tone: 'danger' },
-    orphaned: { icon: Unlink, tone: 'danger' },
-    remove: { icon: Trash2, tone: 'muted' },
+const TASK_STATES: Record<string, DotTone> = {
+    new: 'muted',
+    pending: 'warning',
+    assigned: 'warning',
+    accepted: 'warning',
+    preparing: 'warning',
+    ready: 'warning',
+    starting: 'warning',
+    running: 'success',
+    complete: 'success',
+    shutdown: 'muted',
+    failed: 'danger',
+    rejected: 'danger',
+    orphaned: 'danger',
+    remove: 'muted',
 };
 
 const STATE_ORDER = Object.keys(TASK_STATES);
-
-const ICON_TONE: Record<DotTone, string> = {
-    success: 'text-emerald-500',
-    warning: 'text-amber-500',
-    danger: 'text-rose-500',
-    info: 'text-sky-500',
-    muted: 'text-muted-foreground',
-};
 
 const taskState = (task: SwarmTask) => task.current_state.trim().split(/\s+/)[0].toLowerCase();
 
 function taskTone(task: SwarmTask): DotTone {
     const state = taskState(task);
     if (task.error && state !== 'running') return 'danger';
-    return TASK_STATES[state]?.tone ?? 'muted';
-}
-
-function StateIcon({ state }: { state: string }) {
-    const { icon: Icon, tone } = TASK_STATES[state] ?? { icon: CircleDashed, tone: 'muted' };
-    return <Icon className={cn('size-3.5', ICON_TONE[tone])} />;
+    return TASK_STATES[state] ?? 'muted';
 }
 
 /** The node's OS logo when it is a panel server with a known OS, else a plain server. */
@@ -189,7 +162,7 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
             countedOption(
                 state,
                 state.charAt(0).toUpperCase() + state.slice(1),
-                <StateIcon state={state} />,
+                <StatusDot tone={TASK_STATES[state] ?? 'muted'} />,
                 onNode.filter((task) => taskState(task) === state).length,
             ),
         ),
@@ -389,6 +362,9 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
                                         </span>
                                     </Td>
                                     <Td mono>
+                                        {task.node && (
+                                            <NodeIcon server={servers.find((s) => s.id === task.server_id)} />
+                                        )}
                                         <span className="truncate" title={task.node || undefined}>
                                             {task.node || '—'}
                                         </span>

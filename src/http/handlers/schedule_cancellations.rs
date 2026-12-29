@@ -9,15 +9,7 @@ pub async fn store(Authenticated(user): Authenticated<User>, schedule: Schedule)
 
     actions::schedules::cancel_run(schedule.id).await?;
 
-    AuditRecorded::emit(
-        &user,
-        "schedule.cancelled",
-        "deployments",
-        "schedule",
-        Some(&schedule.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "schedule.cancelled", &schedule).await;
 
     Ok(Redirect::back().with("status", "Schedule run cancelled."))
 }

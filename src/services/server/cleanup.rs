@@ -148,15 +148,9 @@ pub async fn audit_manual_run(user: &User, server: &Server, run: Result<&Cleanup
         Err(error) => format!("failed: {error}"),
     };
     let detail: String = detail.chars().take(500).collect();
-    AuditRecorded::emit(
-        user,
-        "server.cleanup_run",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(&detail),
-    )
-    .await;
+    AuditRecorded::on(user, "server.cleanup_run", server)
+        .detail(&detail)
+        .await;
 }
 
 /// The servers of this one's Swarm that share access with it; only itself outside a Swarm.

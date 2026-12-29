@@ -13,7 +13,7 @@ pub use agent::{
     AgentAutoHealed, AgentRecovered, AgentStale, AgentStatusChanged, ContainersSampled, ServerMetricsUpdated,
     ServerReachable,
 };
-pub use audit_log::AuditRecorded;
+pub use audit_log::{AuditRecorded, AuditResource, Auditable};
 pub use dashboard::{DashboardInvalidated, DashboardScope, WorkspaceRevoked};
 pub use deployment_finished::DeploymentFinished;
 pub use deployment_log::DeploymentLogAppended;

@@ -3,7 +3,8 @@ use std::time::Duration;
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
 
-use crate::events::{AgentStale, ServerReachable};
+use crate::events::ServerReachable;
+use crate::jobs::agent::alert_stale;
 use crate::models::{Server, ServerStatus, SshKey};
 use crate::services::{agent, ssh};
 
@@ -109,21 +110,5 @@ async fn record_failure(server: &mut Server, reason: String) -> laravel::Result<
     })
     .await?;
     // The agent checks may have alerted for this outage already.
-    if server.stale_alerted_at.is_some() {
-        return Ok(());
-    }
-    update!(server {
-        stale_alerted_at: Some(laravel::now())
-    })
-    .await?;
-    let _ = AgentStale {
-        server_id: server.id,
-        user_id: server.user_id,
-        server_name: server.name.clone(),
-        reason,
-    }
-    .dispatch()
-    .await;
-
-    Ok(())
+    alert_stale(server, reason).await
 }

@@ -6,7 +6,7 @@ use serde::Serialize;
 use workflow::{TemplateId, WorkflowGraph, WorkflowTrigger};
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::workflows::{SaveWorkflow, UpdateWorkflow};
 use crate::models::{
     AuditChange, Certificate, Destination, DnsProvider, DnsZone, NotificationChannel, Project, Scope, Server, Service,
@@ -293,15 +293,7 @@ pub async fn store(
     })
     .await?;
 
-    AuditRecorded::emit(
-        &user,
-        "workflow.created",
-        "deployments",
-        "workflow",
-        Some(&workflow.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "workflow.created", &workflow).await;
 
     Ok(redirect!(show, workflow.id).with("status", "Workflow created."))
 }
@@ -351,16 +343,9 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "workflow.updated",
-        "deployments",
-        "workflow",
-        Some(&workflow.name),
-        None,
-        AuditChange::between(&before, &workflow).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "workflow.updated", &workflow)
+        .changes(AuditChange::between(&before, &workflow).await)
+        .await;
 
     Ok(Redirect::back().with("status", "Workflow saved."))
 }
@@ -372,7 +357,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, workflow: Workflo
     workflow.delete().await?;
     log_files::delete_all(logs).await;
 
-    AuditRecorded::emit(&user, "workflow.deleted", "deployments", "workflow", Some(&name), None).await;
+    AuditRecorded::on(&user, "workflow.deleted", (AuditResource::Workflow, &name)).await;
 
     Ok(redirect!(index).with("status", "Workflow deleted."))
 }

@@ -81,10 +81,6 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn stdout_text(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
-    }
-
     /// Stdout on success, otherwise the failure detail the caller can show.
     pub fn into_success(self) -> Result<String, String> {
         if self.code == 0 {

@@ -1,8 +1,9 @@
-import { Loader2, TriangleAlert } from 'lucide-react';
+import { Loader2, ShieldBan, TriangleAlert } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { cn } from '../../../../lib/utils';
 import { SHEET_INPUT_CLS, SheetField } from '../../../shared/SheetFields';
 import { Button } from '../../../ui/button';
+import { iconOption } from '../../../shared/OptionIcons';
 import { SearchSelect } from '../../../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../../../ui/sheet';
 import type { useFail2banChanges } from './useFail2banChanges';
@@ -62,7 +63,7 @@ export function BanSheet({
                                 searchPlaceholder="Search jails…"
                                 value={jail}
                                 onValueChange={setJail}
-                                options={jails.map((name) => ({ value: name, label: name }))}
+                                options={jails.map((name) => iconOption(name, name, ShieldBan))}
                             />
                         </SheetField>
                         <SheetField

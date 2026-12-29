@@ -1,19 +1,7 @@
-import {
-    ArrowDownWideNarrow,
-    Cpu,
-    Hash,
-    MemoryStick,
-    Pause,
-    Play,
-    PlugZap,
-    RefreshCw,
-    TriangleAlert,
-    Type,
-} from 'lucide-react';
+import { ArrowDownWideNarrow, Cpu, Hash, MemoryStick, PlugZap, TriangleAlert, Type } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { cn } from '../../../lib/utils';
-import { ConfirmDialog, ToolbarButton, ToolbarMenu, ToolbarSearch } from '../../ListKit';
+import { ConfirmDialog, ToolbarMenu, ToolbarSearch } from '../../ListKit';
 import { iconOption } from '../../shared/OptionIcons';
 import { Button } from '../../ui/button';
 import { TableEmpty } from '../../ui/table';
@@ -74,12 +62,11 @@ function confirmation({ signal, processes, unselect }: Pending) {
 
 /** Mounted only while the section is open, which is what ends the polling. */
 export function ProcessesSection({ serverId, headerSlot }: { serverId: number; headerSlot: HTMLElement | null }) {
-    const [live, setLive] = useState(true);
     const [search, setSearch] = useState('');
     const [scope, setScope] = useState<ScopeFilter>('all');
     const [sort, setSort] = useState<ProcessSort>('cpu');
     const [pending, setPending] = useState<Pending | null>(null);
-    const { table, failure, loading, reload } = useProcesses(serverId, live);
+    const { table, failure, loading, reload } = useProcesses(serverId, true);
     const signal = useSignal(serverId, reload);
     const asked = pending && confirmation(pending);
     const warning = pending && dangerWarning(pending.processes);
@@ -89,34 +76,10 @@ export function ProcessesSection({ serverId, headerSlot }: { serverId: number; h
         () => visibleProcesses(table?.processes ?? [], search, scope, sort),
         [table, search, scope, sort],
     );
-    // While live, a spinner every two seconds would only flicker.
-    const refreshing = loading && (!live || failure !== null);
 
     return (
         <div className="-m-1 flex min-h-0 flex-1 flex-col gap-4 p-1">
-            {headerSlot &&
-                createPortal(
-                    <>
-                        {table && <ProcessVitals table={table} live={live} stale={failure !== null} />}
-                        <ToolbarButton
-                            icon={live ? Pause : Play}
-                            aria-label={live ? 'Pause live refresh' : 'Resume live refresh'}
-                            title={live ? 'Pause live refresh' : 'Resume live refresh'}
-                            aria-pressed={!live}
-                            onClick={() => setLive(!live)}
-                            className="size-8 justify-center p-0"
-                        />
-                        <ToolbarButton
-                            icon={RefreshCw}
-                            aria-label="Refresh"
-                            title="Refresh"
-                            disabled={refreshing}
-                            onClick={reload}
-                            className={cn('size-8 justify-center p-0', refreshing && '[&_svg]:animate-spin')}
-                        />
-                    </>,
-                    headerSlot,
-                )}
+            {headerSlot && createPortal(table && <ProcessVitals table={table} stale={failure !== null} />, headerSlot)}
 
             <div className="flex shrink-0 flex-wrap items-center gap-2">
                 <Segments

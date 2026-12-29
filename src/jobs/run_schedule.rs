@@ -152,15 +152,9 @@ impl RunSchedule {
 
         let user = User::query().find_or_fail(schedule.user_id).await?;
         let succeeded = finished.status == ScheduleStatus::Succeeded;
-        AuditRecorded::emit(
-            &user,
-            "schedule.executed",
-            "deployments",
-            "schedule",
-            Some(&schedule.name),
-            Some(if succeeded { "succeeded" } else { "failed" }),
-        )
-        .await;
+        AuditRecorded::on(&user, "schedule.executed", &schedule)
+            .detail(if succeeded { "succeeded" } else { "failed" })
+            .await;
         if !succeeded {
             announce_failure(&schedule, &finished.output).await;
         }

@@ -1,8 +1,9 @@
-import { FileJson, Loader2, Network, Plug, Trash2, Unplug } from 'lucide-react';
+import { Box, FileJson, Loader2, Network, Plug, Trash2, Unplug } from 'lucide-react';
 import { useState } from 'react';
 import { ClearFilters, ConfirmDialog, FilterMenu, HeaderCreate, ToolbarButton, ToolbarSearch } from '../../../ListKit';
 import { SheetField } from '../../../shared/SheetFields';
 import { Button } from '../../../ui/button';
+import { iconOption } from '../../../shared/OptionIcons';
 import { SearchSelect } from '../../../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../../../ui/sheet';
 import { DataTable, PaginationFooter, RowAction, RowActions, Td, Th, Tr, usePagination } from '../../../ui/table';
@@ -314,7 +315,7 @@ function Connections({ serverId, network, changes }: { serverId: number; network
     const containers = result?.state === 'ready' ? result.report.items : [];
     const options = containers
         .filter((container) => !network.used_by.includes(container.name))
-        .map((container) => ({ value: container.id, label: container.name }));
+        .map((container) => iconOption(container.id, container.name, Box));
     const path = `/networks/${encodeURIComponent(network.id)}/connections`;
 
     const connect = () => {

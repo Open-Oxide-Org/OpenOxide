@@ -3,7 +3,7 @@ use laravel::http::Query;
 use laravel::prelude::*;
 
 use crate::actions;
-use crate::actions::services::ContainerOperation;
+use crate::actions::services::{ContainerOperation, DeleteMode, DeleteRefusal};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::services::{BulkServiceAction, DeleteServiceQuery, DeleteServices};
 use crate::models::{Project, Service, ServicePolicy, ServiceStatus, User, Workspace};
@@ -87,16 +87,29 @@ pub async fn destroy(
 
     let mut deleted = 0;
     let mut skipped = 0;
+    let mut unreachable = 0;
     for service in services {
         if user.authorize(ServicePolicy::delete, &service).await.is_err() {
             skipped += 1;
             continue;
         }
-        match actions::services::destroy(&user, service, query.remove_volumes.unwrap_or(false)).await {
+        // Forcing is a per-service decision, so a bulk delete never does it.
+        let remove_volumes = query.remove_volumes.unwrap_or(false);
+        match actions::services::destroy(&user, service, remove_volumes, DeleteMode::HostCleanup).await {
             Ok(Ok(_)) => deleted += 1,
+            Ok(Err(DeleteRefusal::HostUnreachable { .. })) => {
+                skipped += 1;
+                unreachable += 1;
+            }
             _ => skipped += 1,
         }
     }
 
-    Ok(Redirect::back().with("status", summary("Deleted", deleted, skipped)))
+    let mut status = summary("Deleted", deleted, skipped);
+    if unreachable > 0 {
+        status.push_str(&format!(
+            " {unreachable} could not be deleted because the server is unreachable; delete individually to force."
+        ));
+    }
+    Ok(Redirect::back().with("status", status))
 }

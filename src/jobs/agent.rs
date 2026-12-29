@@ -72,7 +72,17 @@ impl UpdateAgent {
             .ok_or_else(|| laravel::abort_with(422, "Server has no SSH key"))?;
         let key = SshKey::query().find_or_fail(key_id).await?;
 
-        let session = ssh_agent::connect(server, &key).await.map_err(laravel::Error::msg)?;
+        // An unreachable host is left alone rather than retried: the hourly reconcile asks again.
+        let session = match ssh_agent::connect(server, &key).await {
+            Ok(session) => session,
+            Err(error) => {
+                update!(server {
+                    agent_error: Some(format!("Agent update skipped: {error}"))
+                })
+                .await?;
+                return Ok(());
+            }
+        };
         ssh_agent::install(&session, server, None)
             .await
             .map_err(laravel::Error::msg)?;
@@ -287,10 +297,14 @@ async fn mark_down(server: &mut Server, reason: &str, ssh_reachable: bool) -> la
     })
     .await?;
 
+    alert_stale(server, reason.to_string()).await
+}
+
+/// Alerts once per outage, whichever check noticed it first.
+pub(super) async fn alert_stale(server: &mut Server, reason: String) -> laravel::Result<()> {
     if server.stale_alerted_at.is_some() {
         return Ok(());
     }
-
     update!(server {
         stale_alerted_at: Some(laravel::now())
     })
@@ -299,7 +313,7 @@ async fn mark_down(server: &mut Server, reason: &str, ssh_reachable: bool) -> la
         server_id: server.id,
         user_id: server.user_id,
         server_name: server.name.clone(),
-        reason: reason.to_string(),
+        reason,
     }
     .dispatch()
     .await;

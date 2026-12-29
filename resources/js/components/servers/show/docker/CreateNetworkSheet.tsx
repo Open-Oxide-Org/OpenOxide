@@ -1,16 +1,26 @@
-import { Loader2 } from 'lucide-react';
+import { Layers, Loader2, Network } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { cn } from '../../../../lib/utils';
 import { SHEET_INPUT_CLS, SheetField, SwitchRow } from '../../../shared/SheetFields';
 import { Button } from '../../../ui/button';
-import { SearchSelect } from '../../../ui/search-select';
+import { SearchSelect, type SearchSelectOption } from '../../../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../../../ui/sheet';
 import type { NetworkDriver } from './types';
 import { useCreateResource } from './useCreateResource';
 
-const DRIVERS: { value: NetworkDriver; label: string; detail: string }[] = [
-    { value: 'bridge', label: 'Bridge', detail: 'Containers on this server only' },
-    { value: 'overlay', label: 'Overlay', detail: 'Across a swarm; needs a swarm manager' },
+const DRIVERS: (SearchSelectOption & { value: NetworkDriver })[] = [
+    {
+        value: 'bridge',
+        label: 'Bridge',
+        detail: 'Containers on this server only',
+        icon: <Network className="text-muted-foreground" />,
+    },
+    {
+        value: 'overlay',
+        label: 'Overlay',
+        detail: 'Across a swarm; needs a swarm manager',
+        icon: <Layers className="text-muted-foreground" />,
+    },
 ];
 
 const EMPTY = {

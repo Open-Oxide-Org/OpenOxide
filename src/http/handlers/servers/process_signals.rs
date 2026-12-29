@@ -38,15 +38,9 @@ pub async fn store(
     };
     processes::signal(&server, request).await.map_err(refusal)?;
     let detail: String = detail.chars().take(200).collect();
-    AuditRecorded::emit(
-        &user,
-        "server.process_signalled",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(&detail),
-    )
-    .await;
+    AuditRecorded::on(&user, "server.process_signalled", &server)
+        .detail(&detail)
+        .await;
 
     Ok(StatusCode::NO_CONTENT)
 }

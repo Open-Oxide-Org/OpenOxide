@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::actions::ssh_keys::{authorized_key, selectable_key};
 use crate::actions::{log_cleanup, server_leases, wireguard};
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::servers::{StoreServer, UpdateServer};
 use crate::jobs::SetupServer;
@@ -144,15 +144,9 @@ pub async fn create(user: &User, form: &StoreServer) -> laravel::Result<Created>
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "server.created",
-        "infrastructure",
-        "server",
-        Some(&form.name),
-        Some(&form.host),
-    )
-    .await;
+    AuditRecorded::on(user, "server.created", (AuditResource::Server, &form.name))
+        .detail(&form.host)
+        .await;
 
     Ok(Created { server, bootstrap })
 }
@@ -183,16 +177,9 @@ pub async fn update(user: &User, mut server: Server, form: &UpdateServer) -> lar
             username: username,
         })
         .await?;
-        AuditRecorded::emit_changed(
-            user,
-            "server.updated",
-            "infrastructure",
-            "server",
-            Some(&server.name),
-            None,
-            AuditChange::between(&before, &server).await,
-        )
-        .await;
+        AuditRecorded::on(user, "server.updated", &server)
+            .changes(AuditChange::between(&before, &server).await)
+            .await;
         return Ok(server);
     }
 
@@ -222,16 +209,10 @@ pub async fn update(user: &User, mut server: Server, form: &UpdateServer) -> lar
         .await?;
     }
 
-    AuditRecorded::emit_changed(
-        user,
-        "server.updated",
-        "infrastructure",
-        "server",
-        Some(&form.name),
-        Some(&format!("{username}@{}:{}", form.host, form.port)),
-        AuditChange::between(&before, &server).await,
-    )
-    .await;
+    AuditRecorded::on(user, "server.updated", (AuditResource::Server, &form.name))
+        .detail(&format!("{username}@{}:{}", form.host, form.port))
+        .changes(AuditChange::between(&before, &server).await)
+        .await;
 
     Ok(server)
 }
@@ -390,15 +371,9 @@ pub async fn delete(
         metadata["swarm_node"] = json!(removal);
         metadata["unassigned_services"] = json!(services);
     }
-    AuditRecorded::emit(
-        user,
-        "server.deleted",
-        "infrastructure",
-        "server",
-        Some(&name),
-        Some(&metadata.to_string()),
-    )
-    .await;
+    AuditRecorded::on(user, "server.deleted", (AuditResource::Server, &name))
+        .detail(&metadata.to_string())
+        .await;
 
     Ok(Ok(Deleted {
         agent_warning: cleanup.warning().map(|warning| warning.to_string()),

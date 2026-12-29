@@ -2,7 +2,7 @@ use agent_proto::api::StreamKind;
 use agent_proto::message::Open;
 
 /// Every name a released host or panel may send. A new variant fails to compile in `name`.
-const WIRE: [(StreamKind, &str); 35] = [
+const WIRE: [(StreamKind, &str); 36] = [
     (StreamKind::Control, "control"),
     (StreamKind::GetServerMetrics, "get_server_metrics"),
     (StreamKind::StreamServerMetrics, "stream_server_metrics"),
@@ -37,6 +37,7 @@ const WIRE: [(StreamKind, &str); 35] = [
     (StreamKind::ReadHostFiles, "read_host_files"),
     (StreamKind::ApplyHostFiles, "apply_host_files"),
     (StreamKind::ListHostTree, "list_host_tree"),
+    (StreamKind::TailUnitLog, "tail_unit_log"),
     (StreamKind::Unknown, "unknown"),
 ];
 
@@ -57,6 +58,7 @@ fn listed(kind: StreamKind) {
         | StreamKind::Shell
         | StreamKind::UploadFile
         | StreamKind::DbStudio
+        | StreamKind::TailUnitLog
         | StreamKind::DbInsights
         | StreamKind::ApplyUpdate
         | StreamKind::ListProcesses

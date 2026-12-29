@@ -129,8 +129,10 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
         operation: PackageOperation,
         packages: string[] = [],
         options: {
-            onStarted?: () => void;
+            onStarted?: (run: PackageRun) => void;
             onInvalid?: (message: string) => void;
+            /** Takes over from the toast for every way a start can be turned down. */
+            onRefused?: (message: string) => void;
             /** Leaves the log closed; the caller shows the progress itself. */
             quiet?: boolean;
         } = {},
@@ -138,26 +140,28 @@ export function usePackageRuns(serverId: number, onFinished: () => void) {
         starter.transform(() => ({ operation, packages }) as never);
         void starter.post(base, {
             onSuccess: (response) => {
-                options.onStarted?.();
+                options.onStarted?.(response);
                 show(response);
                 if (!options.quiet) setOpen(true);
             },
             onError: (errors: Record<string, unknown>) => {
                 const [first] = Object.values(errors).flat();
-                (options.onInvalid ?? toast.error)(typeof first === 'string' ? first : 'Nothing was changed.');
+                (options.onRefused ?? options.onInvalid ?? toast.error)(
+                    typeof first === 'string' ? first : 'Nothing was changed.',
+                );
             },
             onHttpException: (response: { data: unknown }) => {
-                toast.error(errorMessage(response.data) ?? 'Nothing was changed.');
+                (options.onRefused ?? toast.error)(errorMessage(response.data) ?? 'Nothing was changed.');
             },
             onNetworkError: () => {
-                toast.error('The panel did not answer.');
+                (options.onRefused ?? toast.error)('The panel did not answer.');
             },
         });
     };
 
-    const openLog = (past: PackageRun) => {
+    const openLog = (past: PackageRun, { quiet = false } = {}) => {
         if (past.id !== run?.id) show(past);
-        setOpen(true);
+        if (!quiet) setOpen(true);
     };
 
     return { run, log, logStart, base, open, setOpen, openLog, start, starting: starter.processing };
@@ -196,8 +200,6 @@ export function PackageRunSheet({ runs }: { runs: ReturnType<typeof usePackageRu
 }
 
 function PackageRunLog({ run, log, logStart, base }: { run: PackageRun; log: string; logStart: number; base: string }) {
-    const { head, older } = useOlderLog(`${base}/${run.id}/log`, logStart);
-    const live = isActive(run);
     const status = RUN_STATUS[run.status];
     const named = (run.operation === 'install' || run.operation === 'remove') && run.packages.length === 1;
     const title = named ? `${OPERATION_LABEL[run.operation]} ${run.packages[0]}` : OPERATION_LABEL[run.operation];
@@ -231,13 +233,32 @@ function PackageRunLog({ run, log, logStart, base }: { run: PackageRun; log: str
                     {run.message}
                 </p>
             )}
-            <LogViewer
-                logs={head + log}
-                older={older}
-                live={live}
-                emptyText={live ? 'Waiting for output…' : 'This run left no output.'}
-                className="min-h-0 flex-1"
-            />
+            <RunOutput run={run} log={log} logStart={logStart} base={base} />
         </>
+    );
+}
+
+export function RunOutput({
+    run,
+    log,
+    logStart,
+    base,
+}: {
+    run: PackageRun;
+    log: string;
+    logStart: number;
+    base: string;
+}) {
+    const { head, older } = useOlderLog(`${base}/${run.id}/log`, logStart);
+    const live = isActive(run);
+
+    return (
+        <LogViewer
+            logs={head + log}
+            older={older}
+            live={live}
+            emptyText={live ? 'Waiting for output…' : 'This run left no output.'}
+            className="min-h-0 flex-1"
+        />
     );
 }

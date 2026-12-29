@@ -3,7 +3,7 @@ use laravel::prelude::*;
 
 use crate::actions;
 use crate::actions::backups::RestoreSource;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::services::RestoreServiceBackup;
 use crate::http::handlers::projects::services as service_handlers;
 use crate::models::{Destination, DestinationPolicy, Service, ServiceBackup, ServicePolicy, User};
@@ -33,13 +33,10 @@ pub async fn store(
 
     actions::backups::queue_restore(backup.id, source).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "service.backup_restored",
-        "deployments",
-        "service_backup",
-        Some(&backup.name),
-        None,
+        (AuditResource::ServiceBackup, &backup.name),
     )
     .await;
 

@@ -6,7 +6,7 @@ use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
 
 use crate::actions;
-use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope};
+use crate::events::{AuditRecorded, AuditResource, DashboardInvalidated, DashboardScope};
 use crate::http::dto::deployments::{
     ClearDeploymentsQuery, DeleteDeployments, DeployInput, DeploymentHistoryQuery, DeploymentOperation,
     DeploymentSummary, ListDeploymentsQuery,
@@ -217,14 +217,12 @@ async fn record_deleted(user: &User, deleted: usize, skipped: usize, service: Op
     }
     event.after_commit().await;
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         user,
         "deployment.deleted",
-        "deployments",
-        "service",
-        service.map(|service| service.name.as_str()),
-        Some(&format!("{deleted} deleted, {skipped} active kept")),
+        (AuditResource::Service, service.map(|service| service.name.as_str())),
     )
+    .detail(&format!("{deleted} deleted, {skipped} active kept"))
     .await;
 }
 

@@ -3,7 +3,7 @@
 use laravel::model::{create, update};
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::environments::{SaveEnvironment, UpdateEnvironment};
 use crate::models::{AuditChange, Environment, Project, Service, User};
 
@@ -27,15 +27,7 @@ pub async fn create(user: &User, project: &Project, form: &SaveEnvironment) -> l
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "environment.created",
-        "deployments",
-        "environment",
-        Some(&form.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "environment.created", (AuditResource::Environment, &form.name)).await;
 
     Ok(environment)
 }
@@ -53,16 +45,9 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        user,
-        "environment.updated",
-        "deployments",
-        "environment",
-        Some(&form.name),
-        None,
-        AuditChange::between(&before, &environment).await,
-    )
-    .await;
+    AuditRecorded::on(user, "environment.updated", (AuditResource::Environment, &form.name))
+        .changes(AuditChange::between(&before, &environment).await)
+        .await;
 
     Ok(environment)
 }
@@ -86,15 +71,7 @@ pub async fn delete(user: &User, environment: Environment) -> laravel::Result<()
     let name = environment.name.clone();
     environment.delete().await?;
 
-    AuditRecorded::emit(
-        user,
-        "environment.deleted",
-        "deployments",
-        "environment",
-        Some(&name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "environment.deleted", (AuditResource::Environment, &name)).await;
 
     Ok(())
 }

@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 
 use crate::console::is_cron;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::panel_backups::SavePanelBackup;
 use crate::models::{AuditChange, Destination, PanelBackup, User, Workspace};
 use crate::services::log_files;
@@ -107,15 +107,15 @@ pub async fn update(
         }
     };
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         &user,
         "panel.backup_updated",
-        "settings",
-        "panel_backup",
-        destination.as_ref().map(|d| d.name.as_str()),
-        None,
-        changes.unwrap_or_default(),
+        (
+            AuditResource::PanelBackup,
+            destination.as_ref().map(|d| d.name.as_str()),
+        ),
     )
+    .changes(changes.unwrap_or_default())
     .await;
 
     Ok(redirect!(show).with("status", "Panel backup saved."))

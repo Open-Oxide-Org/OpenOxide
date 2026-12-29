@@ -88,15 +88,7 @@ pub async fn destroy(
         }
     }
 
-    AuditRecorded::emit(
-        &user,
-        "server.agent_removed",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "server.agent_removed", &server).await;
 
     Ok(redirect!(servers::index).with("status", note))
 }

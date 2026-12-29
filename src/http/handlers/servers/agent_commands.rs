@@ -73,15 +73,7 @@ pub async fn store(
     })
     .await?;
 
-    AuditRecorded::emit(
-        &user,
-        "server.command",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(name),
-    )
-    .await;
+    AuditRecorded::on(&user, "server.command", &server).detail(name).await;
 
     Ok((StatusCode::CREATED, Json(json!({ "id": command.id }))))
 }

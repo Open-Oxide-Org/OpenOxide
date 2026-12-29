@@ -8,8 +8,8 @@ use crate::http::handlers::servers::docker::{
 };
 use crate::http::handlers::servers::{
     agent, agent_commands, agent_upgrades, cleanups, cluster_cleanups, container_metrics, firewall_rules, firewalls,
-    package_removals, package_runs, package_search, packages, pressure, process_signals, processes, reboots, setup,
-    swarm, swarm_drain_previews, swarm_join_tokens, swarm_joins, swarm_nodes, updates,
+    package_removals, package_runs, package_search, packages, process_signals, processes, reboots, setup, swarm,
+    swarm_drain_previews, swarm_join_tokens, swarm_joins, swarm_nodes, updates,
 };
 use crate::http::handlers::servers::{
     disk_usage, file_contents, file_directories, file_downloads, file_renames, file_uploads, files,
@@ -113,7 +113,6 @@ pub fn routes(route: &mut Router) {
         .middleware(server_control_limit());
     route.get("/servers/{server}/package-runs/{run}/stream", package_runs::show);
     route.get("/servers/{server}/package-runs/{run}/log", package_runs::log);
-    route.get("/servers/{server}/pressure", pressure::show);
     route.get("/servers/{server}/processes", processes::index);
     route
         .post("/servers/{server}/processes/{pid}/signal", process_signals::store)

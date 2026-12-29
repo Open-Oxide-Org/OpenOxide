@@ -1,7 +1,8 @@
-import { Clock, Cog, MemoryStick, Pause, Play, RefreshCw, SignalHigh } from 'lucide-react';
+import { CalendarClock, Clock, Cog, History, MemoryStick, Pause, Play, RefreshCw, SignalHigh } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { cn } from '../../../lib/utils';
 import { ToolbarButton, ToolbarMenu, ToolbarSearch } from '../../ListKit';
+import { allOption, dotOption, iconOption } from '../../shared/OptionIcons';
 import { LogViewer } from '../../services/LogViewer';
 import { Button } from '../../ui/button';
 import { Segments } from './FirewallControls';
@@ -20,22 +21,22 @@ const SOURCES: { value: Source; label: string; title: string }[] = [
     { value: 'unit', label: 'Unit', title: 'One systemd unit' },
 ];
 
-const PRIORITIES: { value: Priority; label: string }[] = [
-    { value: 'all', label: 'Any priority' },
-    { value: 'critical', label: 'Critical' },
-    { value: 'error', label: 'Error and worse' },
-    { value: 'warning', label: 'Warning and worse' },
-    { value: 'notice', label: 'Notice and worse' },
-    { value: 'info', label: 'Info and worse' },
+const PRIORITIES = [
+    allOption<Priority>('all', 'Any priority', SignalHigh),
+    { ...dotOption('critical', 'Critical', 'danger'), value: 'critical' as const },
+    { ...dotOption('error', 'Error and worse', 'danger'), value: 'error' as const },
+    { ...dotOption('warning', 'Warning and worse', 'warning'), value: 'warning' as const },
+    { ...dotOption('notice', 'Notice and worse', 'info'), value: 'notice' as const },
+    { ...dotOption('info', 'Info and worse', 'muted'), value: 'info' as const },
 ];
 
-const RANGES: { value: Range; label: string }[] = [
-    { value: 'all', label: 'All time' },
-    { value: 'quarter_hour', label: 'Last 15 minutes' },
-    { value: 'hour', label: 'Last hour' },
-    { value: 'six_hours', label: 'Last 6 hours' },
-    { value: 'day', label: 'Last 24 hours' },
-    { value: 'week', label: 'Last 7 days' },
+const RANGES = [
+    iconOption<Range>('all', 'All time', History),
+    iconOption<Range>('quarter_hour', 'Last 15 minutes', Clock),
+    iconOption<Range>('hour', 'Last hour', Clock),
+    iconOption<Range>('six_hours', 'Last 6 hours', Clock),
+    iconOption<Range>('day', 'Last 24 hours', CalendarClock),
+    iconOption<Range>('week', 'Last 7 days', CalendarClock),
 ];
 
 const SEARCH_DELAY_MS = 400;
@@ -104,7 +105,7 @@ export function HostLogsSection({ serverId }: { serverId: number }) {
                         icon={Cog}
                         searchable
                         value={unit}
-                        options={[{ value: '', label: 'Pick a unit' }, ...units.map((u) => ({ value: u, label: u }))]}
+                        options={[iconOption('', 'Pick a unit', Cog), ...units.map((u) => iconOption(u, u, Cog))]}
                         onChange={setUnit}
                         active={unit !== ''}
                     />
@@ -118,15 +119,6 @@ export function HostLogsSection({ serverId }: { serverId: number }) {
                     active={priority !== 'all'}
                 />
                 <ToolbarMenu title="Time range" icon={Clock} value={range} options={RANGES} onChange={setRange} />
-                <ToolbarButton
-                    icon={MemoryStick}
-                    label="OOM kills"
-                    title="Processes killed for running out of memory"
-                    aria-pressed={oom}
-                    active={oom}
-                    onClick={toggleOom}
-                    className="aria-pressed:border-foreground/40"
-                />
                 <ToolbarSearch
                     value={search}
                     onChange={(next) => {
@@ -135,6 +127,15 @@ export function HostLogsSection({ serverId }: { serverId: number }) {
                     }}
                     placeholder="Search the journal…"
                     clearable
+                />
+                <ToolbarButton
+                    icon={MemoryStick}
+                    label="OOM kills"
+                    title="Processes killed for running out of memory"
+                    aria-pressed={oom}
+                    active={oom}
+                    onClick={toggleOom}
+                    className="ml-auto aria-pressed:border-foreground/40"
                 />
             </div>
 

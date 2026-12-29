@@ -14,4 +14,5 @@ pub mod pty;
 pub mod runtime;
 pub mod server;
 pub mod service;
+mod unit_log;
 pub mod update;

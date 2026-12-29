@@ -23,6 +23,7 @@ export const toast = {
     error: identifyToast(sonnerToast.error),
     success: identifyToast(sonnerToast.success),
     info: identifyToast(sonnerToast.info),
+    warning: identifyToast(sonnerToast.warning),
 };
 
 export function dismissToast(element: Element) {

@@ -7,7 +7,7 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use url::form_urlencoded;
 
-use crate::events::{AuditRecorded, PairingChanged};
+use crate::events::{AuditRecorded, AuditResource, PairingChanged};
 use crate::http::dto::api::pairing::{
     ClaimPairingToken, PairedDevice, PairingClaimResource, PairingClaimStatusResource, PairingStatusResource,
     PairingTokenResource,
@@ -216,7 +216,7 @@ pub async fn exchange(code: &str, device_name: &str) -> laravel::Result<PairedDe
 }
 
 async fn audit(user: &User, action: &str, device_name: &str) {
-    AuditRecorded::emit(user, action, "access", "api_token", Some(device_name), None).await;
+    AuditRecorded::on(user, action, (AuditResource::ApiToken, &device_name)).await;
 }
 
 fn paired(

@@ -1,7 +1,7 @@
 use laravel::prelude::*;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::models::{AuditChange, Certificate, CertificatePolicy, User};
 
 pub async fn store(Authenticated(user): Authenticated<User>, certificate: Certificate) -> laravel::Result<Redirect> {
@@ -16,15 +16,12 @@ pub async fn store(Authenticated(user): Authenticated<User>, certificate: Certif
     actions::certificates::regenerate(certificate).await?;
     let renewed = Certificate::find_or_fail(before.id).await?;
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         &user,
         "certificate.renewed",
-        "infrastructure",
-        "certificate",
-        Some(&renewed.name),
-        None,
-        AuditChange::between(&before, &renewed).await,
+        (AuditResource::Certificate, &renewed.name),
     )
+    .changes(AuditChange::between(&before, &renewed).await)
     .await;
 
     Ok(Redirect::back().with("status", "Certificate renewed."))

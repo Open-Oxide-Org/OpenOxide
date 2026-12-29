@@ -469,6 +469,13 @@ async fn starting_refuses_a_concurrent_run_and_a_changed_release(app: Applicatio
 #[laravel::test(app = update_app)]
 async fn a_launch_failure_is_recorded_and_leaves_the_panel_writable(app: Application) -> laravel::Result<()> {
     let (admin, _member) = admin_and_member().await?;
+    create!(Server {
+        user_id: admin.id,
+        name: "gone",
+        host: "10.0.0.9",
+        agent_status: AgentStatus::Connected,
+    })
+    .await?;
     // No artifact for this architecture, so nothing can be launched.
     let _http = client::fake().with("updates.test/*", signed(&manifest("v99.0.0")));
 
@@ -479,7 +486,11 @@ async fn a_launch_failure_is_recorded_and_leaves_the_panel_writable(app: Applica
         .assert_status(500);
 
     let store = app::services::update::store();
-    assert_eq!(store.current().unwrap().phase, Phase::Failed);
+    let run = store.current().unwrap();
+    assert_eq!(run.phase, Phase::Failed);
+    // A host that was already away is settled from the start, not waited for.
+    assert_eq!(run.agents[0].state, AgentState::Skipped);
+    assert!(run.agents[0].detail.as_deref().unwrap().contains("offline"));
     assert!(!store.is_held());
     Ok(())
 }
@@ -535,6 +546,7 @@ async fn each_connected_agent_gets_its_own_outcome(_app: Application) -> laravel
             name: name,
             host: "10.0.0.9",
             agent_status: AgentStatus::Connected,
+            last_heartbeat_at: Some(laravel::now()),
             agent_arch: arch.map(str::to_string),
         })
         .await?;

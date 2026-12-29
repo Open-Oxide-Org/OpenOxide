@@ -5,7 +5,6 @@ import {
     Boxes,
     Cog,
     BrushCleaning,
-    Download,
     FolderOpen,
     LayoutDashboard,
     ListTree,
@@ -117,7 +116,7 @@ const SECTIONS = [
         admin: true,
     },
     { id: 'fail2ban', label: 'Fail2Ban', icon: ShieldBan, description: 'Banned addresses and jails.', admin: true },
-    { id: 'updates', label: 'Updates', icon: Download, description: 'System packages.' },
+    { id: 'updates', label: 'Packages', icon: Package, description: 'System packages.' },
 ] as const;
 
 type SectionId = (typeof SECTIONS)[number]['id'];
@@ -319,7 +318,7 @@ function ServerShowPage({
 
     useEffect(() => {
         setPageContext({
-            label: 'Server',
+            backLabel: 'Servers',
             backHref: '/servers',
             items: sections.map(({ id, label, icon }) => ({ id, label, icon })),
             active: section,
@@ -353,7 +352,12 @@ function ServerShowPage({
                     showingMetrics ? 'min-h-fit' : 'min-h-0',
                 )}
             >
-                <header className="flex shrink-0 items-center justify-between gap-4">
+                <header
+                    className={cn(
+                        'flex shrink-0 items-center justify-between gap-4',
+                        section === 'files' && 'max-lg:flex-wrap max-lg:gap-y-3 lg:[&>:first-child]:shrink-0',
+                    )}
+                >
                     <div className="flex min-w-0 items-center gap-3.5">
                         {section === 'overview' && (
                             <div className="shrink-0 [&>div]:size-9 [&>div]:rounded-none [&>div]:border-0 [&>div]:bg-transparent [&>div>*]:size-9">
@@ -396,8 +400,17 @@ function ServerShowPage({
                         section === 'updates' ||
                         section === 'processes' ||
                         section === 'systemd' ||
+                        section === 'files' ||
                         (section === 'docker' && canAdminister)) && (
-                        <div ref={setHeaderSlot} className="flex shrink-0 items-center gap-2" />
+                        <div
+                            ref={setHeaderSlot}
+                            className={cn(
+                                'flex items-center',
+                                section === 'files'
+                                    ? 'min-w-0 gap-3 empty:hidden max-lg:w-full sm:gap-6'
+                                    : 'shrink-0 gap-2',
+                            )}
+                        />
                     )}
                     {showingMetrics && (
                         <div className="flex shrink-0 items-center gap-2">
@@ -551,7 +564,6 @@ function ServerShowPage({
                     <Firewall
                         serverId={server.id}
                         serverName={server.name}
-                        sshPort={server.port}
                         canAdminister={canAdminister}
                         headerSlot={section === 'firewall' ? headerSlot : null}
                         onSelectSection={selectSection}
@@ -577,7 +589,12 @@ function ServerShowPage({
                     />
                 </Lazy>
                 <Lazy active={section === 'files'}>
-                    <Files serverId={server.id} canAdminister={canAdminister} active={section === 'files'} />
+                    <Files
+                        serverId={server.id}
+                        canAdminister={canAdminister}
+                        active={section === 'files'}
+                        headerSlot={section === 'files' ? headerSlot : null}
+                    />
                 </Lazy>
                 <Lazy active={section === 'updates'}>
                     <Updates

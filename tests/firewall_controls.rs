@@ -240,22 +240,17 @@ async fn an_admin_adds_a_rule_and_it_is_audited(app: Application) -> laravel::Re
 }
 
 #[laravel::test]
-async fn a_change_that_would_lock_ssh_out_sends_no_command(app: Application) -> laravel::Result<()> {
+async fn a_deny_over_a_protected_port_sends_no_command(app: Application) -> laravel::Result<()> {
     let owner = User::factory().create().await?;
     let server = live_server(&owner).await?;
     let path = format!("/servers/{}/firewall", server.id);
-
-    let request = app.put(&path).acting_as(&owner).json(json!({ "enabled": true }));
-    let (response, scripts) = on_host(&server, STOPPED, async { request.await }).await;
-    response.assert_status(409).assert_json_path("code", "ssh_not_allowed");
-    assert!(changes(&scripts).is_empty(), "{scripts:?}");
 
     let request = app
         .post(format!("{path}/rules"))
         .acting_as(&owner)
         .json(json!({ "action": "deny", "port": 1, "port_end": 65535, "protocol": "tcp" }));
     let (response, scripts) = on_host(&server, RUNNING, async { request.await }).await;
-    response.assert_status(409).assert_json_path("code", "ssh_not_allowed");
+    response.assert_status(409).assert_json_path("code", "protected_port");
     assert!(changes(&scripts).is_empty(), "{scripts:?}");
     assert!(audit_actions().await?.is_empty());
 
@@ -291,7 +286,7 @@ async fn enabling_opens_ssh_arms_a_rollback_and_disarms_it(app: Application) -> 
         audit_actions().await?,
         [(
             "server.firewall_enabled".to_string(),
-            Some("firewall enabled, allow 22/tcp from any".to_string())
+            Some("firewall enabled, allow 22/tcp from any, allow 7443/udp from any".to_string())
         )]
     );
 
@@ -367,7 +362,7 @@ async fn deleting_goes_by_the_rule_itself_and_refuses_a_stale_one(app: Applicati
 
     let request = app.delete(format!("{base}/rules/{}", fingerprint(0))).acting_as(&owner);
     let (response, scripts) = on_host(&server, RUNNING, async { request.await }).await;
-    response.assert_status(409).assert_json_path("code", "ssh_not_allowed");
+    response.assert_status(409).assert_json_path("code", "protected_port");
     assert!(changes(&scripts).is_empty());
 
     let request = app
@@ -455,6 +450,53 @@ async fn a_stopped_firewalld_is_shown_inactive_and_opens_ssh_offline_before_star
     let position = |needle: &str| scripts.iter().position(|script| script.contains(needle)).unwrap();
     assert!(position("firewall-offline-cmd --zone=public --add-port=22/tcp") < position("systemd-run"));
     assert!(position("systemd-run") < position("systemctl --now enable firewalld"));
+
+    Ok(())
+}
+
+/// No flag asked for: SSH, the agent link and Swarm are opened before ufw is turned on.
+#[laravel::test]
+async fn enabling_a_swarm_node_opens_every_protected_port_first(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let mut server = live_server(&owner).await?;
+    update!(server {
+        swarm_state: Some("active"),
+        swarm_role: Some("manager"),
+    })
+    .await?;
+
+    let request = app
+        .put(format!("/servers/{}/firewall", server.id))
+        .acting_as(&owner)
+        .json(json!({ "enabled": true }));
+    let (response, scripts) = on_host(&server, STOPPED, async { request.await }).await;
+    response.assert_ok();
+
+    let position = |needle: &str| {
+        scripts
+            .iter()
+            .position(|script| script.contains(needle))
+            .unwrap_or_else(|| panic!("no `{needle}` in {scripts:?}"))
+    };
+    let enabled = position("ufw --force enable");
+    for port in ["22/tcp", "7443/udp", "2377/tcp", "7946/tcp", "7946/udp", "4789/udp"] {
+        assert!(position(&format!("allow {port}")) < enabled, "{port}");
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_report_marks_protected_rules(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let server = live_server(&owner).await?;
+
+    let request = app.get(format!("/servers/{}/firewall", server.id)).acting_as(&owner);
+    let (response, _) = on_host(&server, RUNNING, async { request.await }).await;
+    response
+        .assert_ok()
+        .assert_json_path("report.rules.0.protected", true)
+        .assert_json_path("report.rules.1.protected", false);
 
     Ok(())
 }

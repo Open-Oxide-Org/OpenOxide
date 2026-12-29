@@ -606,6 +606,7 @@ export default function Destinations({ destinations, keyedIds }: { destinations:
                                         />
                                     </Td>
                                     <Td className="max-md:hidden">
+                                        <DestinationIcon provider={d.provider} />
                                         <Chip>{providerLabel(d.provider)}</Chip>
                                     </Td>
                                     <Td>

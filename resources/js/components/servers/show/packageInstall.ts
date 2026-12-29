@@ -12,7 +12,7 @@ export interface InstallFailure {
 
 export type InstallState =
     | { kind: 'idle' }
-    | { kind: 'installing'; line: string | undefined }
+    | { kind: 'installing' }
     | { kind: 'installed' }
     | { kind: 'failed'; failure: InstallFailure };
 
@@ -44,7 +44,7 @@ const without = (failures: ReadonlyMap<string, InstallFailure>, name: string) =>
     return next;
 };
 
-/** Installs started from the cards, followed there; the full log opens only when nobody is watching a failure. */
+/** Installs started from the sheet, followed there; the log panel opens only when nobody is watching a failure. */
 export function useCardInstalls(runs: ReturnType<typeof usePackageRuns>, open: boolean) {
     const { run, log } = runs;
     const [requested, setRequested] = useState<string | null>(null);
@@ -102,7 +102,7 @@ export function useCardInstalls(runs: ReturnType<typeof usePackageRuns>, open: b
     };
 
     const stateOf = (name: string, installed: boolean): InstallState => {
-        if (name === active) return { kind: 'installing', line: runs.starting ? undefined : logTail(log, 1)[0] };
+        if (name === active) return { kind: 'installing' };
         const failure = failures.get(name);
         if (failure) return { kind: 'failed', failure };
         return { kind: installed || done.has(name) ? 'installed' : 'idle' };

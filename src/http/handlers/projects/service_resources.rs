@@ -7,7 +7,7 @@ use laravel::validation::invalid;
 
 use crate::actions;
 use crate::actions::domains::sync_routes;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::log_chunks::LogChunkQuery;
 use crate::http::dto::schedules::SetEnabled;
 use crate::http::dto::services::{
@@ -119,15 +119,9 @@ pub async fn store_security(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
-        &user,
-        "service.security_added",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(&form.username),
-    )
-    .await;
+    AuditRecorded::on(&user, "service.security_added", &service)
+        .detail(&form.username)
+        .await;
 
     Ok(redirect!(service_handlers::show, &service).with("status", "Basic auth user added."))
 }
@@ -166,16 +160,10 @@ pub async fn update_security(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "service.security_updated",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(&form.username),
-        AuditChange::between(&before, &security).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "service.security_updated", &service)
+        .detail(&form.username)
+        .changes(AuditChange::between(&before, &security).await)
+        .await;
 
     Ok(redirect!(service_handlers::show, &service).with("status", "Basic auth user updated."))
 }
@@ -190,15 +178,9 @@ pub async fn destroy_security(
     security.delete().await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
-        &user,
-        "service.security_deleted",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(&username),
-    )
-    .await;
+    AuditRecorded::on(&user, "service.security_deleted", &service)
+        .detail(&username)
+        .await;
 
     Ok(redirect!(service_handlers::show, &service).with("status", "Basic auth user removed."))
 }
@@ -281,15 +263,9 @@ pub async fn store_redirect(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
-        &user,
-        "service.redirect_added",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(&form.regex),
-    )
-    .await;
+    AuditRecorded::on(&user, "service.redirect_added", &service)
+        .detail(&form.regex)
+        .await;
 
     Ok(redirect!(service_handlers::show, &service).with("status", "Redirect added."))
 }
@@ -313,15 +289,12 @@ pub async fn update_redirect(
     .await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         &user,
         "service.redirect_updated",
-        "deployments",
-        "service_redirect",
-        Some(&regex),
-        None,
-        AuditChange::between(&before, &redirect_row).await,
+        (AuditResource::ServiceRedirect, &regex),
     )
+    .changes(AuditChange::between(&before, &redirect_row).await)
     .await;
 
     Ok(redirect!(service_handlers::show, service_id).with("status", "Redirect updated."))
@@ -338,13 +311,10 @@ pub async fn destroy_redirect(
     redirect_row.delete().await?;
     sync_routes(&service).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "service.redirect_deleted",
-        "deployments",
-        "service_redirect",
-        Some(&regex),
-        None,
+        (AuditResource::ServiceRedirect, &regex),
     )
     .await;
 
@@ -434,15 +404,9 @@ pub async fn store_schedule(
     })
     .await?;
 
-    AuditRecorded::emit(
-        &user,
-        "schedule.created",
-        "deployments",
-        "schedule",
-        Some(name),
-        Some(&form.cron_expression),
-    )
-    .await;
+    AuditRecorded::on(&user, "schedule.created", (AuditResource::Schedule, &name))
+        .detail(&form.cron_expression)
+        .await;
 
     Ok(redirect!(service_handlers::show, &service).with("status", "Cron job created."))
 }
@@ -474,16 +438,10 @@ pub async fn update_schedule(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "schedule.updated",
-        "deployments",
-        "schedule",
-        Some(&form.name),
-        Some(&form.cron_expression),
-        AuditChange::between(&before, &schedule).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "schedule.updated", (AuditResource::Schedule, &form.name))
+        .detail(&form.cron_expression)
+        .changes(AuditChange::between(&before, &schedule).await)
+        .await;
 
     Ok(redirect!(service_handlers::show, &service).with("status", "Cron job updated."))
 }
@@ -534,7 +492,7 @@ pub async fn destroy_schedule(
     schedule.delete().await?;
     actions::log_cleanup::remove(logs).await;
 
-    AuditRecorded::emit(&user, "schedule.deleted", "deployments", "schedule", Some(&name), None).await;
+    AuditRecorded::on(&user, "schedule.deleted", (AuditResource::Schedule, &name)).await;
 
     Ok(redirect!(service_handlers::show, &service).with("status", "Cron job deleted."))
 }

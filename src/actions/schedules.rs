@@ -4,7 +4,7 @@ use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::schedules::SaveSchedule;
 use crate::jobs::RunSchedule;
@@ -98,15 +98,9 @@ pub async fn create_script(
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "schedule.created",
-        "deployments",
-        "schedule",
-        Some(&form.name),
-        Some(&form.cron_expression),
-    )
-    .await;
+    AuditRecorded::on(user, "schedule.created", (AuditResource::Schedule, &form.name))
+        .detail(&form.cron_expression)
+        .await;
 
     Ok(schedule)
 }
@@ -117,16 +111,9 @@ pub async fn set_enabled(user: &User, schedule: &mut Schedule, enabled: bool) ->
     update!(schedule { enabled: enabled }).await?;
 
     let action = if enabled { "schedule.resumed" } else { "schedule.paused" };
-    AuditRecorded::emit_changed(
-        user,
-        action,
-        "deployments",
-        "schedule",
-        Some(&schedule.name),
-        None,
-        AuditChange::between(&before, schedule).await,
-    )
-    .await;
+    AuditRecorded::on(user, action, &*schedule)
+        .changes(AuditChange::between(&before, schedule).await)
+        .await;
 
     Ok(())
 }

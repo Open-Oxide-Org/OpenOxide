@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use app::actions::services::delete;
+use app::actions::services::{DeleteMode, UnreachableHosts, delete};
 use app::jobs::DeployService;
 use app::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, DeployMode, Deployment, DeploymentStatus, Project, Registry, Server,
@@ -617,8 +617,17 @@ async fn deleting_a_pinned_service_clears_its_worker_too(_app: Application) -> l
     .await?;
     f.cluster.deployed.set(true);
     let source = format!("/opt/openoxide/apps/{}", f.service.id);
-    let warnings = answering(&f, delete(f.service.clone(), false)).await??;
-    assert_eq!(warnings, Ok(Vec::new()));
+    let warnings = answering(
+        &f,
+        delete(
+            f.service.clone(),
+            false,
+            DeleteMode::HostCleanup,
+            &mut UnreachableHosts::default(),
+        ),
+    )
+    .await??;
+    assert_eq!(warnings.expect("deleted").warnings, Vec::<String>::new());
 
     let (control, target) = (sent_to(&f.manager).await?, sent_to(&f.worker).await?);
     assert!(used(&control, &[r#""stack""#, r#""rm""#]), "{control:#?}");

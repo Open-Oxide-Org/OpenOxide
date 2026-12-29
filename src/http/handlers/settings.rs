@@ -6,7 +6,7 @@ use laravel::inertia::{self, Page, props};
 use laravel::model::update;
 use laravel::prelude::*;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::settings::{AuditedService, UpdatePassword, UpdateProfile};
 use crate::http::handlers::workspaces::WorkspaceSettings;
 use crate::models::{AVATAR_PATH, AuditChange, AuditLog, Project, Service, User, Workspace};
@@ -102,16 +102,10 @@ pub async fn update_profile(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "account.profile_updated",
-        "access",
-        "user",
-        Some(&form.name),
-        Some(&format!("Updated profile email to {}", form.email)),
-        AuditChange::between(&before, &user).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "account.profile_updated", (AuditResource::User, &form.name))
+        .detail(&format!("Updated profile email to {}", form.email))
+        .changes(AuditChange::between(&before, &user).await)
+        .await;
 
     Ok(Redirect::back().with("status", "Profile updated."))
 }
@@ -124,16 +118,10 @@ pub async fn update_password(
     auth.update_password(&form.password).await?;
     let updated = User::find_or_fail(user.id).await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "account.password_changed",
-        "access",
-        "user",
-        Some(&user.email),
-        Some("Password updated via Settings"),
-        AuditChange::between(&user, &updated).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "account.password_changed", (AuditResource::User, &user.email))
+        .detail("Password updated via Settings")
+        .changes(AuditChange::between(&user, &updated).await)
+        .await;
 
     Ok(Redirect::back().with("status", "Password updated."))
 }

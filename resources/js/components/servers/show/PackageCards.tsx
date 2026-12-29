@@ -1,11 +1,10 @@
-import { Check, Download, Loader2, RotateCw, ScrollText, X } from 'lucide-react';
+import { Check, Download, Loader2, RotateCw, X } from 'lucide-react';
 import { type ReactNode, useEffect, useRef } from 'react';
 import { revealScrollbar } from '../../../lib/revealScrollbar';
 import { cn } from '../../../lib/utils';
-import { LOG_SURFACE } from '../../services/LogViewer';
 import { Button } from '../../ui/button';
 import { familyOf, PackageIcon } from './packageFamily';
-import { type InstallFailure, type InstallState, isErrorLine } from './packageInstall';
+import type { InstallState } from './packageInstall';
 import type { PackageCandidate } from './packageSearch';
 
 export const cardId = (index: number) => `package-card-${index}`;
@@ -16,7 +15,6 @@ interface CardActions {
     onPick: (name: string) => void;
     onInstall: (name: string) => void;
     onDismiss: (name: string) => void;
-    onOpenLog: (failure: InstallFailure) => void;
 }
 
 export function PackageCards({
@@ -99,7 +97,6 @@ function PackageCard({
     onPick,
     onInstall,
     onDismiss,
-    onOpenLog,
 }: CardActions & {
     id: string;
     entry: PackageCandidate;
@@ -109,7 +106,6 @@ function PackageCard({
 }) {
     const { name } = entry;
     const failure = state.kind === 'failed' ? state.failure : null;
-    const line = state.kind === 'installing' ? state.line : undefined;
 
     return (
         <div
@@ -125,7 +121,7 @@ function PackageCard({
             className={cn(
                 'flex min-w-0 cursor-pointer flex-col gap-2.5 rounded-lg border border-border bg-card p-3.5 transition-[border-color,background-color,box-shadow] duration-200 hover:border-foreground/25',
                 state.kind === 'installing' && 'border-success-border hover:border-success-border',
-                failure && 'border-destructive/35 hover:border-destructive/50 @lg:col-span-2',
+                failure && 'border-destructive/35 hover:border-destructive/50',
                 highlighted && 'border-foreground/40 bg-accent',
                 selected && 'ring-1 ring-foreground/35 ring-inset',
             )}
@@ -174,18 +170,17 @@ function PackageCard({
                 </span>
             </div>
             {failure ? (
-                <FailureDetail failure={failure} busy={busy} onOpenLog={onOpenLog} />
+                <p
+                    role="gridcell"
+                    title={failure.reason}
+                    className="line-clamp-2 text-xs/5 break-words text-destructive"
+                >
+                    {failure.reason}
+                </p>
             ) : (
-                (line || entry.summary) && (
-                    <p
-                        role="gridcell"
-                        title={line ?? entry.summary}
-                        className={cn(
-                            'text-xs/5 text-muted-foreground',
-                            line ? 'truncate font-mono text-[11px]/5' : 'line-clamp-2',
-                        )}
-                    >
-                        {line ?? entry.summary}
+                entry.summary && (
+                    <p role="gridcell" title={entry.summary} className="line-clamp-2 text-xs/5 text-muted-foreground">
+                        {entry.summary}
                     </p>
                 )
             )}
@@ -230,42 +225,5 @@ function CardButton({
         >
             {children}
         </Button>
-    );
-}
-
-/** Why it failed and the end of the log, open without a click. It does not scroll: the list already does. */
-function FailureDetail({
-    failure,
-    busy,
-    onOpenLog,
-}: {
-    failure: InstallFailure;
-    busy: boolean;
-    onOpenLog: (failure: InstallFailure) => void;
-}) {
-    return (
-        <div role="gridcell" className="flex min-w-0 flex-col gap-2.5">
-            <p role="alert" className="text-xs/5 break-words text-destructive">
-                {failure.reason}
-            </p>
-            <div className={cn('overflow-hidden rounded-md border border-border', LOG_SURFACE)}>
-                <div className="flex h-8 items-center justify-between border-b border-border/70 pr-1 pl-3 text-[11px] text-muted-foreground">
-                    Last lines of the log
-                    {/* Opening another run's log would stop following the one in progress. */}
-                    <CardButton iconOnly label="Open full log" disabled={busy} onClick={() => onOpenLog(failure)}>
-                        <ScrollText />
-                    </CardButton>
-                </div>
-                <pre className="px-3 py-2.5 font-mono text-[11px]/[1.125rem] break-words whitespace-pre-wrap text-muted-foreground">
-                    {failure.tail.length === 0
-                        ? 'This run left no output.'
-                        : failure.tail.map((line, index) => (
-                              <span key={index} className={cn('block', isErrorLine(line) && 'text-destructive')}>
-                                  {line}
-                              </span>
-                          ))}
-                </pre>
-            </div>
-        </div>
     );
 }

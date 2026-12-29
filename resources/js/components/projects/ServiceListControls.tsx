@@ -110,7 +110,7 @@ export function useStoredChoice<T extends string>(key: string, initial: T, allow
 
 const TYPE_ICON_CLASS = 'size-4 shrink-0 object-contain';
 
-const TYPE_ICONS: Record<string, ReactNode> = {
+export const TYPE_ICONS: Record<string, ReactNode> = {
     app: <Rocket className="size-4 shrink-0 text-muted-foreground" />,
     compose: <Layers className="size-4 shrink-0 text-muted-foreground" />,
     postgres: <PostgresqlIcon className={TYPE_ICON_CLASS} />,

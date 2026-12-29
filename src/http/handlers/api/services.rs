@@ -8,6 +8,7 @@ use laravel::validation::ValidRequest;
 
 use super::lookup;
 use crate::actions;
+use crate::actions::services::DeleteMode;
 use crate::actions::services::NewService;
 use crate::http::dto::api::services::{CreateServiceOptions, ListServicesQuery, ServiceResource};
 use crate::http::dto::errors::ApiError;
@@ -108,10 +109,15 @@ pub async fn destroy(
     let service = lookup::service(&user, id).await?;
     user.authorize(ServicePolicy::delete, &service).await?;
 
-    match actions::services::destroy(&user, service, q.remove_volumes.unwrap_or(false)).await? {
-        Ok(warnings) if warnings.is_empty() => Ok(StatusCode::NO_CONTENT.into_response()),
-        Ok(warnings) => Ok(Json(serde_json::json!({ "warnings": warnings })).into_response()),
-        Err(reason) => Err(ApiError::response(StatusCode::CONFLICT, "delete_failed", reason)),
+    let mode = DeleteMode::from_force(q.force.unwrap_or(false));
+    match actions::services::destroy(&user, service, q.remove_volumes.unwrap_or(false), mode).await? {
+        Ok(deleted) if deleted.warnings.is_empty() => Ok(StatusCode::NO_CONTENT.into_response()),
+        Ok(deleted) => Ok(Json(serde_json::json!({ "warnings": deleted.warnings })).into_response()),
+        Err(refusal) => Err(ApiError::response(
+            StatusCode::CONFLICT,
+            refusal.code(),
+            refusal.to_string(),
+        )),
     }
 }
 

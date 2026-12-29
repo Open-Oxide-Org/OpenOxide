@@ -150,10 +150,6 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn agent_online(&self) -> bool {
-        self.agent_status == AgentStatus::Connected
-    }
-
     /// What people are shown. `status` also covers SSH, which may still reach a host whose agent is
     /// gone; a server that relies on an agent reads as offline until it is back.
     pub fn shown_status(&self) -> ServerStatus {

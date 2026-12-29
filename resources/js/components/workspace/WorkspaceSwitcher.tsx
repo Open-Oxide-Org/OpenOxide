@@ -1,6 +1,7 @@
 import { router, usePage } from '@inertiajs/react';
 import { Check, ChevronsUpDown, Pencil, Plus, Search, Star, Trash2 } from 'lucide-react';
 import { type ComponentProps, useState } from 'react';
+import { AVATAR_RING } from '../../lib/avatarRing';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import type { SharedWorkspaces, WorkspaceSummary } from '../../types/workspace';
@@ -99,13 +100,16 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
                 <DropdownMenuTrigger
                     aria-label={`Workspace: ${active.name}`}
                     title={collapsed ? active.name : undefined}
-                    className={`group/trigger flex h-8 cursor-pointer items-center gap-2 rounded-lg p-0.5 text-left outline-none transition-colors hover:bg-sidebar-accent/50 focus-visible:ring-2 focus-visible:ring-ring/40 data-popup-open:bg-sidebar-accent ${collapsed ? '' : 'w-full pr-2'}`}
+                    className={`group/trigger flex h-8 cursor-pointer items-center gap-2.5 rounded-lg p-0.5 text-left outline-none transition-colors hover:bg-sidebar-accent/50 focus-visible:ring-2 focus-visible:ring-ring/40 data-popup-open:bg-sidebar-accent ${collapsed ? 'w-8 justify-center' : 'w-full px-1.5'}`}
                 >
                     <WorkspaceBadge
                         name={active.name}
                         id={active.id}
                         photoUrl={active.photo_url}
-                        className="size-7 text-xs"
+                        className={cn(
+                            AVATAR_RING,
+                            'size-5 object-cover text-[10px] group-hover/trigger:outline-foreground/35 group-data-popup-open/trigger:outline-foreground/35',
+                        )}
                     />
                     {!collapsed && (
                         <>
@@ -148,13 +152,13 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
                                 <div key={workspace.id} className="group/row relative">
                                     <DropdownMenuItem
                                         onClick={() => switchTo(workspace.id)}
-                                        className={`gap-2.5 py-1.5 pr-[88px] group-hover/row:bg-accent/70 ${isActive ? 'bg-accent/50' : ''}`}
+                                        className={`gap-3 py-1.5 pr-[88px] pl-3 group-hover/row:bg-accent/70 ${isActive ? 'bg-accent/50' : ''}`}
                                     >
                                         <WorkspaceBadge
                                             name={workspace.name}
                                             id={workspace.id}
                                             photoUrl={workspace.photo_url}
-                                            className="size-6 rounded-md text-[11px]"
+                                            className={cn(AVATAR_RING, 'size-5 object-cover text-[10px]')}
                                         />
                                         <span className="min-w-0 flex-1">
                                             <span className="flex items-center gap-1.5">
@@ -213,9 +217,9 @@ export function WorkspaceSwitcher({ collapsed = false, onNavigate }: { collapsed
                     <div className="p-1.5">
                         <DropdownMenuItem
                             onClick={() => setCreating(true)}
-                            className="gap-2.5 py-1.5 text-[13px] text-muted-foreground"
+                            className="gap-3 py-1.5 pl-3 text-[13px] text-muted-foreground"
                         >
-                            <span className="flex size-6 items-center justify-center rounded-md border border-dashed border-border">
+                            <span className="flex size-5 items-center justify-center rounded-full outline outline-offset-2 outline-foreground/25 outline-dashed">
                                 <Plus className="size-3.5" />
                             </span>
                             New workspace

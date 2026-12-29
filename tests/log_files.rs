@@ -136,7 +136,14 @@ async fn deleting_a_service_removes_its_log_files(_app: Application) -> laravel:
     log_files::write(&path, "ok\n").await?;
     update!(Deployment::query().filter(Deployment::id.eq(deployment.id)) { log_path: Some(path.as_str()) }).await?;
 
-    app::actions::services::delete(service, false).await?.expect("deleted");
+    app::actions::services::delete(
+        service,
+        false,
+        app::actions::services::DeleteMode::HostCleanup,
+        &mut Default::default(),
+    )
+    .await?
+    .expect("deleted");
 
     assert!(Deployment::find(deployment.id).await?.is_none());
     assert!(!exists(&path).await);

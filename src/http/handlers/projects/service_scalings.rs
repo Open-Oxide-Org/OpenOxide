@@ -105,16 +105,9 @@ pub(crate) async fn scale(user: &User, service_id: u64, replicas: u64) -> larave
         replicas: replicas as i32,
     })
     .await?;
-    AuditRecorded::emit_changed(
-        user,
-        "service.scaled",
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-        AuditChange::between(&before, &service).await,
-    )
-    .await;
+    AuditRecorded::on(user, "service.scaled", &service)
+        .changes(AuditChange::between(&before, &service).await)
+        .await;
 
     Ok(converged)
 }

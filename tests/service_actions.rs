@@ -175,7 +175,9 @@ async fn backup_rules_and_service_delete_audit_once(_app: Application) -> larave
     assert!(services::restart(&user, service.id).await.is_err());
     assert_eq!(audited("service.restarted").await?, 0);
 
-    services::destroy(&user, service, false).await?.expect("deleted");
+    services::destroy(&user, service, false, services::DeleteMode::HostCleanup)
+        .await?
+        .expect("deleted");
     for action in [
         "service.backup_created",
         "service.backup_paused",

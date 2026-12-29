@@ -4,6 +4,7 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::Serialize;
 
+use crate::http::dto::deletion::{UNREACHABLE_DELETE, UnreachableDelete};
 use crate::http::handlers::notifications::unread_count;
 use crate::http::handlers::workspaces::WorkspaceSettings;
 use crate::models::{User, Workspace, WorkspaceMember, WorkspaceRole};
@@ -62,6 +63,9 @@ impl inertia::Middleware for HandleInertiaRequests {
             status => request.session().ok().and_then(|session| session.get::<String>("status")),
             // A server whose delete was refused, so the page can offer to force it.
             blockedServer => request.session().ok().and_then(|session| session.get::<u64>("blocked_server")),
+            // A delete refused because the server is unreachable, so the page can offer to force it.
+            unreachableDelete => request.session().ok()
+                .and_then(|session| session.get::<UnreachableDelete>(UNREACHABLE_DELETE)),
         })
     }
 

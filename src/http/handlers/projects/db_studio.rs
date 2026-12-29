@@ -106,15 +106,7 @@ impl Session {
 
     /// Recorded before the statement runs: a write can take effect and still fail to report back.
     pub(super) async fn record_write(&self, user: &User) {
-        AuditRecorded::emit(
-            user,
-            "service.database_written",
-            "deployments",
-            "service",
-            Some(&self.service.name),
-            None,
-        )
-        .await;
+        AuditRecorded::on(user, "service.database_written", &self.service).await;
     }
 
     pub(super) async fn run(&mut self, request: &StudioQueryRequest) -> laravel::Result<StudioQueryResult> {

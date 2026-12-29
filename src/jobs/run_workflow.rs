@@ -88,15 +88,9 @@ impl RunWorkflow {
         };
         let workflow = Workflow::query().find_or_fail(run.workflow_id).await?;
         let user = User::query().find_or_fail(workflow.user_id).await?;
-        AuditRecorded::emit(
-            &user,
-            "workflow.executed",
-            "deployments",
-            "workflow",
-            Some(&workflow.name),
-            Some(&format!("{status:?}").to_lowercase()),
-        )
-        .await;
+        AuditRecorded::on(&user, "workflow.executed", &workflow)
+            .detail(&format!("{status:?}").to_lowercase())
+            .await;
         if status == WorkflowRunStatus::Failed {
             announce_failure(&workflow, run.id).await;
         }

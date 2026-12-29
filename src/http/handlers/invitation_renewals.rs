@@ -1,6 +1,6 @@
 use laravel::prelude::*;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::handlers::workspace_invitations;
 use crate::models::{AuditChange, User, Workspace};
 
@@ -10,15 +10,12 @@ pub async fn store(Authenticated(user): Authenticated<User>, Params(id): Params<
     let before = workspace_invitations::managed(&active, id).await?;
     let invitation = before.clone().renew().await?;
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         &user,
         "workspace.invitation_renewed",
-        "access",
-        "workspace",
-        Some(&invitation.email),
-        None,
-        AuditChange::between(&before, &invitation).await,
+        (AuditResource::Workspace, &invitation.email),
     )
+    .changes(AuditChange::between(&before, &invitation).await)
     .await;
 
     Ok(Redirect::back().with("status", "Invitation renewed."))

@@ -8,7 +8,7 @@ use laravel::validation::invalid;
 
 use crate::actions::servers::Conflict;
 use crate::actions::ssh_keys::selectable_key;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::git_providers::{SaveGitProvider, TestGitProviderInput, UpdateGitProvider};
 use crate::models::{AuditChange, GitProvider, GitProviderPolicy, Scope, Service, User, Workspace};
@@ -48,7 +48,7 @@ pub(crate) fn ensure_enabled(kind: &str) -> laravel::Result<()> {
 }
 
 async fn audit(user: &User, action: &str, name: &str) {
-    AuditRecorded::emit(user, action, "infrastructure", "git_provider", Some(name), None).await;
+    AuditRecorded::on(user, action, (AuditResource::GitProvider, &name)).await;
 }
 
 pub async fn create(user: &User, form: &SaveGitProvider) -> laravel::Result<GitProvider> {
@@ -221,16 +221,9 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        user,
-        "git_provider.updated",
-        "infrastructure",
-        "git_provider",
-        Some(&name),
-        None,
-        AuditChange::between(&before, &git_provider).await,
-    )
-    .await;
+    AuditRecorded::on(user, "git_provider.updated", (AuditResource::GitProvider, &name))
+        .changes(AuditChange::between(&before, &git_provider).await)
+        .await;
 
     Ok(git_provider)
 }

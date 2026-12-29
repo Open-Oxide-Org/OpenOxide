@@ -10,8 +10,8 @@ use std::future::Future;
 
 use crate::events::AuditRecorded;
 use crate::http::dto::files::{DirectoryListing, FileChanged, FilePathQuery, StoreEntry, file_error};
+use crate::http::handlers::file_manager::{self, FileTarget};
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::server::file_policy::{EntryName, RemotePath};
 use crate::services::server::files::{self, FileError};
 
 pub async fn index(
@@ -21,11 +21,7 @@ pub async fn index(
 ) -> laravel::Result<Json<DirectoryListing>> {
     user.authorize(ServerPolicy::administer, &server).await?;
 
-    let path = RemotePath::parse(query.file_path.as_deref().unwrap_or("/")).map_err(file_error)?;
-    let executor = files::connect(&server).await.map_err(file_error)?;
-    let listing = files::list(&executor, &path).await.map_err(file_error)?;
-
-    Ok(Json(listing.into()))
+    file_manager::list(server, query.file_path).await
 }
 
 pub async fn store(
@@ -35,19 +31,7 @@ pub async fn store(
 ) -> laravel::Result<Json<FileChanged>> {
     user.authorize(ServerPolicy::administer, &server).await?;
 
-    let directory = RemotePath::parse(&form.directory_path).map_err(file_error)?;
-    let name = EntryName::parse(&form.file_name).map_err(file_error)?;
-    let path = directory.join(&name).as_str().to_owned();
-    change(
-        user,
-        server,
-        "server.file_created",
-        path.clone(),
-        |executor| async move { files::create_file(&executor, &directory, &name).await },
-    )
-    .await?;
-
-    Ok(Json(FileChanged { path }))
+    file_manager::create_file(user, server, "server.file_created", form).await
 }
 
 pub async fn destroy(
@@ -57,51 +41,39 @@ pub async fn destroy(
 ) -> laravel::Result<Json<FileChanged>> {
     user.authorize(ServerPolicy::administer, &server).await?;
 
-    let target = RemotePath::parse(query.file_path.as_deref().unwrap_or_default()).map_err(file_error)?;
-    target.ensure_removable().map_err(file_error)?;
-    let path = target.as_str().to_owned();
-    change(
-        user,
-        server,
-        "server.file_deleted",
-        path.clone(),
-        |executor| async move { files::remove(&executor, &target).await },
-    )
-    .await?;
-
-    Ok(Json(FileChanged { path }))
+    file_manager::destroy(user, server, "server.file_deleted", query.file_path).await
 }
 
-/// Runs one change and records it, whether or not the host carried it out.
-pub(super) async fn change<T, F>(
-    user: User,
-    server: Server,
-    action: &str,
-    detail: String,
-    operation: impl FnOnce(CommandExecutor) -> F,
-) -> laravel::Result<T>
-where
-    T: Send + 'static,
-    F: Future<Output = Result<T, FileError>> + Send + 'static,
-{
-    let executor = files::connect(&server).await.map_err(file_error)?;
-    // Spawned so leaving the page does not abandon a change halfway.
-    let outcome = task::spawn(operation(executor)).await?;
+impl FileTarget for Server {
+    type Fs = CommandExecutor;
 
-    let detail = match &outcome {
-        Ok(_) => detail,
-        Err(error) => format!("{detail} (failed: {error})"),
-    };
-    let detail: String = detail.chars().take(500).collect();
-    AuditRecorded::emit(
-        &user,
-        action,
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(&detail),
-    )
-    .await;
+    async fn open(&self) -> laravel::Result<CommandExecutor> {
+        files::connect(self).await.map_err(file_error)
+    }
 
-    outcome.map_err(file_error)
+    fn error(error: FileError) -> laravel::Error {
+        file_error(error)
+    }
+
+    async fn change<T, F>(
+        self,
+        user: User,
+        action: &'static str,
+        detail: String,
+        operation: impl FnOnce(CommandExecutor) -> F + Send,
+    ) -> laravel::Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, FileError>> + Send + 'static,
+    {
+        let executor = self.open().await?;
+        // Spawned so leaving the page does not abandon a change halfway.
+        let outcome = task::spawn(operation(executor)).await?;
+
+        AuditRecorded::on(&user, action, &self)
+            .outcome(detail, outcome.as_ref().err())
+            .await;
+
+        outcome.map_err(file_error)
+    }
 }

@@ -1,5 +1,5 @@
 import { Link } from '@inertiajs/react';
-import { Loader2, type LucideIcon, ServerOff } from 'lucide-react';
+import { Boxes, Cog, ExternalLink, Link2Off, Loader2, type LucideIcon, ServerOff } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { allOption, dotOption } from '../../../shared/OptionIcons';
 import { DotLabel } from '../../../ui/dot-label';
@@ -30,20 +30,31 @@ export const shortId = (id: string) => id.replace(/^sha256:/, '').slice(0, 12);
 export const isHashName = (name: string) => /^[0-9a-f]{64}$/.test(name);
 export const displayName = (name: string) => (isHashName(name) ? shortId(name) : name);
 
+export const OWNER_META: Record<DockerOwner['kind'], { label: string; filterLabel: string; icon: LucideIcon }> = {
+    service: { label: 'Service', filterLabel: 'Services', icon: Boxes },
+    system: { label: 'OpenOxide', filterLabel: 'OpenOxide', icon: Cog },
+    orphan: { label: 'Orphan', filterLabel: 'Orphan', icon: Link2Off },
+    external: { label: 'External', filterLabel: 'External', icon: ExternalLink },
+};
+
 export function OwnerName({ owner }: { owner: DockerOwner }) {
-    if (owner.kind === 'service') {
-        return (
-            <Link
-                href={`/services/${owner.id}`}
-                className="truncate hover:underline"
-                onClick={(event) => event.stopPropagation()}
-            >
-                {owner.name}
-            </Link>
-        );
-    }
-    const label = owner.kind === 'system' ? 'OpenOxide' : owner.kind === 'orphan' ? 'Orphan' : 'External';
-    return <span className="text-muted-foreground">{label}</span>;
+    const { label, icon: Icon } = OWNER_META[owner.kind];
+    return (
+        <span className="inline-flex max-w-full min-w-0 items-center gap-1.5">
+            <Icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            {owner.kind === 'service' ? (
+                <Link
+                    href={`/services/${owner.id}`}
+                    className="truncate hover:underline"
+                    onClick={(event) => event.stopPropagation()}
+                >
+                    {owner.name}
+                </Link>
+            ) : (
+                <span className="truncate text-muted-foreground">{label}</span>
+            )}
+        </span>
+    );
 }
 
 export function UsedBy({ names }: { names: string[] }) {

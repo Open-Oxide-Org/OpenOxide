@@ -88,16 +88,9 @@ pub async fn update(
     let before = get_or_default_settings(server.id).await?;
     let settings = upsert_settings(server.id, form.enabled, form.schedule.trim(), form.targets).await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "server.cleanup_settings_updated",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-        AuditChange::between(&before, &settings).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "server.cleanup_settings_updated", &server)
+        .changes(AuditChange::between(&before, &settings).await)
+        .await;
 
     Ok(Json(CleanupSettingsSaved { settings }))
 }

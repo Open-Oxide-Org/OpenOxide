@@ -4,11 +4,13 @@
 use laravel::auth::events::{LoggedIn, LoggedOut, LoginFailed, PasswordReset, PasswordResetLinkSent};
 use laravel::event::{Event, listener};
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::models::User;
 
 async fn record(user: &User, action: &str, metadata: Option<&str>) {
-    AuditRecorded::emit(user, action, "access", "user", Some(&user.email), metadata).await;
+    AuditRecorded::on(user, action, (AuditResource::User, &user.email))
+        .maybe_detail(metadata)
+        .await;
 }
 
 #[listener]

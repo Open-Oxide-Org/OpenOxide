@@ -90,6 +90,7 @@ csv = "1"
 cronexpr = "1"
 async-trait = "0.1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+notify = "8"
 tokio-tungstenite = "0.28"
 tokio-stream = "0.1"
 toml = "0.8"

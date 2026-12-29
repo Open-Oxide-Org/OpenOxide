@@ -40,13 +40,6 @@ unique_name_per_user!(
 
 #[laravel::input]
 #[validate(authenticated)]
-pub struct RunWorkflowInput {
-    /// Becomes `{{trigger.*}}` for the run.
-    pub payload: Option<Value>,
-}
-
-#[laravel::input]
-#[validate(authenticated)]
 pub struct CreateWorkflowFromTemplate {
     #[validate(required)]
     pub template: String,

@@ -25,6 +25,7 @@ import { echoEnabled } from '../../lib/reverb';
 import { useEventSource } from '../../hooks/useEventSource';
 import { copyText } from '../../lib/clipboard';
 import { toast } from '../../lib/toast';
+import { cn } from '../../lib/utils';
 import type { AgentCommandRun, AgentMetrics, AgentOverview, AgentStatus, CommandKind } from '../../types/agent';
 import { formatBytes, formatMemoryPair } from '../shared/serviceStats';
 import { Button } from '../ui/button';
@@ -270,6 +271,7 @@ export function AgentPanel({ server, onClose }: { server: { id: number; name: st
     const [overview, setOverview] = useState<AgentOverview | null>(null);
     const [fetchedMetrics, setMetrics] = useState<AgentMetrics | null>(null);
     const [loading, setLoading] = useState(false);
+    const [upgrading, setUpgrading] = useState(false);
     const serverId = server?.id;
     const { metricsFor, feeds } = useLiveServerMetrics([serverId]);
     const metrics = metricsFor(serverId) ?? fetchedMetrics;
@@ -391,15 +393,22 @@ export function AgentPanel({ server, onClose }: { server: { id: number; name: st
                                         type="button"
                                         size="sm"
                                         variant="outline"
+                                        disabled={upgrading}
                                         onClick={() =>
                                             router.post(
                                                 `/servers/${server?.id}/agent/upgrades`,
                                                 {},
-                                                { preserveScroll: true },
+                                                {
+                                                    preserveScroll: true,
+                                                    onStart: () => setUpgrading(true),
+                                                    onFinish: () => setUpgrading(false),
+                                                    onError: (errors) =>
+                                                        toast.error(errors.agent ?? 'The update was not queued.'),
+                                                },
                                             )
                                         }
                                     >
-                                        <RefreshCw className="size-3.5" />
+                                        <RefreshCw className={cn('size-3.5', upgrading && 'animate-spin')} />
                                         Update
                                     </Button>
                                 </div>

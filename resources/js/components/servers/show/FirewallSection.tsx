@@ -1,12 +1,9 @@
 import {
     ArrowRightLeft,
-    Ban,
     Box,
-    Check,
     CodeXml,
     Copy,
     Cpu,
-    Gauge,
     Globe,
     Loader2,
     Lock,
@@ -30,11 +27,21 @@ import { cn } from '../../../lib/utils';
 import { FilterMenu, ToolbarButton, ToolbarSearch } from '../../ListKit';
 import { allOption, dotOption } from '../../shared/OptionIcons';
 import { Button } from '../../ui/button';
+import { DotLabel, type DotTone } from '../../ui/dot-label';
 import { DataTable, RowAction, TableEmpty, Td, Th, Tr } from '../../ui/table';
 import { useInspection } from '../ServerSections';
 import { type FirewallChange, FirewallDialogs, useFirewallChanges } from './FirewallControls';
 import { FirewallRuleSheet } from './FirewallRuleSheet';
-import { FirewalldZones, IptablesRules, RawRules, type ZoneRule } from './FirewallRules';
+import {
+    FirewalldZones,
+    IptablesRules,
+    PROTECTED_HINT,
+    PROTOCOL_TONE,
+    ProtectedMark,
+    ProtocolLabel,
+    RawRules,
+    type ZoneRule,
+} from './FirewallRules';
 import { parseFirewalld, parseIptables } from './firewallText';
 import { TablePane, TablePanes } from './TablePane';
 
@@ -52,7 +59,7 @@ interface ListeningSocket {
 interface FirewallReport {
     kind: 'ufw' | 'firewalld' | 'iptables' | 'none';
     active: boolean;
-    rules: { to: string; action: string; from: string; fingerprint: string | null }[];
+    rules: { to: string; action: string; from: string; fingerprint: string | null; protected?: boolean }[];
     lines: string[];
     zone_rules: ZoneRule[];
     listening: ListeningSocket[];
@@ -64,7 +71,6 @@ interface FirewallReport {
 interface ServerFacts {
     serverId: number;
     serverName: string;
-    sshPort: number;
     canAdminister: boolean;
     /** Where the page header takes this section's primary action. */
     headerSlot: HTMLElement | null;
@@ -73,11 +79,11 @@ interface ServerFacts {
 }
 
 const ACTIONS = {
-    allow: { icon: Check, className: 'text-success' },
-    deny: { icon: Ban, className: 'text-danger' },
-    reject: { icon: Ban, className: 'text-danger' },
-    limit: { icon: Gauge, className: 'text-warning' },
-} as const;
+    allow: 'success',
+    deny: 'danger',
+    reject: 'danger',
+    limit: 'warning',
+} as const satisfies Record<string, DotTone>;
 
 type Action = keyof typeof ACTIONS;
 type ActionFilter = 'all' | Action;
@@ -85,32 +91,45 @@ type ProtocolFilter = 'all' | 'tcp' | 'udp';
 
 const ACTION_OPTIONS = [
     allOption<ActionFilter>('all', 'Any action', Shield),
-    { ...dotOption('allow', 'Allow', 'success'), value: 'allow' as const },
-    { ...dotOption('deny', 'Deny', 'danger'), value: 'deny' as const },
-    { ...dotOption('reject', 'Reject', 'danger'), value: 'reject' as const },
-    { ...dotOption('limit', 'Limit', 'warning'), value: 'limit' as const },
+    { ...dotOption('allow', 'Allow', ACTIONS.allow), value: 'allow' as const },
+    { ...dotOption('deny', 'Deny', ACTIONS.deny), value: 'deny' as const },
+    { ...dotOption('reject', 'Reject', ACTIONS.reject), value: 'reject' as const },
+    { ...dotOption('limit', 'Limit', ACTIONS.limit), value: 'limit' as const },
 ];
 
 const PROTOCOL_OPTIONS = [
     allOption<ProtocolFilter>('all', 'Any protocol', ArrowRightLeft),
-    { ...dotOption('tcp', 'TCP', 'info'), value: 'tcp' as const },
-    { ...dotOption('udp', 'UDP', 'muted'), value: 'udp' as const },
+    { ...dotOption('tcp', 'TCP', PROTOCOL_TONE.tcp), value: 'tcp' as const },
+    { ...dotOption('udp', 'UDP', PROTOCOL_TONE.udp), value: 'udp' as const },
 ];
 
+/** Why a protected port is open, for a rule added without a comment. */
+function protectedPurpose(port: string, protocol: 'tcp' | 'udp' | 'any', sshPorts: number[]) {
+    if (!/^\d+$/.test(port)) return '';
+    if (protocol === 'any') return sshPorts.includes(Number(port)) ? 'SSH' : '';
+    if (port === '7946') return 'Docker Swarm discovery';
+    if (protocol === 'tcp') return port === '2377' ? 'Docker Swarm management' : 'SSH';
+    return port === '4789' ? 'Docker Swarm overlay (VXLAN)' : 'OpenOxide agent (iroh UDP)';
+}
+
 /** Splits ufw's `80,443/tcp (v6)` target, and the `# note` it appends to the source. */
-function parseRule(rule: FirewallReport['rules'][number]) {
+function parseRule(rule: FirewallReport['rules'][number], sshPorts: number[]) {
     const target = /^([\d,:]+)(?:\/(tcp|udp))?(?=\s|$)(.*)$/.exec(rule.to);
     const [from, ...comment] = rule.from.split('# ');
     const verb = rule.action.split(' ')[0].toLowerCase();
+    const port = target ? `${target[1]}${target[3]}` : rule.to;
+    const protocol = (target?.[2] ?? 'any') as 'tcp' | 'udp' | 'any';
+    const fallback = rule.protected ? protectedPurpose(target?.[1] ?? '', protocol, sshPorts) : '';
 
     return {
-        port: target ? `${target[1]}${target[3]}` : rule.to,
-        protocol: (target?.[2] ?? 'any') as 'tcp' | 'udp' | 'any',
+        port,
+        protocol,
         verb: verb in ACTIONS ? (verb as Action) : null,
         action: rule.action,
         source: from.trim(),
-        comment: comment.join('# ').trim(),
+        comment: comment.join('# ').trim() || fallback,
         fingerprint: rule.fingerprint,
+        protected: rule.protected ?? false,
     };
 }
 
@@ -170,7 +189,15 @@ export function FirewallSection({ active, ...server }: ServerFacts & { active: b
         );
     }
 
-    return <FirewallView server={server} report={result.report} loading={loading} onReload={reload} />;
+    return (
+        <FirewallView
+            // A hidden tab stays mounted and must leave the shared page header alone.
+            server={active ? server : { ...server, headerSlot: null }}
+            report={result.report}
+            loading={loading}
+            onReload={reload}
+        />
+    );
 }
 
 function FirewallView({
@@ -204,7 +231,7 @@ function FirewallView({
 
     const query = search.trim().toLowerCase();
     const matches = (...values: (string | number)[]) => values.join(' ').toLowerCase().includes(query);
-    const rules = report.rules.map(parseRule);
+    const rules = report.rules.map((rule) => parseRule(rule, report.ssh_ports));
     const exposed = report.listening.filter((socket) => !isLoopback(socket.address)).length;
     const ufw = report.kind === 'ufw';
     const zones = report.kind === 'firewalld' ? parseFirewalld(report.lines) : null;
@@ -257,18 +284,37 @@ function FirewallView({
     return (
         // The negative margin leaves room for focus rings inside the scroll box.
         <div className="@container -m-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-1">
-            {canAdd &&
+            {controls &&
                 server.headerSlot &&
                 createPortal(
-                    <Button
-                        type="button"
-                        className="h-9 gap-1.5 px-3.5 text-xs font-semibold"
-                        disabled={changes.processing}
-                        onClick={() => setAdding(true)}
-                    >
-                        <Plus className="size-3.5" />
-                        New rule
-                    </Button>,
+                    <>
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="icon"
+                            aria-label={report.active ? 'Disable firewall' : 'Enable firewall'}
+                            title={report.active ? 'Disable firewall' : 'Enable firewall'}
+                            disabled={changes.processing}
+                            onClick={() => setPending({ kind: 'toggle', enabled: !report.active })}
+                        >
+                            {changes.processing ? (
+                                <Loader2 className="size-4 animate-spin" />
+                            ) : (
+                                <Power className="size-4" />
+                            )}
+                        </Button>
+                        {canAdd && (
+                            <Button
+                                type="button"
+                                className="h-9 gap-1.5 px-3.5 text-xs font-semibold"
+                                disabled={changes.processing}
+                                onClick={() => setAdding(true)}
+                            >
+                                <Plus className="size-3.5" />
+                                New rule
+                            </Button>
+                        )}
+                    </>,
                     server.headerSlot,
                 )}
 
@@ -295,15 +341,6 @@ function FirewallView({
                                     aria-pressed={showRaw}
                                     className={cn(showRaw && 'bg-muted hover:bg-muted [&>svg]:text-foreground')}
                                     onClick={() => setShowRaw(!showRaw)}
-                                />
-                            )}
-                            {controls && (
-                                <IconButton
-                                    icon={changes.processing ? Loader2 : Power}
-                                    label={report.active ? 'Disable firewall' : 'Enable firewall'}
-                                    spinning={changes.processing}
-                                    disabled={changes.processing}
-                                    onClick={() => setPending({ kind: 'toggle', enabled: !report.active })}
                                 />
                             )}
                             <IconButton
@@ -426,7 +463,6 @@ function FirewallView({
                         open={adding}
                         onClose={() => setAdding(false)}
                         kind={managed}
-                        sshPort={report.ssh_ports[0] ?? server.sshPort}
                         changes={changes}
                     />
                     <FirewallDialogs
@@ -497,8 +533,6 @@ function RulesTable({
             }
         >
             {rules.map((rule, index) => {
-                const style = rule.verb ? ACTIONS[rule.verb] : null;
-                const ActionIcon = style?.icon ?? Shield;
                 const SourceIcon = rule.source.startsWith('Anywhere') ? Globe : Network;
 
                 return (
@@ -508,13 +542,15 @@ function RulesTable({
                             {rule.protocol !== 'any' && (
                                 <span className="text-muted-foreground @md:hidden">/{rule.protocol}</span>
                             )}
+                            {rule.protected && <ProtectedMark />}
                         </Td>
                         <Td mono muted height={44} className="@max-md:hidden">
-                            {rule.protocol === 'any' ? 'Any' : rule.protocol.toUpperCase()}
+                            {rule.protocol === 'any' ? 'Any' : <ProtocolLabel protocol={rule.protocol} />}
                         </Td>
                         <Td height={44}>
-                            <ActionIcon aria-hidden className={cn('size-3.5 shrink-0', style?.className)} />
-                            <span className="truncate text-xs">{rule.action}</span>
+                            <DotLabel tone={rule.verb ? ACTIONS[rule.verb] : 'muted'} className="text-xs">
+                                {rule.action}
+                            </DotLabel>
                         </Td>
                         <Td mono muted height={44}>
                             <SourceIcon aria-hidden className="size-3.5 shrink-0" />
@@ -528,6 +564,8 @@ function RulesTable({
                                 {rule.fingerprint && (
                                     <RowAction
                                         danger
+                                        disabled={rule.protected}
+                                        title={rule.protected ? PROTECTED_HINT : undefined}
                                         label={`Delete ${rule.action.toLowerCase()} ${rule.port}`}
                                         onClick={() =>
                                             onRemove(
@@ -669,7 +707,7 @@ function ListeningTable({
                             <span className="text-muted-foreground @lg:hidden">/{socket.protocol}</span>
                         </Td>
                         <Td mono muted height={44} className="@max-lg:hidden">
-                            {socket.protocol.toUpperCase()}
+                            <ProtocolLabel protocol={socket.protocol} />
                         </Td>
                         <Td mono muted height={44}>
                             <span className="truncate" title={socket.address}>

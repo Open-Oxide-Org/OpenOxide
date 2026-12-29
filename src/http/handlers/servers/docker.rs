@@ -29,9 +29,9 @@ use laravel::http::middleware::{Throttle, Timeout};
 use laravel::prelude::*;
 
 use crate::events::AuditRecorded;
-use crate::http::dto::docker::{DockerChanged, docker_error};
+use crate::http::dto::docker::{DockerChanged, PrunableResource, PrunePreview, PruneResult, RunPrune, docker_error};
 use crate::models::{Server, ServerPolicy, User};
-use crate::services::server::docker::DockerFailure;
+use crate::services::server::docker::{DockerFailure, prune};
 
 /// Every Docker route, registered inside the signed-in web group.
 pub fn routes(route: &mut Router) {
@@ -156,20 +156,7 @@ pub(super) async fn administered(user: &User, server_id: u64) -> laravel::Result
 
 /// Records a change, whether or not the host carried it out.
 pub(super) async fn record(user: &User, server: &Server, action: &str, subject: &str, error: Option<String>) {
-    let detail = match error {
-        Some(error) => format!("{subject} (failed: {error})"),
-        None => subject.to_string(),
-    };
-    let detail: String = detail.chars().take(500).collect();
-    AuditRecorded::emit(
-        user,
-        action,
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(&detail),
-    )
-    .await;
+    AuditRecorded::on(user, action, server).outcome(subject, error).await;
 }
 
 /// Runs a change detached, records how it went and answers with its message. `change` yields the
@@ -186,6 +173,32 @@ pub(super) async fn audited(
         record(&user, &server, action, &subject, error).await;
         let message = changed.map_err(docker_error)?;
         Ok(Json(DockerChanged { message }))
+    })
+    .await?
+}
+
+async fn preview_prune(user: &User, server_id: u64, resource: PrunableResource) -> laravel::Result<Json<PrunePreview>> {
+    let server = administered(user, server_id).await?;
+    let preview = prune::preview(&server, resource).await;
+    Ok(Json(preview.map_err(docker_error)?))
+}
+
+async fn run_prune(
+    user: User,
+    server_id: u64,
+    resource: PrunableResource,
+    action: &'static str,
+    form: RunPrune,
+) -> laravel::Result<Json<PruneResult>> {
+    let server = administered(&user, server_id).await?;
+    detached(async move {
+        let pruned = prune::run(&server, resource, &form.ids).await;
+        let (subject, error) = match &pruned {
+            Ok(result) => (result.summary(), None),
+            Err(failure) => (form.ids.join(", "), Some(failure.to_string())),
+        };
+        record(&user, &server, action, &subject, error).await;
+        Ok(Json(pruned.map_err(docker_error)?))
     })
     .await?
 }

@@ -309,6 +309,6 @@ async fn operate_noting(
         ContainerOperation::Stop => "service.stopped",
         ContainerOperation::Restart => "service.restarted",
     };
-    AuditRecorded::emit(user, action, "deployments", "service", Some(&service.name), notice).await;
+    AuditRecorded::on(user, action, &service).maybe_detail(notice).await;
     Ok((service, notice))
 }
