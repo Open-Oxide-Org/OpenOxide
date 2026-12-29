@@ -42,6 +42,11 @@ pub struct Agent {
     #[env("OPENOXIDE_IROH_BIND")]
     pub iroh_bind: Option<String>,
 
+    /// The bind address of releases up to v0.1.24. A dashboard update keeps the old `.env` and
+    /// Compose file, so without it an upgraded panel would stop listening.
+    #[env("OPENOXIDE_TUNNEL_LISTEN")]
+    pub legacy_tunnel_listen: Option<String>,
+
     /// `host:port` hosts are told to dial when it differs from the public host + listen port.
     #[env("OPENOXIDE_IROH_PUBLIC")]
     pub iroh_public: Option<String>,
@@ -64,4 +69,15 @@ pub struct Agent {
     /// How long finished agent commands are listed.
     #[env("OPENOXIDE_COMMAND_RETENTION_DAYS", default = 7)]
     pub command_retention_days: u32,
+}
+
+impl Agent {
+    /// The `ip:port` to listen on for hosts, if any.
+    pub fn listen_bind(&self) -> Option<&str> {
+        [&self.iroh_bind, &self.legacy_tunnel_listen]
+            .into_iter()
+            .filter_map(|bind| bind.as_deref())
+            .map(str::trim)
+            .find(|bind| !bind.is_empty())
+    }
 }

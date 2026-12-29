@@ -12,6 +12,7 @@ use crate::jobs::run_package_operation::resume_package_runs;
 use crate::jobs::setup_server::expire_stale_setups;
 use crate::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerStatus, SshKey};
 use crate::services::agent::{history, releases};
+use crate::services::server::host_tools;
 use crate::services::{agent, log_files, ssh_agent};
 
 const PENDING_COMMAND_TTL: u64 = 120;
@@ -59,14 +60,18 @@ impl UpdateAgent {
         .await?;
 
         if agent::update::available(server.id).await? {
-            return agent::update::apply(&server, &release)
+            agent::update::apply(&server, &release)
                 .await
-                .map_err(laravel::Error::msg);
+                .map_err(laravel::Error::msg)?;
+        } else if !self.update_over_ssh(&mut server).await? {
+            return Ok(());
         }
-        self.update_over_ssh(&mut server).await
+        EnsureHostTools { server_id: server.id }.dispatch().await?;
+        Ok(())
     }
 
-    async fn update_over_ssh(&self, server: &mut Server) -> laravel::Result<()> {
+    /// Whether the host was reached and now has the new build.
+    async fn update_over_ssh(&self, server: &mut Server) -> laravel::Result<bool> {
         let key_id = server
             .ssh_key_id
             .ok_or_else(|| laravel::abort_with(422, "Server has no SSH key"))?;
@@ -80,13 +85,44 @@ impl UpdateAgent {
                     agent_error: Some(format!("Agent update skipped: {error}"))
                 })
                 .await?;
-                return Ok(());
+                return Ok(false);
             }
         };
         ssh_agent::install(&session, server, None)
             .await
             .map_err(laravel::Error::msg)?;
-        Ok(())
+        Ok(true)
+    }
+}
+
+/// Installs the host tools an upgraded server lacks. Whatever cannot be installed is reported on
+/// the server, and nothing already running there is touched.
+#[derive(Queueable)]
+pub struct EnsureHostTools {
+    pub server_id: u64,
+}
+
+#[job(retry_for = 1.hours(), max_errors = 2, backoff = 1.minutes(), timeout = 25.minutes())]
+impl EnsureHostTools {
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        let ensure = host_tools::ensure(self.server_id);
+        match server_leases::holding(self.server_id, 1530, ensure).await? {
+            Some(warning) => {
+                let Some(warning) = warning? else {
+                    return Ok(());
+                };
+                update!(Server::query().filter(Server::id.eq(self.server_id)) {
+                    agent_error: Some(warning),
+                    updated_at: laravel::now(),
+                })
+                .await?;
+                Ok(())
+            }
+            None => {
+                attempt.release(2.minutes());
+                Ok(())
+            }
+        }
     }
 }
 

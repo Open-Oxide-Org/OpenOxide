@@ -404,14 +404,10 @@ fn preflight_script() -> String {
     let executor = CommandExecutor::Local(LocalExecutor::new());
     let cli = OsCli::new(&executor);
     let no_systemd = fail("openoxide-host needs systemd, which is not running on this server");
-    let no_git = fail("git is not installed; run Setup Server to install it");
 
     sh! {
         if !raw!(cli.dir("/run/systemd/system").exists()) {
             ir!(no_systemd);
-        }
-        if !raw!(cli.has_command("git")) {
-            ir!(no_git);
         }
     }
     .build_str()

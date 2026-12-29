@@ -71,11 +71,21 @@ pub async fn pair(server: &mut Server, endpoint_id: &str) -> laravel::Result<()>
     Ok(())
 }
 
+/// `servers.agent_protocol` of a host last linked over gRPC, which this panel no longer speaks.
+const GRPC_PROTOCOL: &str = "grpc";
+
+/// Whether the host still runs a build that cannot dial this panel, so only SSH can upgrade it.
+pub fn speaks_retired_protocol(server: &Server) -> bool {
+    server.agent_protocol == GRPC_PROTOCOL
+}
+
 /// Reads the database only, so jobs and web processes agree on whether an agent is alive.
 pub fn is_live(server: &Server) -> bool {
     let cutoff = stale_cutoff();
 
-    server.agent_status == AgentStatus::Connected && server.last_heartbeat_at.is_some_and(|at| at > cutoff)
+    !speaks_retired_protocol(server)
+        && server.agent_status == AgentStatus::Connected
+        && server.last_heartbeat_at.is_some_and(|at| at > cutoff)
 }
 
 /// Heartbeats older than this are considered missed.

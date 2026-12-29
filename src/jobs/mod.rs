@@ -26,8 +26,8 @@ pub mod sync_swarm;
 pub mod sync_wireguard;
 
 pub use agent::{
-    CheckAgentHeartbeat, PruneAgentCommands, PruneServerMetrics, ReconcileAgentVersions, RecoverAgent, RollUpMetrics,
-    UpdateAgent,
+    CheckAgentHeartbeat, EnsureHostTools, PruneAgentCommands, PruneServerMetrics, ReconcileAgentVersions, RecoverAgent,
+    RollUpMetrics, UpdateAgent,
 };
 pub use analytics::{PruneServiceAnalytics, SyncAccessLogs};
 pub use deploy_service::DeployService;

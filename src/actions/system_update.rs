@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use laravel::config::database::Source;
 use laravel::context::Context;
+use laravel::model::update;
 use os::OsCli;
 use os::docker::DockerCli;
 use os::docker::core::Mount;
@@ -15,12 +16,14 @@ use os::file::FileMode;
 use tokio::time::Instant;
 
 use crate::actions::server_leases;
+use crate::config::agent::Agent;
 use crate::config::timeouts::Timeouts;
 use crate::config::update::Update;
 use crate::events::{AuditRecorded, AuditResource};
-use crate::models::{AgentStatus, Deployment, DeploymentStatus, Server, SshKey, User};
+use crate::models::{AgentRelease, AgentStatus, Deployment, DeploymentStatus, Server, SshKey, User};
 use crate::services::agent::{self, releases};
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::host_tools;
 use crate::services::ssh_agent;
 use crate::services::swarm::stacks::PANEL_SERVICE;
 use crate::services::update::binary::{BinaryHost, Systemd};
@@ -35,6 +38,8 @@ const UPDATER: &str = "openoxide-update";
 const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 const PANEL_STORAGE: &str = "/app/storage";
 const OFFLINE_SKIPPED: &str = "The host is offline; skipped. It is updated after it reconnects.";
+const RETIRED_WITHOUT_KEY: &str = "This host runs an agent that cannot dial this release, and no SSH key is attached. Enroll it again with a new join token.";
+const NOT_DIALED_BACK: &str = "openoxide-host was reinstalled but has not dialed back. Open the agent's UDP port (7443) on the panel, or keep the iroh relay enabled.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -507,6 +512,25 @@ async fn drive_host(store: &Store, run: &mut Run) -> Result<std::io::Result<()>,
     })
 }
 
+/// The installer cannot wait for a host that was not linked before, so it is waited for here.
+async fn dialed_back(
+    server: &Server,
+    release: &AgentRelease,
+    version: String,
+) -> laravel::Result<(AgentState, Option<String>)> {
+    let wait = *laravel::config().section::<Agent>().recovery_wait;
+    if agent::wait_for_release(server.id, server.agent_connected_at, release, wait).await {
+        return Ok((AgentState::Updated, Some(version)));
+    }
+    // Until it dials in, the server is reached over SSH.
+    update!(Server::query().filter(Server::id.eq(server.id)) {
+        agent_status: AgentStatus::Unreachable,
+        updated_at: laravel::now(),
+    })
+    .await?;
+    Ok((AgentState::Failed, Some(NOT_DIALED_BACK.into())))
+}
+
 static FINISHING: AtomicBool = AtomicBool::new(false);
 
 /// Server-process tick: once the new panel is committed, updates the hosts that were connected.
@@ -547,6 +571,11 @@ pub async fn update_agents(store: &Store, root: &Path) -> laravel::Result<()> {
         let (state, detail) = update_agent(run.agents[index].server_id, root, reconnect_by)
             .await
             .unwrap_or_else(|error| (AgentState::Failed, Some(error.to_string())));
+        if matches!(state, AgentState::Updated | AgentState::Current)
+            && let Some(warning) = host_tools::warning(run.agents[index].server_id).await
+        {
+            run.note(format!("Warning: {}: {warning}", run.agents[index].name));
+        }
         run.agents[index].state = state;
         run.agents[index].detail = detail;
         store.save(&run)?;
@@ -589,7 +618,12 @@ async fn update_agent(
     reconnect_by: Instant,
 ) -> laravel::Result<(AgentState, Option<String>)> {
     let skipped = |reason: &str| Ok((AgentState::Skipped, Some(reason.to_string())));
-    if !wait_until_live(server_id, reconnect_by).await? {
+    let Some(server) = Server::find(server_id).await? else {
+        return skipped(OFFLINE_SKIPPED);
+    };
+    // A host from before the `iroh` link never comes back on its own, so it is not waited for.
+    let retired = agent::speaks_retired_protocol(&server);
+    if !retired && !wait_until_live(server_id, reconnect_by).await? {
         return skipped(OFFLINE_SKIPPED);
     }
     let server = Server::query().find_or_fail(server_id).await?;
@@ -603,7 +637,7 @@ async fn update_agent(
     let Some(release) = releases::latest_for(&arch).await? else {
         return skipped(&format!("No {arch} agent is published."));
     };
-    if releases::runs_release(server.agent_version.as_deref(), &release) {
+    if !retired && releases::runs_release(server.agent_version.as_deref(), &release) {
         return Ok((AgentState::Current, server.agent_version.clone()));
     }
     if server.agent_held_version.as_deref() == Some(release.version.as_str()) {
@@ -626,7 +660,10 @@ async fn update_agent(
         });
     }
     let Some(key_id) = server.ssh_key_id else {
-        return skipped("No SSH key is attached to install it with.");
+        return skipped(match retired {
+            true => RETIRED_WITHOUT_KEY,
+            false => "No SSH key is attached to install it with.",
+        });
     };
     let key = SshKey::query().find_or_fail(key_id).await?;
 
@@ -635,6 +672,7 @@ async fn update_agent(
         ssh_agent::install_until(&session, &server, None, Some(Instant::now() + limit)).await
     };
     Ok(match server_leases::holding(server.id, 900, install).await? {
+        Some(Ok(installed)) if retired => dialed_back(&server, &release, installed.version).await?,
         Some(Ok(installed)) => (AgentState::Updated, Some(installed.version)),
         Some(Err(error)) => (AgentState::Failed, Some(error)),
         None => (

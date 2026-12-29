@@ -88,10 +88,10 @@ fn unit_runs_the_installed_binary_with_the_env_file() {
 }
 
 #[test]
-fn preflight_requires_systemd_and_git_without_touching_the_host() {
+fn preflight_requires_only_systemd_without_touching_the_host() {
     let script = preflight_script();
     assert!(script.contains("/run/systemd/system"));
-    assert!(script.contains("command -v git"));
+    assert!(!script.contains("command -v git"));
     assert!(!script.contains("docker") && !script.contains("mkdir"));
 }
 

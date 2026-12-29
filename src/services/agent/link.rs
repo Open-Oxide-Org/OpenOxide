@@ -65,12 +65,7 @@ pub async fn maintain() -> laravel::Result<()> {
         return Ok(());
     }
     let section = laravel::config().section::<Agent>().clone();
-    let Some(bind) = section
-        .iroh_bind
-        .as_deref()
-        .map(str::trim)
-        .filter(|bind| !bind.is_empty())
-    else {
+    let Some(bind) = section.listen_bind() else {
         return Ok(());
     };
     if STARTING.swap(true, Ordering::SeqCst) {

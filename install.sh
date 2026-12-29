@@ -295,6 +295,77 @@ trap '[ -n "$err_cmd" ] || { err_line=$LINENO; err_cmd=$BASH_COMMAND; }' ERR
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required: $2"; }
 random() { openssl rand -hex "$1" 2>/dev/null || head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
+# Run privileged commands directly as root, through sudo otherwise.
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"
+    else need sudo "run as root or install sudo"; sudo "$@"; fi
+}
+
+in_container() { [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }
+
+os_id() { sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d "\"'"; }
+
+# get.docker.com rejects several distros the panel otherwise supports.
+install_engine() {
+    local pm=dnf
+    command -v dnf >/dev/null 2>&1 || pm=yum
+    case "$(os_id)" in
+        rocky|almalinux|ol)
+            as_root "$pm" install -y dnf-plugins-core \
+                && as_root "$pm" config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo \
+                && as_root "$pm" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin ;;
+        amzn|opencloudos) as_root "$pm" install -y docker ;;
+        alpine) as_root apk add --no-cache docker docker-cli-compose docker-cli-buildx && { as_root rc-update add docker default || true; } ;;
+        arch|archarm|manjaro) as_root pacman -S --noconfirm docker docker-compose docker-buildx ;;
+        opensuse*|sles) as_root zypper --non-interactive install docker docker-compose docker-buildx ;;
+        *) need curl "install curl"; echo "Downloading the Docker install script (get.docker.com)"; curl -fsSL https://get.docker.com | as_root sh ;;
+    esac
+}
+
+# Amazon Linux and OpenCloudOS package Docker without the Compose plugin.
+install_compose_plugin() {
+    case "$(os_id)" in amzn|opencloudos) ;; *) return 0 ;; esac
+    ! "${docker_cmd[@]}" compose version >/dev/null 2>&1 || return 0
+    need curl "install curl"
+    local bin=/usr/local/lib/docker/cli-plugins/docker-compose
+    echo "Downloading the docker compose plugin"
+    as_root mkdir -p "${bin%/*}" \
+        && as_root curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o "$bin.new" \
+        && as_root chmod 755 "$bin.new" && as_root mv "$bin.new" "$bin" \
+        || die "could not install the docker compose plugin: https://docs.docker.com/compose/install/linux/"
+}
+
+ensure_docker() {
+    [ "$(uname -s)" = Linux ] || command -v docker >/dev/null 2>&1 || die "install Docker Desktop first: https://docs.docker.com/get-docker/"
+    if ! command -v docker >/dev/null 2>&1; then
+        ! in_container || die "this is a container; run the installer on the host (VM or server) itself"
+        echo "Docker not found, installing it..."
+        install_engine || die "Docker installation failed: https://docs.docker.com/engine/install/"
+    fi
+    if ! docker info >/dev/null 2>&1 && ! as_root docker info >/dev/null 2>&1; then
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            as_root systemctl enable --now docker 3>&- 4>&- || true
+        else
+            as_root service docker start 3>&- 4>&- || true
+        fi
+        for _ in $(seq 1 15); do as_root docker info >/dev/null 2>&1 && break; sleep 1; done
+    fi
+    # Without access to the socket (not root, not in the docker group) fall back to sudo for every docker call.
+    if docker info >/dev/null 2>&1; then docker_cmd=(docker)
+    elif as_root docker info >/dev/null 2>&1; then docker_cmd=(sudo docker)
+    else die "cannot reach the Docker daemon (is it running?)"; fi
+    if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
+        warn "Docker from snap is not supported for server setup; replace it with Docker Engine (snap remove docker)."
+    fi
+    install_compose_plugin
+    "${docker_cmd[@]}" compose version || die "the docker compose plugin is missing: https://docs.docker.com/compose/install/linux/"
+    # Non-root users: join the docker group for future shells (this run keeps using sudo docker).
+    if [ "$(id -u)" -ne 0 ] && [ "${docker_cmd[0]}" = sudo ] && getent group docker >/dev/null 2>&1 && [[ " $(id -nG) " != *" docker "* ]]; then
+        as_root usermod -aG docker "${USER:-$(id -un)}" \
+            && note "Added ${USER:-$(id -un)} to the docker group (takes effect on next login)." || true
+    fi
+}
+
 # Keep in step with `HostTool` in crates/platform/src/utils/setup/tools.rs.
 nixpacks_version=1.41.0
 railpack_version=0.15.4
@@ -308,26 +379,53 @@ download_tool() {
         || warn "could not install $2; the panel installs it when a command needs it"
 }
 
+# The first package manager this machine has.
+package_manager() {
+    local pm
+    for pm in apt-get dnf yum apk zypper pacman; do
+        ! command -v "$pm" >/dev/null 2>&1 || { printf '%s\n' "$pm"; return 0; }
+    done
+    return 1
+}
+
+# The package that provides program "$2" under package manager "$1".
+package_of() {
+    case "$2:$1" in
+        ssh:apt-get|ssh:apk) echo openssh-client ;;
+        ssh:pacman) echo openssh ;;
+        ssh:*) echo openssh-clients ;;
+        ss:dnf|ss:yum) echo iproute ;;
+        ss:*) echo iproute2 ;;
+        *) echo "$2" ;;
+    esac
+}
+
+pm_install() {
+    case "$1" in
+        apt-get) $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$2" ;;
+        apk) $sudo apk add --no-cache "$2" ;;
+        zypper) $sudo zypper --non-interactive install "$2" ;;
+        pacman) $sudo pacman -S --noconfirm --needed "$2" ;;
+        *) $sudo "$1" install -y "$2" ;;
+    esac
+}
+
 # Installs whatever the host agent runs that this machine lacks. A failure here does not stop enrollment.
 install_host_tools() {
-    local tool package pm="" missing=()
-    for tool in git ssh openssl tar unzip rclone; do
-        command -v "$tool" >/dev/null 2>&1 && continue
-        package="$tool"
-        [ "$tool" != ssh ] || { command -v apt-get >/dev/null 2>&1 && package=openssh-client || package=openssh-clients; }
-        missing+=("$package")
+    local tool package pm missing=()
+    for tool in curl git ssh openssl tar gzip unzip ss rclone; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
-        if command -v apt-get >/dev/null 2>&1; then
-            pm="env DEBIAN_FRONTEND=noninteractive apt-get"
-            $sudo $pm update || true
-        elif command -v dnf >/dev/null 2>&1; then pm=dnf
-        fi
-        for package in "${missing[@]}"; do
-            if [ -z "$pm" ]; then warn "install $package yourself"; continue; fi
+        pm="$(package_manager)" || pm=""
+        [ "$pm" != apt-get ] || $sudo apt-get update || true
+        for tool in "${missing[@]}"; do
+            if [ -z "$pm" ]; then warn "no supported package manager; install $tool yourself"; continue; fi
+            package="$(package_of "$pm" "$tool")"
+            [ "$tool" != curl ] || pm_install "$pm" ca-certificates || true
             # RHEL and its rebuilds only carry rclone in EPEL.
-            $sudo $pm install -y "$package" \
-                || { [ "$package" = rclone ] && $sudo $pm install -y epel-release && $sudo $pm install -y rclone; } \
+            pm_install "$pm" "$package" \
+                || { [ "$tool" = rclone ] && pm_install "$pm" epel-release && pm_install "$pm" rclone; } \
                 || warn "could not install $package"
         done
     fi
@@ -339,11 +437,17 @@ install_host_tools() {
     download_tool "$github/buildpacks/pack/releases/download/v$pack_version/pack-v$pack_version-linux$suffix.tgz" pack
 }
 
+# Deployments need Docker Engine with the Compose plugin. Run apart, so a failure does not stop enrollment.
+install_agent_docker() {
+    local docker_cmd=()
+    (ensure_docker) || warn "Docker could not be set up; install Docker Engine with the Compose plugin: https://docs.docker.com/engine/install/"
+}
+
 # Enrolls this machine as a server of an existing panel. DESTDIR stages the files under another root
 # and leaves systemd alone, for packaging and tests.
 install_agent() {
     local dest="${DESTDIR:-}" sudo="" arch
-    step_total=6
+    step_total=7
     [ -z "$dest" ] || step_total=4
     step "Checking system requirements"
     [ "$(uname -s)" = Linux ] || die "the host agent supports Linux only"
@@ -410,6 +514,9 @@ install_agent() {
     step_done "$panel_url, sha256 verified"
 
     if [ -z "$dest" ]; then
+        step "Installing Docker"
+        install_agent_docker
+        step_done
         step "Installing host tools"
         install_host_tools
         step_done
@@ -550,76 +657,6 @@ apply_address() {
         env_set "$file" APP_URL "${url%:*}:${port}"
     fi
     env_set "$file" PORT "$port"
-}
-
-# Run privileged commands directly as root, through sudo otherwise.
-as_root() {
-    if [ "$(id -u)" -eq 0 ]; then "$@"
-    else need sudo "run as root or install sudo"; sudo "$@"; fi
-}
-
-in_container() { [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }
-
-os_id() { sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d "\"'"; }
-
-# get.docker.com rejects several distros the panel otherwise supports.
-install_engine() {
-    local pm=dnf
-    command -v dnf >/dev/null 2>&1 || pm=yum
-    case "$(os_id)" in
-        rocky|almalinux|ol)
-            as_root "$pm" install -y dnf-plugins-core \
-                && as_root "$pm" config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo \
-                && as_root "$pm" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin ;;
-        amzn|opencloudos) as_root "$pm" install -y docker ;;
-        alpine) as_root apk add --no-cache docker docker-cli-compose && { as_root rc-update add docker default || true; } ;;
-        arch|archarm|manjaro) as_root pacman -S --noconfirm docker docker-compose ;;
-        *) need curl "install curl"; echo "Downloading the Docker install script (get.docker.com)"; curl -fsSL https://get.docker.com | as_root sh ;;
-    esac
-}
-
-# Amazon Linux and OpenCloudOS package Docker without the Compose plugin.
-install_compose_plugin() {
-    case "$(os_id)" in amzn|opencloudos) ;; *) return 0 ;; esac
-    ! "${docker_cmd[@]}" compose version >/dev/null 2>&1 || return 0
-    need curl "install curl"
-    local bin=/usr/local/lib/docker/cli-plugins/docker-compose
-    echo "Downloading the docker compose plugin"
-    as_root mkdir -p "${bin%/*}" \
-        && as_root curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o "$bin.new" \
-        && as_root chmod 755 "$bin.new" && as_root mv "$bin.new" "$bin" \
-        || die "could not install the docker compose plugin: https://docs.docker.com/compose/install/linux/"
-}
-
-ensure_docker() {
-    [ "$(uname -s)" = Linux ] || command -v docker >/dev/null 2>&1 || die "install Docker Desktop first: https://docs.docker.com/get-docker/"
-    if ! command -v docker >/dev/null 2>&1; then
-        ! in_container || die "this is a container; run the installer on the host (VM or server) itself"
-        echo "Docker not found, installing it..."
-        install_engine || die "Docker installation failed: https://docs.docker.com/engine/install/"
-    fi
-    if ! docker info >/dev/null 2>&1 && ! as_root docker info >/dev/null 2>&1; then
-        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-            as_root systemctl enable --now docker 3>&- 4>&- || true
-        else
-            as_root service docker start 3>&- 4>&- || true
-        fi
-        for _ in $(seq 1 15); do as_root docker info >/dev/null 2>&1 && break; sleep 1; done
-    fi
-    # Without access to the socket (not root, not in the docker group) fall back to sudo for every docker call.
-    if docker info >/dev/null 2>&1; then docker_cmd=(docker)
-    elif as_root docker info >/dev/null 2>&1; then docker_cmd=(sudo docker)
-    else die "cannot reach the Docker daemon (is it running?)"; fi
-    if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
-        warn "Docker from snap is not supported for server setup; replace it with Docker Engine (snap remove docker)."
-    fi
-    install_compose_plugin
-    "${docker_cmd[@]}" compose version || die "the docker compose plugin is missing: https://docs.docker.com/compose/install/linux/"
-    # Non-root users: join the docker group for future shells (this run keeps using sudo docker).
-    if [ "$(id -u)" -ne 0 ] && [ "${docker_cmd[0]}" = sudo ] && getent group docker >/dev/null 2>&1 && [[ " $(id -nG) " != *" docker "* ]]; then
-        as_root usermod -aG docker "${USER:-$(id -un)}" \
-            && note "Added ${USER:-$(id -un)} to the docker group (takes effect on next login)." || true
-    fi
 }
 
 docker_step() {

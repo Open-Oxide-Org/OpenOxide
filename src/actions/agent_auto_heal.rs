@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::config::agent::Agent;
 use crate::events::{AgentAutoHealed, AuditRecorded};
+use crate::jobs::EnsureHostTools;
 use crate::models::{Server, ServerTransport, User};
 use crate::services::agent::{self, releases};
 use crate::services::ssh_agent;
@@ -87,7 +88,12 @@ impl AgentHost for SshHost<'_> {
     }
 
     async fn reinstall(&self, server: &Server) -> Result<(), String> {
-        ssh_agent::install(self.0, server, None).await.map(drop)
+        ssh_agent::install(self.0, server, None).await?;
+        EnsureHostTools { server_id: server.id }
+            .dispatch()
+            .await
+            .map_err(|e| e.to_string())
+            .map(drop)
     }
 }
 
@@ -159,6 +165,9 @@ async fn apply(server: &Server, host: &impl AgentHost, repair: Repair) -> Result
 }
 
 async fn outdated(server: &Server) -> Result<bool, String> {
+    if agent::speaks_retired_protocol(server) {
+        return Ok(true);
+    }
     let Some(arch) = server.agent_arch.as_deref() else {
         return Ok(false);
     };

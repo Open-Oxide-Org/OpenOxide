@@ -68,8 +68,8 @@ pub fn panel_address() -> Option<String> {
 /// often does not route back to itself (cloud NAT, home routers, firewalls).
 pub fn panel_address_for(server: &Server) -> Option<String> {
     let section = laravel::config().section::<Agent>().clone();
-    let listens_on_loopback = section.iroh_bind.as_deref().is_some_and(|listen| {
-        let host = listen.trim().rsplit_once(':').map_or("", |(host, _)| host);
+    let listens_on_loopback = section.listen_bind().is_some_and(|listen| {
+        let host = listen.rsplit_once(':').map_or("", |(host, _)| host);
         matches!(host, "0.0.0.0" | "[::]" | "127.0.0.1" | "localhost")
     });
     if is_panel_machine(server) && listens_on_loopback {
@@ -95,7 +95,7 @@ fn explicit_address(section: &Agent) -> Option<String> {
 }
 
 fn listen_port(section: &Agent) -> Option<String> {
-    let (_, port) = section.iroh_bind.as_deref()?.trim().rsplit_once(':')?;
+    let (_, port) = section.listen_bind()?.rsplit_once(':')?;
     Some(port.to_string())
 }
 

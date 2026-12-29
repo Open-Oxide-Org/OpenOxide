@@ -4,6 +4,14 @@ Notable changes per release. Dates are tag dates (UTC). Release assets and notes
 
 ## [Unreleased]
 
+### Upgrading from v0.1.24
+
+- The panel and `openoxide-host` now talk over `iroh` (UDP), not gRPC (TCP). Agents from v0.1.24 and earlier cannot dial the new panel: it reinstalls them over SSH during the update. A server with no SSH key has to be enrolled again with a new join token.
+- Open UDP 7443 (or `TUNNEL_PORT`) on the panel. A dashboard update keeps the old Compose file, which publishes TCP only, so hosts go through the `iroh` relay until you re-run `install.sh`.
+- `OPENOXIDE_TUNNEL_LISTEN` is still read when `OPENOXIDE_IROH_BIND` is unset.
+- After an agent is upgraded, the panel installs any missing host tool and reports the ones it could not install.
+- `install.sh --agent` also installs Docker and the host tools, using `apt-get`, `dnf`, `yum`, `apk`, `zypper` or `pacman`.
+
 ### Removed
 
 - The `openoxide-toolbox` container and image. `openoxide-host` runs every command directly on the host, and server setup, agent enrollment and the panel install any missing tool there. An existing `openoxide-toolbox` container is no longer used and can be removed with `docker rm -f openoxide-toolbox`.
