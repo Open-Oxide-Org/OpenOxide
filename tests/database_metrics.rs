@@ -4,7 +4,7 @@ mod support;
 
 use std::sync::Arc;
 
-use agent_grpc::v1::{DatabaseHistoryPoint, DbMetricsStatus, DbStudioEngine, ServerHistoryPoint};
+use agent_proto::rpc::{DatabaseHistoryPoint, DbMetricsStatus, DbStudioEngine, ServerHistoryPoint};
 use app::models::{Project, Server, Service, ServiceKind, User};
 use host_runner::metrics_store::{DatabaseSample, MetricsStore};
 use host_runner::service::HostConfig;
@@ -71,8 +71,8 @@ async fn a_service_sees_the_samples_of_its_own_containers(app: Application) -> l
     store
         .record_all(&point, &[], &[sample(own.clone(), at), sample(other, at)])
         .unwrap();
-    let token = format!("{}.s3cret", server.id);
-    let _power = spawn_host_with_history(tunnel_listener().await, token, "databases-1", store);
+    let token = server.id;
+    let _power = spawn_host_with_history(panel_listener().await, token, "databases-1", store).await;
     wait_until_live(server.id).await;
 
     let body: Value = app
@@ -114,9 +114,9 @@ async fn a_service_sees_the_samples_of_its_own_containers(app: Application) -> l
 async fn a_host_without_database_metrics_is_reported_and_never_an_error(app: Application) -> laravel::Result<()> {
     let owner = User::factory().create().await?;
     let (server, service) = database_of(&owner).await?;
-    let token = format!("{}.s3cret", server.id);
+    let token = server.id;
     // No metrics store: what an older agent answers.
-    let _power = spawn_host(tunnel_listener().await, token, "elder-1", HostConfig::default());
+    let _power = spawn_host(panel_listener().await, token, "elder-1", HostConfig::default()).await;
     wait_until_live(server.id).await;
 
     app.get(format!("/services/{}/database-metrics", service.id))

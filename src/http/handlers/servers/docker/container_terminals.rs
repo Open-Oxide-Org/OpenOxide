@@ -21,7 +21,7 @@ pub async fn store(
 ) -> laravel::Result<Json<Value>> {
     let server = administered(&user, server_id).await?;
     let id = DockerObjectId::parse(&container).map_err(docker_error)?;
-    // The SSH key is only the fallback transport; a live gRPC host needs none.
+    // The SSH key is only the fallback transport; a live agent host needs none.
     servers::authorized_key(&user, &server).await?;
 
     let mut name = id.to_string();

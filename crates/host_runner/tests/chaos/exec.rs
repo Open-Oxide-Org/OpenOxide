@@ -1,34 +1,25 @@
 use crate::harness::*;
-use crate::panel::{children_of, parts, upload_messages};
-use agent_grpc::client::Client;
-use agent_grpc::v1::*;
+use crate::panel::{children_of, parts};
+use agent_proto::AgentClient;
+use agent_proto::rpc::*;
 use std::time::{Duration, Instant};
 
 pub struct Terminal {
     tx: tokio::sync::mpsc::Sender<ShellMessage>,
-    pub stream: tonic::Streaming<ShellMessage>,
+    pub stream: agent_proto::Streaming<ShellMessage>,
     pub seen: Vec<u8>,
 }
 
 impl Terminal {
-    pub async fn open(mut client: Client) -> Result<Terminal, tonic::Status> {
+    pub async fn open(client: AgentClient) -> Result<Terminal, agent_proto::Status> {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let open = ShellOpen {
             shell: "sh".into(),
             cols: 80,
             rows: 24,
-            host: true,
             ..Default::default()
         };
-        tx.send(ShellMessage {
-            payload: Some(shell_message::Payload::Open(open)),
-        })
-        .await
-        .unwrap();
-        let stream = client
-            .shell(tokio_stream::wrappers::ReceiverStream::new(rx))
-            .await?
-            .into_inner();
+        let stream = client.shell(open, rx).await?;
         Ok(Terminal {
             tx,
             stream,
@@ -37,13 +28,11 @@ impl Terminal {
     }
 
     pub async fn send(&self, data: &[u8]) {
-        let input = shell_message::Payload::Input(ShellInput { data: data.to_vec() });
-        self.tx.send(ShellMessage { payload: Some(input) }).await.unwrap();
+        self.tx.send(ShellMessage::Input(data.to_vec())).await.unwrap();
     }
 
     pub async fn resize(&self, cols: u32) {
-        let resize = shell_message::Payload::Resize(ShellResize { cols, rows: 30 });
-        let _ = self.tx.send(ShellMessage { payload: Some(resize) }).await;
+        let _ = self.tx.send(ShellMessage::Resize { cols, rows: 30 }).await;
     }
 
     /// Reads until the output contains `marker` or the shell ends.
@@ -54,12 +43,8 @@ impl Terminal {
                     return true;
                 }
                 match self.stream.message().await {
-                    Ok(Some(ShellMessage {
-                        payload: Some(shell_message::Payload::Stdout(out)),
-                    })) => self.seen.extend(out.data),
-                    Ok(Some(ShellMessage {
-                        payload: Some(shell_message::Payload::Exit(_)),
-                    })) => {
+                    Ok(Some(ShellMessage::Output(data))) => self.seen.extend(data),
+                    Ok(Some(ShellMessage::Exit { .. })) => {
                         self.seen.extend(b"<exit>");
                         return String::from_utf8_lossy(&self.seen).contains(marker);
                     }
@@ -123,12 +108,12 @@ fn e2_descendants_holding_the_pipes() {
         let probe = Probe::start(&daemon).await;
         for mode in ["group-hold", "escape-hold"] {
             let mut slowest = Duration::ZERO;
-            let mut client = daemon.client().await;
+            let client = daemon.client().await;
             for _ in 0..5 {
                 let started = Instant::now();
                 let result = tokio::time::timeout(
                     Duration::from_secs(10),
-                    run(&mut client, exec(&format!("docker run {mode}"), 2)),
+                    run(&client, exec(&format!("docker run {mode}"), 2)),
                 )
                 .await;
                 slowest = slowest.max(started.elapsed());
@@ -189,7 +174,7 @@ fn e3_pty_churn() {
                     }
                 });
             }
-            let mut client = daemon.client().await;
+            let client = daemon.client().await;
             execs.push(tokio::spawn(async move {
                 client.exec_task(exec(&format!("docker run mark e3-{round}"), 60)).await
             }));
@@ -217,8 +202,8 @@ fn e3_pty_churn() {
 fn e5_output_and_binary_stdin() {
     scenario(async {
         let mut daemon = Daemon::start(Options::default()).await;
-        let mut client = daemon.client().await;
-        let (out, err, exit, error) = run(&mut client, exec("docker run flood 50", 60)).await.unwrap();
+        let client = daemon.client().await;
+        let (out, err, exit, error) = run(&client, exec("docker run flood 50", 60)).await.unwrap();
         note(
             "E5",
             format!("flood: out={} err={} exit={exit} {error}", out.len(), err.len()),
@@ -231,7 +216,7 @@ fn e5_output_and_binary_stdin() {
             stdin: data.clone(),
             ..exec("dd of=/tmp/work/b status=none", 20)
         };
-        let result = run(&mut client, request).await.unwrap();
+        let result = run(&client, request).await.unwrap();
         let written = std::fs::read("/tmp/work/b").unwrap_or_default();
         note(
             "E5",
@@ -255,7 +240,7 @@ fn e6_thread_exhaustion() {
     scenario(async {
         let mut daemon = Daemon::start(Options::default()).await;
         let probe = Probe::start(&daemon).await;
-        let mut client = daemon.client().await;
+        let client = daemon.client().await;
         let mut held = Vec::new();
         for i in 0..200 {
             held.push(client.exec_task(exec(&format!("docker run mark e6-{i}"), 120)).await);
@@ -264,7 +249,7 @@ fn e6_thread_exhaustion() {
         let mut slowest = Duration::ZERO;
         for _ in 0..20 {
             let started = Instant::now();
-            history(&mut client).await.unwrap();
+            history(&client).await.unwrap();
             slowest = slowest.max(started.elapsed());
         }
         let v = daemon.vitals();
@@ -300,7 +285,7 @@ fn e6_thread_exhaustion() {
                 ..Default::default()
             })
             .await;
-            let mut client = daemon.client().await;
+            let client = daemon.client().await;
             let mut held = Vec::new();
             let mut refused = None;
             for i in 0..60 {
@@ -310,7 +295,7 @@ fn e6_thread_exhaustion() {
                 };
                 match client.exec_task(request.clone()).await {
                     Ok(response) => {
-                        let mut stream = response.into_inner();
+                        let mut stream = response;
                         let first = tokio::time::timeout(Duration::from_millis(100), stream.message()).await;
                         if let Ok(Ok(Some(frame))) = first
                             && !frame.error.is_empty()
@@ -356,11 +341,11 @@ fn e6_thread_exhaustion() {
                         ..request
                     })
                     .await;
-                let code = retried.map(|_| tonic::Code::Ok).unwrap_or_else(|e| e.code());
+                let code = retried.err().map(|e| e.code());
                 note("E6b", format!("retry of the refused command id: {code:?}"));
                 assert_ne!(
                     code,
-                    tonic::Code::AlreadyExists,
+                    Some(agent_proto::Code::AlreadyExists),
                     "[E6b] B23: a command that never ran is remembered"
                 );
             }
@@ -382,7 +367,7 @@ fn e7_sigterm_under_load() {
                     fake.fault(route, Fault::Hang);
                 }
             }
-            let mut client = daemon.client().await;
+            let client = daemon.client().await;
             let mut execs = Vec::new();
             for i in 0..10 {
                 execs.push(
@@ -396,22 +381,11 @@ fn e7_sigterm_under_load() {
             for _ in 0..5 {
                 shells.push(Terminal::open(daemon.client().await).await.unwrap());
             }
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
-            let mut uploader = daemon.client().await;
-            let upload = tokio::spawn(async move {
-                uploader
-                    .upload_file(tokio_stream::wrappers::ReceiverStream::new(rx))
-                    .await
-            });
-            for message in upload_messages("/var/lib/openoxide/t.bin", &[1u8; 1 << 18], 1 << 20, String::new()) {
-                tx.send(message).await.unwrap();
-            }
+            let upload = raw_upload(&daemon, "/var/lib/openoxide/t.bin", &[1u8; 1 << 18], 1 << 20).await;
             let mut calls = Vec::new();
             for _ in 0..12 {
-                let mut client = daemon.client().await;
-                calls.push(tokio::spawn(async move {
-                    client.get_server_metrics(GetMetricsRequest::default()).await
-                }));
+                let client = daemon.client().await;
+                calls.push(tokio::spawn(async move { client.get_server_metrics().await }));
             }
             tokio::time::sleep(Duration::from_millis(600)).await;
             let (took, status) = daemon.terminate();
@@ -420,7 +394,7 @@ fn e7_sigterm_under_load() {
                 status.is_some_and(|s| s.success()) && took < Duration::from_secs(5),
                 "[E7] B14: SIGTERM took {took:?}"
             );
-            upload.abort();
+            drop(upload);
             let db = rusqlite::Connection::open(format!("{DATA}/metrics.sqlite")).unwrap();
             let check: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
             assert_eq!(check, "ok");

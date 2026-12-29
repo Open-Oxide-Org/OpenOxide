@@ -9,7 +9,7 @@ use crate::services::firewall::model::{Entry, FirewallKind, FirewallModel, Incom
 pub enum PortPurpose {
     Ssh,
     Panel,
-    AgentTunnel,
+    AgentLink,
     Proxy,
     Swarm,
 }
@@ -17,14 +17,14 @@ pub enum PortPurpose {
 impl PortPurpose {
     /// Losing one of these cuts the panel off; losing another only breaks a service.
     pub fn is_essential(self) -> bool {
-        matches!(self, Self::Ssh | Self::Panel | Self::AgentTunnel)
+        matches!(self, Self::Ssh | Self::Panel | Self::AgentLink)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Ssh => "SSH",
             Self::Panel => "the panel",
-            Self::AgentTunnel => "the agent tunnel",
+            Self::AgentLink => "the agent link",
             Self::Proxy => "the proxy",
             Self::Swarm => "Swarm",
         }

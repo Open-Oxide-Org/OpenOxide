@@ -1,7 +1,7 @@
 //! A slow or hung Docker costs only what it touches, against a fake Docker socket.
 mod common;
 
-use agent_grpc::v1::*;
+use agent_proto::rpc::*;
 use common::{TestHost, start_host_with};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -101,12 +101,11 @@ async fn start(docker: Docker) -> (TestHost, Arc<Docker>, tempfile::TempDir) {
     (host, docker, directory)
 }
 
-async fn snapshot(host: &mut TestHost) -> Result<Vec<String>, tonic::Status> {
+async fn snapshot(host: &mut TestHost) -> Result<Vec<String>, agent_proto::Status> {
     let mut frames = host
         .client
         .stream_container_stats(StreamStatsRequest::default())
-        .await?
-        .into_inner();
+        .await?;
     let mut names = Vec::new();
     while let Some(frame) = frames.message().await? {
         let stats: serde_json::Value = serde_json::from_str(&frame.json_line).unwrap();
@@ -144,12 +143,12 @@ async fn a_snapshot_in_which_no_container_answers_is_an_error() {
 
     let error = snapshot(&mut host).await.unwrap_err();
 
-    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(error.code(), agent_proto::Code::Unavailable);
 }
 
 #[tokio::test]
 async fn a_slow_listing_does_not_pause_the_container_stats_stream() {
-    let (mut host, docker, _directory) = start(Docker {
+    let (host, docker, _directory) = start(Docker {
         containers: vec!["aa11"],
         ..Default::default()
     })
@@ -161,8 +160,7 @@ async fn a_slow_listing_does_not_pause_the_container_stats_stream() {
             ..Default::default()
         })
         .await
-        .unwrap()
-        .into_inner();
+        .unwrap();
     frames.message().await.unwrap().unwrap();
 
     docker
@@ -187,18 +185,13 @@ async fn a_slow_listing_does_not_pause_the_container_stats_stream() {
 
 #[tokio::test]
 async fn a_slow_listing_does_not_delay_server_metrics_samples() {
-    let (mut host, docker, _directory) = start(Docker {
+    let (host, docker, _directory) = start(Docker {
         containers: vec!["aa11"],
         list_delay_ms: AtomicU64::new(LIST_DELAY.as_millis() as u64),
         ..Default::default()
     })
     .await;
-    let mut points = host
-        .client
-        .stream_server_metrics(GetMetricsRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
+    let mut points = host.client.stream_server_metrics().await.unwrap();
 
     // The first sample follows one tick after priming, well before the listing answers.
     let first = timeout(Duration::from_secs(2), points.message())

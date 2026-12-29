@@ -422,8 +422,8 @@ async fn read_chunk(executor: &ServerExecutor, path: &str, from: u64) -> Result<
     let read = os.file(path).read().from_byte(from).max_bytes(CHUNK_BYTES);
     let output = match executor.route() {
         Route::Ssh => read.execute().await,
-        // The gRPC host does not run `dd`, so it runs in the Traefik image instead.
-        Route::Grpc => {
+        // The agent host does not run `dd`, so it runs in the Traefik image instead.
+        Route::Agent => {
             let (program, args) = read.command();
             let directory = Path::new(path).parent().and_then(Path::to_str).unwrap_or("/");
             executor

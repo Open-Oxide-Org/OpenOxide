@@ -369,7 +369,7 @@ async fn host_command(executor: &ServerExecutor, (program, args): (&str, Vec<Str
 async fn host_tool(executor: &ServerExecutor, program: &str, args: &[&str]) -> Result<String, String> {
     let output = match executor.route() {
         Route::Ssh => executor.exec(program, args, b"", Duration::from_secs(20)).await?,
-        Route::Grpc => return in_traefik_image(executor, program, args).await,
+        Route::Agent => return in_traefik_image(executor, program, args).await,
     };
     output.into_success()
 }
@@ -760,7 +760,7 @@ async fn apply_container(
     }
 
     Ok(match executor.route() {
-        Route::Grpc => "Traefik applied via the gRPC host.",
+        Route::Agent => "Traefik applied via the agent host.",
         Route::Ssh => "Traefik applied over SSH.",
     }
     .into())

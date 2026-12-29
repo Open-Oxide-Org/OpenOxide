@@ -1,23 +1,25 @@
 # host_runner (`openoxide-host`)
 
-The static daemon on each managed host. It serves `openoxide.agent.v1.AgentService`: allow-listed
-commands, terminals, uploads, container stats, database studio and metrics history. It runs no
-plugins, so a new capability means a new host build.
+The static daemon on each managed host. It dials the panel over `iroh` (QUIC) and serves the calls
+in `crates/agent_proto`: allow-listed commands, terminals, uploads, container stats, database studio
+and metrics history. It runs no plugins, so a new capability means a new host build.
 
-## gRPC surface
+## Calls
 
-| RPC | Purpose |
+One QUIC stream per call, `serde_json` control messages and raw byte frames.
+
+| Call | Purpose |
 | --- | --- |
-| `ExecTask` | Allow-listed programs, no shell; the process group is killed on timeout or cancel. |
+| `ExecTask` / `RunScript` / `AttachExec` / `CancelExec` | Allow-listed programs, no shell; the process group is killed on timeout or cancel. |
 | `Shell` | A host or container PTY with resize. Closing it kills the whole session. |
 | `UploadFile` | Checksummed, atomic, confined to the upload roots. |
 | `GetServerMetrics` / `StreamServerMetrics` / `GetMetricsHistory` | Host usage, read natively. |
-| `StreamContainerStats` | Docker Engine readings over its Unix socket, up to eight at once. |
+| `GetContainerStates` / `WatchContainerStates` / `StreamContainerStats` | Docker Engine readings over its Unix socket. |
 | `DbStudio` / `DbInsights` | Queries and statistics for the databases on the host. |
-| `RunModule`, `PushModule`, `RollbackModule`, `ModuleSync`, `Invoke` | Answer `UNIMPLEMENTED`; kept for wire compatibility. |
+| `ApplyUpdate` | Replaces the binary and rolls back unless the new build connects. |
 
 The command allow-list guards against mistakes; it is not a security boundary, because `docker run`
-already equals root. The boundary is mTLS plus the token.
+already equals root. The boundary is the paired keys.
 
 The `agent` profile builds with `panic = "abort"`: a panic ends the daemon and systemd restarts it.
 
@@ -42,7 +44,13 @@ stages it for `host:publish`.
 
 ## Connectivity
 
-* Direct listener (off by default, the panel never dials it): `OPENOXIDE_GRPC_LISTEN=127.0.0.1:50051` turns it on, with `OPENOXIDE_TOKEN` bearer, optional TLS via `OPENOXIDE_TLS_CERT`/`OPENOXIDE_TLS_KEY`; add `OPENOXIDE_TLS_CLIENT_CA` to require a client certificate signed by that CA (mTLS). A partial TLS set is a startup error, never a silent downgrade. Any address other than loopback needs the token or a client CA, or the host refuses to start.
-* Dial-out (NAT, Vagrant): `OPENOXIDE_TUNNEL_URL=panel:port` (+ `OPENOXIDE_TUNNEL_TLS=1`). For mTLS also set `OPENOXIDE_TUNNEL_CA` (the only root trusted for the panel's certificate), `OPENOXIDE_TUNNEL_CLIENT_CERT`/`OPENOXIDE_TUNNEL_CLIENT_KEY` and optionally `OPENOXIDE_TUNNEL_SERVER_NAME`. The panel provisions all of these under `/etc/openoxide/certs/` on install. The host dials the panel's `OPENOXIDE_TUNNEL_LISTEN`, authenticates with one hello line, then serves gRPC on that socket while the panel is the HTTP/2 client. Redial uses exponential backoff (1 s to 30 s) with ±25 % jitter.
-* WebSocket fallback: `OPENOXIDE_TUNNEL_FALLBACK_URL=wss://panel/agent-tunnel` (comma-separated, tried in order after `OPENOXIDE_TUNNEL_URL`, which also accepts such a URL). The same mTLS and hello run inside the WebSocket, and the host refuses to dial it without them. `ws://` is accepted for loopback only. The panel serves the route when `OPENOXIDE_TUNNEL_WS=on`.
-* The panel keeps SSH as the default fallback whenever no host link is live.
+The host listens on nothing: it dials the panel.
+
+* `openoxide-host identity` creates `$OPENOXIDE_DATA_DIR/identity.key` (`0600`) if needed and prints
+  its `EndpointId`, which the panel pins. The private key never leaves the host.
+* `OPENOXIDE_PANEL_ID` is the panel's `EndpointId`, `OPENOXIDE_PANEL_ADDRS` its comma-separated
+  `host:port` UDP addresses and `OPENOXIDE_PANEL_RELAY` its relay URL. The panel writes them on
+  install.
+* `OPENOXIDE_IROH_RELAY`: `default`, `disabled` or an `https://` relay.
+* Redial uses exponential backoff (1 s to 30 s) with ±25 % jitter.
+* The panel keeps SSH as the fallback whenever no host link is live.

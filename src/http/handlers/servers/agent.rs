@@ -72,6 +72,7 @@ pub async fn destroy(
         agent_connected_at: None::<laravel::time::Timestamp>,
         agent_version: None::<String>,
         agent_token: Some(secret.as_str()),
+        agent_endpoint_id: None::<String>,
     })
     .await?;
     registry.disconnect(server.id);

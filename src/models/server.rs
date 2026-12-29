@@ -73,6 +73,8 @@ pub struct Server {
     pub agent_protocol: String,
     #[serde(skip)]
     pub agent_token: Option<Encrypted<String>>,
+    #[serde(skip)]
+    pub agent_endpoint_id: Option<String>,
     pub agent_version: Option<String>,
     #[default]
     pub transport: ServerTransport,

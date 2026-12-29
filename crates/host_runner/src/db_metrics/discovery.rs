@@ -1,12 +1,12 @@
 //! Finds the database containers the panel deployed, from Docker's own description of them.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use futures_util::stream::{self, StreamExt};
 use os::docker::{ContainerInspect, NetworkInspect};
 use wasm_monitor::docker_stats::Container;
 
-use crate::capabilities::{docker, exec::Policy};
+use crate::capabilities::docker;
 use crate::db_studio::discover::{container_target, image_engine};
 use crate::db_studio::{DbEngine, DbTarget};
 
@@ -114,7 +114,7 @@ fn address(inspect: &ContainerInspect, gateway: Option<&NetworkInspect>) -> Opti
 const PARALLEL_INSPECTS: usize = 6;
 
 /// The databases among `containers`, skipping whatever Docker cannot describe in time.
-pub fn discover(policy: &Policy, socket: &str, containers: &[Container], deadline: Instant) -> Vec<Database> {
+pub async fn discover(socket: &str, containers: &[Container], deadline: Instant) -> Vec<Database> {
     let owned: Vec<(&str, &Container)> = containers
         .iter()
         .filter_map(|container| {
@@ -123,31 +123,26 @@ pub fn discover(policy: &Policy, socket: &str, containers: &[Container], deadlin
             Some((name, container))
         })
         .collect();
-    let next = AtomicUsize::new(0);
-    let inspect_some = || {
-        let mut found = Vec::new();
-        loop {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            let Some((name, container)) = owned.get(at) else {
-                return found;
-            };
-            let inspect = docker::inspect::<ContainerInspect>(policy, socket, container, deadline, &|| false);
-            if let Ok(inspect) = inspect
-                && image_engine(&inspect.config.image).is_some()
-            {
-                found.push((at, *name, inspect));
-            }
-        }
-    };
-    let mut inspected: Vec<_> = crate::parallel::run(PARALLEL_INSPECTS.min(owned.len()), inspect_some)
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut inspections = Vec::with_capacity(owned.len());
+    for (at, (name, container)) in owned.into_iter().enumerate() {
+        inspections.push(async move {
+            let inspect = docker::inspect::<ContainerInspect>(socket, container, deadline)
+                .await
+                .ok()?;
+            image_engine(&inspect.config.image)?;
+            Some((at, name, inspect))
+        });
+    }
+    let found: Vec<_> = stream::iter(inspections)
+        .buffer_unordered(PARALLEL_INSPECTS)
+        .collect()
+        .await;
+    let mut inspected: Vec<_> = found.into_iter().flatten().collect();
     inspected.sort_by_key(|(at, ..)| *at);
     if inspected.is_empty() {
         return Vec::new();
     }
-    let gateway: Option<NetworkInspect> = docker::network(policy, socket, GATEWAY_NETWORK, deadline).ok();
+    let gateway: Option<NetworkInspect> = docker::network(socket, GATEWAY_NETWORK, deadline).await.ok();
     inspected
         .into_iter()
         .filter_map(|(_, name, inspect)| database(name, &inspect, gateway.as_ref()))

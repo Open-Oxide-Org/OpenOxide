@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use agent_grpc::Code;
-use agent_grpc::v1::{
+use agent_proto::Code;
+use agent_proto::rpc::{
     DatabaseHistoryPoint, DbInsightsRequest, DbInsightsView, DbMetricsStatus, DbQueryEntry, DbStudioEngine,
     GetMetricsHistoryRequest, MetricsRange,
 };
@@ -20,7 +20,6 @@ use crate::models::{MetricRange, Server};
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Some engines answer an insight with several statements.
 const INSIGHTS_TIMEOUT: Duration = Duration::from_secs(15);
-const HISTORY_LIMIT: usize = 16 << 20;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -166,7 +165,7 @@ fn missing<T>(server: &Server) -> Asked<T> {
     }
 }
 
-fn failed<T>(server: &Server, error: agent_grpc::Status) -> Asked<T> {
+fn failed<T>(server: &Server, error: agent_proto::Status) -> Asked<T> {
     match error.code() {
         Code::Unimplemented => Asked::Unsupported,
         Code::NotFound => Asked::Gone,
@@ -184,7 +183,7 @@ pub async fn history(
     service_id: u64,
     range: MetricRange,
 ) -> Asked<Vec<DatabaseSeries>> {
-    let Some(client) = registry.grpc_client(server.id) else {
+    let Some(client) = registry.client(server.id) else {
         return missing(server);
     };
     let range = match range {
@@ -194,14 +193,12 @@ pub async fn history(
         MetricRange::Week => MetricsRange::Week,
     };
     let request = GetMetricsHistoryRequest {
-        range: range.into(),
+        range,
         include_containers: false,
         include_databases: true,
     };
-    let mut client = client.max_decoding_message_size(HISTORY_LIMIT);
     match timeout(HISTORY_TIMEOUT, client.get_metrics_history(request)).await {
         Ok(Ok(response)) => {
-            let response = response.into_inner();
             if !response.databases_supported {
                 return Asked::Unsupported;
             }
@@ -210,8 +207,8 @@ pub async fn history(
                 .into_iter()
                 .filter(|series| owner_id(&series.name) == Some(service_id))
                 .map(|series| DatabaseSeries {
-                    engine: series.engine().into(),
-                    status: series.status().into(),
+                    engine: series.engine.into(),
+                    status: series.status.into(),
                     samples: series.points.iter().filter_map(DatabaseSample::from_host).collect(),
                     name: series.name,
                 })
@@ -231,7 +228,7 @@ pub struct Insights {
 
 /// The caller has checked that `container` belongs to a service the user may manage.
 pub async fn insights(registry: &AgentRegistry, server: &Server, container: &str, view: QueryView) -> Asked<Insights> {
-    let Some(mut client) = registry.grpc_client(server.id) else {
+    let Some(client) = registry.client(server.id) else {
         return missing(server);
     };
     let view = match view {
@@ -240,17 +237,14 @@ pub async fn insights(registry: &AgentRegistry, server: &Server, container: &str
     };
     let request = DbInsightsRequest {
         container: container.to_string(),
-        view: view.into(),
+        view,
     };
     match timeout(INSIGHTS_TIMEOUT, client.db_insights(request)).await {
-        Ok(Ok(response)) => {
-            let response = response.into_inner();
-            Asked::Answered(Insights {
-                status: response.status().into(),
-                notice: response.notice,
-                entries: response.entries.into_iter().map(QueryEntry::from).collect(),
-            })
-        }
+        Ok(Ok(response)) => Asked::Answered(Insights {
+            status: response.status.into(),
+            notice: response.notice,
+            entries: response.entries.into_iter().map(QueryEntry::from).collect(),
+        }),
         Ok(Err(error)) => failed(server, error),
         Err(_) => Asked::Unreachable,
     }

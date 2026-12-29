@@ -1,12 +1,12 @@
 //! Feeds the metrics store once a minute, whether or not a panel is connected.
 
+use futures_util::stream::{self, StreamExt};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use agent_grpc::v1::{ContainerHistoryPoint, ServerHistoryPoint, ServerMetricPoint};
+use agent_proto::rpc::{ContainerHistoryPoint, ServerHistoryPoint, ServerMetricPoint};
 use wasm_monitor::docker_stats::{Container, Reading};
 
 use crate::capabilities::{docker, exec::Policy};
@@ -107,11 +107,16 @@ impl Recorder {
     pub fn record(&mut self) -> Result<(), String> {
         let point = self.sampler.sample().map_err(|status| status.message().to_string())?;
         let at = Instant::now();
-        let containers = self.containers().unwrap_or_else(|error| {
+        // The recorder has a thread of its own, so it drives its Docker and database calls itself.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let containers = runtime.block_on(self.containers()).unwrap_or_else(|error| {
             tracing::debug!(%error, "could not read container usage");
             Containers::default()
         });
-        let databases = self.databases(&containers, point.timestamp);
+        let databases = runtime.block_on(self.databases(&containers, point.timestamp));
         let previous = self.previous.replace((at, containers.readings));
         let (Some((earlier, before)), Some((_, readings))) = (previous, &self.previous) else {
             return Ok(());
@@ -130,21 +135,15 @@ impl Recorder {
     }
 
     /// Database metrics are extra: whatever goes wrong costs them, never the host's own sample.
-    fn databases(&mut self, containers: &Containers, timestamp: i64) -> Vec<DatabaseSample> {
+    async fn databases(&mut self, containers: &Containers, timestamp: i64) -> Vec<DatabaseSample> {
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
-        let found = discovery::discover(&self.policy, &containers.socket, &containers.listed, deadline);
+        let found = discovery::discover(&containers.socket, &containers.listed, deadline).await;
         if found.is_empty() {
             return Vec::new();
         }
-        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                tracing::warn!(%error, "could not read database metrics");
-                return Vec::new();
-            }
-        };
-        runtime
-            .block_on(self.databases.poll(found, timestamp))
+        self.databases
+            .poll(found, timestamp)
+            .await
             .into_iter()
             .map(|polled| {
                 if polled.point.is_none() {
@@ -160,26 +159,27 @@ impl Recorder {
             .collect()
     }
 
-    fn containers(&self) -> Result<Containers, String> {
+    async fn containers(&self) -> Result<Containers, String> {
         let deadline = Instant::now() + DOCKER_TIMEOUT;
-        let (socket, listed) = docker::list(&self.policy, false, deadline, &|| false).map_err(|e| e.to_string())?;
+        let (socket, listed) = docker::list(&self.policy, false, deadline)
+            .await
+            .map_err(|e| e.to_string())?;
         // Several at once, so a few hung containers cannot use up the whole budget.
-        let next = AtomicUsize::new(0);
-        let read_some = || {
-            let mut readings = Vec::new();
-            while let Some(container) = listed.get(next.fetch_add(1, Ordering::Relaxed)) {
-                match docker::reading(&self.policy, &socket, container, deadline) {
-                    Ok(Some(reading)) => readings.push((reading.name.clone(), reading)),
-                    Ok(None) => {}
-                    Err(error) => tracing::debug!(container = %container.id, %error, "could not read container usage"),
+        let socket_path = socket.as_str();
+        let reads = listed.iter().map(|container| async move {
+            match docker::reading(socket_path, container, deadline).await {
+                Ok(reading) => reading.map(|reading| (reading.name.clone(), reading)),
+                Err(error) => {
+                    tracing::debug!(container = %container.id, %error, "could not read container usage");
+                    None
                 }
             }
-            readings
-        };
-        let readings = crate::parallel::run(PARALLEL_READINGS.min(listed.len()), read_some)
-            .into_iter()
-            .flatten()
-            .collect::<HashMap<_, _>>();
+        });
+        let readings = stream::iter(reads)
+            .buffer_unordered(PARALLEL_READINGS)
+            .filter_map(|reading| async move { reading })
+            .collect::<HashMap<_, _>>()
+            .await;
         Ok(Containers {
             socket,
             listed,

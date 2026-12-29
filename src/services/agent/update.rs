@@ -1,7 +1,7 @@
-//! Upgrades a host over its own tunnel: upload, verify, and let the host swap the binary. No SSH.
+//! Upgrades a host over its own link: upload, verify, and let the host swap the binary. No SSH.
 
-use agent_grpc::v1::{UpdateHeader, UpdateMessage, update_message};
-use agent_grpc::{MAX_CHUNK_BYTES, MAX_UPDATE_BYTES};
+use agent_proto::MAX_UPDATE_BYTES;
+use agent_proto::rpc::UpdateHeader;
 use laravel::storage;
 
 use super::AgentRegistry;
@@ -18,7 +18,7 @@ pub async fn available(server_id: u64) -> laravel::Result<bool> {
 /// restored its previous build by then, and the release is held for this server.
 pub async fn apply(server: &Server, release: &AgentRelease) -> Result<(), String> {
     let registry = laravel::resolve::<AgentRegistry>().await.map_err(|e| e.to_string())?;
-    let mut client = registry.grpc_client(server.id).ok_or("The agent is not connected.")?;
+    let client = registry.client(server.id).ok_or("The agent is not connected.")?;
     let binary = storage::disk(&release.disk)
         .map_err(|e| format!("Failed to open agent disk '{}': {e}", release.disk))?
         .get_with_limit(&release.storage_path, MAX_UPDATE_BYTES)
@@ -29,20 +29,12 @@ pub async fn apply(server: &Server, release: &AgentRelease) -> Result<(), String
         .await
         .map_err(|e| e.to_string())?;
 
-    let header = UpdateMessage {
-        message: Some(update_message::Message::Header(UpdateHeader {
-            sha256: release.sha256.clone(),
-            total_size: binary.len() as u64,
-        })),
+    let header = UpdateHeader {
+        sha256: release.sha256.clone(),
+        total_size: binary.len() as u64,
     };
-    let chunks: Vec<UpdateMessage> = binary
-        .chunks(MAX_CHUNK_BYTES)
-        .map(|part| UpdateMessage {
-            message: Some(update_message::Message::Data(part.to_vec())),
-        })
-        .collect();
     client
-        .apply_update(futures_util::stream::iter(std::iter::once(header).chain(chunks)))
+        .apply_update(header, &binary)
         .await
         .map_err(|status| format!("The host refused the update: {}", status.message()))?;
 

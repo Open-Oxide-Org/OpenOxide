@@ -8,8 +8,8 @@ use crate::actions::{recovery, system_update};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::files::UNTRIMMED;
 use crate::http::middleware::{
-    EncryptHistoryOnHttps, HandleInertiaRequests, StrictTransportSecurity, agent_tunnel, cache_build_assets,
-    compress_build_assets, remember_client_ip, reverb_proxy, security_headers, update_hold, vite_proxy,
+    EncryptHistoryOnHttps, HandleInertiaRequests, StrictTransportSecurity, cache_build_assets, compress_build_assets,
+    remember_client_ip, reverb_proxy, security_headers, update_hold, vite_proxy,
 };
 use crate::models::User;
 use crate::routes;
@@ -44,7 +44,7 @@ pub fn configure() -> ApplicationBuilder {
                 .when(|host| host.is_server());
             ticks
                 .every(15.seconds(), maintain_agent_links)
-                .name("agent-grpc-links")
+                .name("agent-links")
                 .immediately()
                 .when(|host| host.is_server());
             ticks
@@ -90,7 +90,6 @@ pub fn configure() -> ApplicationBuilder {
                 tracing::warn!(%error, "Ignoring OPENOXIDE_TRUST_PROXIES");
             }
             middleware.append(remember_client_ip);
-            middleware.append(laravel::http::layer(axum::middleware::from_fn(agent_tunnel)));
             middleware.append(laravel::http::layer(compress_build_assets()));
             middleware.append(laravel::http::layer(axum::middleware::from_fn(cache_build_assets)));
             middleware.append(laravel::http::layer(axum::middleware::from_fn(security_headers)));
@@ -110,7 +109,7 @@ async fn maintain_agent_links() -> laravel::Result<()> {
     if update::store().is_held() {
         return Ok(());
     }
-    agent::grpc::maintain().await
+    agent::link::maintain().await
 }
 
 /// Waits out an unproven update, like everything else that writes.

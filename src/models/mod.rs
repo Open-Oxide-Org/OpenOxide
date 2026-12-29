@@ -1,6 +1,5 @@
 mod agent_command;
 mod agent_join_token;
-mod agent_module;
 mod agent_release;
 mod api_token;
 mod audit_change;
@@ -40,7 +39,6 @@ mod workspace;
 
 pub use agent_command::{AgentCommand, AgentCommandStatus};
 pub use agent_join_token::AgentJoinToken;
-pub use agent_module::AgentModule;
 pub use agent_release::AgentRelease;
 pub use api_token::{ApiToken, TokenKind, TokenScope};
 pub use audit_change::{AuditChange, Audited, EnvKeyChanges};

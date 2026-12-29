@@ -48,14 +48,14 @@ pub async fn schema(
     let agent = agent(&server).await?;
     let target = resolve(&service, &server, source, database.as_deref()).await?;
     let (page, connected_via) = match agent {
-        Some(mut client) => {
+        Some(client) => {
             let message = wire::schema_request(&target, &request);
             let limits = Limits::new(request.limit, None);
             let response = tokio::time::timeout(limits.timeout + RPC_GRACE, client.db_studio(message))
                 .await
                 .map_err(|_| agent_silent())?
                 .map_err(|status| failure(wire::error_from_status(&status)))?;
-            let page = wire::schema_page(target.engine, response.into_inner()).map_err(failure)?;
+            let page = wire::schema_page(target.engine, response).map_err(failure)?;
             (page, ConnectedVia::Agent)
         }
         None => (
@@ -83,7 +83,7 @@ pub async fn query(
 /// One resolved database, ready to run statements on.
 pub(super) struct Session {
     service: Service,
-    agent: Option<agent_grpc::client::Client>,
+    agent: Option<agent_proto::AgentClient>,
     pub(super) target: DbTarget,
 }
 
@@ -118,7 +118,7 @@ impl Session {
     }
 
     pub(super) async fn run(&mut self, request: &StudioQueryRequest) -> laravel::Result<StudioQueryResult> {
-        let Some(client) = self.agent.as_mut() else {
+        let Some(client) = self.agent.as_ref() else {
             return db_studio::query(&self.target, request).await.map_err(failure);
         };
         let message = wire::query_request(&self.target, request);
@@ -127,7 +127,7 @@ impl Session {
             .await
             .map_err(|_| agent_silent())?
             .map_err(|status| failure(wire::error_from_status(&status)))?;
-        wire::query_result(self.target.engine, response.into_inner()).map_err(failure)
+        wire::query_result(self.target.engine, response).map_err(failure)
     }
 }
 
@@ -445,8 +445,8 @@ async fn locate(service: &Service, server: &Server, target: &mut DbTarget) -> la
 }
 
 /// The live agent link, or `None` when the panel may connect by itself because the database is on its host.
-async fn agent(server: &Server) -> laravel::Result<Option<agent_grpc::client::Client>> {
-    let client = laravel::resolve::<AgentRegistry>().await?.grpc_client(server.id);
+async fn agent(server: &Server) -> laravel::Result<Option<agent_proto::AgentClient>> {
+    let client = laravel::resolve::<AgentRegistry>().await?.client(server.id);
     if client.is_none() && server.is_local != Some(true) {
         return Err(ApiError::response(
             StatusCode::SERVICE_UNAVAILABLE,

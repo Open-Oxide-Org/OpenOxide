@@ -279,7 +279,7 @@ impl Plan {
     }
 
     async fn prepare(&self, executor: &CommandExecutor, cancel: &CancellationToken) -> ExecResult<()> {
-        // The gRPC host has no shell here; the panel installs a tool the host reports missing.
+        // The agent host has no shell here; the panel installs a tool the host reports missing.
         if let Some(tool) = self.tool.filter(|_| !matches!(executor, CommandExecutor::Agent(_))) {
             tokio_util::future::FutureExt::with_cancellation_token(tool.host().ensure(executor), cancel)
                 .await

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::time::Duration;
 
-use agent_grpc::Code;
-use agent_grpc::v1::{
+use agent_proto::Code;
+use agent_proto::rpc::{
     ContainerHistoryPoint, GetMetricsHistoryRequest, GetMetricsHistoryResponse, MetricsRange, ServerHistoryPoint,
 };
 use laravel::cache;
@@ -28,8 +28,6 @@ const PRUNE_CHUNK: u64 = 1000;
 const INSERT_CHUNK: usize = 500;
 /// A page waits this long for a host before it shows no history.
 const HOST_TIMEOUT: Duration = Duration::from_secs(5);
-/// A week of a few thousand containers; tonic's own limit is 4 MiB.
-const HOST_ANSWER_LIMIT: usize = 32 << 20;
 
 /// Bytes per second between two readings of a counter; a counter that went back was reset.
 pub fn rate(now: u64, before: u64, seconds: i64) -> f64 {
@@ -176,7 +174,7 @@ async fn ask_host(
     range: MetricRange,
     include_containers: bool,
 ) -> HostHistory {
-    let Some(client) = registry.grpc_client(server.id) else {
+    let Some(client) = registry.client(server.id) else {
         return match server.agent_version {
             Some(_) => HostHistory::Unreachable,
             None => HostHistory::NotKept,
@@ -189,13 +187,12 @@ async fn ask_host(
         MetricRange::Week => MetricsRange::Week,
     };
     let request = GetMetricsHistoryRequest {
-        range: range.into(),
+        range,
         include_containers,
         include_databases: false,
     };
-    let mut client = client.max_decoding_message_size(HOST_ANSWER_LIMIT);
     match timeout(HOST_TIMEOUT, client.get_metrics_history(request)).await {
-        Ok(Ok(response)) => HostHistory::Kept(response.into_inner()),
+        Ok(Ok(response)) => HostHistory::Kept(response),
         Ok(Err(status)) if status.code() == Code::Unimplemented => HostHistory::NotKept,
         Ok(Err(error)) => {
             tracing::warn!(server_id = server.id, %error, "Could not read the host's metrics history");

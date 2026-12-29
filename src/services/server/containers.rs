@@ -7,7 +7,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_grpc::v1::StreamStatsRequest;
+use agent_proto::rpc::StreamStatsRequest;
 use hmac::{Hmac, Mac};
 use laravel::cache::{self, Lock};
 use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
@@ -26,7 +26,7 @@ use wasm_monitor::docker_stats::ContainerHealth;
 use crate::events::ContainersSampled;
 use crate::models::Server;
 use crate::services::agent::AgentRegistry;
-use crate::services::agent::grpc::{self, parse_stats_line};
+use crate::services::agent::link::{self, parse_stats_line};
 use crate::services::agent::types::ContainerStat;
 use crate::services::server;
 use crate::services::server::executor::{Route, ServerExecutor, route};
@@ -145,8 +145,8 @@ pub async fn sample(executor: &ServerExecutor) -> Result<Vec<LiveContainer>, Str
     let usage = match executor.route() {
         // The socket is only reachable through the process holding the host link; elsewhere the
         // page gets states without usage and waits for the broadcast.
-        Route::Grpc => match executor.grpc_client().await {
-            Some(client) => grpc::collect_stats(client)
+        Route::Agent => match executor.agent_client().await {
+            Some(client) => link::collect_stats(client)
                 .await
                 .ok_or("Could not read container stats")?,
             None => Vec::new(),
@@ -414,7 +414,7 @@ async fn follow_usage(server: Server, latest: Arc<Latest>) {
     let server_id = server.id;
     let followed = match linked_executor(server) {
         Ok(executor) => match executor.route() {
-            Route::Grpc => follow_socket(&executor, &latest).await,
+            Route::Agent => follow_socket(&executor, &latest).await,
             Route::Ssh => follow_ssh(&executor, latest).await,
         },
         Err(error) => Err(error),
@@ -426,13 +426,13 @@ async fn follow_usage(server: Server, latest: Arc<Latest>) {
 
 /// The host follows Docker's stats stream; dropping this future closes it there too.
 async fn follow_socket(executor: &ServerExecutor, latest: &Latest) -> Result<(), String> {
-    let mut client = executor.grpc_client().await.ok_or("The host link is gone")?;
+    let client = executor.agent_client().await.ok_or("The host link is gone")?;
     let request = StreamStatsRequest {
         stream: true,
         ..Default::default()
     };
     let response = client.stream_container_stats(request).await;
-    let mut frames = response.map_err(|status| status.message().to_string())?.into_inner();
+    let mut frames = response.map_err(|status| status.message().to_string())?;
     while let Some(frame) = frames.message().await.map_err(|status| status.message().to_string())? {
         if let Some(stat) = parse_stats_line(&frame.json_line) {
             latest.record(stat);

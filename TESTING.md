@@ -21,7 +21,7 @@ cargo test --test swarm
 cargo test -p oxos
 cargo test -p builder
 cargo test -p dns
-cargo test -p agent_grpc
+cargo test -p agent_proto
 ```
 
 ### Frontend & Build Verification

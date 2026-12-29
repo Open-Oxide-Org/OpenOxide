@@ -26,6 +26,9 @@ pub struct EnrollAgent {
     #[validate(required, max_length(128))]
     pub token: String,
     pub arch: HostArch,
+    /// What `openoxide-host identity` printed.
+    #[validate(required, max_length(128))]
+    pub endpoint_id: String,
 }
 
 #[laravel::query]
@@ -38,9 +41,6 @@ pub struct AgentBinary {
 pub struct EnrollmentBundle<'a> {
     pub env: &'a str,
     pub unit: &'a str,
-    pub ca_cert: &'a str,
-    pub cert: &'a str,
-    pub key: &'a str,
     pub sha256: &'a str,
     pub agent_token: &'a str,
 }
@@ -52,9 +52,6 @@ impl EnrollmentBundle<'_> {
         [
             ("ENV", encode(self.env)),
             ("UNIT", encode(self.unit)),
-            ("CA", encode(self.ca_cert)),
-            ("CERT", encode(self.cert)),
-            ("KEY", encode(self.key)),
             ("SHA256", self.sha256.to_string()),
             ("AGENT_TOKEN", self.agent_token.to_string()),
         ]

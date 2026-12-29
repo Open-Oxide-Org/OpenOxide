@@ -129,7 +129,7 @@ async fn publish_routes(service: &Service, server: &Server, control: &Host) -> R
     Ok(notes)
 }
 
-/// Deploys through the service's server (the live gRPC host, otherwise SSH); `None` once cancelled.
+/// Deploys through the service's server (the live agent host, otherwise SSH); `None` once cancelled.
 /// There is deliberately no local fallback: a service without a server is never run on the panel.
 async fn deploy(
     service: &Service,
@@ -222,7 +222,7 @@ async fn deploy(
         let auth = resolve_auth(service, &plan).await?;
         let control = Host::connect(route.control.clone()).await?;
         let via = match control.link.route() {
-            Route::Grpc => "gRPC host",
+            Route::Agent => "agent host",
             Route::Ssh => "SSH",
         };
         let mut secrets = secret_values(service, &env_text);

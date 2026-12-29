@@ -158,7 +158,7 @@ fn repository_url<'a>(configured: &'a str, auth: Option<&'a RepositoryAuth>) -> 
 }
 
 /// Replaces `dir` with the contents of the uploaded archive. The archive is checked again here and
-/// repacked, that clean copy is sent to the host over the server's own link (gRPC upload, or SSH), and the copy sent is removed
+/// repacked, that clean copy is sent to the host over the server's own link (agent upload, or SSH), and the copy sent is removed
 /// whether or not it unpacked.
 async fn unpack_drop(
     cli: &OsCli<'_>,
@@ -744,8 +744,8 @@ pub(super) async fn read_remote_file(
     let read = cli.file_api().file(path).read().max_bytes(MANIFEST_BYTES + 1);
     let out = match server.route() {
         Route::Ssh => read.execute().await,
-        // The gRPC host only runs allow-listed programs, so the file is read in a throwaway container.
-        Route::Grpc => {
+        // The agent host only runs allow-listed programs, so the file is read in a throwaway container.
+        Route::Agent => {
             let (program, args) = read.command();
             server
                 .docker(MANIFEST_TIMEOUT)

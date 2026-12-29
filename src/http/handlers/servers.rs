@@ -309,7 +309,7 @@ pub async fn terminal_open(
     // A host shell is root on the machine, so it takes whoever manages the server, not any member.
     user.authorize(ServerPolicy::administer, &server).await?;
 
-    // The SSH key is only the fallback transport; a live gRPC host needs none.
+    // The SSH key is only the fallback transport; a live agent host needs none.
     authorized_key(&user, &server).await?;
 
     let cols = form.cols.unwrap_or(100);

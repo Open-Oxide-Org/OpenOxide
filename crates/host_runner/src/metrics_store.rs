@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use agent_grpc::v1::{
+use agent_proto::rpc::{
     ContainerHistoryPoint, ContainerSeries, DatabaseHistoryPoint, DatabaseSeries, DbMetricsStatus, DbStudioEngine,
     GetMetricsHistoryResponse, MetricsRange, ServerHistoryPoint,
 };
@@ -267,8 +267,8 @@ impl MetricsStore {
             .map(|(name, (engine, status))| {
                 let series = DatabaseSeries {
                     name: name.clone(),
-                    engine: (*engine).into(),
-                    status: (*status).into(),
+                    engine: *engine,
+                    status: *status,
                     points: Vec::new(),
                 };
                 (name.clone(), series)
@@ -282,14 +282,14 @@ impl MetricsStore {
         let mut rows = query.query(params![tier.period(), now - seconds, now])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get("name")?;
-            let engine = row.get("engine")?;
+            let engine = DbStudioEngine::from_code(row.get("engine")?);
             series
                 .entry(name.clone())
                 // A container that is gone has no status, only its past.
                 .or_insert_with(|| DatabaseSeries {
                     name,
                     engine,
-                    status: DbMetricsStatus::Unspecified.into(),
+                    status: DbMetricsStatus::Unspecified,
                     points: Vec::new(),
                 })
                 .points

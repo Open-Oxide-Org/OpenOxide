@@ -2,17 +2,18 @@
 //! Every Docker socket and program here is a fake; nothing reaches the real host.
 mod common;
 
-use agent_grpc::v1::*;
+use agent_proto::codec::{self, FrameKind};
+use agent_proto::message::{Open, StreamKind};
+use agent_proto::rpc::*;
+use agent_proto::{PROTOCOL_VERSION, wire};
 use common::{policy, start_host_with};
 use host_runner::capabilities::exec::{self, ExecError, ExecRequest, Policy};
-use host_runner::capabilities::http::{self, HttpError, HttpRequest};
 use host_runner::db_metrics::{Database, Poller, discovery, stats};
 use host_runner::db_studio::{self, DbEngine, DbTarget, Limits, StudioQueryRequest};
 use host_runner::metrics_recorder;
 use host_runner::metrics_store::MetricsStore;
 use host_runner::pty::{Pty, PtyEvent};
 use std::io::{Read, Seek, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -79,32 +80,6 @@ fn json_reply(stream: &mut UnixStream, status: u16, body: &str) {
 }
 
 #[test]
-fn connecting_to_a_docker_that_stopped_accepting_times_out() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("d.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-    let _queued = UnixStream::connect(&socket).unwrap();
-    let (done, finished) = std::sync::mpsc::channel();
-    let policy = fake_policy(dir.path(), &socket);
-    let request = HttpRequest {
-        socket: Some(socket.display().to_string()),
-        host: None,
-        method: "GET".into(),
-        path: "/containers/json".into(),
-        headers: Default::default(),
-        body: None,
-        timeout_ms: None,
-    };
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_millis(300);
-        let result = http::request_body(&policy, &request, deadline, &|| false);
-        done.send(matches!(result, Err(HttpError::Timeout))).unwrap();
-    });
-    assert_eq!(finished.recv_timeout(Duration::from_secs(3)), Ok(true));
-}
-
-#[test]
 fn a_descendant_that_left_the_group_cannot_hold_a_command_open() {
     let dir = tempfile::tempdir().unwrap();
     program(dir.path(), "docker", "setsid sleep 8 &\nexit 0");
@@ -130,7 +105,7 @@ async fn a_caller_that_stops_reading_does_not_keep_the_command_past_its_time() {
         &format!("echo $$ > {}\nexec head -c 500000000 /dev/zero", pid_file.display()),
     );
     let bin = fake.path().join("bin");
-    let mut host = start_host_with(false, |policy| {
+    let host = start_host_with(false, |policy| {
         policy.bin_dirs = vec![bin, "/usr/bin".into(), "/bin".into()];
         policy.unix_sockets = Vec::new();
     })
@@ -152,7 +127,7 @@ async fn a_caller_that_stops_reading_does_not_keep_the_command_past_its_time() {
 
 #[tokio::test]
 async fn binary_stdin_arrives_unchanged() {
-    let mut host = start_host_with(false, |policy| policy.unix_sockets = Vec::new()).await;
+    let host = start_host_with(false, |policy| policy.unix_sockets = Vec::new()).await;
     let data: Vec<u8> = (0..300_000u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
@@ -162,7 +137,7 @@ async fn binary_stdin_arrives_unchanged() {
         stdin: data.clone(),
         ..Default::default()
     };
-    let mut stream = host.client.exec_task(request).await.unwrap().into_inner();
+    let mut stream = host.client.exec_task(request).await.unwrap();
     while stream.message().await.unwrap().is_some() {}
     assert_eq!(std::fs::read(target).unwrap(), data);
 }
@@ -174,24 +149,26 @@ fn an_upload_cut_off_by_a_stop_leaves_no_temporary_file() {
         .build()
         .unwrap();
     let (host, _sender) = runtime.block_on(async {
-        let mut host = start_host_with(false, |_| {}).await;
-        let header = file_upload_message::Message::Header(FileUploadHeader {
+        let host = start_host_with(false, |_| {}).await;
+        let header = FileUploadHeader {
             destination: host.root.join("big.bin").display().to_string(),
             total_size: 1 << 20,
             ..Default::default()
-        });
-        let (sender, receiver) = tokio::sync::mpsc::channel(4);
-        for message in [header, file_upload_message::Message::Data(vec![1; 1024])] {
-            sender.send(FileUploadMessage { message: Some(message) }).await.unwrap();
-        }
-        let mut client = host.client.clone();
-        tokio::spawn(async move {
-            let _ = client
-                .upload_file(tokio_stream::wrappers::ReceiverStream::new(receiver))
-                .await;
-        });
+        };
+        // An upload whose last bytes never arrive.
+        let (mut send, recv) = host.linked.session.connection().open_bi().await.unwrap();
+        let open = Open {
+            protocol: PROTOCOL_VERSION,
+            stream: StreamKind::UploadFile,
+        };
+        codec::write_message(&mut send, &open).await.unwrap();
+        wire::write_header(&mut send, &header, header.total_size).await.unwrap();
+        codec::write_chunks(&mut send, FrameKind::Data, &[1; 1024])
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        host.client.get_agent_info(AgentInfoRequest::default()).await.unwrap();
+        host.client.get_server_metrics().await.unwrap();
+        let sender = (send, recv);
         (host, sender)
     });
     assert_eq!(
@@ -214,13 +191,9 @@ async fn a_container_list_over_one_megabyte_is_still_read() {
             .collect();
         json_reply(stream, 200, &format!("[{}]", list.join(",")));
     });
-    let mut host = start_host_with(false, |policy| policy.unix_sockets = vec![socket.clone()]).await;
-    let reply = host
-        .client
-        .get_server_metrics(GetMetricsRequest::default())
-        .await
-        .unwrap();
-    assert_eq!(reply.into_inner().metrics[0].containers_running, Some(200));
+    let host = start_host_with(false, |policy| policy.unix_sockets = vec![socket.clone()]).await;
+    let reply = host.client.get_server_metrics().await.unwrap();
+    assert_eq!(reply.metrics[0].containers_running, Some(200));
 }
 
 fn history_point(at: i64) -> ServerHistoryPoint {
@@ -397,9 +370,9 @@ fn hung_inspections_do_not_hide_the_other_databases() {
     let listed: Vec<wasm_monitor::docker_stats::Container> = (0..6)
         .map(|i| serde_json::from_str(&format!(r#"{{"Id":"c{i}","Names":["/openoxide-svc-{i}"]}}"#)).unwrap())
         .collect();
-    let policy = fake_policy(dir.path(), &socket);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let found = discovery::discover(&policy, socket.to_str().unwrap(), &listed, deadline);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let found = runtime.block_on(discovery::discover(socket.to_str().unwrap(), &listed, deadline));
     assert_eq!(found.len(), 3);
 }
 
@@ -456,16 +429,6 @@ fn counters_at_the_limit_do_not_overflow() {
 }
 
 #[tokio::test]
-async fn failing_accepts_are_spaced_out() {
-    use tokio_stream::StreamExt;
-    let failures = tokio_stream::iter((0..3).map(|_| Err::<(), _>(std::io::Error::other("out of descriptors"))));
-    let started = tokio::time::Instant::now();
-    let seen: Vec<_> = host_runner::listen::paced(failures).collect().await;
-    assert_eq!(seen.len(), 3);
-    assert!(started.elapsed() >= Duration::from_millis(300));
-}
-
-#[tokio::test]
 async fn callers_at_the_same_moment_share_one_container_listing() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("d.sock");
@@ -479,11 +442,11 @@ async fn callers_at_the_same_moment_share_one_container_listing() {
     let host = start_host_with(false, |policy| policy.unix_sockets = vec![socket.clone()]).await;
     let mut calls = tokio::task::JoinSet::new();
     for _ in 0..20 {
-        let mut client = host.client.clone();
-        calls.spawn(async move { client.get_server_metrics(GetMetricsRequest::default()).await });
+        let client = host.client.clone();
+        calls.spawn(async move { client.get_server_metrics().await });
     }
     while let Some(call) = calls.join_next().await {
-        let reply = call.unwrap().unwrap().into_inner();
+        let reply = call.unwrap().unwrap();
         assert_eq!(reply.metrics[0].containers_running, Some(0));
     }
     assert!(listings.load(Ordering::SeqCst) <= 3, "{listings:?}");

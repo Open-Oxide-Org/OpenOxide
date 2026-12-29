@@ -3,14 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_grpc::ws::AGENT_TUNNEL_PATH;
 use laravel::model::create;
 use laravel::storage;
 use sha2::{Digest, Sha256};
 
 use crate::config::agent::Agent;
 use crate::config::servers::Servers;
-use crate::models::{AgentModule, AgentRelease, Server};
+use crate::models::{AgentRelease, Server};
 use crate::services::urls::host_of;
 
 /// Directory `scripts/build-host.sh` stages builds in.
@@ -54,30 +53,29 @@ pub fn is_loopback_url(url: &str) -> bool {
     host_of(url).is_some_and(|host| host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1")
 }
 
-/// `host:port` a dial-out `openoxide-host` connects to: the panel's public host plus the tunnel port,
-/// unless `OPENOXIDE_TUNNEL_PUBLIC` names it explicitly.
-pub fn tunnel_address() -> Option<String> {
+/// `host:port` hosts reach the panel's UDP socket on: `OPENOXIDE_IROH_PUBLIC`, or the panel's
+/// public host and the listener's port. `None` when the panel does not listen.
+pub fn panel_address() -> Option<String> {
     let section = laravel::config().section::<Agent>().clone();
-    if let Some(explicit) = explicit_tunnel(&section) {
+    let port = listen_port(&section)?;
+    if let Some(explicit) = explicit_address(&section) {
         return Some(explicit);
     }
-    let port = published_tunnel_port(&section)?;
     Some(format!("{}:{port}", host_of(&public_url())?))
 }
 
-/// Like [`tunnel_address`], but the panel's own machine always dials loopback: its public address
-/// often does not route back to itself (cloud NAT, home routers, firewalls), and an explicit one may
-/// name a proxy the panel needs this agent to repair.
-pub fn tunnel_address_for(server: &Server) -> Option<String> {
+/// Like [`panel_address`], but the panel's own machine always dials loopback: its public address
+/// often does not route back to itself (cloud NAT, home routers, firewalls).
+pub fn panel_address_for(server: &Server) -> Option<String> {
     let section = laravel::config().section::<Agent>().clone();
-    let listens_on_loopback = section.tunnel_listen.as_deref().is_some_and(|listen| {
+    let listens_on_loopback = section.iroh_bind.as_deref().is_some_and(|listen| {
         let host = listen.trim().rsplit_once(':').map_or("", |(host, _)| host);
         matches!(host, "0.0.0.0" | "[::]" | "127.0.0.1" | "localhost")
     });
     if is_panel_machine(server) && listens_on_loopback {
-        return published_tunnel_port(&section).map(|port| format!("127.0.0.1:{port}"));
+        return listen_port(&section).map(|port| format!("127.0.0.1:{port}"));
     }
-    tunnel_address()
+    panel_address()
 }
 
 fn is_panel_machine(server: &Server) -> bool {
@@ -91,32 +89,14 @@ fn is_panel_machine(server: &Server) -> bool {
                 .is_some_and(|host| server.host.trim().eq_ignore_ascii_case(host)))
 }
 
-/// The WebSocket route on the panel's web port, which a host tries when the tunnel port is unreachable.
-/// Never for the panel's own machine, which must not depend on the proxy it may have to repair.
-pub fn tunnel_fallback_for(server: &Server) -> Option<String> {
-    let section = laravel::config().section::<Agent>().clone();
-    if !section.tunnel_ws || !section.mtls || is_panel_machine(server) {
-        return None;
-    }
-    let url = public_url();
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split('/').next().filter(|authority| !authority.is_empty())?;
-    (scheme.eq_ignore_ascii_case("https") && !is_loopback_url(&url))
-        .then(|| format!("wss://{authority}{AGENT_TUNNEL_PATH}"))
-}
-
-fn explicit_tunnel(section: &Agent) -> Option<String> {
-    let explicit = section.tunnel_public.as_deref()?.trim();
+fn explicit_address(section: &Agent) -> Option<String> {
+    let explicit = section.iroh_public.as_deref()?.trim();
     (!explicit.is_empty()).then(|| explicit.to_string())
 }
 
-fn published_tunnel_port(section: &Agent) -> Option<String> {
-    let (_, listen) = section.tunnel_listen.as_deref()?.trim().rsplit_once(':')?;
-    Some(
-        section
-            .tunnel_port
-            .map_or_else(|| listen.to_string(), |port| port.to_string()),
-    )
+fn listen_port(section: &Agent) -> Option<String> {
+    let (_, port) = section.iroh_bind.as_deref()?.trim().rsplit_once(':')?;
+    Some(port.to_string())
 }
 
 pub fn hex_digest(bytes: &[u8]) -> String {
@@ -190,53 +170,12 @@ pub async fn publish_release(version: &str, arch: &str, bytes: Vec<u8>) -> larav
     .await
 }
 
-pub async fn latest_module(name: &str) -> laravel::Result<Option<AgentModule>> {
-    AgentModule::query()
-        .filter(AgentModule::name.eq(name))
-        .order_by(AgentModule::id.desc())
-        .first()
-        .await
-}
-
-/// Makes `bytes` the latest version of module `name`; a no-op when they already are.
-pub async fn publish_module(name: &str, version: &str, bytes: Vec<u8>) -> laravel::Result<AgentModule> {
-    let sha256 = hex_digest(&bytes);
-    if let Some(latest) = latest_module(name).await?
-        && latest.sha256 == sha256
-    {
-        return Ok(latest);
-    }
-
-    let disk = laravel::config().section::<Agent>().disk.clone();
-    let version = version_label(version, &sha256);
-    let storage_path = format!("agent/modules/{name}/{version}.wasm");
-    let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-
-    storage::disk(&disk)?.put(&storage_path, bytes).await?;
-    AgentModule::query()
-        .filter(AgentModule::name.eq(name))
-        .filter(AgentModule::version.eq(version.as_str()))
-        .delete()
-        .await?;
-
-    create!(AgentModule {
-        name: name,
-        version: version.as_str(),
-        sha256: sha256.as_str(),
-        size: size,
-        storage_path: storage_path.as_str(),
-        disk: disk.as_str(),
-    })
-    .await
-}
-
 /// A host build found on disk, ready to publish.
 pub struct StagedHost {
     pub binary: PathBuf,
     pub version: String,
 }
 
-/// Looks in `<root>/<arch>/` (written by `scripts/build-host.sh`), then in the cargo target dir.
 pub fn find_staged_host(root: &Path, arch: &str) -> Option<StagedHost> {
     let staged = root.join(STAGING_DIR).join(arch);
     let built = root

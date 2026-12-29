@@ -3,13 +3,12 @@ name = "platform"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Backups, server setup, Traefik, git providers, AI clients and mTLS for OpenOxide"
+description = "Backups, server setup, Traefik, git providers, AI clients for OpenOxide"
 
 [dependencies]
 os = { package = "oxos", path = "../os" }
 chrono = { version = "0.4.45", features = ["serde"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
-rcgen = { version = "0.13", default-features = false, features = ["pem", "ring", "x509-parser"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "query", "form", "rustls-no-provider"] }
 rig-core = { version = "0.41.0", default-features = false, features = ["derive", "reqwest"] }
 serde = { version = "1", features = ["derive"] }

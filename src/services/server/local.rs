@@ -158,7 +158,7 @@ pub async fn wait_for_setups(mut setups: Vec<ServerSetup>) -> laravel::Result<Ve
     }
 }
 
-/// Installs the host agent on the local server once, so deployments, shells and files use the gRPC
+/// Installs the host agent on the local server once, so deployments, shells and files use the agent
 /// host from the first visit. A failed run is left for the user to retry.
 async fn queue_first_setup(user: &User, server: &mut Server) -> laravel::Result<()> {
     if server.ssh_key_id.is_none() || agent::is_live(server) {

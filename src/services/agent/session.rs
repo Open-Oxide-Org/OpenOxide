@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use agent_grpc::client::Client;
-use agent_grpc::v1::CancelExecRequest;
+use agent_proto::AgentClient;
+use agent_proto::rpc::CancelExecRequest;
 use laravel::cache;
 use laravel::container::Inject;
 use laravel::model::{create, update};
@@ -31,7 +31,7 @@ pub struct Connection {
     pub version: String,
     pub arch: String,
     pub instance_id: String,
-    /// Id `AgentRegistry::register_grpc` gave this link.
+    /// Id `AgentRegistry::register` gave this link.
     pub link: u64,
     /// The host records its own metrics history, so the panel's database gets no rows for it.
     pub keeps_history: bool,
@@ -84,10 +84,10 @@ impl Session {
         &self.server
     }
 
-    /// Whether the server is gone or its token changed. A failed read is not a revocation.
-    pub(super) async fn is_revoked(&self, credential: Option<&str>) -> bool {
+    /// Whether the server is gone or its credential changed. A failed read is not a revocation.
+    pub(super) async fn is_revoked(&self, credential: &super::Credential) -> bool {
         match Server::find(self.server.id).await {
-            Ok(Some(server)) => super::bearer_token(&server).as_deref() != credential,
+            Ok(Some(server)) => super::credential(&server) != *credential,
             Ok(None) => true,
             Err(_) => false,
         }
@@ -113,7 +113,7 @@ impl Session {
             agent_version: Some(self.connection.version.clone()),
             agent_arch: Some(self.connection.arch.clone()),
             agent_instance_id: Some(self.connection.instance_id.clone()),
-            agent_protocol: "grpc".to_string(),
+            agent_protocol: super::link::AGENT_PROTOCOL.to_string(),
             stale_alerted_at: None::<laravel::time::Timestamp>,
             agent_error: None::<String>,
             recovery_attempts: 0,
@@ -242,8 +242,8 @@ impl Session {
         matches!(claimed, Ok(1))
     }
 
-    pub(super) fn track(&mut self, id: u64, task: AbortHandle, host_id: Option<String>) {
-        let host_id = host_id.filter(|_| self.connection.detaches);
+    pub(super) fn track(&mut self, id: u64, task: AbortHandle, host_id: String) {
+        let host_id = self.connection.detaches.then_some(host_id);
         self.running.insert(id, Running { task, host_id });
     }
 
@@ -335,7 +335,7 @@ impl Session {
     }
 
     /// Drops the stream of every command whose caller gave up, which makes the host kill it.
-    pub(super) async fn stop_cancelled(&mut self, client: &Client) {
+    pub(super) async fn stop_cancelled(&mut self, client: &AgentClient) {
         if self.running.is_empty() {
             return;
         }
@@ -459,7 +459,7 @@ impl Session {
         self.settle_in_flight_commands(revoked).await;
 
         let _transition = self.registry.transition(self.server.id).await;
-        if !self.registry.remove_grpc(self.server.id, self.connection.link) {
+        if !self.registry.remove(self.server.id, self.connection.link) {
             return;
         }
         if let Err(error) = self.refresh().await {
@@ -498,7 +498,7 @@ impl Session {
 }
 
 /// Fire and forget: a host that cannot be reached kills the command at its own deadline.
-pub(super) fn cancel_on_host(mut client: Client, command_id: String) {
+pub(super) fn cancel_on_host(client: AgentClient, command_id: String) {
     tokio::spawn(async move {
         let _ = client.cancel_exec(CancelExecRequest { command_id }).await;
     });

@@ -2,11 +2,10 @@
 
 mod common;
 
-use agent_grpc::v1::*;
+use agent_proto::rpc::*;
 use common::*;
 use std::time::Duration;
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::ReceiverStream;
 
 const LIMIT: Duration = Duration::from_secs(10);
 const CONTAINER: &str = "openoxide-shell-live";
@@ -28,42 +27,37 @@ impl Drop for Container {
 async fn open(
     host: &mut TestHost,
     shell: &str,
-) -> (tokio::sync::mpsc::Sender<ShellMessage>, tonic::Streaming<ShellMessage>) {
+) -> (
+    tokio::sync::mpsc::Sender<ShellMessage>,
+    agent_proto::Streaming<ShellMessage>,
+) {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    tx.send(ShellMessage {
-        payload: Some(shell_message::Payload::Open(ShellOpen {
-            container: CONTAINER.into(),
-            shell: shell.into(),
-            cols: 100,
-            rows: 30,
-            ..Default::default()
-        })),
-    })
-    .await
-    .unwrap();
-    let out = host.client.shell(ReceiverStream::new(rx)).await.unwrap().into_inner();
+    let open = ShellOpen {
+        container: CONTAINER.into(),
+        shell: shell.into(),
+        cols: 100,
+        rows: 30,
+        ..Default::default()
+    };
+    let out = host.client.shell(open, rx).await.unwrap();
     (tx, out)
 }
 
 async fn type_line(tx: &tokio::sync::mpsc::Sender<ShellMessage>, line: &str) {
     let data = format!("{line}\n").into_bytes();
-    tx.send(ShellMessage {
-        payload: Some(shell_message::Payload::Input(ShellInput { data })),
-    })
-    .await
-    .unwrap();
+    tx.send(ShellMessage::Input(data)).await.unwrap();
 }
 
 /// Output up to `needle`, or the exit code if the shell ends first.
-async fn read_until(out: &mut tonic::Streaming<ShellMessage>, needle: &str) -> (String, Option<i32>) {
+async fn read_until(out: &mut agent_proto::Streaming<ShellMessage>, needle: &str) -> (String, Option<i32>) {
     let mut seen = String::new();
     while !seen.contains(needle) {
         let next = tokio::time::timeout(LIMIT, out.next())
             .await
             .unwrap_or_else(|_| panic!("waiting for `{needle}`; saw {seen:?}"));
-        match next.and_then(Result::ok).and_then(|m| m.payload) {
-            Some(shell_message::Payload::Stdout(o)) => seen.push_str(&String::from_utf8_lossy(&o.data)),
-            Some(shell_message::Payload::Exit(e)) => return (seen, Some(e.exit_code)),
+        match next.and_then(Result::ok) {
+            Some(ShellMessage::Output(data)) => seen.push_str(&String::from_utf8_lossy(&data)),
+            Some(ShellMessage::Exit { exit_code }) => return (seen, Some(exit_code)),
             _ => return (seen, None),
         }
     }
@@ -95,11 +89,7 @@ async fn container_shell_against_the_real_daemon() {
     type_line(&tx, "stty size; echo $((6*7))-done").await;
     let (seen, _) = read_until(&mut out, "42-done").await;
     assert!(seen.contains("30 100"), "{seen:?}");
-    tx.send(ShellMessage {
-        payload: Some(shell_message::Payload::Resize(ShellResize { cols: 80, rows: 24 })),
-    })
-    .await
-    .unwrap();
+    tx.send(ShellMessage::Resize { cols: 80, rows: 24 }).await.unwrap();
     type_line(&tx, "stty size").await;
     read_until(&mut out, "24 80").await;
     type_line(&tx, "exit 3").await;

@@ -2,7 +2,7 @@ use crate::docker::viewer;
 use crate::exec::Terminal;
 use crate::fake_docker::{FakeDocker, Fault, Route};
 use crate::harness::*;
-use agent_grpc::v1::*;
+use agent_proto::rpc::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,28 +46,28 @@ fn soak() {
             background.push(viewer(daemon.client().await, Arc::default()));
         }
         for _ in 0..2 {
-            let mut client = daemon.client().await;
+            let client = daemon.client().await;
             background.push(tokio::spawn(async move {
                 loop {
-                    if let Ok(stream) = client.stream_server_metrics(GetMetricsRequest::default()).await {
-                        let mut stream = stream.into_inner();
+                    if let Ok(stream) = client.stream_server_metrics().await {
+                        let mut stream = stream;
                         while let Ok(Some(_)) = stream.message().await {}
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }));
         }
-        let mut client = daemon.client().await;
+        let client = daemon.client().await;
         background.push(tokio::spawn(async move {
             loop {
-                let _ = run(&mut client, exec("docker ps", 10)).await;
+                let _ = run(&client, exec("docker ps", 10)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }));
-        let mut client = daemon.client().await;
+        let client = daemon.client().await;
         background.push(tokio::spawn(async move {
             loop {
-                let _ = history(&mut client).await;
+                let _ = history(&client).await;
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         }));
@@ -81,7 +81,7 @@ fn soak() {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         }));
-        let mut reconnect = daemon.client().await;
+        let reconnect = daemon.client().await;
         background.push(tokio::spawn(async move {
             loop {
                 let request = StreamStatsRequest {
@@ -91,7 +91,7 @@ fn soak() {
                 // Read in this task, so that ending it ends the stream too.
                 let _ = tokio::time::timeout(Duration::from_secs(20), async {
                     if let Ok(stream) = reconnect.stream_container_stats(request).await {
-                        let mut stream = stream.into_inner();
+                        let mut stream = stream;
                         while let Ok(Some(_)) = stream.message().await {}
                     }
                 })

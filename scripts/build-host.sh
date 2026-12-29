@@ -6,7 +6,6 @@
 # Usage: scripts/build-host.sh [x86_64|aarch64] [--publish] [-- <extra cargo args>]
 #   --publish   run `host:publish` against the panel database after staging.
 #
-# The `tls` feature (default) is required: panel mTLS (direct + tunnel) depends on it.
 # Needs `rustup target add <arch>-unknown-linux-musl`.
 # Ring and SQLite need a C compiler with musl headers: musl-gcc, or zig when that is missing (or `cargo zigbuild`).
 set -euo pipefail
@@ -41,7 +40,7 @@ if command -v cargo-zigbuild >/dev/null 2>&1; then build=(cargo zigbuild); else 
 # The base version only; the panel and the binary both append the binary's content hash.
 version="$(cargo metadata --no-deps --format-version 1 | sed -n 's/.*"name":"host_runner","version":"\([^"]*\)".*/\1/p')"
 
-"${build[@]}" -p host_runner --features tls --profile agent --target "$target" ${extra[@]+"${extra[@]}"}
+"${build[@]}" -p host_runner --profile agent --target "$target" ${extra[@]+"${extra[@]}"}
 
 out="storage/app/agent/${arch}"
 mkdir -p "$out"

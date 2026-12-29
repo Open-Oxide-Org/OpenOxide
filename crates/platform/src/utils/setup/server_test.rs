@@ -1,37 +1,6 @@
 use super::*;
 
 #[test]
-fn oneshot_script_distributes_mtls_when_material_present() {
-    let config = SetupConfig {
-        agent_server_id: Some(7),
-        agent_panel_url: Some("http://panel:4000".into()),
-        agent_token: Some("tok".into()),
-        agent_mtls_ca_cert: Some("CA-PEM".into()),
-        agent_mtls_cert: Some("AGENT-PEM".into()),
-        agent_mtls_key: Some("KEY-PEM".into()),
-        ..Default::default()
-    };
-    let script = ServerSetup::new_local(config).compile_oneshot_script(false);
-
-    assert!(script.contains("/mtls"));
-    assert!(script.contains("ca.crt"));
-    assert!(script.contains("agent.key"));
-    assert!(script.contains("AGENT_TLS_CERT"));
-    assert!(script.contains("AGENT_TLS_CLIENT_CA"));
-    assert!(script.contains("/etc/openoxide/mtls"));
-}
-
-#[test]
-fn oneshot_script_skips_mtls_when_material_absent() {
-    let config = SetupConfig {
-        agent_server_id: Some(7),
-        ..Default::default()
-    };
-    let script = ServerSetup::new_local(config).compile_oneshot_script(false);
-    assert!(!script.contains("AGENT_TLS_CERT"));
-}
-
-#[test]
 fn agent_create_grants_host_shell_prerequisites() {
     // The direct host shell setns'es into /host/proc/1/ns/* — it needs the
     // host-root bind mount and --pid=host because the kernel refuses to join

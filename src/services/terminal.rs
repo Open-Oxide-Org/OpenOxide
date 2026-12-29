@@ -183,7 +183,7 @@ pub async fn ensure_ws_server() -> Result<u16, String> {
     Ok(port)
 }
 
-/// Opens a PTY on the server — the host's gRPC `Shell` when it is connected, SSH otherwise — and
+/// Opens a PTY on the server — the host's agent `Shell` when it is connected, SSH otherwise — and
 /// returns the ticket the browser presents to the terminal WebSocket. Only `user_id` can redeem it there.
 pub async fn open_session(
     server: &Server,

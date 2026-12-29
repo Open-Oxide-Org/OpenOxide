@@ -1,10 +1,10 @@
-use app::models::{AgentModule, AgentRelease, AgentStatus, Server, User};
+use app::models::{AgentRelease, AgentStatus, Server, User};
 use app::services::agent::{self, releases};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 
 #[laravel::test]
-async fn publishing_stores_the_host_binary_and_modules_with_their_hashes(_app: Application) -> laravel::Result<()> {
+async fn publishing_stores_the_host_binary_with_its_hash(_app: Application) -> laravel::Result<()> {
     assert!(releases::latest_for("x86_64").await?.is_none());
 
     let release = releases::publish_release("9.9.9", "x86_64", b"\x7fELF-host".to_vec()).await?;
@@ -14,18 +14,11 @@ async fn publishing_stores_the_host_binary_and_modules_with_their_hashes(_app: A
     assert_eq!(releases::latest_for("x86_64").await?.unwrap().version, version);
     assert!(releases::latest_for("aarch64").await?.is_none());
 
-    let module = releases::publish_module("monitor", "9.9.9", b"\0asm\x01\0\0\0".to_vec()).await?;
-    assert_eq!(
-        module.storage_path,
-        format!("agent/modules/monitor/{}.wasm", module.version)
-    );
-    assert_eq!(AgentModule::query().get().await?.len(), 1);
     assert_eq!(AgentRelease::query().get().await?.len(), 1);
 
     // The local disk is the real storage dir, so leave nothing behind.
     let disk = laravel::storage::disk(&release.disk)?;
     disk.delete(&release.storage_path).await?;
-    disk.delete(&module.storage_path).await?;
     Ok(())
 }
 

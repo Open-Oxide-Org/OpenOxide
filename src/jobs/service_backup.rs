@@ -689,7 +689,7 @@ pub async fn transfer<'a>(
     } = hosts.into();
     let source = volume_source(service_id, volume)?;
     let cli = OsCli::new(executor);
-    // The gRPC host has no shell here; its transport installs rclone when the host lacks it.
+    // The agent host has no shell here; its transport installs rclone when the host lacks it.
     let available = match executor {
         CommandExecutor::Agent(_) => executor.run("rclone", ["version"]).await.map(|out| out.success()),
         _ => HostTool::Rclone.ensure(executor).await.map(|()| true),

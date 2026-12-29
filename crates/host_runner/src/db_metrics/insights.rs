@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use agent_grpc::v1::{DbInsightsResponse, DbInsightsView, DbMetricsStatus, DbQueryEntry};
+use agent_proto::rpc::{DbInsightsResponse, DbInsightsView, DbMetricsStatus, DbQueryEntry};
 use serde_json::Value;
 
 use super::poll::{first_row, libsql_stats};
@@ -76,8 +76,8 @@ pub async fn insights(database: &Database, view: DbInsightsView) -> DbInsightsRe
         Err((status, notice)) => (status, Answer::note(&notice)),
     };
     DbInsightsResponse {
-        status: status.into(),
-        engine: engine_code(target.engine).into(),
+        status,
+        engine: engine_code(target.engine),
         entries: answer.entries,
         notice: answer.notice,
     }

@@ -142,22 +142,23 @@ fn generated_scripts_are_valid_shell() {
 }
 
 #[test]
-fn host_env_enables_shell_and_tunnel_when_configured() {
-    let env = host_env_file(
-        "7.secret",
-        Some("10.0.0.1:7443"),
-        Some("wss://panel.example.com/agent-tunnel"),
-        true,
-        false,
-    );
+fn host_env_names_the_panel_and_enables_shell_when_configured() {
+    let panel = identity::PanelEnv {
+        id: "panel-id".into(),
+        addrs: "10.0.0.1:7443".into(),
+        relay_url: Some("https://relay.example.com/".into()),
+        relay: "default".into(),
+    };
+    let env = host_env_file("7.secret", Some(&panel), true);
     assert!(env.contains("OPENOXIDE_TOKEN=7.secret\n"));
-    assert!(env.contains("OPENOXIDE_GRPC_LISTEN=off\n"));
-    assert!(env.contains("OPENOXIDE_TUNNEL_URL=10.0.0.1:7443\n"));
-    assert!(env.contains("OPENOXIDE_TUNNEL_FALLBACK_URL=wss://panel.example.com/agent-tunnel\n"));
+    assert!(env.contains("OPENOXIDE_PANEL_ID=panel-id\n"));
+    assert!(env.contains("OPENOXIDE_PANEL_ADDRS=10.0.0.1:7443\n"));
+    assert!(env.contains("OPENOXIDE_PANEL_RELAY=https://relay.example.com/\n"));
+    assert!(env.contains("OPENOXIDE_IROH_RELAY=default\n"));
     assert!(env.contains("OPENOXIDE_ALLOW_SHELL=1\n"));
 
-    let bare = host_env_file("7.secret", None, None, false, false);
-    assert!(!bare.contains("TUNNEL") && !bare.contains("ALLOW_SHELL"));
+    let bare = host_env_file("7.secret", None, false);
+    assert!(!bare.contains("PANEL") && !bare.contains("ALLOW_SHELL"));
 }
 
 #[test]

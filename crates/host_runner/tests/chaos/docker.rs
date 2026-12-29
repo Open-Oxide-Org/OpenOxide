@@ -1,16 +1,13 @@
 use crate::fake_docker::{FakeDocker, Fault, Route, never_accept};
 use crate::harness::*;
-use agent_grpc::client::Client;
-use agent_grpc::v1::*;
+use agent_proto::AgentClient;
+use agent_proto::rpc::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-pub async fn snapshot(client: &mut Client) -> Result<Vec<String>, tonic::Status> {
-    let mut stream = client
-        .stream_container_stats(StreamStatsRequest::default())
-        .await?
-        .into_inner();
+pub async fn snapshot(client: &AgentClient) -> Result<Vec<String>, agent_proto::Status> {
+    let mut stream = client.stream_container_stats(StreamStatsRequest::default()).await?;
     let mut lines = Vec::new();
     while let Some(frame) = stream.message().await? {
         lines.push(frame.json_line);
@@ -19,7 +16,7 @@ pub async fn snapshot(client: &mut Client) -> Result<Vec<String>, tonic::Status>
 }
 
 /// A live stats viewer that counts frames, reconnecting when its stream ends.
-pub fn viewer(mut client: Client, frames: Arc<AtomicUsize>) -> tokio::task::JoinHandle<()> {
+pub fn viewer(client: AgentClient, frames: Arc<AtomicUsize>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let request = StreamStatsRequest {
@@ -27,7 +24,7 @@ pub fn viewer(mut client: Client, frames: Arc<AtomicUsize>) -> tokio::task::Join
                 ..Default::default()
             };
             if let Ok(stream) = client.stream_container_stats(request).await {
-                let mut stream = stream.into_inner();
+                let mut stream = stream;
                 while let Ok(Some(_)) = stream.message().await {
                     frames.fetch_add(1, Ordering::Relaxed);
                 }
@@ -47,12 +44,12 @@ fn d1_docker_never_accepts() {
         let started = Instant::now();
         let mut calls = tokio::task::JoinSet::new();
         for i in 0..50 {
-            let mut client = daemon.client().await;
+            let client = daemon.client().await;
             calls.spawn(async move {
                 if i < 40 {
-                    let _ = client.get_server_metrics(GetMetricsRequest::default()).await;
+                    let _ = client.get_server_metrics().await;
                 } else {
-                    let _ = snapshot(&mut client).await;
+                    let _ = snapshot(&client).await;
                 }
             });
         }
@@ -64,8 +61,8 @@ fn d1_docker_never_accepts() {
             "D1",
             format!("50 calls ended={} after {:?}", ended.is_ok(), started.elapsed()),
         );
-        let mut client = daemon.client().await;
-        let history = tokio::time::timeout(Duration::from_secs(1), history(&mut client)).await;
+        let client = daemon.client().await;
+        let history = tokio::time::timeout(Duration::from_secs(1), history(&client)).await;
         assert!(
             ended.is_ok() && started.elapsed() < Duration::from_secs(30),
             "[D1] calls stuck"
@@ -74,7 +71,7 @@ fn d1_docker_never_accepts() {
         probe.finish("D1");
         drop(dead);
         let _fake = FakeDocker::start(3);
-        let lines = tokio::time::timeout(Duration::from_secs(15), snapshot(&mut client)).await;
+        let lines = tokio::time::timeout(Duration::from_secs(15), snapshot(&client)).await;
         assert_eq!(lines.expect("[D1] stats did not resume").expect("[D1] stats").len(), 3);
         daemon.quiesce("D1").await;
     });
@@ -87,14 +84,14 @@ fn d2_docker_accepts_and_is_silent() {
         let fake = FakeDocker::start(20);
         let mut daemon = Daemon::start(Options::default()).await;
         let probe = Probe::start(&daemon).await;
-        let mut client = daemon.client().await;
+        let client = daemon.client().await;
         fake.state
             .hung
             .lock()
             .unwrap()
             .extend((0..5).map(|i| format!("c{i:05}")));
         let started = Instant::now();
-        let lines = snapshot(&mut client).await;
+        let lines = snapshot(&client).await;
         note(
             "D2",
             format!(
@@ -108,7 +105,7 @@ fn d2_docker_accepts_and_is_silent() {
         fake.clear();
         fake.fault(Route::List, Fault::Hang);
         let started = Instant::now();
-        assert!(snapshot(&mut client).await.is_err());
+        assert!(snapshot(&client).await.is_err());
         assert!(started.elapsed() < Duration::from_secs(21));
         fake.clear();
         probe.finish("D2");
@@ -123,10 +120,10 @@ fn d3_docker_drips() {
         let fake = FakeDocker::start(20);
         let mut daemon = Daemon::start(Options::default()).await;
         let probe = Probe::start(&daemon).await;
-        let mut client = daemon.client().await;
+        let client = daemon.client().await;
         fake.fault(Route::List, Fault::Drip(Duration::from_secs(10)));
         let started = Instant::now();
-        assert!(snapshot(&mut client).await.is_err());
+        assert!(snapshot(&client).await.is_err());
         note("D3", format!("dripping list ended in {:?}", started.elapsed()));
         assert!(started.elapsed() < Duration::from_secs(10));
         fake.clear();
@@ -156,7 +153,7 @@ fn d4_docker_bombs() {
         for route in [Route::List, Route::Inspect, Route::Stats, Route::Events] {
             let fake = FakeDocker::start(2);
             let mut daemon = Daemon::start(Options::default()).await;
-            let mut client = daemon.client().await;
+            let client = daemon.client().await;
             fake.fault(route, Fault::Bomb(BOMB));
             let before = daemon.vitals().rss_kb;
             let outcome = if matches!(route, Route::Stats | Route::Events) {
@@ -167,7 +164,7 @@ fn d4_docker_bombs() {
             } else {
                 format!(
                     "{:?}",
-                    tokio::time::timeout(Duration::from_secs(25), snapshot(&mut client))
+                    tokio::time::timeout(Duration::from_secs(25), snapshot(&client))
                         .await
                         .map(|r| r.map(|l| l.len()))
                 )
@@ -191,11 +188,11 @@ fn d5_docker_cuts_replies() {
     scenario(async {
         let fake = FakeDocker::start(3);
         let mut daemon = Daemon::start(Options::default()).await;
-        let mut client = daemon.client().await;
+        let client = daemon.client().await;
         for cut in [0, 5, 17, 40, 60] {
             fake.fault(Route::List, Fault::Cut(cut));
             assert!(
-                snapshot(&mut client).await.is_err(),
+                snapshot(&client).await.is_err(),
                 "[D5] list cut at {cut} read as success"
             );
         }
@@ -257,8 +254,8 @@ fn d7_two_hundred_labelled_containers() {
         let fake = FakeDocker::start(200);
         fake.state.label_bytes.store(8 * 1024, Ordering::SeqCst);
         let mut daemon = Daemon::start(Options::default()).await;
-        let mut client = daemon.client().await;
-        let lines = snapshot(&mut client).await;
+        let client = daemon.client().await;
+        let lines = snapshot(&client).await;
         note(
             "D7",
             format!("200 containers x 8 KB labels: {:?}", lines.as_ref().map(Vec::len)),
@@ -277,25 +274,17 @@ fn d8_container_shells_against_a_hung_docker() {
         let mut daemon = Daemon::start(Options::default()).await;
         let mut open = Vec::new();
         for _ in 0..20 {
-            let mut client = daemon.client().await;
+            let client = daemon.client().await;
             let (tx, rx) = tokio::sync::mpsc::channel(4);
-            tx.send(ShellMessage {
-                payload: Some(shell_message::Payload::Open(ShellOpen {
-                    container: "app".into(),
-                    shell: "sh".into(),
-                    cols: 80,
-                    rows: 24,
-                    ..Default::default()
-                })),
-            })
-            .await
-            .unwrap();
-            let stream = client.shell(tokio_stream::wrappers::ReceiverStream::new(rx)).await;
-            open.push((
-                stream.map(|s| s.into_inner()).map_err(|e| e.message().to_string()),
-                tx,
-                client,
-            ));
+            let shell = ShellOpen {
+                container: "app".into(),
+                shell: "sh".into(),
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            };
+            let stream = client.shell(shell, rx).await;
+            open.push((stream.map_err(|e| e.message().to_string()), tx, client));
         }
         let opened = open.iter().filter(|s| s.0.is_ok()).count();
         note(

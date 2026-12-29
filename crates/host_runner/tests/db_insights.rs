@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use agent_grpc::v1::{DbInsightsView, DbMetricsStatus};
+use agent_proto::rpc::{DbInsightsView, DbMetricsStatus};
 use host_runner::db_metrics::Database;
 use host_runner::db_metrics::insights::{TopError, insights, postgres_top};
 use host_runner::db_studio::{DbEngine, DbTarget, StudioError, StudioQueryResult};
@@ -90,10 +90,12 @@ async fn a_real_server_answers_with_the_expected_status() {
         reachable: true,
     };
     let answer = insights(&database, DbInsightsView::Top).await;
-    let expected = DbMetricsStatus::from_str_name(&format!(
-        "DB_METRICS_STATUS_{}",
-        std::env::var("STUDIO_TOP").expect("STUDIO_TOP")
-    ))
-    .expect("a status name such as OK or NOT_ENABLED");
-    assert_eq!(answer.status(), expected, "{}", answer.notice);
+    let name = std::env::var("STUDIO_TOP").expect("STUDIO_TOP").to_lowercase();
+    let expected: DbMetricsStatus = serde_json::from_value(json!(name)).unwrap();
+    assert_ne!(
+        expected,
+        DbMetricsStatus::Unspecified,
+        "a status name such as OK or NOT_ENABLED"
+    );
+    assert_eq!(answer.status, expected, "{}", answer.notice);
 }

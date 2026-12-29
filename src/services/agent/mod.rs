@@ -1,9 +1,9 @@
 pub mod commands;
 pub mod database_metrics;
 pub mod enrollment;
-pub mod grpc;
 pub mod history;
-pub mod mtls;
+pub mod identity;
+pub mod link;
 pub mod registry;
 pub mod releases;
 pub mod session;
@@ -25,7 +25,7 @@ pub fn new_secret() -> String {
     laravel::str::random(48)
 }
 
-/// The bearer token the agent presents: `{server_id}.{secret}`.
+/// The token a host downloads its binary with: `{server_id}.{secret}`.
 pub fn bearer_token(server: &Server) -> Option<String> {
     let secret = server.agent_token.as_ref()?;
     Some(format!("{}.{}", server.id, secret.as_str()))
@@ -40,6 +40,34 @@ pub async fn ensure_token(server: &mut Server) -> laravel::Result<()> {
         })
         .await?;
     }
+    Ok(())
+}
+
+/// What a link stands on; a change to either part ends it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credential {
+    endpoint_id: Option<String>,
+    token: Option<String>,
+}
+
+pub fn credential(server: &Server) -> Credential {
+    Credential {
+        endpoint_id: server.agent_endpoint_id.clone(),
+        token: bearer_token(server),
+    }
+}
+
+/// Pairs `server` with the host's key. A key belongs to one server, so any other loses it.
+pub async fn pair(server: &mut Server, endpoint_id: &str) -> laravel::Result<()> {
+    update!(Server::query().filter(Server::agent_endpoint_id.eq(endpoint_id) & Server::id.ne(server.id)) {
+        agent_endpoint_id: None::<String>,
+        updated_at: laravel::now(),
+    })
+    .await?;
+    update!(server {
+        agent_endpoint_id: Some(endpoint_id)
+    })
+    .await?;
     Ok(())
 }
 
@@ -123,7 +151,7 @@ pub async fn wait_for_release(
     }
 }
 
-/// Checks a `{server_id}.{secret}` token, the credential a gRPC host presents.
+/// Checks a `{server_id}.{secret}` token.
 pub async fn authenticate_token(presented: &str) -> Option<Server> {
     let (id, secret) = presented.split_once('.')?;
     let id: u64 = id.parse().ok()?;

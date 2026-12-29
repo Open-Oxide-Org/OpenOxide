@@ -20,7 +20,7 @@ const UNLEASED_COMMAND_TTL: u64 = 600;
 const UPDATING_GRACE: u64 = 180;
 const PRUNE_CHUNK: u64 = 1000;
 
-/// Upgrades `openoxide-host` over its tunnel when the host can replace itself, else reinstalls it over
+/// Upgrades `openoxide-host` over its link when the host can replace itself, else reinstalls it over
 /// SSH. Either way a build that does not dial back is rolled back.
 #[derive(Queueable)]
 pub struct UpdateAgent {

@@ -1,5 +1,4 @@
 use super::{HostTool, ServerAudit, SetupConfig, validation};
-use crate::utils::os::file::FileMode;
 use crate::utils::{
     docker::{
         DockerCli,
@@ -217,61 +216,21 @@ impl ServerSetup {
         Ok(())
     }
 
-    async fn write_agent_mtls(&self, dir: &str, ca: &str, cert: &str, key: &str) -> ExecResult<bool> {
-        let os = OsCli::new(&self.executor);
-        os.dir(dir).create().parents(true).run().await?;
-        let mut changed = false;
-        for (name, contents, mode) in [
-            ("ca.crt", ca, FileMode::OwnerReadWriteGroupReadWorldRead),
-            ("agent.crt", cert, FileMode::OwnerReadWriteGroupReadWorldRead),
-            ("agent.key", key, FileMode::OwnerReadWrite),
-        ] {
-            let path = format!("{dir}/{name}");
-            let current = os.file(&path).read().execute().await.ok();
-            let same = current
-                .as_ref()
-                .map(|o| o.stdout_trimmed() == contents.trim())
-                .unwrap_or(false);
-            if !same {
-                changed = true;
-                os.file(&path).write(contents).execute().await?;
-                os.file(&path).chmod(mode).run().await?;
-            }
-        }
-        Ok(changed)
-    }
-
     pub async fn ensure_agent(&self) -> ExecResult<()> {
         let docker = DockerCli::from_executor(self.executor.clone());
         let name = AGENT_CONTAINER_NAME;
-
-        let mtls_dir = format!("{}/mtls", self.config.paths.agent);
-        let (mtls_ready, mtls_changed) = if let (Some(ca), Some(cert), Some(key)) = (
-            self.config.agent_mtls_ca_cert.as_deref(),
-            self.config.agent_mtls_cert.as_deref(),
-            self.config.agent_mtls_key.as_deref(),
-        ) {
-            let changed = self.write_agent_mtls(&mtls_dir, ca, cert, key).await?;
-            (true, changed)
-        } else {
-            (false, false)
-        };
 
         if self.config.agent_server_id.is_some() && docker.container("openoxide-monitor").inspect().await.is_ok() {
             let _ = docker.container("openoxide-monitor").remove().force().run().await;
         }
         if let Ok(existing) = docker.container(name).inspect().await {
             if existing.state.running && self.config.agent_server_id.is_some() {
-                if !mtls_changed && agent_supports_direct_host_shell(&existing.mounts, &existing.host_config) {
+                if agent_supports_direct_host_shell(&existing.mounts, &existing.host_config) {
                     return Ok(());
                 }
-                if mtls_changed {
-                    tracing::info!("agent mTLS certs rotated; recreating agent to load them");
-                } else {
-                    tracing::info!(
-                        "agent container predates the privileged direct host shell; recreating it with pid=host, privileged and the /host bind"
-                    );
-                }
+                tracing::info!(
+                    "agent container predates the privileged direct host shell; recreating it with pid=host, privileged and the /host bind"
+                );
             } else if self.config.agent_server_id.is_none() {
                 if docker.container(name).start().run().await.is_ok() {
                     return Ok(());
@@ -348,13 +307,6 @@ impl ServerSetup {
         // auto-allocated listen port (51820 upward) reaches this host.
         for port in 51820u16..=51839 {
             create = create.publish(Port::udp(port, port));
-        }
-        if mtls_ready {
-            create = create
-                .mount(Mount::bind_ro(&mtls_dir, "/etc/openoxide/mtls"))
-                .env("AGENT_TLS_CERT", "/etc/openoxide/mtls/agent.crt")
-                .env("AGENT_TLS_KEY", "/etc/openoxide/mtls/agent.key")
-                .env("AGENT_TLS_CLIENT_CA", "/etc/openoxide/mtls/ca.crt");
         }
         if let (Some(server_id), Some(panel_url), Some(token)) = (
             self.config.agent_server_id,
@@ -858,35 +810,8 @@ impl ServerSetup {
         let name = AGENT_CONTAINER_NAME;
         let image = agent_image();
 
-        let mtls_dir = format!("{}/mtls", self.config.paths.agent);
-        let mtls = match (
-            self.config.agent_mtls_ca_cert.as_deref(),
-            self.config.agent_mtls_cert.as_deref(),
-            self.config.agent_mtls_key.as_deref(),
-        ) {
-            (Some(ca), Some(cert), Some(key)) => {
-                let os = OsCli::new(&self.executor);
-                steps.extend(sh!(
-                    info!("Writing agent mTLS material");
-                    os.dir(mtls_dir.as_str()).create().parents(true);
-                ));
-                for (fname, contents, mode) in [
-                    ("ca.crt", ca, FileMode::OwnerReadWriteGroupReadWorldRead),
-                    ("agent.crt", cert, FileMode::OwnerReadWriteGroupReadWorldRead),
-                    ("agent.key", key, FileMode::OwnerReadWrite),
-                ] {
-                    let path = format!("{mtls_dir}/{fname}");
-                    steps.extend(sh!(
-                        os.file(path.as_str()).write(contents);
-                        os.file(path.as_str()).chmod(mode);
-                    ));
-                }
-                true
-            }
-            _ => false,
-        };
         let containers = docker.containers();
-        let mut create_cmd = containers
+        let create_cmd = containers
             .create(image)
             .detach()
             .name(name)
@@ -921,13 +846,6 @@ impl ServerSetup {
             .env("MONITOR_DATABASE_URL", "memory://metrics")
             .env("REFRESH_RATE", agent_refresh_rate())
             .env("RETENTION_DAYS", self.config.agent_retention_days.to_string());
-        if mtls {
-            create_cmd = create_cmd
-                .mount(Mount::bind_ro(mtls_dir.as_str(), "/etc/openoxide/mtls"))
-                .env("AGENT_TLS_CERT", "/etc/openoxide/mtls/agent.crt")
-                .env("AGENT_TLS_KEY", "/etc/openoxide/mtls/agent.key")
-                .env("AGENT_TLS_CLIENT_CA", "/etc/openoxide/mtls/ca.crt");
-        }
         let mut create_cmd = create_cmd
             .mount(Mount::bind_ro("/lib/modules", "/lib/modules"))
             .device("/dev/net/tun")

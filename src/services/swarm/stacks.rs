@@ -113,10 +113,9 @@ impl PanelStack<'_> {
         set("REVERB_INTERNAL_URL", "http://127.0.0.1:8080");
         set("OPENOXIDE_PUBLIC_URL", "${OPENOXIDE_PUBLIC_URL:-}");
         set("OPENOXIDE_PUBLIC_IP", "${OPENOXIDE_PUBLIC_IP:-}");
-        set("OPENOXIDE_TUNNEL_LISTEN", "0.0.0.0:7443");
-        set("OPENOXIDE_TUNNEL_PORT", "${TUNNEL_PORT:-7443}");
-        set("OPENOXIDE_TUNNEL_PUBLIC", "${OPENOXIDE_TUNNEL_PUBLIC:-}");
-        set("OPENOXIDE_TUNNEL_WS", "${OPENOXIDE_TUNNEL_WS:-off}");
+        set("OPENOXIDE_IROH_BIND", "0.0.0.0:${TUNNEL_PORT:-7443}");
+        set("OPENOXIDE_IROH_PUBLIC", "${OPENOXIDE_IROH_PUBLIC:-}");
+        set("OPENOXIDE_IROH_RELAY", "${OPENOXIDE_IROH_RELAY:-default}");
         set("OPENOXIDE_CURRENT_HOST", "${OPENOXIDE_CURRENT_HOST:-}");
         set("OPENOXIDE_CURRENT_HOST_PORT", "${OPENOXIDE_CURRENT_HOST_PORT:-22}");
         set("OPENOXIDE_CURRENT_HOST_USER", "${OPENOXIDE_CURRENT_HOST_USER:-root}");
@@ -158,7 +157,7 @@ impl PanelStack<'_> {
     fn ports() -> Value {
         json!([
             { "target": 8000, "published": "${PORT:-8000}", "protocol": "tcp", "mode": "host" },
-            { "target": 7443, "published": "${TUNNEL_PORT:-7443}", "protocol": "tcp", "mode": "host" },
+            { "target": "${TUNNEL_PORT:-7443}", "published": "${TUNNEL_PORT:-7443}", "protocol": "udp", "mode": "host" },
         ])
     }
 

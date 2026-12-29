@@ -3,9 +3,9 @@
 
 mod common;
 
-use agent_grpc::Code;
-use agent_grpc::v1::{UpdateHeader, UpdateMessage, update_message};
-use agent_grpc::{AgentServiceClient, AgentServiceServer};
+use agent_proto::Code;
+use agent_proto::rpc::UpdateHeader;
+use common::Linked;
 use host_runner::hash::sha256_hex;
 use host_runner::service::{HostConfig, HostService};
 use host_runner::update::{Layout, SWAP_COMMAND, Supervisor, Swap};
@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tonic::transport::Channel;
 
 #[derive(Default)]
 struct FakeSupervisor {
@@ -73,30 +72,16 @@ fn installation() -> Installation {
     Installation { _dir: dir, layout }
 }
 
-async fn client(layout: &Layout, supervisor: Arc<FakeSupervisor>) -> AgentServiceClient<Channel> {
+async fn client(layout: &Layout, supervisor: Arc<FakeSupervisor>) -> Linked {
     let svc = HostService::new(Default::default(), HostConfig::default()).with_updater(layout.clone(), supervisor);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(AgentServiceServer::new(svc))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-    );
-    AgentServiceClient::connect(format!("http://{address}")).await.unwrap()
+    common::link(Arc::new(svc)).await
 }
 
-fn upload(sha256: &str, declared: u64, data: &[u8]) -> impl tokio_stream::Stream<Item = UpdateMessage> + use<> {
-    tokio_stream::iter(vec![
-        UpdateMessage {
-            message: Some(update_message::Message::Header(UpdateHeader {
-                sha256: sha256.into(),
-                total_size: declared,
-            })),
-        },
-        UpdateMessage {
-            message: Some(update_message::Message::Data(data.to_vec())),
-        },
-    ])
+fn header(sha256: &str, total_size: u64) -> UpdateHeader {
+    UpdateHeader {
+        sha256: sha256.into(),
+        total_size,
+    }
 }
 
 const NEW: &[u8] = b"new build";
@@ -105,10 +90,11 @@ const NEW: &[u8] = b"new build";
 async fn a_checksum_mismatch_is_rejected_and_nothing_changes() {
     let host = installation();
     let supervisor = Arc::new(FakeSupervisor::default());
-    let mut client = client(&host.layout, supervisor.clone()).await;
+    let linked = client(&host.layout, supervisor.clone()).await;
 
-    let status = client
-        .apply_update(upload(&sha256_hex(b"something else"), NEW.len() as u64, NEW))
+    let status = linked
+        .client
+        .apply_update(header(&sha256_hex(b"something else"), NEW.len() as u64), NEW)
         .await
         .unwrap_err();
 
@@ -126,15 +112,20 @@ async fn short_uploads_and_failed_launches_leave_no_staging_behind() {
         refuse_launch: true,
         ..Default::default()
     });
-    let mut client = client(&host.layout, supervisor).await;
+    let linked = client(&host.layout, supervisor).await;
     let sha256 = sha256_hex(NEW);
 
-    let status = client.apply_update(upload(&sha256, 1000, NEW)).await.unwrap_err();
+    let status = linked
+        .client
+        .apply_update(header(&sha256, 1000), NEW)
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), Code::DataLoss);
     assert!(!host.layout.staged().exists());
 
-    let status = client
-        .apply_update(upload(&sha256, NEW.len() as u64, NEW))
+    let status = linked
+        .client
+        .apply_update(header(&sha256, NEW.len() as u64), NEW)
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::Internal);
@@ -146,11 +137,12 @@ async fn short_uploads_and_failed_launches_leave_no_staging_behind() {
 async fn a_verified_upload_is_staged_and_handed_to_the_previous_build() {
     let host = installation();
     let supervisor = Arc::new(FakeSupervisor::default());
-    let mut client = client(&host.layout, supervisor.clone()).await;
+    let linked = client(&host.layout, supervisor.clone()).await;
     let sha256 = sha256_hex(NEW);
 
-    client
-        .apply_update(upload(&sha256, NEW.len() as u64, NEW))
+    linked
+        .client
+        .apply_update(header(&sha256, NEW.len() as u64), NEW)
         .await
         .unwrap();
 

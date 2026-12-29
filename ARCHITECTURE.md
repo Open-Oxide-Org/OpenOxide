@@ -8,15 +8,15 @@ This document describes the **actual implemented architecture** of OpenOxide as 
 | --- | --- | --- |
 | **Control panel (`openoxide-laravel`)** | `src/` | HTTP server (Axum + Laravel for Rust 0.4), Inertia SSR/CSR responses, auth, RBAC, job queue worker, scheduler, Reverb WebSocket server, internal proxies (`reverb_proxy`, `vite_proxy`, `terminal_proxy`). Runs together via `serve:all`. |
 | **Frontend UI** | `resources/js/` | Inertia v3 + React 19 + TypeScript + Tailwind v4 SPA pages (`31` pages), `@xyflow/react` topology canvas, CodeMirror YAML/code editors, xterm.js terminal, Laravel Echo realtime client. |
-| **Host agent (`openoxide-host`)** | `crates/host_runner` | Static Linux `musl` daemon managed by `systemd` (`deploy/openoxide-host.service`). Serves `AgentService` over mTLS gRPC (direct or reverse outbound tunnel), enforces shell-free exec allow-list, manages PTY shells, streams metrics/container stats, and executes `wasmi` guest modules. |
-| **Agent protocol (`agent_grpc`)** | `crates/agent_grpc` | Tonic/Prost generated bindings for `proto/openoxide/agent/v1/agent.proto` (15 RPCs), TCP keepalive tuning, `EXEC_ALLOWED_PROGRAMS` (17 entries), tunnel hello framing (`OXIDE-TUNNEL/1`), and mTLS acceptor/client helpers. |
-| **WASM monitor (`wasm_monitor`)** | `crates/wasm_monitor` | Guest WebAssembly module (`wit/openoxide-host.wit`) compiled for `wasm32-unknown-unknown` and pushed to `openoxide-host` via `PushModule` / `ModuleSync`. |
+| **Host agent (`openoxide-host`)** | `crates/host_runner` | Static Linux `musl` daemon managed by `systemd` (`deploy/openoxide-host.service`). Dials the panel over `iroh` (QUIC), enforces shell-free exec allow-list, manages PTY shells, streams metrics/container stats. |
+| **Agent protocol (`agent_proto`)** | `crates/agent_proto` | One QUIC stream per call with `serde_json` messages and raw byte frames, Ed25519 identities, and `EXEC_ALLOWED_PROGRAMS` (17 entries). |
+| **WASM monitor (`wasm_monitor`)** | `crates/wasm_monitor` | Guest WebAssembly module (`wit/openoxide-host.wit`) compiled for `wasm32-unknown-unknown`. |
 | **OS & SSH toolkit (`oxos`)** | `crates/os` | Typed builders for OS, Docker Engine API/CLI, Git, `rclone`, archives, files, systemd, and SSH execution via `russh` `0.45`. |
 | **Build planner (`builder`)** | `crates/builder` | Typed build and deployment plan builders (Dockerfile, Nixpacks, Railpack, Heroku, Paketo, static). |
 | **DNS clients (`dns`)** | `crates/dns` | HTTP clients for Cloudflare, Route 53, OVH, Porkbun, Hostinger, Infomaniak, and Spaceship. |
 | **Platform helpers (`platform`)** | `crates/platform` | Panel PKI / CA certificate signing (`PanelPki`, `sign_agent_leaf`) and S3 backup encryption helpers. |
 | **Shell DSL (`sh_macros`)** | `crates/sh_macros` | `sh!` / `ir!()` typed shell-script macro DSL used with `oxos`. |
-| **Database & storage** | `storage/` | SQLite database (WAL mode in local env; only compiled DB driver in `Cargo.toml`), file-based logs (`OPENOXIDE_LOG_DIR`), panel root CA (`storage/app/agent-ca/`), staged agent binaries (`storage/app/agent/`), updater journal/backups (`storage/app/updates/`). |
+| **Database & storage** | `storage/` | SQLite database (WAL mode in local env; only compiled DB driver in `Cargo.toml`), file-based logs (`OPENOXIDE_LOG_DIR`), panel agent identity (`storage/app/private/agent-identity/`), staged agent binaries (`storage/app/agent/`), updater journal/backups (`storage/app/updates/`). |
 | **Reverse proxy (managed servers)** | Traefik | Per-server HTTP/HTTPS routing managed from the panel (`/infra` editor and typed Traefik config). |
 
 ---
@@ -47,18 +47,15 @@ flowchart LR
         TermWS --- Exec
     end
 
-    Exec -- "mTLS gRPC (direct)" --> Agent
-    Exec -- "mTLS gRPC (dial-out tunnel :7443)" --> Agent
+    Agent -- "iroh QUIC, host dials :7443/udp" --> Exec
     Exec -. "SSH (oxos + russh) bootstrap / fallback" .-> HostOS
 
     subgraph Managed["Managed Linux Server"]
         Agent["openoxide-host (systemd, static musl)"]
-        Wasm["wasm_monitor (wasmi guest)"]
         Docker["Docker Engine / Swarm"]
         Traefik["Traefik Reverse Proxy"]
         HostOS["Host OS / sshd"]
 
-        Agent --> Wasm
         Agent --> Docker
         Agent --> Traefik
         Traefik --> Docker
@@ -94,7 +91,7 @@ sequenceDiagram
 
     U->>P: GET /ws/terminal?ticket=... (Origin == Host check)
     P->>T: Proxy WS frames (validates per-user ticket)
-    T-->>U: Interactive PTY bytes (gRPC Shell or SSH PTY)
+    T-->>U: Interactive PTY bytes (agent Shell or SSH PTY)
 ```
 
 ---
@@ -108,24 +105,24 @@ flowchart TD
     Call["Remote operation via ServerExecutor"] --> Pin{"server.transport"}
     Pin -- "Ssh" --> SshRoute["Route::Ssh (oxos + russh)"]
     Pin -- "Agent" --> LiveA{"agent::is_live(server)?"}
-    LiveA -- "Yes" --> GrpcRoute["Route::Grpc"]
+    LiveA -- "Yes" --> AgentRoute["Route::Agent"]
     LiveA -- "No" --> ErrA["Error: Agent is not connected"]
     Pin -- "Auto" --> LiveAuto{"agent::is_live(server)?"}
-    LiveAuto -- "Yes" --> GrpcRoute
+    LiveAuto -- "Yes" --> AgentRoute
     LiveAuto -- "No" --> SshRoute
 
-    GrpcRoute --> Hold{"Current process holds gRPC link?"}
-    Hold -- "Yes (web/serve:all)" --> Direct["Direct AgentService RPC (ExecTask / UploadFile / Shell)"]
+    AgentRoute --> Hold{"Current process holds the link?"}
+    Hold -- "Yes (web/serve:all)" --> Direct["Direct agent call (ExecTask / UploadFile / Shell)"]
     Hold -- "No (separate queue worker)" --> Mailbox["Insert row in agent_commands table"]
     Mailbox --> Poll["Owning process polls & dispatches Pending rows"]
     Poll --> Direct
-    Direct --> Host["openoxide-host (mTLS verified + exec allow-list)"]
+    Direct --> Host["openoxide-host (paired keys + exec allow-list)"]
 
     SshRoute --> KeyCheck["Load encrypted SshKey + pinned/TOFU host_fingerprint"]
     KeyCheck --> Russh["russh session (sudo -n when required)"]
 ```
 
-**Tunnel handshake (`:7443`):** For NAT/private hosts, `openoxide-host` initiates an outbound TCP connection, completes mutual TLS with its CA-signed leaf certificate, sends `OXIDE-TUNNEL/1 <instance_id> <server_id>.<secret>\n`, waits for `OK\n`, and then flips roles so the host serves `AgentService` while the panel acts as the HTTP/2 gRPC client.
+**Link setup (`:7443/udp`):** `openoxide-host` dials the panel's `EndpointId`; the QUIC handshake proves both keys, the panel looks up the server paired with the host's id, and then opens one stream per call towards the host.
 
 ---
 
@@ -196,8 +193,8 @@ flowchart TD
     Type -- "Terminal WS (/ws/terminal)" --> Orig["Origin == Host check + per-user ticket"]
     Orig --> Session
 
-    Type -- "Agent Tunnel (:7443)" --> MTLS["mTLS client cert signed by agent-ca"]
-    MTLS --> Tok["Constant-time {server_id}.{secret} + peer_matches(server_id)"]
+    Type -- "Agent link (:7443/udp)" --> Keys["Ed25519 key proven by the QUIC handshake"]
+    Keys --> Tok["EndpointId paired with one server"]
 
     User --> Policy["Model Policy Checks (#[policy], can_use workspace RBAC)"]
     Policy --> Allow["Execute Handler / Return Inertia or JSON"]
@@ -234,7 +231,7 @@ erDiagram
 **Off-database storage (`storage/`):**
 - `storage/database.sqlite` (+ `-wal` / `-shm`)
 - `storage/app/logs/` — deployment, setup, agent command, schedule, and backup log files (DB stores `log_path` only)
-- `storage/app/agent-ca/` — panel root CA & leaf private keys (sensitive; excluded from Git)
+- `storage/app/private/agent-identity/` — panel Ed25519 key hosts are paired with (sensitive; excluded from Git)
 - `storage/app/agent/` — staged `openoxide-host` and `wasm_monitor` binaries
 - `storage/app/updates/` — updater journal, pre-update SQLite backups, and staged releases
 - `storage/app-key` — auto-generated `APP_KEY` persisted by `docker/prod/entrypoint.sh` when unset
@@ -258,12 +255,12 @@ flowchart LR
     subgraph PanelBackup["Panel Backup (panel_backup.rs)"]
         Sched2["Manual run (settings/panel-backup/runs)"] --> Job2["jobs::panel_backup"]
         Job2 --> Lock["Snapshot database.sqlite (+ -wal) under write lock"]
-        Lock --> Tar["Create panel.tar.gz (excludes logs, updates, agent, panel-backups; includes app.key and agent-ca)"]
+        Lock --> Tar["Create panel.tar.gz (excludes logs, updates, agent, panel-backups; includes app.key and the agent identity)"]
         Tar --> S3B["Configured Destination"]
     end
 ```
 
-> **Security note:** Service backups support client-side encryption via `Destination.encryption_enabled` and `encryption_key` plus secret redaction. Panel backups bundle `app.key` and do not exclude `agent-ca/` — always send panel backups only to an encrypted, strictly access-controlled destination. See [docs/security-audit.md](docs/security-audit.md).
+> **Security note:** Service backups support client-side encryption via `Destination.encryption_enabled` and `encryption_key` plus secret redaction. Panel backups bundle `app.key` and include the agent identity key — always send panel backups only to an encrypted, strictly access-controlled destination. See [docs/security-audit.md](docs/security-audit.md).
 
 ---
 
@@ -278,19 +275,18 @@ flowchart TB
     subgraph PanelZone["Zone 2: Control Panel Host"]
         Edge["HTTP(:8000): CSP, nosniff, no-store, HSTS(HTTPS), Throttle"]
         App["Panel Process (serve:all): Auth, CSRF, #[policy], ApiGuard"]
-        Secrets["Encrypted DB Columns (APP_KEY) + agent-ca/ Private Keys"]
+        Secrets["Encrypted DB Columns (APP_KEY) + agent identity key"]
         Updater["External Updater: Verifies Ed25519 JWT (deploy/release.pub) + SHA-256"]
     end
 
     subgraph Transport["Zone 3: Authenticated Transport"]
-        MTLSTunnel["mTLS gRPC Tunnel (:7443) + {server_id}.{secret}"]
+        MTLSTunnel["iroh QUIC (:7443/udp), paired Ed25519 keys"]
         SSHTrans["SSH (russh) + host_fingerprint pinning"]
     end
 
     subgraph HostZone["Zone 4: Managed Server (Root Privilege Boundary)"]
         Agent["openoxide-host (root systemd unit)"]
         AllowList["Exec Allow-list (17 binaries, subcommand/flag/path checks, env_clear)"]
-        WasmSandbox["wasmi Guest Sandbox (wasm_monitor)"]
         PTY["Interactive PTY (toggle: OPENOXIDE_AGENT_ALLOW_SHELL)"]
         Docker["Docker Socket / Containers / Traefik"]
     end
@@ -301,7 +297,6 @@ flowchart TB
     App --> MTLSTunnel --> Agent
     App -. "fallback" .-> SSHTrans --> Docker
     Agent --> AllowList --> Docker
-    Agent --> WasmSandbox
     Agent --> PTY --> Docker
 ```
 
@@ -310,8 +305,7 @@ flowchart TB
 ## Major Architectural Decisions
 
 1. **Single-process production panel (`serve:all`):** Co-locates HTTP, queue workers, scheduler, and Reverb in one container/process to simplify deployment and reduce memory pools around SQLite.
-2. **Dual transport (mTLS gRPC agent + SSH fallback):** Gives NAT-friendly outbound connectivity, streaming metrics/logs, and allow-listed execution via `openoxide-host`, while keeping SSH (`oxos` + `russh`) available for bootstrap and recovery.
+2. **Dual transport (`iroh` agent + SSH fallback):** Gives NAT-friendly outbound connectivity, streaming metrics/logs, and allow-listed execution via `openoxide-host`, while keeping SSH (`oxos` + `russh`) available for bootstrap and recovery.
 3. **Typed command builders (`crates/os`, `crates/builder`, `sh_macros`):** Prevents ad-hoc shell string interpolation across the backend.
 4. **Portable database layer:** Schema and model queries avoid database-specific syntax so the project remains SQLite-first today while keeping Postgres compatibility feasible.
 5. **Ed25519-signed release manifests:** Decouples release integrity verification from transport mirrors and SHA-256 sidecar files.
-6. **Note on `AGENTS.md` drift:** `AGENTS.md` still contains an older guideline against introducing remote agents or gRPC; this document reflects the actual implemented codebase where `openoxide-host` and `agent_grpc` are core components.

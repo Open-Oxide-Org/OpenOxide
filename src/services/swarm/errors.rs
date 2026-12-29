@@ -80,7 +80,7 @@ pub fn friendly_error(stderr: &str) -> String {
 }
 
 /// Whether the host agent's policy refused the command, meaning the agent is older than the panel.
-/// gRPC reports that as an agent error, the mailbox as a failed command.
+/// The agent reports that as an agent error, the mailbox as a failed command.
 pub fn agent_refused(error: &ExecError) -> bool {
     let message = match error {
         ExecError::Agent(message) => message,

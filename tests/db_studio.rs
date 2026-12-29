@@ -17,7 +17,7 @@ use laravel::testing::prelude::*;
 use os::docker::{ContainerInspect, DockerCli};
 use os::exec::{AgentCommandRequest, AgentExecutor, AgentTransport, CommandExecutor, ExecResult, ExecStreamEvent};
 use serde_json::{Value, json};
-use support::{spawn_host, tunnel_listener, wait_until_live};
+use support::{panel_listener, spawn_host, wait_until_live};
 use tokio::sync::mpsc;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -332,13 +332,8 @@ async fn a_connected_agent_runs_the_query_on_its_host(app: Application) -> larav
     let sqld = sqld(1).await;
     // Remote, so only the agent can answer.
     let (service, server) = database(&owner, "libsql", sqld.address().port(), false).await?;
-    let panel = tunnel_listener().await;
-    let _host = spawn_host(
-        panel,
-        format!("{}.s3cret", server.id),
-        "studio-1",
-        HostConfig::default(),
-    );
+    let panel = panel_listener().await;
+    let _host = spawn_host(panel, server.id, "studio-1", HostConfig::default()).await;
     wait_until_live(server.id).await;
 
     app.get(schema_url(&service))

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use wasm_monitor::docker_stats::{Container, Details};
 
 /// How often the container list is compared with the open sockets when Docker reports no change:
@@ -62,18 +62,18 @@ pub async fn follow<T: Send + 'static>(
     let mut discover = tokio::time::Instant::now();
     let mut listed_at = discover;
     // The listing in flight. It runs beside the loop, so a slow Docker never holds samples back.
-    let mut listing: Option<JoinHandle<Result<Listing, String>>> = None;
+    // Dropping the set aborts it.
+    let mut listing: JoinSet<Result<Listing, String>> = JoinSet::new();
     loop {
         tokio::select! {
             () = tx.closed() => return Ok(()),
             () = stale.notified() => discover = discover.min(listed_at + LIST_GAP),
-            () = tokio::time::sleep_until(discover), if listing.is_none() => {
+            () = tokio::time::sleep_until(discover), if listing.is_empty() => {
                 listed_at = tokio::time::Instant::now();
                 discover = listed_at + DISCOVER_EVERY;
-                listing = Some(running(&policy, &cache, &ids));
+                listing.spawn(running(policy.clone(), cache.clone(), ids.clone()));
             }
-            result = async { listing.as_mut().expect("guarded").await }, if listing.is_some() => {
-                listing = None;
+            Some(result) = listing.join_next() => {
                 match result.map_err(|e| e.to_string()).and_then(|listed| listed) {
                     Ok((socket, containers, details)) => {
                         listed = true;
@@ -115,23 +115,20 @@ pub async fn follow<T: Send + 'static>(
 
 type Listing = (String, Vec<Container>, HashMap<String, Details>);
 
-fn running(policy: &Arc<Policy>, cache: &Arc<InfoCache>, ids: &[String]) -> JoinHandle<Result<Listing, String>> {
-    let (policy, cache, ids) = (policy.clone(), cache.clone(), ids.to_vec());
-    tokio::task::spawn_blocking(move || {
-        let deadline = Instant::now() + LIST_TIMEOUT;
-        let (socket, mut containers) = docker::list(&policy, false, deadline, &|| false).map_err(|e| e.to_string())?;
-        if !ids.is_empty() {
-            containers.retain(|container| docker::selected(container, &ids));
-        }
-        let details = containers
-            .iter()
-            .map(|container| {
-                let details = cache.details(&policy, &socket, container, deadline, &|| false);
-                (container.id.clone(), details)
-            })
-            .collect();
-        Ok((socket, containers, details))
-    })
+async fn running(policy: Arc<Policy>, cache: Arc<InfoCache>, ids: Vec<String>) -> Result<Listing, String> {
+    let deadline = Instant::now() + LIST_TIMEOUT;
+    let (socket, mut containers) = docker::list(&policy, false, deadline)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !ids.is_empty() {
+        containers.retain(|container| docker::selected(container, &ids));
+    }
+    let mut details = HashMap::new();
+    for container in &containers {
+        let inspected = cache.details(&socket, container, deadline).await;
+        details.insert(container.id.clone(), inspected);
+    }
+    Ok((socket, containers, details))
 }
 
 fn open(socket: &str, container: Container, latest: &Arc<Latest>, ended: Arc<Notify>) -> Result<Reader, String> {

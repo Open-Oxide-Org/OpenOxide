@@ -9,7 +9,7 @@ use app::services::server::executor::ServerExecutor;
 use host_runner::service::HostConfig;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
-use support::{spawn_host_finding, tunnel_listener, wait_until_live};
+use support::{panel_listener, spawn_host_finding, wait_until_live};
 
 async fn host_without_tools(email: &str, allow_shell: bool) -> laravel::Result<(ServerExecutor, impl Sized)> {
     let user = create!(User {
@@ -33,15 +33,16 @@ async fn host_without_tools(email: &str, allow_shell: bool) -> laravel::Result<(
 
     let bin = tempfile::tempdir().unwrap();
     let power = spawn_host_finding(
-        tunnel_listener().await,
-        format!("{}.s3cret", server.id),
+        panel_listener().await,
+        server.id,
         "bare-1",
         HostConfig {
             allow_shell,
             ..Default::default()
         },
         vec![bin.path().to_path_buf()],
-    );
+    )
+    .await;
     let server: Server = wait_until_live(server.id).await;
     Ok((ServerExecutor::new(&server).unwrap(), (power, bin)))
 }

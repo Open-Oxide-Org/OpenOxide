@@ -270,12 +270,16 @@ pub fn required_ports(server: &Server, snapshot: &Snapshot) -> Result<Vec<Requir
     if server.is_local == Some(true) {
         let panel = laravel::config().section::<Servers>().panel_port;
         required.push(tcp(panel, PortPurpose::Panel));
-        let tunnel = laravel::config()
+        let agents = laravel::config()
             .section::<Agent>()
-            .tunnel_listen
+            .iroh_bind
             .as_deref()
             .and_then(|listen| listen.trim().rsplit_once(':')?.1.parse().ok());
-        required.extend(tunnel.map(|port| tcp(port, PortPurpose::AgentTunnel)));
+        required.extend(agents.map(|port| RequiredPort {
+            port,
+            protocol: NetworkProtocol::Udp,
+            purpose: PortPurpose::AgentLink,
+        }));
     }
     if server.proxy_status == ProxyStatus::Running {
         required.extend([tcp(80, PortPurpose::Proxy), tcp(443, PortPurpose::Proxy)]);

@@ -59,8 +59,8 @@ ENV TOKIO_WORKER_THREADS=2 \
     DATABASE_URL=sqlite:///app/storage/database.sqlite
 
 VOLUME ["/app/storage"]
-# 8000 panel (also proxies Reverb and terminal websockets from the loopback-only 8080/8001), 7443 host tunnel.
-EXPOSE 8000 7443
+# 8000 panel (also proxies Reverb and terminal websockets from the loopback-only 8080/8001), 7443/udp host links.
+EXPOSE 8000 7443/udp
 HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=5 \
     CMD wget -q -O /dev/null http://127.0.0.1:8000/up || exit 1
 ENTRYPOINT ["openoxide-entrypoint"]

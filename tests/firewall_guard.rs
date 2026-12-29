@@ -197,7 +197,7 @@ fn the_panel_and_tunnel_ports_are_essential_on_the_panel_host() {
     let required = [
         need(22, PortPurpose::Ssh),
         need(8000, PortPurpose::Panel),
-        need(7000, PortPurpose::AgentTunnel),
+        need(7000, PortPurpose::AgentLink),
     ];
 
     assert_eq!(check(&model, &[Change::Enable], &required), locks_out(&[7000, 8000]));

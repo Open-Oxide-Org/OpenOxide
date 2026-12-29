@@ -8,7 +8,7 @@ Reviewed: authentication, authorization/RBAC, session management, secrets handli
 
 ## Strengths Verified
 
-- **mTLS + bearer token on agent links:** Panel runs a private CA (`agent-ca/`), verifies client certificates belong to the authenticated server (`peer_matches`), and compares `{server_id}.{secret}` in constant time (`src/services/agent/mod.rs`).
+- **Mutual key authentication on agent links:** The `iroh` (QUIC/TLS) handshake proves both Ed25519 keys; the panel accepts only the `EndpointId` paired with a server, and the host dials only the panel id it was given.
 - **Shell-free exec allow-list:** `crates/host_runner/src/capabilities/exec.rs` restricts execution to 17 binaries, validates subcommands/flags, enforces absolute path prefixes and symlink checks, clears the environment (`env_clear()`), denies `LD_`/`GIT_`/`DOCKER_`/`PATH`/`HOME`/`SHELL`/`BASH_ENV`/`ENV`/`IFS`, and kills process groups on timeout/cancel.
 - **Encrypted secrets at rest:** 17 model columns use `laravel::crypt::Encrypted<T>` with `#[serde(skip)]` / `#[serde(skip_serializing)]`; API tokens store SHA-256 hashes only (`src/models/api_token.rs`).
 - **S3 service backup encryption & redaction:** `Destination` supports `encryption_enabled`, `encryption_key`, and `redact()` for logs/output.
@@ -26,7 +26,7 @@ Reviewed: authentication, authorization/RBAC, session management, secrets handli
 
 | ID | Area | Finding | Evidence | Recommended Fix |
 | --- | --- | --- | --- | --- |
-| **SEC-1** | Backup security | Panel backups write `app.key` into `panel.tar.gz` and do **not** exclude `agent-ca/` (despite the warning in `src/config/agent.rs`). Sending a panel backup to an unencrypted S3 bucket exposes both encryption and CA private keys. | `src/services/panel_backup.rs`, `src/config/agent.rs` | Require or strongly default client-side archive encryption for panel backups, and clearly warn in the UI/docs when backing up unencrypted. |
+| **SEC-1** | Backup security | Panel backups write `app.key` into `panel.tar.gz` and include the panel's agent identity key (`storage/app/private/agent-identity/`). Sending a panel backup to an unencrypted S3 bucket exposes both private keys. | `src/services/panel_backup.rs`, `src/config/agent.rs` | Require or strongly default client-side archive encryption for panel backups, and clearly warn in the UI/docs when backing up unencrypted. |
 | **SEC-2** | Webhooks | GitLab token verification compares `Sha256::digest(token) == Sha256::digest(secret)` without constant-time comparison; unmatched pings accept any user's provider secret (`provider_secrets(delivery.kind, None)`). | `src/http/handlers/webhooks.rs` (lines 49, 301) | Reuse constant-time byte comparison (`constant_time_eq`) and evaluate scoping ping acknowledgement. |
 | **SEC-3** | Container defaults | `compose.yml` falls back to static defaults `REVERB_APP_KEY=openoxide-key` and `REVERB_APP_SECRET=openoxide-secret` when omitted from `.env`. | `compose.yml` (lines 26–27) | Generate random values in `docker/prod/entrypoint.sh` when unset (just like `APP_KEY`) or require non-empty secrets. |
 | **SEC-4** | SSH host verification | When `server.host_fingerprint` is absent, `capture_host_key` performs Trust-On-First-Use (TOFU) without explicit user confirmation of the fingerprint. | `src/services/ssh.rs` | Surface the captured SHA-256 fingerprint in the UI for operator confirmation before saving/bootstrapping. |

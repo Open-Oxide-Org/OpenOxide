@@ -12,15 +12,14 @@ use laravel::http::client::Attachment;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
-use support::{spawn_host, tunnel_listener, wait_until_live};
-use tokio::sync::oneshot;
+use support::{panel_listener, spawn_host, wait_until_live};
 
 struct Scene {
     owner: User,
     server: Server,
     dir: tempfile::TempDir,
     root: String,
-    _power: oneshot::Sender<()>,
+    _power: support::Host,
 }
 
 impl Scene {
@@ -46,12 +45,7 @@ async fn scene() -> laravel::Result<Scene> {
         allow_shell: true,
         ..HostConfig::default()
     };
-    let power = spawn_host(
-        tunnel_listener().await,
-        format!("{}.s3cret", server.id),
-        "edge-1",
-        config,
-    );
+    let power = spawn_host(panel_listener().await, server.id, "edge-1", config).await;
     let server = wait_until_live(server.id).await;
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?.to_str().unwrap().to_owned();

@@ -11,7 +11,7 @@ use laravel::http::client::Attachment;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
-use support::{spawn_host, tunnel_listener, wait_until_live};
+use support::{panel_listener, spawn_host, wait_until_live};
 
 struct Container(String);
 
@@ -142,12 +142,7 @@ async fn files_of_any_container_are_managed_and_audited(app: Application) -> lar
         allow_shell: true,
         ..HostConfig::default()
     };
-    let _power = spawn_host(
-        tunnel_listener().await,
-        format!("{}.s3cret", server.id),
-        "edge-1",
-        config,
-    );
+    let _power = spawn_host(panel_listener().await, server.id, "edge-1", config).await;
     let server = wait_until_live(server.id).await;
     let base = format!("/servers/{}/docker/containers/{}/files", server.id, container.0);
 

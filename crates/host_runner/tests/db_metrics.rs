@@ -1,4 +1,4 @@
-use agent_grpc::v1::{DatabaseHistoryPoint, DbMetricsStatus, DbStudioEngine, MetricsRange, ServerHistoryPoint};
+use agent_proto::rpc::{DatabaseHistoryPoint, DbMetricsStatus, DbStudioEngine, MetricsRange, ServerHistoryPoint};
 use host_runner::db_metrics::stats::{self, Reading};
 use host_runner::db_metrics::{discovery, failure, insights, owner_id, redact};
 use host_runner::db_studio::sql::Dialect;
@@ -301,6 +301,6 @@ fn a_database_that_cannot_be_read_still_has_a_status() {
     };
     store.record_all(&server(START), &[], &[failed]).unwrap();
     let series = store.database_history(MetricsRange::Hour, START).unwrap();
-    assert_eq!(series[0].status(), DbMetricsStatus::AuthFailed);
+    assert_eq!(series[0].status, DbMetricsStatus::AuthFailed);
     assert!(series[0].points.is_empty());
 }
