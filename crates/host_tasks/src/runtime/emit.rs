@@ -17,6 +17,14 @@ pub fn log(text: impl Into<String>) {
     send(TaskEvent::Log { text: text.into() });
 }
 
+/// A finished command's output as one entry of the log, unless it said nothing.
+pub(crate) fn output(text: &str) {
+    let text = text.trim_end();
+    if !text.is_empty() {
+        log(text);
+    }
+}
+
 /// Yields, so that a caller running this task in process has seen the stage before the change
 /// it announces starts.
 pub(crate) async fn rollout(stage: RolloutStage) {

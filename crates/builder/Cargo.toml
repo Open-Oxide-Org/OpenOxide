@@ -5,13 +5,18 @@ edition = "2024"
 publish = false
 description = "Builds and deploys applications and Compose projects: Dockerfile, AI Dockerfile, Nixpacks, Railpack, buildpacks, static, Swarm and Traefik"
 
+[features]
+default = ["full"]
+# The application, Compose and Swarm builders. `openoxide-host` only plans and runs image builds.
+full = ["os/ssh", "platform/full", "dep:bcrypt", "dep:dashmap", "dep:minijinja", "dep:url"]
+
 [dependencies]
-os = { package = "oxos", path = "../os" }
-platform = { path = "../platform" }
+os = { package = "oxos", path = "../os", default-features = false }
+platform = { path = "../platform", default-features = false }
 async-trait = "0.1"
-bcrypt = "0.19.3"
-dashmap = "6"
-minijinja = "2.21.0"
+bcrypt = { version = "0.19.3", optional = true }
+dashmap = { version = "6", optional = true }
+minijinja = { version = "2.21.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -19,7 +24,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7.11"
 tracing = "0.1"
-url = "2.5"
+url = { version = "2.5", optional = true }
 
 [dev-dependencies]
 async-trait = "0.1"

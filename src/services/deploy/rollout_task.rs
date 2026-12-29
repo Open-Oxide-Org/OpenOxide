@@ -2,15 +2,14 @@
 
 use std::time::Duration;
 
-use agent_proto::message::Capability;
 use agent_proto::rpc::{AttachExecRequest, CancelExecRequest, ExecTaskOutputKind};
-use host_tasks::{HostTask, RolloutContainer, Task, TaskEvent};
+use host_tasks::{Handler, HostTask, RolloutContainer, TaskEvent};
 use os::exec::CommandExecutor;
 use tokio::sync::mpsc;
 
 use super::rollout::{Swap, abandon_rollout};
 use crate::jobs::deploy_log::{DeployLog, FLUSH_EVERY};
-use crate::services::server::executor::{Route, ServerExecutor};
+use crate::services::server::executor::ServerExecutor;
 use crate::services::server::tasks;
 
 /// Hands the rollout to the server's agent, which then carries it out on its own; otherwise runs the
@@ -51,19 +50,15 @@ pub(super) async fn run(
 ///
 /// A task may hold the service's variables and registry password, so it only goes over a link this
 /// process holds, never through the mailbox, which is stored.
-pub(super) async fn hand_over<T: Task>(
+pub(super) async fn hand_over<T: Handler>(
     link: &ServerExecutor,
     commands: &CommandExecutor,
     task: T,
     swap: &Swap,
     log: &mut DeployLog,
-) -> Result<(), String> {
+) -> Result<T::Report, String> {
     let task: HostTask = task.into();
-    let takes_tasks = link.route() == Route::Agent
-        && link
-            .agent_client()
-            .await
-            .is_some_and(|client| client.has(Capability::Script));
+    let takes_tasks = tasks::takes_tasks(link).await;
     let (sender, received) = mpsc::unbounded_channel();
     let work = async move {
         let mut on_event = |event: &TaskEvent| match event {
@@ -75,35 +70,44 @@ pub(super) async fn hand_over<T: Task>(
         if takes_tasks {
             let command_id = laravel::str::random(32);
             swap.keep_host_task(link, Some(command_id.clone()));
-            match tasks::on_host(link, &task, command_id, &mut on_event).await {
-                Ok(Some(_)) => {
+            match tasks::on_link(link, &task, command_id, &mut on_event).await {
+                Ok(Some(report)) => {
                     swap.keep_host_task(link, None);
-                    return Ok(());
+                    return Ok(report);
                 }
                 // Nothing was started.
                 Ok(None) => swap.keep_host_task(link, None),
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.to_string()),
             }
         }
-        tasks::from_here(commands, task, &mut on_event).await.map(drop)
+        tasks::from_here(commands, task, &mut on_event)
+            .await
+            .map_err(String::from)
     };
-    let (result, ()) = tokio::join!(work, write(received, log));
-    result
+    let (result, ()) = tokio::join!(work, write_events(received, log));
+    serde_json::from_value(result?).map_err(|error| format!("Unreadable task report: {error}"))
 }
 
-/// Runs a task from this process, for steps that are part of a larger rollout.
-pub(super) async fn here<T: Task>(commands: &CommandExecutor, task: T, log: &mut DeployLog) -> Result<(), String> {
-    let task: HostTask = task.into();
-    let (sender, received) = mpsc::unbounded_channel();
-    let work = async move {
-        let mut on_event = |event: &TaskEvent| drop(sender.send(event.clone()));
-        tasks::from_here(commands, task, &mut on_event).await.map(drop)
-    };
-    let (result, ()) = tokio::join!(work, write(received, log));
-    result
+/// [`hand_over`] for one step of a deployment: a host that lost the link may still be at it, so a
+/// failed step is stopped before anything else is done.
+pub(super) async fn step<T: Handler>(
+    link: &ServerExecutor,
+    commands: &CommandExecutor,
+    task: T,
+    swap: &Swap,
+    log: &mut DeployLog,
+) -> Result<T::Report, String> {
+    let done = hand_over(link, commands, task, swap, log).await;
+    if done.is_err()
+        && let Err(error) = swap.stop_host_task().await
+    {
+        log.step(format!("Could not stop the task on the host: {error}")).await;
+    }
+    done
 }
 
-async fn write(mut events: mpsc::UnboundedReceiver<TaskEvent>, log: &mut DeployLog) {
+/// Writes a task's steps and output to the log until the task is done with `events`.
+pub async fn write_events(mut events: mpsc::UnboundedReceiver<TaskEvent>, log: &mut DeployLog) {
     loop {
         tokio::select! {
             event = events.recv() => match event {

@@ -9,11 +9,16 @@ use os::docker::DockerCli;
 use crate::{DeployError, retry};
 
 const PG_PARENT: &str = "/var/lib/postgresql";
+
 const PG_DATA: &str = "/var/lib/postgresql/data";
+
 const CREATE_EXTENSION: &str = "CREATE EXTENSION IF NOT EXISTS pg_stat_statements";
+
 /// Over TCP, because the server that initialises an empty data directory listens on its socket only.
 const HOST: &str = "127.0.0.1";
+
 const READY_ATTEMPTS: u32 = 30;
+
 const READY_POLL: Duration = Duration::from_secs(2);
 
 /// The directory to persist for a Postgres image, from the `PGDATA` and `PG_MAJOR` it declares.

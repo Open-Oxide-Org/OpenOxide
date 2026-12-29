@@ -5,17 +5,20 @@ use laravel::http::middleware::Throttle;
 use laravel::http::{Json, StatusCode};
 use laravel::prelude::*;
 
-use super::host_log_units;
+use super::{host_log_streams, host_log_units};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::host_logs::HostLogQuery;
 use crate::models::{Server, ServerPolicy, User};
 use crate::services::server::host_logs::{self, HostLogError, HostLogs};
 
 pub fn routes(route: &mut Router) {
-    // Following one server asks about fifteen times a minute.
+    // Following one server reads at most fifteen times a minute.
     let limit = || Throttle::per_minute(90).bucket("server-logs");
 
     route.get("/servers/{server}/logs", index).middleware(limit());
+    route
+        .get("/servers/{server}/logs/stream", host_log_streams::show)
+        .middleware(limit());
     route
         .get("/servers/{server}/log-units", host_log_units::index)
         .middleware(limit());

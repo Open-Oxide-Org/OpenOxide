@@ -275,7 +275,7 @@ async fn deploy(
                 }
                 None => {
                     if let Some(registry) = registry.as_ref().filter(|_| !signs_in_on_rollout(&plan)) {
-                        registry_sign_in(registry, executor, &mut log).await?;
+                        registry_sign_in(registry, server_executor, executor, &swap, &mut log).await?;
                     }
                     let done = execute(
                         &plan,
@@ -326,16 +326,23 @@ async fn deploy(
         Ok(result) => Some(result),
         Err(stopped) => {
             if let Some(swarm) = plan.swarm() {
-                match abandon_swarm(&OsCli::new(executor).docker(), swarm, &swap).await {
-                    Ok(Some(done)) => log.step(done).await,
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(deployment_id, %error, "could not undo the Swarm rollout");
-                        log.step(format!(
-                            "Could not undo the Swarm rollout, check {}: {error}",
-                            swarm.service
-                        ))
+                // Nothing is undone under a task that may still be changing the cluster.
+                if let Err(error) = swap.stop_host_task().await {
+                    tracing::warn!(deployment_id, %error, "could not stop the deployment task on the host");
+                    log.step(format!("Could not stop the deployment task on the host: {error}"))
                         .await;
+                } else {
+                    match abandon_swarm(&OsCli::new(executor).docker(), swarm, &swap).await {
+                        Ok(Some(done)) => log.step(done).await,
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(deployment_id, %error, "could not undo the Swarm rollout");
+                            log.step(format!(
+                                "Could not undo the Swarm rollout, check {}: {error}",
+                                swarm.service
+                            ))
+                            .await;
+                        }
                     }
                 }
             } else if let DeployPlan::Compose(compose) = &plan {

@@ -1,10 +1,10 @@
 use app::events::DeploymentLogAppended;
 use app::jobs::deploy_log::DeployLog;
 use app::models::{Deployment, DeploymentStatus, Project, Server, Service, User};
-use app::services::deploy::follow_until_idle;
+use app::services::deploy::write_events;
+use host_tasks::TaskEvent;
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use os::exec::{ExecExitStatus, ExecStreamEvent};
 use std::time::Duration;
 
 async fn running_deployment(owner: &User) -> laravel::Result<Deployment> {
@@ -90,20 +90,16 @@ async fn a_line_printed_before_a_silent_step_is_saved_while_the_command_still_ru
     log.step("Pulling").await;
 
     let id = deployment.id;
-    let mut seen = String::new();
-    follow_until_idle(&mut log, Duration::from_secs(60), |sender| {
-        let seen = &mut seen;
-        async move {
-            let _ = sender.send(ExecStreamEvent::Stdout(b"layer 1\nhalf".to_vec())).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Ok(saved) = Deployment::query().find_or_fail(id).await {
-                *seen = saved.logs().await;
-            }
-            Ok(ExecExitStatus::Agent(0))
+    let (events, received) = tokio::sync::mpsc::unbounded_channel();
+    let task = async move {
+        let _ = events.send(TaskEvent::Log { text: "layer 1".into() });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match Deployment::query().find_or_fail(id).await {
+            Ok(saved) => saved.logs().await,
+            Err(_) => String::new(),
         }
-    })
-    .await
-    .expect("the command succeeds");
+    };
+    let (seen, ()) = tokio::join!(task, write_events(received, &mut log));
 
     assert_eq!(seen, "==> Pulling\nlayer 1\n");
 

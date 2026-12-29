@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Local release: builds, packages dist/openoxide-linux-<arch>.tar.gz (+ .sha256), publishes it to GitHub
 # Releases with `gh`, and pushes dubeyanand/openoxide:<version> + :latest. No CI/CD involved.
+# The panel is built for this machine's <arch>; the tarball carries openoxide-host for x86_64 and aarch64.
 #
 # Usage: scripts/release.sh <version-tag> [--no-docker] [--no-gh]     e.g. scripts/release.sh v0.1.0
 #   --no-docker   skip the docker build + Docker Hub push
 #   --no-gh       skip the GitHub Release upload (the tarball is still built in dist/)
 # Dashboard updates need a signed manifest: set OPENOXIDE_RELEASE_SIGNING_KEY to the Ed25519 private key.
 # OPENOXIDE_RELEASE_NOTES (file) becomes the changelog; OPENOXIDE_RELEASE_MIN_VERSION bounds upgrades.
-# Needs: node/npm, rust, `gh auth login` (GitHub), `docker login` (Docker Hub).
+# Needs: node/npm, rust with both <arch>-unknown-linux-musl targets, musl-gcc, zig (for the other
+# architecture's openoxide-host), `gh auth login` (GitHub), `docker login` (Docker Hub).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -31,7 +33,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --no-docker) docker_push=0 ;;
         --no-gh) gh_upload=0 ;;
-        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) [ -z "$version" ] || { echo "only one version tag allowed" >&2; exit 2; }; version="$1" ;;
     esac
@@ -44,6 +46,15 @@ case "$(uname -m)" in
     aarch64|arm64) arch="aarch64" ;;
     *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
+# Hosts of either architecture enroll with any panel, so every tarball ships both agents.
+agent_arches=(x86_64 aarch64)
+if command -v rustup >/dev/null 2>&1; then
+    installed_targets="$(rustup target list --installed)"
+    for agent_arch in "${agent_arches[@]}"; do
+        grep -qx "${agent_arch}-unknown-linux-musl" <<<"$installed_targets" \
+            || { echo "run: rustup target add ${agent_arch}-unknown-linux-musl" >&2; exit 1; }
+    done
+fi
 
 # Panels verify with the key compiled into them, so a mismatch must stop the release before anything is published.
 # OPENOXIDE_UPDATE_PUBLIC_KEY (base64 body) names the key panels trust today, for the one release that rotates it.
@@ -84,8 +95,10 @@ else
 fi
 throttle npm run build
 
-echo "==> openoxide-host agent + wasm monitor"
-scripts/build-host.sh "$arch"
+echo "==> openoxide-host agents (${agent_arches[*]})"
+for agent_arch in "${agent_arches[@]}"; do
+    scripts/build-host.sh "$agent_arch"
+done
 
 echo "==> panel binary"
 OPENOXIDE_VERSION="$version" throttle cargo build --release --locked
@@ -96,11 +109,13 @@ echo "==> package"
 name="openoxide-linux-${arch}"
 stage="dist/${name}"
 rm -rf "$stage" "dist/${name}.tar.gz" "dist/${name}.tar.gz.sha256"
-mkdir -p "$stage/storage/app" "$stage/storage/logs"
+mkdir -p "$stage/storage/app/agent" "$stage/storage/logs"
 install -m 0755 "$bin" "$stage/openoxide-laravel"
 install -m 0755 deploy/openoxide-panel "$stage/openoxide"
 cp -r public resources database "$stage/"
-cp -r storage/app/agent "$stage/storage/app/agent"
+for agent_arch in "${agent_arches[@]}"; do
+    cp -r "storage/app/agent/${agent_arch}" "$stage/storage/app/agent/"
+done
 cp .env.example "$stage/.env.example"
 printf '%s\n' "$version" > "$stage/VERSION"
 # Never ship local state or secrets.

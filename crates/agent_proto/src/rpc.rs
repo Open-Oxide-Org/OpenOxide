@@ -180,6 +180,18 @@ pub struct TailUnitLogRequest {
 impl Body for TailUnitLogRequest {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteUnitLogRequest {
+    pub unit: String,
+    /// The file is cut here before `data` is written; `None` appends.
+    pub offset: Option<u64>,
+    pub data: String,
+    /// Deletes the file instead of writing it.
+    pub remove: bool,
+}
+
+impl Body for WriteUnitLogRequest {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitLogChunk {
     #[serde(skip)]
     pub data: Vec<u8>,

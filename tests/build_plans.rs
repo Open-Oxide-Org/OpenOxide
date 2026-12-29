@@ -35,6 +35,7 @@ fn planned(service: &Service) -> (Vec<String>, bool, u16) {
     let Ok(DeployPlan::App { build, container, .. }) = plan_deploy(service, "API_TOKEN=abc123", 7) else {
         panic!("expected an app plan");
     };
+    let build = build.plan().unwrap();
     let commands = build
         .commands
         .iter()
@@ -210,7 +211,14 @@ async fn static_builds_copy_the_publish_directory(_app: Application) -> laravel:
     let Ok(DeployPlan::App { build, .. }) = plan_deploy(&service, "", 1) else {
         panic!("expected an app plan");
     };
-    assert!(build.files.iter().any(|(_, content)| content.contains("COPY dist .")));
+    assert!(
+        build
+            .plan()
+            .unwrap()
+            .files
+            .iter()
+            .any(|(_, content)| content.contains("COPY dist ."))
+    );
 
     Ok(())
 }

@@ -43,6 +43,25 @@ impl From<DeployError> for String {
     }
 }
 
+/// What a failed command said, or the error itself when it said nothing.
+pub(crate) fn host_failure(error: &ExecError) -> String {
+    match error {
+        ExecError::CommandFailed { stderr, .. } if !stderr.trim().is_empty() => stderr.trim().to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// A command's failure as the message a task ends with.
+pub trait HostResult<T> {
+    fn host_err(self) -> Result<T, String>;
+}
+
+impl<T> HostResult<T> for Result<T, ExecError> {
+    fn host_err(self) -> Result<T, String> {
+        self.map_err(|error| host_failure(&error))
+    }
+}
+
 /// Whether the network, the registry or the daemon failed in a way that may pass. A wrong
 /// password, a missing image or a stalled transfer is not one of these.
 pub fn is_transient(error: &ExecError) -> bool {

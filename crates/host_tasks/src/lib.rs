@@ -1,21 +1,29 @@
 //! Multi-step tasks written once: `openoxide-host` runs them on its own machine, and the panel
 //! runs the same function over SSH when no agent can.
 //!
-//! A new task is an `async fn` marked [`host_task`] in `src/tasks/<name>.rs`, or in
-//! `src/tasks/<name>/mod.rs` for one that spans several files: its arguments become the request
-//! struct named after it, and the build script adds it to [`HostTask`]. Inside it, [`ctx`] reaches
-//! the machine and [`emit`] reports; neither follows into a spawned Tokio task.
+//! A new task is a `#[task(..)]` function in its domain's `#[host_service]` block, plus its name in
+//! the table below. Inside `handle`, [`ctx`] reaches the machine and [`emit`] reports; neither
+//! follows into a spawned Tokio task. See the crate's README.
 //!
-//! Everything public in a task module is exported from the crate root.
+//! What a domain file declares `pub` is exported from the crate root.
 
+pub mod client;
 mod runtime;
+mod services;
+mod tasks;
 
-pub use agent_proto_macros::host_task;
+pub mod prelude;
+
+use std::pin::Pin;
+
 use os::exec::CommandExecutor;
-pub use runtime::error::{DeployError, is_transient};
+pub use runtime::error::{DeployError, HostResult, is_transient};
+pub use runtime::handler::Handler;
 pub use runtime::{ctx, emit, retry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use services::*;
+pub use tasks::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// What a running task says. `Done` or `Error` is always the last one.
@@ -46,12 +54,11 @@ pub enum TaskEvent {
 
 pub type Events = UnboundedSender<TaskEvent>;
 
-/// A task's request, tied to the report it ends with.
-pub trait Task: Into<HostTask> {
-    type Report: serde::de::DeserializeOwned;
+fn report(report: impl Serialize) -> Result<Value, String> {
+    serde_json::to_value(report).map_err(|error| error.to_string())
 }
 
-/// Called by the build script's output with every `#[host_task]` under `src/tasks/`.
+/// The enum every request travels as, and what runs each one.
 macro_rules! host_tasks {
     ($($task:ident),* $(,)?) => {
         /// Every task, by the name it travels under.
@@ -73,13 +80,10 @@ macro_rules! host_tasks {
 
         /// Runs `task` on `executor`, ending the events with its report or its failure.
         pub async fn dispatch(task: HostTask, executor: &CommandExecutor, events: &Events) {
-            let work = async move {
-                match task {
-                    // Boxed: inline, every task's state would be part of every caller's future.
-                    $(HostTask::$task(request) => Box::pin(request.run())
-                        .await
-                        .and_then(|report| serde_json::to_value(report).map_err(|error| error.to_string())),)*
-                }
+            // Boxed: inline, every task's state would be part of every caller's future, and a
+            // caller's `Send` proof would have to walk through all of them.
+            let work: Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> = match task {
+                $(HostTask::$task(request) => Box::pin(async move { report(request.handle().await?) }),)*
             };
             let result = ctx::scope(executor.clone(), events.clone(), work).await;
             // Nobody listening is not the task's concern: its work is already done.
@@ -91,4 +95,56 @@ macro_rules! host_tasks {
     };
 }
 
-include!(concat!(env!("OUT_DIR"), "/tasks.rs"));
+host_tasks! {
+    // server
+    CleanupServer,
+    CollectDiagnostics,
+    // packages
+    PlanPackageChange,
+    StartPackageUnit,
+    // backups
+    UploadDatabaseDump,
+    LoadDatabaseDump,
+    PrepareVolumeTransfer,
+    UploadVolume,
+    DownloadVolume,
+    PruneBackups,
+    DiscardBackup,
+    ListBackups,
+    // firewall
+    EditFirewall,
+    ArmFirewall,
+    ConfirmFirewall,
+    // fail2ban
+    BanAddress,
+    UnbanAddress,
+    SetFail2banRunning,
+    WhitelistAddresses,
+    // deploy
+    PrepareDirectories,
+    SignInRegistry,
+    BuildApplication,
+    PullImage,
+    PushImage,
+    RolloutContainer,
+    ConnectNetwork,
+    ComposeUp,
+    ComposeDown,
+    RecreateCompose,
+    PrepareCompose,
+    RevertCompose,
+    WriteComposeOverride,
+    RemovePreviousStack,
+    DeployStack,
+    PreflightStack,
+    BuildStackImages,
+    PrepareBinds,
+    EnsureOverlays,
+    DeploySwarmService,
+    PruneStackObjects,
+    EnableSwarmStatements,
+    WriteProxyRoute,
+    ReplaceProxyContainer,
+    StageProxyFiles,
+    DeployProxyService,
+}

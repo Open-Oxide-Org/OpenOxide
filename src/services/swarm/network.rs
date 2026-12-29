@@ -4,6 +4,7 @@ use super::failure;
 use super::status;
 use crate::services::agent::types::SWARM_INTERNAL_NETWORK;
 use crate::services::agent::types::SWARM_NETWORK;
+pub use host_tasks::verify_overlay;
 use os::docker::DockerCli;
 use os::docker::NetworkDriver;
 use os::docker::error::DockerObject;
@@ -47,13 +48,4 @@ async fn ensure_overlay(docker: &DockerCli, name: &str, attachable: bool) -> Res
         Err(error) if is_already_exists(&error) => Ok(false),
         Err(error) => Err(failure(&error)),
     }
-}
-
-pub fn verify_overlay(name: &str, driver: &str, scope: &str) -> Result<(), String> {
-    if driver == "overlay" && scope == "swarm" {
-        return Ok(());
-    }
-    Err(format!(
-        "Network {name} already exists as a {scope} {driver} network, not a Swarm overlay. Remove or rename it, then try again."
-    ))
 }

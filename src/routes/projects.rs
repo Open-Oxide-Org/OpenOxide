@@ -109,6 +109,7 @@ pub fn routes(route: &mut Router) {
     route.post("/services/{service}/stop", projects::services::stop);
     route.post("/services/{service}/restart", projects::services::restart);
     route.get("/services/{service}/logs", projects::services::logs);
+    route.get("/services/{service}/logs/stream", projects::service_log_streams::show);
     route.get("/services/{service}/studio/targets", projects::db_studio::targets);
     route.get("/services/{service}/studio/schema", projects::db_studio::schema);
     route.post("/services/{service}/studio/query", projects::db_studio::query);

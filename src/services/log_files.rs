@@ -8,6 +8,8 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::config::logs::Logs;
+use crate::models::Server;
+use crate::services::{host_store, log_watch};
 
 /// Which table a log belongs to; each kind has its own directory under the log root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +71,9 @@ fn unsafe_path(log_path: &str) -> io::Error {
 /// Replaces the file's contents, creating it (and its directory) when missing. The new text is
 /// renamed into place, so a reader following the log never sees a half-written file.
 pub async fn write(log_path: &str, text: &str) -> io::Result<()> {
+    if let Some(host) = host_store::parse(log_path) {
+        return host.write(text).await;
+    }
     static WRITES: AtomicU64 = AtomicU64::new(0);
 
     let file = resolve(log_path).ok_or_else(|| unsafe_path(log_path))?;
@@ -85,6 +90,9 @@ pub async fn write(log_path: &str, text: &str) -> io::Result<()> {
 }
 
 pub async fn append(log_path: &str, text: &str) -> io::Result<()> {
+    if let Some(host) = host_store::parse(log_path) {
+        return host.append(text).await;
+    }
     let file = resolve(log_path).ok_or_else(|| unsafe_path(log_path))?;
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).await?;
@@ -95,6 +103,44 @@ pub async fn append(log_path: &str, text: &str) -> io::Result<()> {
     handle.flush().await
 }
 
+/// Stores a run's whole log and answers the path to record. A new log goes to `server` when its
+/// agent can take it and stays there; otherwise, and when that host is lost, it is a panel file.
+pub async fn save(
+    server: Option<&Server>,
+    kind: LogKind,
+    id: u64,
+    current: Option<&str>,
+    text: &str,
+) -> io::Result<String> {
+    let host = match (current, server) {
+        (Some(path), _) => host_store::parse(path).map(|_| path.to_string()),
+        (None, Some(server)) => host_store::claim(server, kind, id).await,
+        (None, None) => None,
+    };
+    if let Some(path) = host {
+        match write(&path, text).await {
+            Ok(()) => return Ok(path),
+            Err(error) => tracing::warn!(%error, "the host did not take the log; keeping it on the panel"),
+        }
+    }
+    let path = kind.path(id);
+    write(&path, text).await?;
+    // A page following a log that just left its host is waiting on this signal.
+    log_watch::touch(&path).await;
+    Ok(path)
+}
+
+/// The log's size in bytes. For a log on a host, what this process has written to it.
+pub async fn size(log_path: &str) -> u64 {
+    if let Some(host) = host_store::parse(log_path) {
+        return host.written();
+    }
+    match resolve(log_path) {
+        Some(file) => fs::metadata(file).await.map(|file| file.len()).unwrap_or_default(),
+        None => 0,
+    }
+}
+
 /// The whole log; empty when there is no path or the file is gone.
 pub async fn read(log_path: Option<&str>) -> String {
     read_from(log_path, 0).await.0
@@ -102,6 +148,9 @@ pub async fn read(log_path: Option<&str>) -> String {
 
 /// The text past byte `from` (moved forward to a character boundary) and the file's total size.
 pub async fn read_from(log_path: Option<&str>, from: usize) -> (String, usize) {
+    if let Some(host) = log_path.and_then(host_store::parse) {
+        return host.read_from(from).await;
+    }
     let Some(file) = log_path.and_then(resolve) else {
         return (String::new(), 0);
     };
@@ -189,6 +238,14 @@ pub fn piece(bytes: &[u8], start: u64, floor: u64) -> LogChunk {
 /// A bounded piece of the log. One that starts mid-file starts on a line, unless a single line
 /// is longer than the whole piece.
 pub async fn chunk(log_path: Option<&str>, at: ChunkAt) -> LogChunk {
+    match log_path.and_then(host_store::parse) {
+        Some(host) => host.chunk(at).await,
+        None => panel_chunk(log_path, at).await,
+    }
+}
+
+/// [`chunk`] of a file on the panel.
+pub async fn panel_chunk(log_path: Option<&str>, at: ChunkAt) -> LogChunk {
     let Some(file) = log_path.and_then(resolve) else {
         return LogChunk::default();
     };
@@ -208,6 +265,9 @@ pub async fn chunk(log_path: Option<&str>, at: ChunkAt) -> LogChunk {
 
 /// At most the last `max_bytes` of the log, starting on a character boundary.
 pub async fn tail(log_path: Option<&str>, max_bytes: u64) -> String {
+    if let Some(host) = log_path.and_then(host_store::parse) {
+        return host.tail(max_bytes).await;
+    }
     let Some(file) = log_path.and_then(resolve) else {
         return String::new();
     };
@@ -233,6 +293,10 @@ pub async fn tail(log_path: Option<&str>, max_bytes: u64) -> String {
 
 /// Removes the file; a missing one is already what the caller wants.
 pub async fn delete(log_path: Option<&str>) {
+    if let Some(host) = log_path.and_then(host_store::parse) {
+        host.delete().await;
+        return;
+    }
     let Some(file) = log_path.and_then(resolve) else {
         return;
     };
@@ -244,8 +308,18 @@ pub async fn delete(log_path: Option<&str>) {
 }
 
 pub async fn delete_all(paths: Vec<String>) {
+    // A host that did not answer is not asked again for each of its other files.
+    let mut lost = Vec::new();
     for path in &paths {
-        delete(Some(path)).await;
+        match host_store::parse(path) {
+            Some(host) if lost.contains(&host.server_id) => {}
+            Some(host) => {
+                if !host.delete().await {
+                    lost.push(host.server_id);
+                }
+            }
+            None => delete(Some(path)).await,
+        }
     }
 }
 
@@ -254,7 +328,11 @@ pub async fn delete_all(paths: Vec<String>) {
 pub async fn embed<T: Serialize>(record: &T, key: &str, log_path: Option<&str>) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or_default();
     if let Value::Object(map) = &mut value {
-        let tail = chunk(log_path, ChunkAt::Tail).await;
+        // A page must not wait on a host that is not connected; its log loads when it is.
+        let tail = match log_path.and_then(host_store::parse) {
+            Some(host) if !host.linked().await => LogChunk::default(),
+            _ => chunk(log_path, ChunkAt::Tail).await,
+        };
         if tail.start > 0 {
             map.insert(format!("{key}_start"), tail.start.into());
         }

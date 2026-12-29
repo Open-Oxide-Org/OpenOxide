@@ -1004,6 +1004,10 @@ impl HostApi for HostService {
         unit_log::tail(&self.config.unit_log_dir, r)
     }
 
+    async fn write_unit_log(&self, r: WriteUnitLogRequest) -> Result<(), Status> {
+        unit_log::write(&self.config.unit_log_dir, r).await
+    }
+
     async fn apply_update(&self, header: UpdateHeader, data: Out<Vec<u8>>) -> Result<UpdateResult, Status> {
         let Some(updater) = &self.updater else {
             return Err(Status::failed_precondition("this host cannot replace its own binary"));

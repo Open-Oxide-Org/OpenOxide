@@ -3,7 +3,7 @@
 use std::fmt;
 
 use futures_util::future::join_all;
-use host_tasks::{CleanupServer, PruneTarget, TargetStatus, disk_usage};
+use host_tasks::{PruneTarget, TargetStatus, disk_usage};
 use laravel::cache;
 use laravel::prelude::*;
 use os::exec::CommandExecutor;
@@ -17,8 +17,9 @@ use crate::models::server_cleanup::{
 use crate::models::{Server, ServerStatus, User};
 use crate::services::agent::types::TRAEFIK_CONTAINER;
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::host::Host;
 use crate::services::server::inspection::Inspected;
-use crate::services::server::{snapshot, tasks};
+use crate::services::server::snapshot;
 use crate::services::swarm;
 
 /// Containers go first so the images they held become unused in the same run.
@@ -207,19 +208,21 @@ async fn prune(
 ) -> laravel::Result<CleanupOutcome> {
     let mut run = create_run(server.id, trigger, targets.clone()).await?;
 
-    let task = CleanupServer {
-        targets: targets.into_iter().map(PruneTarget::from).collect(),
-        proxy_container: TRAEFIK_CONTAINER.to_string(),
-    };
     let server_id = server.id;
-    let report = tasks::run(server, task, |event| {
-        tracing::debug!(server = server_id, ?event, "server cleanup");
-    })
-    .await;
+    // Names what to prune and nothing secret, so a worker without the link may queue it.
+    let report = Host::on(server)
+        .server()
+        .cleanup(
+            targets.into_iter().map(PruneTarget::from).collect(),
+            TRAEFIK_CONTAINER.to_string(),
+        )
+        .allow_mailbox()
+        .on_event(|event| tracing::debug!(server = server_id, ?event, "server cleanup"))
+        .await;
     let report = match report {
         Ok(report) => report,
         Err(reason) => {
-            finish_run(&mut run, CleanupStatus::Failed, 0, None, Some(reason)).await?;
+            finish_run(&mut run, CleanupStatus::Failed, 0, None, Some(reason.to_string())).await?;
             return Ok(CleanupOutcome {
                 run: run.into_record().await,
                 disk_usage: None,

@@ -65,8 +65,8 @@ pub async fn log(
 }
 
 /// Replays the end of a setup run's output, the latest one unless `?setup=` names another, and
-/// follows it until it finishes. The first event of a long log says where it starts. It never
-/// starts one.
+/// follows it until it finishes. The first event of a long log says where it starts, and each
+/// change of the run's status is announced, so no page has to ask. It never starts one.
 pub async fn show(
     Authenticated(user): Authenticated<User>,
     server: Server,
@@ -90,9 +90,17 @@ pub async fn show(
         let deadline = tokio::time::Instant::now() + MAX_STREAM;
         let mut changes = log_watch::changes(&LogKind::ServerSetup.path(setup.id)).await;
         let mut sent = None;
+        let mut status = None;
 
         loop {
             let current = ServerSetup::query().find_or_fail(setup.id).await?;
+            if status != Some(current.status) {
+                status = Some(current.status);
+                let body = json!({ "status": current.status });
+                if sender.send(Event::new("status", Json(body))).await.is_err() {
+                    return Ok(());
+                }
+            }
             let path = current.log_path.as_deref();
             let (text, start, size) = match sent {
                 Some(from) => {

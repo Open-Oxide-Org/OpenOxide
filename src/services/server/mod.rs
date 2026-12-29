@@ -7,6 +7,7 @@ pub mod docker;
 pub mod executor;
 pub mod file_policy;
 pub mod files;
+pub mod host;
 pub mod host_files;
 pub mod host_log;
 pub mod host_logs;

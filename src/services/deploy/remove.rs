@@ -1,6 +1,7 @@
 //! Takes a deleted service off its host. Data (database files, volumes, files a stack wrote beside
 //! its compose file) stays unless the caller asks for it to go.
 
+use host_tasks::remove_stack_objects;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -11,7 +12,6 @@ use os::exec::ExecError;
 
 use super::plan::{compose_plan, container_name, data_dir};
 use super::stack;
-use crate::jobs::deploy_log::DeployLog;
 use crate::models::{Server, Service, ServiceKind, SwarmTarget};
 use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm;
@@ -186,42 +186,6 @@ async fn remove_stack_volumes(docker: &DockerCli, project: &str) -> Result<(), S
     Ok(())
 }
 
-/// Removes the Docker configs and secrets the deploys of `stack` created, except the ones in `keep`.
-/// Their names carry a content hash, so every edit and rotation leaves the old one behind.
-pub(crate) async fn remove_stack_objects(docker: &DockerCli, stack: &str, keep: &[String]) -> Result<(), String> {
-    let stale =
-        |name: &str, kind: &str| name.starts_with(&format!("{stack}-{kind}-")) && !keep.iter().any(|k| k == name);
-    let mut failures = Vec::new();
-
-    let configs = docker
-        .configs()
-        .list()
-        .run_json()
-        .await
-        .map_err(|error| format!("listing Docker configs failed: {error}"))?;
-    for config in configs.into_iter().filter(|config| stale(&config.name, "file")) {
-        if let Err(error) = docker.configs().remove(&config.name).run().await {
-            failures.push(format!("removing Docker config {} failed: {error}", config.name));
-        }
-    }
-    let secrets = docker
-        .secrets()
-        .list()
-        .run_json()
-        .await
-        .map_err(|error| format!("listing Docker secrets failed: {error}"))?;
-    for secret in secrets.into_iter().filter(|secret| stale(&secret.name, "env")) {
-        if let Err(error) = docker.secrets().remove(&secret.name).run().await {
-            failures.push(format!("removing Docker secret {} failed: {error}", secret.name));
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
-}
-
 /// The worker a Swarm service is pinned to, which holds its builds and data while its stack is
 /// removed from a manager. Waits for its last task to go, as those still use the files.
 async fn target_worker(service: &Service) -> Result<Option<ServerExecutor>, String> {
@@ -256,7 +220,7 @@ async fn target_worker(service: &Service) -> Result<Option<ServerExecutor>, Stri
 /// network to go.
 async fn remove_swarm_stack(docker: &DockerCli, service: &Service, executor: &ServerExecutor) -> Result<(), String> {
     let stack = super::swarm::stack_name(service.id as i64);
-    stack::remove_previous(docker, &stack, &mut DeployLog::new(0, Vec::new())).await?;
+    stack::remove_previous(docker, &stack).await?;
     remove_stack_objects(docker, &stack, &[]).await?;
     let host = executor.command_executor().await?;
     OsCli::new(&host)
@@ -271,7 +235,7 @@ async fn remove_swarm_stack(docker: &DockerCli, service: &Service, executor: &Se
 
 async fn remove_compose(docker: &DockerCli, service: &Service, remove_volumes: bool) -> Result<(), String> {
     let project = compose_plan(service, "")?.project;
-    stack::remove_previous(docker, &project, &mut DeployLog::new(0, Vec::new())).await?;
+    stack::remove_previous(docker, &project).await?;
     docker
         .compose()
         .down()

@@ -4,7 +4,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use host_tasks::{ArmFirewall, ConfirmFirewall, EditFirewall, FirewallBackendKind, FirewallEdit, OpenRule};
+use host_tasks::{FirewallBackendKind, FirewallEdit, OpenRule};
 use os::OsCli;
 use os::docker::core::types::{GOSSIP_PORT, MANAGER_PORT, OVERLAY_PORT};
 use os::exec::CommandExecutor;
@@ -19,8 +19,9 @@ use crate::services::firewall::cluster;
 use crate::services::firewall::guard::{Change, PortPurpose, Refusal, RequiredPort, Verdict};
 use crate::services::firewall::model::{FirewallKind, ModelRule, Removal};
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::host::Host;
 use crate::services::server::inspection::Snapshot;
-use crate::services::server::{self, tasks};
+use crate::services::server::{self};
 
 const DEFAULT_AGENT_PORT: u16 = 7443;
 const LEASE_SECONDS: i64 = 300;
@@ -366,12 +367,11 @@ async fn execute(server: &Server, executor: &CommandExecutor, snapshot: &Snapsho
         Step::Remove(Removal::Service { zone, name }) => FirewallEdit::RemoveService { zone, name },
         Step::Remove(Removal::Rich { zone, rule }) => FirewallEdit::RemoveRich { zone, rule },
     };
-    let task = EditFirewall {
-        backend,
-        zone: snapshot.default_zone.clone(),
-        edit,
-    };
-    tasks::run_over(Some(&link), executor, task).await
+    Host::over(Some(&link), executor)
+        .firewall()
+        .edit(backend, snapshot.default_zone.clone(), edit)
+        .await
+        .map_err(String::from)
 }
 
 /// The host arms a rollback before turning the firewall on; only a new connection from here
@@ -384,14 +384,16 @@ async fn enable(
     backend: FirewallBackendKind,
     open: Vec<OpenRule>,
 ) -> Result<(), String> {
-    let arm = ArmFirewall {
-        backend,
-        zone: snapshot.default_zone.clone(),
-        open,
-        has_rules: snapshot.has_rules(),
-        rollback_secs: ROLLBACK_AFTER.as_secs(),
-    };
-    tasks::run_over(Some(link), executor, arm).await?;
+    Host::over(Some(link), executor)
+        .firewall()
+        .arm(
+            backend,
+            snapshot.default_zone.clone(),
+            open,
+            snapshot.has_rules(),
+            ROLLBACK_AFTER.as_secs(),
+        )
+        .await?;
 
     verify(server).await.map_err(|reason| {
         format!(
@@ -400,7 +402,11 @@ async fn enable(
         )
     })?;
 
-    tasks::run_over(Some(link), executor, ConfirmFirewall {}).await
+    Host::over(Some(link), executor)
+        .firewall()
+        .confirm()
+        .await
+        .map_err(String::from)
 }
 
 /// What [`open_port`] did.

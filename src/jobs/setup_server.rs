@@ -285,11 +285,15 @@ pub async fn ensure_traefik(
     Ok(outcome.is_ok())
 }
 
-/// Writes the setup's log file and records its path the first time.
+/// Saves the setup's output, on its server when that can keep it, and records where.
 pub async fn save_output(setup: &mut ServerSetup, output: &str) -> laravel::Result<()> {
-    let path = LogKind::ServerSetup.path(setup.id);
-    log_files::write(&path, output).await?;
-    if setup.log_path.is_none() {
+    let server = match setup.log_path {
+        Some(_) => None,
+        None => Server::find(setup.server_id).await?,
+    };
+    let current = setup.log_path.as_deref();
+    let path = log_files::save(server.as_ref(), LogKind::ServerSetup, setup.id, current, output).await?;
+    if current != Some(path.as_str()) {
         update!(setup {
             log_path: Some(path.as_str()),
         })

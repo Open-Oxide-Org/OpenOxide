@@ -1,9 +1,11 @@
 use std::path::Path;
 use std::time::Duration;
 
-use agent_proto::message::Capability;
 use agent_proto::rpc::{HostFileChange, HostFileOp, HostFileRead};
-use host_tasks::{HostTask, ReplaceProxyContainer, Secret, WriteProxyRoute};
+use host_tasks::{
+    DeployProxyService, EnsureOverlays, HostTask, Overlay, ProxyFiles, ProxyService, ReplaceProxyContainer, Secret,
+    StageProxyFiles, WriteProxyRoute, wait_for_proxy, web_port_listening,
+};
 use laravel::model::update;
 use os::OsCli;
 use os::docker::core::types::NodeRole;
@@ -18,15 +20,16 @@ use tokio::sync::mpsc;
 
 use crate::models::{ProxyMode, ProxyStatus, Server};
 use crate::services::agent::types::{
-    ProxyStatusReport, SWARM_NETWORK, TRAEFIK_CONTAINER, TRAEFIK_CONTAINER_DIR, TRAEFIK_HOST_DIR, TRAEFIK_IMAGE,
-    TRAEFIK_NETWORK, parse_traefik_routes, render_legacy_traefik_config, render_traefik_config,
+    ProxyStatusReport, SWARM_INTERNAL_NETWORK, SWARM_NETWORK, TRAEFIK_CONTAINER, TRAEFIK_CONTAINER_DIR,
+    TRAEFIK_HOST_DIR, TRAEFIK_IMAGE, TRAEFIK_NETWORK, parse_traefik_routes, render_legacy_traefik_config,
+    render_traefik_config,
 };
 use crate::services::server::executor::{Route, ServerExecutor};
 use crate::services::server::host_files;
 use crate::services::server::tasks;
 use crate::services::swarm;
 use crate::services::swarm::stacks::{
-    EDGE_NODE_LABEL, TRAEFIK_SERVICE, TRAEFIK_STACK, assert_host_ports, render_traefik_stack, stack_file,
+    EDGE_NODE_LABEL, TRAEFIK_SERVICE, TRAEFIK_STACK, render_traefik_stack, stack_file,
 };
 
 const HOST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -192,15 +195,10 @@ async fn write_route_on_host(executor: &ServerExecutor, name: &str, content: Opt
 }
 
 async fn on_host(executor: &ServerExecutor, task: HostTask) -> Result<bool, String> {
-    let takes_tasks = executor.route() == Route::Agent
-        && executor
-            .agent_client()
-            .await
-            .is_some_and(|client| client.has(Capability::Script));
-    if !takes_tasks {
+    if !tasks::takes_tasks(executor).await {
         return Ok(false);
     }
-    let done = tasks::on_host(executor, &task, laravel::str::random(32), &mut |_| {}).await?;
+    let done = tasks::on_link(executor, &task, laravel::str::random(32), &mut |_| {}).await?;
     Ok(done.is_some())
 }
 
@@ -803,12 +801,45 @@ fn config_text(
     }
 }
 
+/// The Swarm's shared networks, created on the host when its agent can.
+async fn ensure_overlays(executor: &ServerExecutor) -> Result<(), String> {
+    let task = HostTask::from(EnsureOverlays {
+        overlays: vec![
+            Overlay {
+                name: SWARM_NETWORK.to_string(),
+                attachable: true,
+            },
+            Overlay {
+                name: SWARM_INTERNAL_NETWORK.to_string(),
+                attachable: false,
+            },
+        ],
+    });
+    if on_host(executor, task).await? {
+        return Ok(());
+    }
+    swarm::ensure_overlay_networks(&executor.docker(Duration::from_secs(60)))
+        .await
+        .map(drop)
+}
+
 /// Writes what both runtimes read from the proxy directory: the static config, the default
 /// middlewares, the log directory and a private certificate store.
 async fn stage_host_files(executor: &ServerExecutor, config_content: &str) -> Result<(), String> {
     let yml_path = format!("{TRAEFIK_HOST_DIR}/traefik.yml");
     let acme_path = format!("{TRAEFIK_HOST_DIR}/acme.json");
     let dynamic_dir = format!("{TRAEFIK_HOST_DIR}/dynamic");
+    let task = StageProxyFiles {
+        files: ProxyFiles {
+            dir: TRAEFIK_HOST_DIR.to_string(),
+            network: TRAEFIK_NETWORK.to_string(),
+            config: config_content.to_string(),
+            default_middlewares: platform::utils::setup::traefik::default_middlewares(),
+        },
+    };
+    if on_host(executor, task.into()).await? {
+        return Ok(());
+    }
     ensure_network(&executor.docker(Duration::from_secs(30))).await?;
     let ops = vec![
         mkdir("dynamic"),
@@ -864,7 +895,10 @@ async fn replace_container(executor: &ServerExecutor, swarm: bool) -> Result<(),
         return Ok(());
     }
     let commands = executor.builders(Duration::from_secs(90));
-    tasks::from_here(&commands, task, &mut |_| {}).await.map(drop)
+    tasks::from_here(&commands, task, &mut |_| {})
+        .await
+        .map(drop)
+        .map_err(String::from)
 }
 
 /// A missing container is the normal first-run case, so a failed `rm` is not an error.
@@ -894,7 +928,7 @@ async fn apply_container(
     let config_content = config_text(acme_email, https_enabled, http_redirect, config_yml, swarm);
     stage_host_files(&executor, &config_content).await?;
     if swarm {
-        swarm::ensure_overlay_networks(&executor.docker(Duration::from_secs(60))).await?;
+        ensure_overlays(&executor).await?;
     }
     replace_container(&executor, swarm).await?;
 
@@ -921,19 +955,12 @@ pub async fn apply_swarm_service(
     if !status.manager {
         return Err("Traefik can run as a Swarm service only on a Swarm manager.".to_string());
     }
-    swarm::ensure_overlay_networks(&docker).await?;
+    ensure_overlays(&executor).await?;
 
     let config_content = config_text(acme_email, https_enabled, http_redirect, config_yml, true);
     stage_host_files(&executor, &config_content).await?;
     let edge = edge_labelled(&docker, &status).await;
-    stage_stack_file(&executor, &render_traefik_stack(edge)).await?;
-
-    remove_container(&executor).await?;
-    let deployed = match ports_in_use(&executor).await {
-        Some(port) => Err(format!("Port {port} is already in use on this server.")),
-        None => deploy_traefik_stack(&executor).await,
-    };
-    if let Err(error) = deployed {
+    if let Err(error) = replace_with_service(&executor, render_traefik_stack(edge)).await? {
         let rolled_back =
             restore_container(server, &executor, acme_email, https_enabled, http_redirect, config_yml).await;
         return Err(match rolled_back {
@@ -943,6 +970,33 @@ pub async fn apply_swarm_service(
     }
 
     Ok("Traefik is running as the Swarm service openoxide-traefik.".to_string())
+}
+
+/// The container out and the service in, on the host when its agent can. The outer error leaves the
+/// container running; the inner one means it has to be brought back.
+async fn replace_with_service(executor: &ServerExecutor, stack: String) -> Result<Result<(), String>, String> {
+    if tasks::takes_tasks(executor).await {
+        let task = HostTask::from(DeployProxyService {
+            proxy: ProxyService {
+                container: TRAEFIK_CONTAINER.to_string(),
+                stack: TRAEFIK_STACK.to_string(),
+                service: TRAEFIK_SERVICE.to_string(),
+                file: stack_file(TRAEFIK_STACK),
+                yaml: stack.clone(),
+            },
+        });
+        match on_host(executor, task).await {
+            Ok(true) => return Ok(Ok(())),
+            Ok(false) => {}
+            Err(error) => return Ok(Err(error)),
+        }
+    }
+    stage_stack_file(executor, &stack).await?;
+    remove_container(executor).await?;
+    Ok(match ports_in_use(executor).await {
+        Some(port) => Err(format!("Port {port} is already in use on this server.")),
+        None => deploy_traefik_stack(executor).await,
+    })
 }
 
 /// Moves Traefik back to a plain container, the reverse of [`apply_swarm_service`].
@@ -1008,22 +1062,7 @@ async fn ports_in_use(executor: &ServerExecutor) -> Option<u16> {
         return web_port_taken(&list.sockets);
     }
     let builders = executor.builders(Duration::from_secs(20));
-    let listening = OsCli::new(&builders)
-        .network()
-        .listen_ports_detailed()
-        .run()
-        .await
-        .ok()?
-        .stdout;
-    listening
-        .lines()
-        .filter(|line| line.starts_with("tcp") || line.contains("LISTEN"))
-        .filter_map(|line| line.split_whitespace().nth(3))
-        .find_map(|local| match local.rsplit_once(':')?.1 {
-            "80" => Some(80),
-            "443" => Some(443),
-            _ => None,
-        })
+    web_port_listening(&OsCli::new(&builders)).await
 }
 
 /// The first of the proxy's TCP ports that something already listens on.
@@ -1069,42 +1108,7 @@ async fn deploy_traefik_stack(executor: &ServerExecutor) -> Result<(), String> {
         .await
         .map_err(|error| format!("docker stack deploy failed: {error}"))?;
 
-    wait_for_task(&docker).await?;
-    let service = docker
-        .services()
-        .inspect(TRAEFIK_SERVICE)
-        .await
-        .map_err(|error| error.to_string())?;
-    assert_host_ports(&service.endpoint.ports)
-}
-
-/// Waits for Traefik's task to run, giving up on a task Swarm rejected or that keeps failing.
-async fn wait_for_task(docker: &DockerCli) -> Result<(), String> {
-    let mut last = String::new();
-    for _ in 0..45 {
-        let tasks = docker
-            .services()
-            .ps(TRAEFIK_SERVICE)
-            .filter(TaskFilter::desired_state(TaskDesiredState::Running))
-            .run_json()
-            .await
-            .map_err(|error| error.to_string())?;
-        if tasks.iter().any(|task| task.state() == TaskState::Running) {
-            return Ok(());
-        }
-        if let Some(task) = tasks
-            .iter()
-            .find(|task| matches!(task.state(), TaskState::Rejected | TaskState::Failed))
-        {
-            return Err(format!("Traefik's task did not start: {}", task.error));
-        }
-        last = tasks
-            .first()
-            .map(|task| task.current_state.clone())
-            .unwrap_or_else(|| "no task scheduled".to_string());
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-    Err(format!("Traefik's task did not reach Running in time ({last})."))
+    wait_for_proxy(&docker, TRAEFIK_SERVICE).await
 }
 
 pub async fn lifecycle(server: &Server, action: ProxyLifecycle) -> Result<String, String> {

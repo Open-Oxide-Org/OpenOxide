@@ -76,11 +76,17 @@ async fn subscribe(log_path: &str) -> Option<watch::Receiver<()>> {
     Some(receiver)
 }
 
-/// Wakes the streams of a log whose run changed status without new output.
+/// Wakes the streams of a log whose run changed status without new output, or whose output is
+/// kept on a host, where there is no file here to watch.
 pub async fn touch(log_path: &str) {
     let Some(file) = log_files::resolve(log_path) else {
         return;
     };
+    if let Ok(key) = std::path::absolute(&file)
+        && let Some(sender) = FILES.lock().unwrap_or_else(PoisonError::into_inner).get(&key)
+    {
+        sender.send_replace(());
+    }
     if let Ok(file) = tokio::fs::OpenOptions::new().append(true).open(file).await {
         let _ = file.into_std().await.set_modified(SystemTime::now());
     }

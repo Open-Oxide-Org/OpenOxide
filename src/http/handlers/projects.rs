@@ -30,6 +30,7 @@ pub mod service_file_renames;
 pub mod service_file_uploads;
 pub mod service_files;
 pub mod service_links;
+pub mod service_log_streams;
 pub mod service_patch_states;
 pub mod service_patches;
 pub mod service_resources;

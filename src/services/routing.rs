@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use builder::utils::builder::shared::traefik::to_punycode;
-use os::docker::error::is_already_exists;
 use platform::utils::traefik::dynamic::{DynamicConfig, DynamicRouter, RouterTls};
 use platform::utils::traefik::entrypoint::{Entrypoint, Scheme};
 use platform::utils::traefik::middleware::Middleware;
@@ -18,6 +17,7 @@ use crate::services::agent::types::{SWARM_NETWORK, TRAEFIK_CONTAINER, TRAEFIK_NE
 use crate::services::deploy::{compose_plan, container_name, stack_containers, stack_services};
 use crate::services::proxy;
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::host::Host;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -172,12 +172,11 @@ pub fn render(service_id: u64, routes: &[(&ServiceDomain, String)], access: &Acc
 
 /// Joins a container to `network`, which it may already be on.
 async fn connect(executor: &ServerExecutor, network: &str, container: &str) -> Result<(), String> {
-    let docker = executor.docker(TIMEOUT);
-    match docker.networks().connect(network, container).run().await {
-        Ok(_) => Ok(()),
-        Err(error) if is_already_exists(&error) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+    Host::over(Some(executor), &executor.builders(TIMEOUT))
+        .deploy()
+        .connect_network(network.to_string(), container.to_string())
+        .await
+        .map_err(String::from)
 }
 
 /// The network standalone containers join so this server's Traefik can reach them: Swarm services

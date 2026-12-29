@@ -4,7 +4,7 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use host_tasks::{BanAddress, SetFail2banRunning, UnbanAddress, WhitelistAddresses, WhitelistOutcome};
+use host_tasks::WhitelistOutcome;
 use ipnet::IpNet;
 use os::OsCli;
 use os::exec::{CommandExecutor, ExecError};
@@ -18,7 +18,8 @@ use crate::models::Server;
 use crate::services::fail2ban::guard::{self, Protected, Refusal, Warning};
 use crate::services::fail2ban::inspect::{self, ServiceState};
 use crate::services::server::executor::ServerExecutor;
-use crate::services::server::{inspection, snapshot, tasks};
+use crate::services::server::host::Host;
+use crate::services::server::{inspection, snapshot};
 
 const LEASE_SECONDS: i64 = 180;
 #[derive(Clone, Debug)]
@@ -125,10 +126,13 @@ async fn run(server: &Server, operation: Operation) -> Result<Applied, Refused> 
 
     if let Operation::SetRunning(running) = operation {
         let detail = format!("fail2ban {}", if running { "started" } else { "stopped" });
-        let task = SetFail2banRunning { running };
         return Ok(Applied::new(
             detail,
-            tasks::run_over(Some(&link), &executor, task).await,
+            Host::over(Some(&link), &executor)
+                .fail2ban()
+                .set_running(running)
+                .await
+                .map_err(String::from),
         ));
     }
     if state != ServiceState::Running {
@@ -155,13 +159,13 @@ async fn run(server: &Server, operation: Operation) -> Result<Applied, Refused> 
                 Ok(_) => {}
             }
             let detail = format!("{ip} in {jail}");
-            let task = BanAddress {
-                jail: jail.to_string(),
-                ip,
-            };
             Ok(Applied::new(
                 detail,
-                tasks::run_over(Some(&link), &executor, task).await,
+                Host::over(Some(&link), &executor)
+                    .fail2ban()
+                    .ban_address(jail.to_string(), ip)
+                    .await
+                    .map_err(String::from),
             ))
         }
         Operation::Unban { jail, target } => {
@@ -172,13 +176,13 @@ async fn run(server: &Server, operation: Operation) -> Result<Applied, Refused> 
                 false => target.to_string(),
             };
             let detail = format!("{text} in {jail}");
-            let task = UnbanAddress {
-                jail: jail.to_string(),
-                target,
-            };
             Ok(Applied::new(
                 detail,
-                tasks::run_over(Some(&link), &executor, task).await,
+                Host::over(Some(&link), &executor)
+                    .fail2ban()
+                    .unban_address(jail.to_string(), target)
+                    .await
+                    .map_err(String::from),
             ))
         }
         Operation::WhitelistPanel => whitelist(&link, &executor, jails).await,
@@ -245,11 +249,12 @@ async fn whitelist(
     }
     let addresses = panel.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     let detail = format!("panel {addresses}");
-    let task = WhitelistAddresses {
-        jails: jails.iter().map(ToString::to_string).collect(),
-        addresses: panel,
-    };
-    let error = match tasks::run_over(Some(link), executor, task).await {
+    let error = match Host::over(Some(link), executor)
+        .fail2ban()
+        .whitelist(jails.iter().map(ToString::to_string).collect(), panel)
+        .await
+        .map_err(String::from)
+    {
         Ok(WhitelistOutcome::BadConfig { reason }) => return Err(Refused::BadConfig(reason)),
         Ok(WhitelistOutcome::Unavailable { reason }) => return Err(Refused::Unavailable(reason)),
         Ok(WhitelistOutcome::Applied { error }) => error,

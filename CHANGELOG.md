@@ -10,7 +10,13 @@ Notable changes per release. Dates are tag dates (UTC). Release assets and notes
 - Open UDP 7443 (or `TUNNEL_PORT`) on the panel. A dashboard update keeps the old Compose file, which publishes TCP only, so hosts go through the `iroh` relay until you re-run `install.sh`.
 - `OPENOXIDE_TUNNEL_LISTEN` is still read when `OPENOXIDE_IROH_BIND` is unset.
 - After an agent is upgraded, the panel installs any missing host tool and reports the ones it could not install.
+- A deployment on a connected host now runs its source checkout, image build, Compose and Swarm steps and proxy changes as tasks on that host. Older agents and SSH servers are deployed to as before.
+- A host whose agent supports it now keeps the logs of new deployments, server setups, schedule runs, backups and cleanups in `/var/log/openoxide`; the panel reads them from there, and they cannot be read while the host is away. Older agents and SSH servers keep their logs on the panel as before.
 - `install.sh --agent` also installs Docker and the host tools, using `apt-get`, `dnf`, `yum`, `apk`, `zypper` or `pacman`.
+
+### Changed
+
+- Run history, setup history, service logs and the host journal are no longer re-read on a timer: the panel says when there is more. A service's logs and a server's journal are followed on the host while the page is visible.
 
 ### Removed
 

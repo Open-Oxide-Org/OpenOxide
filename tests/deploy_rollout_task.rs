@@ -11,7 +11,10 @@ use app::models::{
     Service, ServiceKind, User,
 };
 use app::services::log_files::{self, LogKind};
+use app::services::server::executor::ServerExecutor;
+use app::services::server::tasks;
 use host_runner::service::HostConfig;
+use host_tasks::{HostTask, RegistrySignIn, Secret, SignInRegistry};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use support::{panel_listener, spawn_host, wait_until_live};
@@ -234,5 +237,28 @@ async fn a_linked_host_runs_the_rollout_as_one_task(_app: Application) -> larave
         AgentCommand::query().get().await?.is_empty(),
         "nothing is stored for the host"
     );
+    Ok(())
+}
+
+/// The link can go between the check and the hand-over.
+#[laravel::test]
+async fn a_task_with_secrets_is_not_left_in_the_mailbox_when_the_link_is_gone(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (service, _) = through_the_mailbox().await?;
+    let server = Server::query().find_or_fail(service.server_id.unwrap()).await?;
+    let link = ServerExecutor::new(&server).map_err(laravel::Error::msg)?;
+    let task = HostTask::from(SignInRegistry {
+        registry: RegistrySignIn {
+            host: "registry.example.com".into(),
+            username: "bot".into(),
+            password: Secret::new("registry-s3cret"),
+        },
+    });
+
+    let ran = tasks::on_link(&link, &task, "lost".into(), &mut |_| {}).await;
+
+    assert_eq!(ran, Ok(None), "the caller runs it itself");
+    assert!(AgentCommand::query().get().await?.is_empty());
     Ok(())
 }

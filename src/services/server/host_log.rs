@@ -74,6 +74,16 @@ impl HostLog {
         }
     }
 
+    /// A log that is all on the host, with no notes of the panel's before it.
+    pub fn whole(server: &Server, unit: &str) -> Self {
+        Self {
+            server: server.clone(),
+            unit: unit.to_string(),
+            notes: None,
+            shell: None,
+        }
+    }
+
     /// Where the panel's notes end and the host's output begins.
     pub async fn notes_size(&self) -> u64 {
         log_files::read_from(self.notes.as_deref(), usize::MAX).await.1 as u64
@@ -150,7 +160,7 @@ impl HostLog {
         };
         match at {
             ChunkAt::Before { before, .. } if before <= noted => {
-                Some(log_files::chunk(self.notes.as_deref(), at).await)
+                Some(log_files::panel_chunk(self.notes.as_deref(), at).await)
             }
             ChunkAt::Before { before, after } => {
                 let at = ChunkAt::Before {
@@ -165,7 +175,7 @@ impl HostLog {
                 if host.start > 0 {
                     return Some(shift(host));
                 }
-                let notes = log_files::chunk(self.notes.as_deref(), ChunkAt::Tail).await;
+                let notes = log_files::panel_chunk(self.notes.as_deref(), ChunkAt::Tail).await;
                 Some(LogChunk {
                     text: notes.text + &host.text,
                     start: notes.start,

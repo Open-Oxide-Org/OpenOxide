@@ -1,13 +1,15 @@
-//! `journalctl`, read as JSON and always bounded. Nothing here follows: callers page by cursor.
+//! `journalctl`, read as JSON. Reads are bounded and paged by cursor; a follow only says when
+//! there is more to read.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::escape_arg;
 use crate::exec::script::IntoCommand;
-use crate::exec::{CommandExecutor, ExecError, ExecResult};
+use crate::exec::{CommandExecutor, ExecError, ExecExitStatus, ExecResult, ExecStreamEvent};
 
 pub const DEFAULT_LINES: u32 = 200;
 pub const MAX_LINES: u32 = 1000;
@@ -262,6 +264,25 @@ impl<'a> JournalBuilder<'a> {
             argv.push("SYSLOG_FACILITY=10".to_owned());
         }
         argv
+    }
+
+    /// What [`follow`](Self::follow) runs: the same source and filters from the newest match on.
+    /// Time bounds and cursors belong to reads, so they are left out.
+    pub fn follow_argv(mut self) -> Vec<String> {
+        self.since = None;
+        self.after_cursor = None;
+        self.before_cursor = None;
+        self.lines = 1;
+        let mut argv = vec!["--follow".to_owned()];
+        argv.extend(self.argv());
+        argv
+    }
+
+    /// Streams matching entries as they are written, starting with the newest one. It runs until
+    /// the executor's deadline or until the returned future is dropped.
+    pub async fn follow(self, sender: mpsc::Sender<ExecStreamEvent>) -> ExecResult<ExecExitStatus> {
+        let executor = self.executor;
+        executor.run_stream("journalctl", self.follow_argv(), sender).await
     }
 
     /// The matching entries, oldest first.

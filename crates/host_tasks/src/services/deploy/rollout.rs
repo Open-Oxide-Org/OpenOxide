@@ -1,35 +1,27 @@
 //! Swaps a container for its new release, on the machine the task runs on.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use crate::services::deploy::common::ready_limit;
+use crate::services::deploy::container::{bounded, readiness};
+use crate::tasks::deploy::common::{HEALTHCHECK_FORMAT, STARTUP_LOG_LINES};
+use crate::tasks::deploy::container::{ContainerSpec, Readiness};
 use std::time::Duration;
 
-use os::OsCli;
 use os::docker::DockerCli;
-use os::docker::core::{Cpu, Memory, Mount, Port};
-use os::docker::error::is_already_exists;
+use os::docker::core::{Mount, Port};
 use os::docker::handles::RestartPolicy;
 use os::docker::query::filter::ContainerFilter;
-use os::exec::ExecError;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::{DeployError, emit, retry};
+use crate::prelude::*;
+use crate::{DeployError, retry};
 
 const READY_POLL: Duration = Duration::from_secs(2);
+
 /// Consecutive good polls before a container without a `HEALTHCHECK` counts as up.
 const STABLE_POLLS: u32 = 3;
-pub const STARTUP_LOG_LINES: usize = 30;
+
 const FAILURE_LOG_LINES: usize = 100;
+
 const INSPECT_FORMAT: &str = "{{.State.Status}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}";
-/// What a container without a slow healthcheck is given.
-const DEFAULT_LIMIT: Duration = Duration::from_secs(180);
-/// Docker's own values for healthcheck settings left unset.
-const INTERVAL: u64 = 30;
-const TIMEOUT: u64 = 30;
-const RETRIES: u64 = 3;
-/// The `docker inspect` template that prints a container's healthcheck, or nothing.
-pub const HEALTHCHECK_FORMAT: &str = "{{if .Config.Healthcheck}}{{json .Config.Healthcheck}}{{end}}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,164 +36,12 @@ pub enum RolloutStage {
     First,
 }
 
-/// `docker run` settings beyond what every container gets.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct RuntimeOptions {
-    pub ports: Vec<Port>,
-    pub mounts: Vec<Mount>,
-    /// A volume or bind mount, whose data two containers must not open at once.
-    pub stateful: bool,
-    /// Host path and content, written before the container starts.
-    pub files: Vec<(String, String)>,
-    pub restart: Option<RestartPolicy>,
-    pub stop_timeout: Option<u32>,
-    pub log_driver: Option<String>,
-    pub labels: Vec<(String, String)>,
-    pub healthcheck: Option<Healthcheck>,
-    pub memory_reservation: Option<Memory>,
-    pub networks: Vec<String>,
-}
-
-// Files, labels and the healthcheck may hold secrets.
-impl fmt::Debug for RuntimeOptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RuntimeOptions([REDACTED])")
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Healthcheck {
-    pub command: String,
-    pub interval: u32,
-    pub timeout: u32,
-    pub retries: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Publish {
-    /// `None` listens on every interface.
-    pub host_ip: Option<String>,
-    pub host: u16,
-    pub container: u16,
-}
-
-/// One container, as the host is told to run it.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContainerSpec {
-    pub name: String,
-    pub service_id: u64,
-    pub image: String,
-    pub env: BTreeMap<String, String>,
-    /// `None` binds no host port; the container is only reachable over its Docker networks.
-    pub publish: Option<Publish>,
-    /// The proxy network, for containers domains can route to.
-    pub network: Option<String>,
-    /// Host directory and the path it is mounted at.
-    pub mount: Option<(String, String)>,
-    pub entrypoint: Option<String>,
-    pub command: Vec<String>,
-    pub memory: Option<Memory>,
-    pub cpus: Option<Cpu>,
-    pub options: RuntimeOptions,
-}
-
-// Variables and command arguments hold passwords.
-impl fmt::Debug for ContainerSpec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ContainerSpec")
-            .field("name", &self.name)
-            .field("image", &self.image)
-            .finish_non_exhaustive()
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     /// The longest any healthcheck is waited for.
     pub ready: Duration,
     /// How long putting the previous container back may take.
     pub restore: Duration,
-}
-
-/// Long enough for the start period and every retry to run, at least three minutes and at most
-/// `cap`. `healthcheck` is the JSON Docker reports, in nanoseconds.
-pub fn ready_limit(healthcheck: &str, cap: Duration) -> Duration {
-    let Ok(check) = serde_json::from_str::<Value>(healthcheck) else {
-        return DEFAULT_LIMIT;
-    };
-    let seconds = |key: &str, unset: u64| {
-        check[key]
-            .as_u64()
-            .filter(|nanos| *nanos > 0)
-            .map_or(unset, |nanos| nanos.div_ceil(1_000_000_000))
-    };
-    let retries = check["Retries"].as_u64().filter(|n| *n > 0).unwrap_or(RETRIES);
-    let attempt = seconds("Interval", INTERVAL).saturating_add(seconds("Timeout", TIMEOUT));
-    let needed = seconds("StartPeriod", 0).saturating_add(attempt.saturating_mul(retries.saturating_add(1)));
-    Duration::from_secs(needed)
-        .max(DEFAULT_LIMIT)
-        .min(cap.max(DEFAULT_LIMIT))
-}
-
-pub async fn bounded<T>(limit: Duration, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
-    tokio::time::timeout(limit, work)
-        .await
-        .unwrap_or_else(|_| Err(format!("restoring timed out after {}s", limit.as_secs())))
-}
-
-pub async fn ensure_dir(cli: &OsCli<'_>, dir: &str) -> Result<(), String> {
-    let out = cli
-        .dir_api()
-        .dir(dir)
-        .create()
-        .with_parents()
-        .run()
-        .await
-        .map_err(|e| format!("mkdir failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("mkdir failed: {}", out.stderr));
-    }
-    Ok(())
-}
-
-pub async fn ensure_network(docker: &DockerCli, network: &str) -> Result<(), String> {
-    let networks = docker.networks();
-    match networks.inspect_cmd(network).run().await {
-        Ok(_) => Ok(()),
-        Err(ExecError::CommandFailed { .. }) => match networks.create(network).run().await {
-            Ok(_) => Ok(()),
-            // A concurrent deployment created it between the inspect and the create.
-            Err(error) if is_already_exists(&error) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        },
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Readiness {
-    Healthy,
-    /// Up, but with no health check to confirm it.
-    Running,
-    Starting,
-    Failed(String),
-}
-
-/// Reads one `docker inspect` line in [`INSPECT_FORMAT`].
-pub fn readiness(inspect: &str) -> Readiness {
-    let mut fields = inspect.trim().split('|');
-    let status = fields.next().unwrap_or_default();
-    let restarts: u32 = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    let health = fields.next().unwrap_or_default();
-
-    if matches!(status, "exited" | "dead" | "restarting") || restarts > 0 || health == "unhealthy" {
-        return Readiness::Failed(format!("status {status}, {restarts} restarts, health {health:?}"));
-    }
-    match (status, health) {
-        ("running", "healthy") => Readiness::Healthy,
-        ("running", "") => Readiness::Running,
-        _ => Readiness::Starting,
-    }
 }
 
 async fn container_exists(docker: &DockerCli, name: &str) -> Result<bool, String> {

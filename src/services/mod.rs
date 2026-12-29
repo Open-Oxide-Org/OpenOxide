@@ -7,6 +7,7 @@ pub mod domains;
 pub mod fail2ban;
 pub mod firewall;
 pub mod git;
+pub mod host_store;
 pub mod live_log;
 pub mod log_files;
 pub mod log_watch;

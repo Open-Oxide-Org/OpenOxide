@@ -7,7 +7,7 @@ use app::models::server_cleanup::{CleanupStatus, CleanupTarget, CleanupTrigger};
 use app::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerTransport, User};
 use app::services::log_files::{self, LogKind};
 use app::services::server::cleanup::{CleanupOutcome, run_cleanup};
-use app::services::server::tasks;
+use app::services::server::tasks::{HostCall, HostCallError};
 use host_runner::service::HostConfig;
 use host_tasks::{CleanupServer, TaskEvent};
 use laravel::model::{create, update};
@@ -129,7 +129,9 @@ async fn a_linked_host_streams_the_task_without_the_mailbox(_app: Application) -
     };
 
     let mut seen = Vec::new();
-    let report = tasks::run(&server, task, |event| seen.push(event.clone()))
+    let report = task
+        .on(&server)
+        .on_event(|event| seen.push(event.clone()))
         .await
         .map_err(laravel::Error::msg)?;
 
@@ -137,5 +139,22 @@ async fn a_linked_host_streams_the_task_without_the_mailbox(_app: Application) -
     assert!(matches!(seen.first(), Some(TaskEvent::Step { .. })), "{seen:?}");
     assert!(matches!(seen.last(), Some(TaskEvent::Done { .. })), "{seen:?}");
     assert!(AgentCommand::query().get().await?.is_empty());
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_call_is_not_stored_for_the_host_unless_it_says_so(_app: Application) -> laravel::Result<()> {
+    let server = linked_elsewhere().await?;
+    let task = CleanupServer {
+        targets: Vec::new(),
+        proxy_container: "proxy".into(),
+    };
+
+    // Run from here instead, where nothing answers its commands.
+    let done = task.on(&server).timeout(std::time::Duration::from_millis(500)).await;
+
+    assert!(matches!(done, Err(HostCallError::TimedOut(_))), "{done:?}");
+    let stored = AgentCommand::query().get().await?;
+    assert!(stored.iter().all(|command| command.kind != "task"), "{stored:?}");
     Ok(())
 }

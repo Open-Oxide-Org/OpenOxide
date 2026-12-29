@@ -330,6 +330,7 @@ async fn a_drop_service_plans_a_build_from_its_unpacked_archive(_app: Applicatio
     assert!(repo_url.is_empty());
     let source = format!("{dir}/site/web");
     let mentions = |text: &str| text.contains(&source);
+    let build = build.plan().unwrap();
     assert!(
         build
             .commands

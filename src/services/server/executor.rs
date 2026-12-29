@@ -52,6 +52,15 @@ fn deploy_command_secs() -> u32 {
     laravel::config().section::<Timeouts>().deploy_command_secs()
 }
 
+/// How a task may reach a host this process holds no link to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Stored in the mailbox for the process that holds the link.
+    LinkOrMailbox,
+    /// Not at all, as the task holds secrets.
+    LinkOnly,
+}
+
 /// Which transport an operation uses for a server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -177,6 +186,7 @@ impl ServerExecutor {
         task: String,
         command_id: String,
         timeout_seconds: u32,
+        delivery: Delivery,
         output: mpsc::Sender<ExecStreamEvent>,
     ) -> ExecResult<i32> {
         match self.agent_client().await {
@@ -189,6 +199,8 @@ impl ServerExecutor {
                 };
                 run_over_link(self.server.id, client, Start::Task(request), output).await
             }
+            // Answering this way says nothing was started, so the caller runs the task itself.
+            None if delivery == Delivery::LinkOnly => Err(ExecError::Agent(TASKS_UNSUPPORTED.to_string())),
             None => exec_over_mailbox(self.server.id, CommandKind::Task { task }, timeout_seconds, output).await,
         }
     }

@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use agent_proto::{AgentClient, Status};
 use os::OsCli;
-use os::exec::{CommandExecutor, ExecError, LocalExecutor};
+use os::exec::{CommandExecutor, ExecError, ExecStreamEvent, LocalExecutor};
 use os::journal::{JournalEntry, JournalQuery, JournalSource, MAX_LINES, read_page};
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 use crate::http::dto::host_logs::{HostLogQuery, LogPreset, LogSource};
 use crate::models::Server;
@@ -150,6 +151,34 @@ pub async fn read(server: &Server, query: &HostLogQuery) -> Result<HostLogs, Hos
         })
     })
     .await
+}
+
+/// Refuses a query no host should be asked about.
+pub fn check(query: &HostLogQuery) -> Result<(), HostLogError> {
+    let local = CommandExecutor::Local(LocalExecutor::new());
+    journal_query(query)?
+        .builder(&local)
+        .map(drop)
+        .map_err(|error| HostLogError::Invalid(error.to_string()))
+}
+
+/// Sends what `query` matches as it is written, over the transport the shell reads use: a host's
+/// command allow-list does not include `journalctl`.
+pub async fn follow(server: &ServerExecutor, query: &HostLogQuery, output: mpsc::Sender<ExecStreamEvent>) {
+    let followed = async {
+        let executor = server
+            .direct_script_executor()
+            .await
+            .map_err(HostLogError::Unavailable)?;
+        let request = journal_query(query)?;
+        let journal = request
+            .builder(&executor)
+            .map_err(|error| HostLogError::Invalid(error.to_string()))?;
+        journal.follow(output).await.map_err(exec_failure)
+    };
+    if let Err(error) = followed.await {
+        tracing::debug!(%error, "a followed journal ended");
+    }
 }
 
 pub async fn units(server: &Server) -> Result<Vec<String>, HostLogError> {

@@ -22,14 +22,14 @@ OpenOxide uses [Semantic Versioning](https://semver.org/) and is currently in **
 `scripts/release.sh <version-tag>` produces:
 
 1. **Panel tarball:** `dist/openoxide-linux-<arch>.tar.gz`
-   - Contains `openoxide-laravel`, `public/`, `resources/`, `database/`, `storage/app/agent/`, `.env.example`, and `VERSION`.
+   - Contains `openoxide-laravel`, `public/`, `resources/`, `database/`, `storage/app/agent/{x86_64,aarch64}/` (`openoxide-host` for both), `.env.example`, and `VERSION`.
    - Strips local `.env`, SQLite files, `.pem`/`.key`, SSH keys, `agent-ca/`, and `storage/app/private/`.
 2. **SHA-256 checksum:** `dist/openoxide-linux-<arch>.tar.gz.sha256`
 3. **Signed release manifest:** `dist/openoxide-release.jwt` (Ed25519-signed JWT verified against `deploy/release.pub`)
 4. **Container images (Docker Hub):**
    - `dubeyanand/openoxide:<version>` and `:latest`
 
-> **Architecture limitation:** `scripts/release.sh` currently builds artifacts only for the host architecture it runs on (published Docker Hub images are `x86_64`). Multi-architecture CI builds (`linux/amd64` + `linux/arm64`) are planned.
+> **Architecture limitation:** `scripts/release.sh` builds the panel only for the host architecture it runs on (`openoxide-host` is built for both `x86_64` and `aarch64`) (published Docker Hub images are `x86_64`). Multi-architecture CI builds (`linux/amd64` + `linux/arm64`) are planned.
 
 ## Pre-Release Checklist
 
@@ -41,7 +41,7 @@ OpenOxide uses [Semantic Versioning](https://semver.org/) and is currently in **
 
 ## Building & Publishing (Current Local Procedure)
 
-Prerequisites: Rust toolchain, Node/npm, `musl-tools` + targets (`x86_64-unknown-linux-musl`, `wasm32-unknown-unknown`), `gh auth login`, `docker login`, and the offline Ed25519 signing key matching [deploy/release.pub](deploy/release.pub).
+Prerequisites: Rust toolchain, Node/npm, `musl-tools` + targets (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `wasm32-unknown-unknown`), `zig` (cross-compiles the other architecture's `openoxide-host`), `gh auth login`, `docker login`, and the offline Ed25519 signing key matching [deploy/release.pub](deploy/release.pub).
 
 ```sh
 # Full signed stable release (GitHub Release + Docker Hub)

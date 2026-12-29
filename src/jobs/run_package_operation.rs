@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use agent_proto::rpc::UNIT_LOG_DIR;
-use host_tasks::{PackageLaunch, PlanPackageChange, StartPackageUnit};
+use host_tasks::PackageLaunch;
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
 use os::OsCli;
@@ -19,8 +19,9 @@ use crate::services::agent;
 use crate::services::log_files::{self, LogKind};
 use crate::services::log_watch;
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::host::Host;
 use crate::services::server::inspection::failure;
-use crate::services::server::{self, package_tail, snapshot, tasks};
+use crate::services::server::{self, package_tail, snapshot};
 
 const CHUNK: u64 = 64 * 1024;
 const POLL: Duration = Duration::from_millis(400);
@@ -118,12 +119,14 @@ async fn start(server: &Server, run: &mut ServerPackageRun) -> laravel::Result<b
     let prepared: Result<(ServerExecutor, CommandExecutor, Option<PackageLaunch>), String> = async {
         let link = ServerExecutor::new(server)?;
         let executor = server::packages::executor(server).await?;
-        let plan = PlanPackageChange {
-            change: run.operation.into(),
-            packages: run.packages.0.clone(),
-            protected: server::protected_packages::rules(),
-        };
-        let launch = tasks::run_over(Some(&link), &executor, plan).await?;
+        let launch = Host::over(Some(&link), &executor)
+            .packages()
+            .plan_change(
+                run.operation.into(),
+                run.packages.0.clone(),
+                server::protected_packages::rules(),
+            )
+            .await?;
         Ok((link, executor, launch))
     }
     .await;
@@ -157,12 +160,11 @@ async fn start(server: &Server, run: &mut ServerPackageRun) -> laravel::Result<b
 
     let shown = launch.args.join(" ");
     note(run, &format!("$ {} {shown}\n", launch.program)).await?;
-    let task = StartPackageUnit {
-        unit: run.unit.clone(),
-        log_dir: UNIT_LOG_DIR.to_string(),
-        launch,
-    };
-    if let Err(error) = tasks::run_over(Some(&link), &executor, task).await {
+    if let Err(error) = Host::over(Some(&link), &executor)
+        .packages()
+        .start_unit(run.unit.clone(), UNIT_LOG_DIR.to_string(), launch)
+        .await
+    {
         // The link can drop after the host has already started it.
         if !matches!(
             unit_state(&executor, run).await,

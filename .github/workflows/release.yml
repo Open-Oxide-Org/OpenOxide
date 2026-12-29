@@ -15,8 +15,47 @@ permissions:
     contents: read
 
 jobs:
+    build-host:
+        name: Build openoxide-host (${{ matrix.arch }})
+        strategy:
+            matrix:
+                include:
+                    - arch: x86_64
+                      runner: ubuntu-latest
+                    - arch: aarch64
+                      runner: ubuntu-24.04-arm
+        runs-on: ${{ matrix.runner }}
+        env:
+            CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: '1.99'
+                  targets: ${{ matrix.arch }}-unknown-linux-musl
+
+            - uses: Swatinem/rust-cache@v2
+
+            - name: Install build dependencies
+              run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang musl-tools pkg-config cmake
+
+            - name: Build host agent
+              run: scripts/build-host.sh ${{ matrix.arch }}
+
+            - name: Upload host agent
+              uses: actions/upload-artifact@v4
+              with:
+                  name: openoxide-host-${{ matrix.arch }}
+                  path: storage/app/agent/${{ matrix.arch }}/
+                  if-no-files-found: error
+                  retention-days: 1
+
     build-linux:
         name: Build linux/x86_64 tarball + checksum
+        needs: build-host
         runs-on: ubuntu-latest
         env:
             OPENOXIDE_VERSION: ${{ inputs.version }}
@@ -45,8 +84,26 @@ jobs:
             - name: Build frontend
               run: npm ci && npm run build
 
-            - name: Build host agent and WASM monitor
-              run: scripts/build-host.sh x86_64
+            - name: Download x86_64 host agent
+              uses: actions/download-artifact@v4
+              with:
+                  name: openoxide-host-x86_64
+                  path: storage/app/agent/x86_64
+
+            - name: Download aarch64 host agent
+              uses: actions/download-artifact@v4
+              with:
+                  name: openoxide-host-aarch64
+                  path: storage/app/agent/aarch64
+
+            - name: Verify host agents
+              run: |
+                  set -euo pipefail
+                  for arch in x86_64 aarch64; do
+                      dir="storage/app/agent/${arch}"
+                      echo "$(cat "$dir/openoxide-host.sha256")  $dir/openoxide-host" | sha256sum -c -
+                      chmod 0755 "$dir/openoxide-host"
+                  done
 
             - name: Build panel binary
               run: cargo build --release --locked
@@ -56,11 +113,11 @@ jobs:
                   set -euo pipefail
                   name="openoxide-linux-x86_64"
                   stage="dist/${name}"
-                  mkdir -p "$stage/storage/app" "$stage/storage/logs"
+                  mkdir -p "$stage/storage/app/agent" "$stage/storage/logs"
                   install -m 0755 target/release/openoxide-laravel "$stage/openoxide-laravel"
                   install -m 0755 deploy/openoxide-panel "$stage/openoxide"
                   cp -r public resources database "$stage/"
-                  cp -r storage/app/agent "$stage/storage/app/agent"
+                  cp -r storage/app/agent/x86_64 storage/app/agent/aarch64 "$stage/storage/app/agent/"
                   cp .env.example "$stage/.env.example"
                   printf '%s\n' "${OPENOXIDE_VERSION}" > "$stage/VERSION"
                   find "$stage" \( -name '.env' -o -name '.env.*' ! -name '.env.example' -o -name '*.sqlite*' \

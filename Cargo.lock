@@ -3160,6 +3160,7 @@ dependencies = [
  "agent_proto_macros",
  "async-trait",
  "backon",
+ "builder",
  "ipnet",
  "oxos",
  "platform",
@@ -3168,6 +3169,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]

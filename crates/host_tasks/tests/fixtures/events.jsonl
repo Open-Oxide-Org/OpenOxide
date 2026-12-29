@@ -1,0 +1,9 @@
+{"event":"step","message":"m"}
+{"event":"progress","completed":1,"total":2}
+{"event":"log","text":"t"}
+{"event":"rollout","stage":"idle"}
+{"event":"rollout","stage":"trial"}
+{"event":"rollout","stage":"replacing"}
+{"event":"rollout","stage":"first"}
+{"event":"done","report":{"a":1}}
+{"event":"error","message":"m"}

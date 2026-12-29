@@ -8,6 +8,7 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::workflows::next_run_after_now;
+use crate::models::Server;
 use crate::services::log_files::{self, LogKind};
 
 pub const DEFAULT_SCHEDULE: &str = "0 3 * * *";
@@ -223,9 +224,10 @@ pub async fn finish_run(
     details: Option<serde_json::Value>,
     error: Option<String>,
 ) -> laravel::Result<()> {
-    let path = LogKind::CleanupRun.path(run.id);
     let log = serde_json::to_string(&CleanupLog { details, error })?;
-    log_files::write(&path, &log).await?;
+    let server = Server::find(run.server_id).await?;
+    let current = run.log_path.as_deref();
+    let path = log_files::save(server.as_ref(), LogKind::CleanupRun, run.id, current, &log).await?;
     update!(run {
         status: status,
         reclaimed_bytes: reclaimed_bytes,

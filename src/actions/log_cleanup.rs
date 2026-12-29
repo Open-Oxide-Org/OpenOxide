@@ -43,9 +43,18 @@ pub async fn schedule_runs(schedule_ids: Vec<u64>) -> laravel::Result<Vec<String
         .filter(ScheduleRunRecord::schedule_id.is_in(schedule_ids.clone()))
         .get()
         .await?;
-    // A schedule's own last output goes with its runs.
+    // A schedule's own last output goes with its runs, wherever it is kept.
+    let kept = Schedule::query()
+        .filter(Schedule::id.is_in(schedule_ids.clone()))
+        .get()
+        .await?;
     let own = schedule_ids.into_iter().map(|id| LogKind::Schedule.path(id));
-    Ok(rows.into_iter().filter_map(|row| row.log_path).chain(own).collect())
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| row.log_path)
+        .chain(kept.into_iter().filter_map(|row| row.log_path))
+        .chain(own)
+        .collect())
 }
 
 pub async fn workflow_runs(workflow_ids: Vec<u64>) -> laravel::Result<Vec<String>> {
@@ -61,8 +70,17 @@ pub async fn backup_runs(backup_ids: Vec<u64>) -> laravel::Result<Vec<String>> {
         .filter(ServiceBackupRun::service_backup_id.is_in(backup_ids.clone()))
         .get()
         .await?;
+    let kept = ServiceBackup::query()
+        .filter(ServiceBackup::id.is_in(backup_ids.clone()))
+        .get()
+        .await?;
     let own = backup_ids.into_iter().map(|id| LogKind::ServiceBackup.path(id));
-    Ok(rows.into_iter().filter_map(|row| row.log_path).chain(own).collect())
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| row.log_path)
+        .chain(kept.into_iter().filter_map(|row| row.log_path))
+        .chain(own)
+        .collect())
 }
 
 pub async fn server(server_id: u64) -> laravel::Result<Vec<String>> {

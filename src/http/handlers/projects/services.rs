@@ -35,9 +35,7 @@ use crate::models::{
     ServicePatch, ServicePolicy, ServicePort, ServiceRedirect, ServiceSecurity, ServiceStatus, SshKey, User, Workspace,
 };
 use crate::services::deploy::swarm::task_location::{LocationError, runs_tasks, task_location};
-use crate::services::deploy::{
-    compose_error, compose_includes, replica_lines, service_logs, stack_logs, stack_services,
-};
+use crate::services::deploy::{compose_error, compose_includes, replica_lines, service_logs, stack_services};
 use crate::services::log_files;
 use crate::services::server;
 use crate::services::server::executor::ServerExecutor;
@@ -599,12 +597,21 @@ pub async fn clear_deployments(
     Ok(redirect!(show, &service).with("status", status))
 }
 
-/// The output of one member of a compose stack, looked up among the stack's own so a request cannot
-/// name any other container on the host.
 const LOG_TAIL: usize = 200;
 const MAX_LOG_TAIL: usize = 2000;
 
-async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str, tail: usize) -> laravel::Result<String> {
+/// What a logs request names on the host.
+pub(super) enum LogTarget {
+    /// The Swarm service of an app, which may be narrowed to one replica.
+    SwarmApp(String),
+    SwarmServices(Vec<String>),
+    Container(String),
+    Project(Box<ComposePlan>),
+}
+
+/// One member of a compose stack, looked up among the stack's own so a request cannot name any
+/// other container on the host.
+async fn member_target(docker: &DockerCli, stack: &ComposePlan, member: &str) -> laravel::Result<LogTarget> {
     let failed = |error| remote_failed("logs", error);
     let gone = || {
         ApiError::response(
@@ -623,14 +630,7 @@ async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str, tail
         {
             return Err(gone());
         }
-        let out = docker
-            .services()
-            .logs(name)
-            .tail(tail.to_string())
-            .run()
-            .await
-            .map_err(failed)?;
-        return Ok(out.stdout + &out.stderr);
+        return Ok(LogTarget::SwarmServices(vec![name]));
     }
 
     let listed = docker
@@ -648,13 +648,32 @@ async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str, tail
     if !listed.stdout.lines().any(|name| name.trim() == member) {
         return Err(gone());
     }
-    docker
-        .container(member)
-        .logs()
-        .tail(tail)
-        .output()
+    Ok(LogTarget::Container(member.to_owned()))
+}
+
+pub(super) async fn log_target(
+    service: &Service,
+    docker: &DockerCli,
+    query: &ContainerLogsQuery,
+) -> laravel::Result<LogTarget> {
+    if service.on_swarm() && service.kind != ServiceKind::Compose {
+        let name = format!("{}_app", crate::services::deploy::swarm::stack_name(service.id as i64));
+        return Ok(LogTarget::SwarmApp(name));
+    }
+    if service.kind != ServiceKind::Compose {
+        return Ok(LogTarget::Container(container_name(service.id)));
+    }
+    let stack = stack(service)?;
+    if let Some(member) = &query.container {
+        return member_target(docker, &stack, member).await;
+    }
+    if !stack.stack {
+        return Ok(LogTarget::Project(Box::new(stack)));
+    }
+    let services = stack_services(docker, &stack.project)
         .await
-        .map_err(failed)
+        .map_err(|error| remote_failed("logs", error))?;
+    Ok(LogTarget::SwarmServices(services))
 }
 
 pub async fn logs(
@@ -676,39 +695,42 @@ pub(crate) async fn container_logs(
 ) -> laravel::Result<String> {
     let docker = executor.docker(CONTAINER_TIMEOUT);
     let tail = query.tail.map_or(LOG_TAIL, |tail| tail.clamp(1, MAX_LOG_TAIL));
-    if service.on_swarm() && service.kind != ServiceKind::Compose {
-        let name = format!("{}_app", crate::services::deploy::swarm::stack_name(service.id as i64));
-        let logs = service_logs(&docker, &name, tail)
-            .await
-            .map_err(|error| remote_failed("service logs", error))?;
-        let logs = match query.replica.as_deref().filter(|replica| !replica.is_empty()) {
-            Some(replica) => replica_lines(&logs, replica),
-            None => logs,
-        };
-        return Ok(logs);
-    }
+    let failed = |error| remote_failed("logs", error);
+
     // `output` joins stdout with stderr, where `docker logs` replays the container's own stderr.
-    let logs = if service.kind == ServiceKind::Compose {
-        let stack = stack(service)?;
-        if let Some(member) = &query.container {
-            let logs = member_logs(&docker, &stack, member, tail).await?;
-            return Ok(logs);
+    match log_target(service, &docker, query).await? {
+        LogTarget::SwarmApp(name) => {
+            let logs = service_logs(&docker, &name, tail)
+                .await
+                .map_err(|error| remote_failed("service logs", error))?;
+            Ok(match query.replica.as_deref().filter(|replica| !replica.is_empty()) {
+                Some(replica) => replica_lines(&logs, replica),
+                None => logs,
+            })
         }
-        if stack.stack {
-            stack_logs(&docker, &stack.project, tail).await
-        } else {
+        LogTarget::SwarmServices(names) => {
+            let mut logs = String::new();
+            for name in names {
+                let out = docker
+                    .services()
+                    .logs(name)
+                    .tail(tail.to_string())
+                    .run()
+                    .await
+                    .map_err(failed)?;
+                logs.push_str(&out.stdout);
+                logs.push_str(&out.stderr);
+            }
+            Ok(logs)
+        }
+        LogTarget::Container(name) => docker.container(name).logs().tail(tail).output().await.map_err(failed),
+        LogTarget::Project(stack) => {
             let compose = docker.compose();
             let logs = compose.logs_all().project(stack.project).file(stack.file);
             let logs = logs.env_file(stack.env_path).no_color().tail(tail);
-            logs.output().await.map(|out| out.stdout + &out.stderr)
+            logs.output().await.map(|out| out.stdout + &out.stderr).map_err(failed)
         }
-    } else {
-        let container = docker.container(container_name(service.id));
-        container.logs().tail(tail).output().await
     }
-    .map_err(|error| remote_failed("logs", error))?;
-
-    Ok(logs)
 }
 
 /// `target` is a compose service already checked against the stack's compose file.

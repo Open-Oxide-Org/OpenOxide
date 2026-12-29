@@ -138,7 +138,7 @@ impl ContainerOperation {
         }
 
         tracing::warn!(project = %plan.project, "recreating compose containers attached to a deleted Docker network");
-        let failed = |error: ExecError| {
+        let failed = |error: String| {
             ApiError::response(
                 StatusCode::BAD_GATEWAY,
                 "remote_failed",
@@ -148,12 +148,12 @@ impl ContainerOperation {
                 ),
             )
         };
-        recreate_on_current_network(&executor.docker(RECREATE_TIMEOUT), plan)
+        recreate_on_current_network(executor, plan, RECREATE_TIMEOUT)
             .await
             .map_err(failed)?;
         // `up` leaves healthy containers running, which a restart was asked to cycle.
         if let Self::Restart = self {
-            attempt().await.map_err(failed)?;
+            attempt().await.map_err(|error| failed(error.to_string()))?;
         }
         Ok(Some(RECREATED))
     }

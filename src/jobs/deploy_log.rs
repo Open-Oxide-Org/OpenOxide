@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use laravel::model::update;
 
 use crate::events::DeploymentLogAppended;
-use crate::models::{Deployment, DeploymentStatus};
+use crate::models::{Deployment, DeploymentStatus, Server, Service};
 use crate::services::log_files::{self, LogKind};
 
 const MASK: &str = "********";
@@ -178,11 +178,21 @@ impl DeployLog {
     }
 }
 
-/// Writes the deployment's log file and records its path the first time.
+/// Saves the deployment's log, on its server when that can keep it, and records where.
 pub async fn store(deployment: &mut Deployment, logs: &str) -> laravel::Result<()> {
-    let path = LogKind::Deployment.path(deployment.id);
-    log_files::write(&path, logs).await?;
-    if deployment.log_path.is_none() {
+    let server = match deployment.log_path {
+        Some(_) => None,
+        None => match Service::find(deployment.service_id)
+            .await?
+            .and_then(|service| service.server_id)
+        {
+            Some(id) => Server::find(id).await?,
+            None => None,
+        },
+    };
+    let current = deployment.log_path.as_deref();
+    let path = log_files::save(server.as_ref(), LogKind::Deployment, deployment.id, current, logs).await?;
+    if current != Some(path.as_str()) {
         update!(deployment {
             log_path: Some(path.as_str()),
         })
