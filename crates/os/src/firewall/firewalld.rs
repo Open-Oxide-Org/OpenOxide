@@ -95,6 +95,13 @@ impl<'a> FirewalldCli<'a> {
         ])
     }
 
+    pub fn offline_add_rich(&self, zone: &str, rule: &RichRule) -> FirewallCommandBuilder<'a> {
+        self.offline(vec![
+            format!("--zone={zone}"),
+            format!("--add-rich-rule={}", rule.as_str()),
+        ])
+    }
+
     fn live(&self, args: Vec<String>) -> FirewallCommandBuilder<'a> {
         FirewallCommandBuilder::new(self.executor, "firewall-cmd", args)
     }

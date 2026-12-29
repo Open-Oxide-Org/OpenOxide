@@ -4,16 +4,18 @@
 use std::fmt;
 use std::time::Duration;
 
-use host_tasks::{ArmFirewall, ConfirmFirewall, EditFirewall, FirewallBackendKind, FirewallEdit};
+use host_tasks::{ArmFirewall, ConfirmFirewall, EditFirewall, FirewallBackendKind, FirewallEdit, OpenRule};
 use os::OsCli;
+use os::docker::core::types::{GOSSIP_PORT, MANAGER_PORT, OVERLAY_PORT};
 use os::exec::CommandExecutor;
-use os::firewall::{FirewallRuleSpec, NetworkProtocol, PortSpec, RuleAction, RuleSource};
+use os::firewall::{FirewallRuleSpec, NetworkProtocol, PortSpec, RuleAction, RuleComment, RuleSource};
 
 use crate::actions::server_leases;
 use crate::config::agent::Agent;
 use crate::config::servers::Servers;
 use crate::models::{ProxyStatus, Server, ServerTransport};
 use crate::services::firewall;
+use crate::services::firewall::cluster;
 use crate::services::firewall::guard::{Change, PortPurpose, Refusal, RequiredPort, Verdict};
 use crate::services::firewall::model::{FirewallKind, ModelRule, Removal};
 use crate::services::server::executor::ServerExecutor;
@@ -95,7 +97,7 @@ pub async fn apply(
 }
 
 enum Step {
-    Enable { open: Vec<FirewallRuleSpec> },
+    Enable { open: Vec<OpenRule> },
     Disable,
     Add(FirewallRuleSpec),
     Remove(Removal),
@@ -122,7 +124,17 @@ async fn run(server: &Server, operation: Operation, acknowledged: bool) -> Resul
         }
         (Step::Disable, "firewall disabled".to_string())
     } else {
-        let required = required_ports(server, &snapshot).map_err(Refused::Unavailable)?;
+        let Protected {
+            ports: required,
+            unknown_peers,
+        } = required_ports(server, &snapshot).await.map_err(Refused::Unavailable)?;
+        // A node with no known address would be cut off from the cluster.
+        if matches!(operation, Operation::Enable { .. }) && !unknown_peers.is_empty() {
+            return Err(Refused::Unavailable(format!(
+                "The panel does not know the IP address of these Swarm nodes, so enabling the firewall would cut them off: {}.",
+                unknown_peers.join(", ")
+            )));
+        }
         let (step, changes, detail) = plan(&snapshot, operation, &required)?;
         if firewall::guard::touches_protected(&snapshot.model, &changes, &required) {
             return Err(Refused::Protected);
@@ -163,17 +175,22 @@ fn plan(
                 return Err(Refused::NoChange("The firewall is already enabled."));
             }
             // Protected ports are opened unasked; `allow_ssh` adds the panel's own.
-            let open: Vec<FirewallRuleSpec> = required
+            let open: Vec<OpenRule> = required
                 .iter()
                 .filter(|need| need.purpose.is_protected() || (allow_ssh && need.purpose.is_essential()))
                 // Only what the current rules leave shut.
                 .filter(|need| shut(snapshot, need))
-                .filter_map(|need| inbound(need.port, need.protocol))
+                .filter_map(|need| {
+                    Some(OpenRule {
+                        spec: inbound(need.port, need.protocol, need.source)?,
+                        comment: comment(need),
+                    })
+                })
                 .collect();
-            let mut changes: Vec<Change> = open.iter().map(|spec| add_change(snapshot, spec)).collect();
+            let mut changes: Vec<Change> = open.iter().map(|rule| add_change(snapshot, &rule.spec)).collect();
             changes.push(Change::Enable);
-            let detail = open.iter().fold("firewall enabled".to_string(), |detail, spec| {
-                format!("{detail}, {}", describe(spec))
+            let detail = open.iter().fold("firewall enabled".to_string(), |detail, rule| {
+                format!("{detail}, {}", describe(&rule.spec))
             });
             Ok((Step::Enable { open }, changes, detail))
         }
@@ -240,23 +257,48 @@ fn describe_removal(removal: &Removal) -> String {
     }
 }
 
-/// SSH, the port hosts dial the panel on, and Swarm's ports while the server is in one.
-pub fn protected_ports(server: &Server, sshd_ports: &[u16]) -> Vec<RequiredPort> {
-    let tcp = |port, purpose| RequiredPort {
+/// What the server has to keep reachable.
+#[derive(Debug)]
+pub struct Protected {
+    pub ports: Vec<RequiredPort>,
+    /// Swarm nodes no rule can be written for.
+    pub unknown_peers: Vec<String>,
+}
+
+fn comment(need: &RequiredPort) -> Option<RuleComment> {
+    match need.purpose {
+        PortPurpose::Ssh => Some(RuleComment::Ssh),
+        PortPurpose::AgentLink => Some(RuleComment::AgentLink),
+        PortPurpose::Swarm => match need.port {
+            MANAGER_PORT => Some(RuleComment::SwarmManagement),
+            GOSSIP_PORT => Some(RuleComment::SwarmDiscovery),
+            OVERLAY_PORT => Some(RuleComment::SwarmOverlay),
+            _ => None,
+        },
+        PortPurpose::Panel | PortPurpose::Proxy => None,
+    }
+}
+
+fn need(port: u16, protocol: NetworkProtocol, purpose: PortPurpose) -> RequiredPort {
+    RequiredPort {
         port,
-        protocol: NetworkProtocol::Tcp,
+        protocol,
         purpose,
-    };
-    let udp = |port, purpose| RequiredPort {
-        port,
-        protocol: NetworkProtocol::Udp,
-        purpose,
-    };
+        source: RuleSource::Any,
+    }
+}
+
+/// SSH, the port hosts dial the panel on, and Swarm's ports towards the other nodes of a cluster.
+/// A cluster of one talks to itself over loopback and needs none.
+pub async fn protected_ports(server: &Server, sshd_ports: &[u16]) -> Result<Protected, String> {
     let mut ssh = sshd_ports.to_vec();
     ssh.extend(u16::try_from(server.port));
     ssh.sort_unstable();
     ssh.dedup();
-    let mut ports: Vec<RequiredPort> = ssh.into_iter().map(|port| tcp(port, PortPurpose::Ssh)).collect();
+    let mut ports: Vec<RequiredPort> = ssh
+        .into_iter()
+        .map(|port| need(port, NetworkProtocol::Tcp, PortPurpose::Ssh))
+        .collect();
 
     let agents = laravel::config()
         .section::<Agent>()
@@ -264,38 +306,44 @@ pub fn protected_ports(server: &Server, sshd_ports: &[u16]) -> Vec<RequiredPort>
         .as_deref()
         .and_then(|listen| listen.trim().rsplit_once(':')?.1.parse().ok())
         .unwrap_or(DEFAULT_AGENT_PORT);
-    ports.push(udp(agents, PortPurpose::AgentLink));
+    ports.push(need(agents, NetworkProtocol::Udp, PortPurpose::AgentLink));
 
-    if server.swarm_state.as_deref() == Some("active") || server.swarm_role.is_some() {
-        ports.extend([
-            tcp(2377, PortPurpose::Swarm),
-            tcp(7946, PortPurpose::Swarm),
-            udp(7946, PortPurpose::Swarm),
-            udp(4789, PortPurpose::Swarm),
-        ]);
+    let peers = cluster::peers(server).await.map_err(|error| error.to_string())?;
+    let manager = server.swarm_manager().then_some((MANAGER_PORT, NetworkProtocol::Tcp));
+    let swarm = manager.into_iter().chain([
+        (GOSSIP_PORT, NetworkProtocol::Tcp),
+        (GOSSIP_PORT, NetworkProtocol::Udp),
+        (OVERLAY_PORT, NetworkProtocol::Udp),
+    ]);
+    for (port, protocol) in swarm {
+        ports.extend(peers.addresses.iter().map(|&address| RequiredPort {
+            source: RuleSource::Cidr(address.into()),
+            ..need(port, protocol, PortPurpose::Swarm)
+        }));
     }
-    ports
+    Ok(Protected {
+        ports,
+        unknown_peers: peers.unknown,
+    })
 }
 
 /// The protected ports, plus what else the server serves.
-pub fn required_ports(server: &Server, snapshot: &Snapshot) -> Result<Vec<RequiredPort>, String> {
+pub async fn required_ports(server: &Server, snapshot: &Snapshot) -> Result<Protected, String> {
     let server_port = u16::try_from(server.port).map_err(|_| "The server's SSH port is invalid.".to_string())?;
     let listening: Vec<u16> = snapshot.listening_tcp();
     // Refuses a change when nothing shows where SSH listens.
     firewall::guard::ssh_ports(&snapshot.sshd_ports, server_port, &listening)?;
-    let mut required = protected_ports(server, &snapshot.sshd_ports);
+    let mut required = protected_ports(server, &snapshot.sshd_ports).await?;
 
-    let tcp = |port, purpose| RequiredPort {
-        port,
-        protocol: NetworkProtocol::Tcp,
-        purpose,
-    };
+    let tcp = |port, purpose| need(port, NetworkProtocol::Tcp, purpose);
     if server.is_local == Some(true) {
         let panel = laravel::config().section::<Servers>().panel_port;
-        required.push(tcp(panel, PortPurpose::Panel));
+        required.ports.push(tcp(panel, PortPurpose::Panel));
     }
     if server.proxy_status == ProxyStatus::Running {
-        required.extend([tcp(80, PortPurpose::Proxy), tcp(443, PortPurpose::Proxy)]);
+        required
+            .ports
+            .extend([tcp(80, PortPurpose::Proxy), tcp(443, PortPurpose::Proxy)]);
     }
     Ok(required)
 }
@@ -334,7 +382,7 @@ async fn enable(
     executor: &CommandExecutor,
     snapshot: &Snapshot,
     backend: FirewallBackendKind,
-    open: Vec<FirewallRuleSpec>,
+    open: Vec<OpenRule>,
 ) -> Result<(), String> {
     let arm = ArmFirewall {
         backend,
@@ -365,12 +413,12 @@ pub enum PortOpened {
     Unmanaged(String),
 }
 
-fn inbound(port: u16, protocol: NetworkProtocol) -> Option<FirewallRuleSpec> {
+fn inbound(port: u16, protocol: NetworkProtocol, source: RuleSource) -> Option<FirewallRuleSpec> {
     Some(FirewallRuleSpec {
         action: RuleAction::Allow,
         port: Some(PortSpec::single(port)?),
         protocol: Some(protocol),
-        source: RuleSource::Any,
+        source,
     })
 }
 
@@ -402,7 +450,7 @@ pub async fn open_port(
     if snapshot.model.kind == FirewallKind::Firewalld && !snapshot.model.active {
         return Ok(PortOpened::Unmanaged("firewalld is stopped.".into()));
     }
-    let spec = inbound(port, protocol).ok_or("Ports start at 1.")?;
+    let spec = inbound(port, protocol, RuleSource::Any).ok_or("Ports start at 1.")?;
     if allow_rule(&snapshot, spec).is_some() {
         return Ok(PortOpened::Present);
     }
@@ -421,7 +469,7 @@ pub async fn close_port(
     let snapshot = server::inspection::read_firewall(executor)
         .await
         .map_err(|error| server::inspection::failure(&error))?;
-    let Some(removal) = inbound(port, protocol).and_then(|spec| allow_rule(&snapshot, spec)) else {
+    let Some(removal) = inbound(port, protocol, RuleSource::Any).and_then(|spec| allow_rule(&snapshot, spec)) else {
         return Ok(());
     };
     let removed = execute(server, executor, &snapshot, Step::Remove(removal)).await;

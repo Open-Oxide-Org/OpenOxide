@@ -214,14 +214,16 @@ async fn inspect_firewall(server: &Server) -> Result<FirewallReport, String> {
         let snapshot = read_firewall_with(&executor, sockets)
             .await
             .map_err(|error| failure(&error))?;
-        let mut report = snapshot.report(&firewall::control::protected_ports(server, &snapshot.sshd_ports));
+        let protected = firewall::control::protected_ports(server, &snapshot.sshd_ports).await?;
+        let mut report = snapshot.report(&protected.ports);
         firewall::listening::resolve_owners(server, &executor, &mut report.listening, holders).await;
         return Ok(report);
     };
     let reading = reading.map_err(|status| status.message().to_owned())?;
     let mut snapshot = Snapshot::from_probe(reading.probe);
     snapshot.listening = reading.sockets.into_iter().map(ListeningPort::from).collect();
-    let mut report = snapshot.report(&firewall::control::protected_ports(server, &snapshot.sshd_ports));
+    let protected = firewall::control::protected_ports(server, &snapshot.sshd_ports).await?;
+    let mut report = snapshot.report(&protected.ports);
     let executor = executor(server).await?;
     firewall::listening::resolve_owners(server, &executor, &mut report.listening, holders).await;
     Ok(report)

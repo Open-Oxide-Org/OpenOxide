@@ -20,7 +20,7 @@ pub use inspect::{FirewallBackend, FirewallInspectBuilder};
 pub use ipnet::IpNet;
 pub use probe::{FirewallProbe, FirewalldProbe, parse_active_zones, probe};
 pub use rules::FirewallRulesBuilder;
-pub use spec::{FirewallRuleSpec, PortSpec, RuleAction, RuleSource};
+pub use spec::{FirewallRuleSpec, PortSpec, RuleAction, RuleComment, RuleSource};
 pub use ufw::{UfwAddBuilder, UfwCli};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

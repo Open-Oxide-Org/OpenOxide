@@ -38,6 +38,7 @@ fn need(port: u16, purpose: PortPurpose) -> RequiredPort {
         port,
         protocol: NetworkProtocol::Tcp,
         purpose,
+        source: RuleSource::Any,
     }
 }
 
@@ -313,6 +314,7 @@ fn protected() -> Vec<RequiredPort> {
         port,
         protocol: NetworkProtocol::Udp,
         purpose,
+        source: RuleSource::Any,
     };
     vec![
         need(22, PortPurpose::Ssh),
@@ -372,4 +374,35 @@ fn swarm_ports_narrowed_to_the_cluster_are_accepted() {
     let required = [need(2377, PortPurpose::Swarm)];
 
     assert_eq!(check(&model, &[Change::Enable], &required), safe());
+}
+
+fn peer_need(port: u16, address: &str) -> RequiredPort {
+    RequiredPort {
+        source: RuleSource::parse(address).unwrap(),
+        ..need(port, PortPurpose::Swarm)
+    }
+}
+
+#[test]
+fn a_swarm_port_has_to_be_open_to_every_peer() {
+    let one = ufw(false, "ufw allow from 203.0.113.7 to any port 2377 proto tcp\n");
+    let peers = [peer_need(2377, "203.0.113.7"), peer_need(2377, "203.0.113.8")];
+
+    assert_eq!(check(&one, &[Change::Enable], &peers[..1]), safe());
+    assert_eq!(check(&one, &[Change::Enable], &peers), locks_out(&[2377]));
+}
+
+#[test]
+fn an_open_to_anywhere_swarm_rule_can_go_once_the_peers_have_their_own() {
+    let added = "ufw allow from 203.0.113.7 to any port 2377 proto tcp\nufw allow 2377/tcp\n";
+    let model = ufw(true, added);
+    let peers = [peer_need(2377, "203.0.113.7")];
+    let scoped = "ufw allow from 203.0.113.7 to any port 2377 proto tcp";
+
+    assert!(!touches_protected(&model, &[remove("ufw allow 2377/tcp")], &peers));
+    assert!(touches_protected(&model, &[remove(scoped)], &peers));
+    let stranger = add(spec(RuleAction::Deny, PortSpec::Single(2377), "198.51.100.1"));
+    assert!(!touches_protected(&model, &[stranger], &peers));
+    let peer = add(spec(RuleAction::Deny, PortSpec::Single(2377), "203.0.113.7"));
+    assert!(touches_protected(&model, &[peer], &peers));
 }

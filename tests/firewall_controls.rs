@@ -454,34 +454,111 @@ async fn a_stopped_firewalld_is_shown_inactive_and_opens_ssh_offline_before_star
     Ok(())
 }
 
-/// No flag asked for: SSH, the agent link and Swarm are opened before ufw is turned on.
-#[laravel::test]
-async fn enabling_a_swarm_node_opens_every_protected_port_first(app: Application) -> laravel::Result<()> {
-    let owner = User::factory().create().await?;
-    let mut server = live_server(&owner).await?;
-    update!(server {
-        swarm_state: Some("active"),
-        swarm_role: Some("manager"),
-    })
-    .await?;
-
+/// Enables ufw with no flag asked for and returns what the host was sent.
+async fn enable_as_swarm_node(app: &Application, server: &Server, owner: &User) -> Vec<String> {
     let request = app
         .put(format!("/servers/{}/firewall", server.id))
+        .acting_as(owner)
+        .json(json!({ "enabled": true }));
+    let (response, scripts) = on_host(server, STOPPED, async { request.await }).await;
+    response.assert_ok();
+    scripts
+}
+
+async fn swarm_server(owner: &User, role: &str, host: &str, node: &str) -> laravel::Result<Server> {
+    let mut server = live_server(owner).await?;
+    update!(server {
+        host: host,
+        swarm_state: Some("active"),
+        swarm_role: Some(role),
+        swarm_node_id: Some(node),
+        swarm_cluster_id: Some("cluster-1"),
+    })
+    .await?;
+    Ok(server)
+}
+
+#[laravel::test]
+async fn a_swarm_of_one_opens_no_cluster_ports(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let server = swarm_server(&owner, "manager", "203.0.113.9", "a").await?;
+
+    let scripts = enable_as_swarm_node(&app, &server, &owner).await;
+
+    for port in ["2377", "7946", "4789"] {
+        assert!(
+            !scripts.iter().any(|script| script.contains(port)),
+            "{port}: {scripts:?}"
+        );
+    }
+    for rule in [
+        "allow 22/tcp comment SSH",
+        "allow 7443/udp comment OpenOxide agent (iroh UDP)",
+    ] {
+        assert!(
+            scripts.iter().any(|script| script.contains(rule)),
+            "{rule}: {scripts:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_swarm_node_opens_cluster_ports_to_its_peers_only(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let manager = swarm_server(&owner, "manager", "203.0.113.9", "a").await?;
+    let worker = swarm_server(&owner, "worker", "203.0.113.10", "b").await?;
+    let peer_rules = |peer: &str, port: &str, protocol: &str, comment: &str| {
+        format!("allow proto {protocol} from {peer} to any port {port} comment {comment}")
+    };
+    let shared = [
+        ("7946", "tcp", "Docker Swarm discovery"),
+        ("7946", "udp", "Docker Swarm discovery"),
+        ("4789", "udp", "Docker Swarm overlay (VXLAN)"),
+    ];
+
+    for (server, peer) in [(&manager, "203.0.113.10"), (&worker, "203.0.113.9")] {
+        let scripts = enable_as_swarm_node(&app, server, &owner).await;
+        let enabled = scripts
+            .iter()
+            .position(|script| script.contains("ufw --force enable"))
+            .unwrap();
+        let opened = |rule: &str| scripts[..enabled].iter().any(|script| script.contains(rule));
+
+        for (port, protocol, comment) in shared {
+            assert!(
+                opened(&peer_rules(peer, port, protocol, comment)),
+                "{port}: {scripts:?}"
+            );
+        }
+        let management = peer_rules(peer, "2377", "tcp", "Docker Swarm management");
+        assert_eq!(opened(&management), server.id == manager.id, "{scripts:?}");
+        assert!(!scripts.iter().any(|script| {
+            ["allow 2377", "allow 7946", "allow 4789"]
+                .iter()
+                .any(|open| script.contains(open))
+        }));
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_firewall_is_not_enabled_past_a_node_with_no_known_address(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let worker = swarm_server(&owner, "worker", "203.0.113.10", "b").await?;
+
+    let request = app
+        .put(format!("/servers/{}/firewall", worker.id))
         .acting_as(&owner)
         .json(json!({ "enabled": true }));
-    let (response, scripts) = on_host(&server, STOPPED, async { request.await }).await;
-    response.assert_ok();
+    let (response, scripts) = on_host(&worker, STOPPED, async { request.await }).await;
 
-    let position = |needle: &str| {
-        scripts
-            .iter()
-            .position(|script| script.contains(needle))
-            .unwrap_or_else(|| panic!("no `{needle}` in {scripts:?}"))
-    };
-    let enabled = position("ufw --force enable");
-    for port in ["22/tcp", "7443/udp", "2377/tcp", "7946/tcp", "7946/udp", "4789/udp"] {
-        assert!(position(&format!("allow {port}")) < enabled, "{port}");
-    }
+    response
+        .assert_status(409)
+        .assert_json_path("code", "firewall_unavailable");
+    assert!(changes(&scripts).is_empty(), "{scripts:?}");
 
     Ok(())
 }

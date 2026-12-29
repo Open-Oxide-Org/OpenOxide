@@ -41,6 +41,8 @@ pub struct RequiredPort {
     pub port: u16,
     pub protocol: NetworkProtocol,
     pub purpose: PortPurpose,
+    /// Who has to get in: `Any` for everyone, or one address such as another Swarm node.
+    pub source: RuleSource,
 }
 
 /// The ports the host's `sshd` must stay reachable on. `sshd_ports` is what `sshd -T` reported;
@@ -117,7 +119,7 @@ pub fn check(current: &FirewallModel, changes: &[Change], required: &[RequiredPo
         let after = reach(&changed, need);
         let blocks_it = changes.iter().any(|change| {
             matches!(change, Change::Add { rule, .. }
-                if !rule.action.lets_in() && rule.covers(need.port, need.protocol))
+                if !rule.action.lets_in() && rule.covers(need.port, need.protocol) && concerns(rule, need))
         });
         let lost = after == Reach::Closed && (enabling || blocks_it || before != Reach::Closed);
         if !need.purpose.is_essential() {
@@ -173,7 +175,7 @@ pub fn holds_open(model: &FirewallModel, zone: &str, entry: &Entry, required: &[
         }],
     );
     required.iter().filter(|need| need.purpose.is_protected()).any(|need| {
-        let names_it = rule.source == RuleSource::Any && rule.ports.as_deref() == Some(&[(need.port, need.port)][..]);
+        let names_it = rule.source == need.source && rule.ports.as_deref() == Some(&[(need.port, need.port)][..]);
         rule.covers(need.port, need.protocol) && (names_it || reach(&without, need) < reach(model, need))
     })
 }
@@ -183,9 +185,9 @@ pub fn touches_protected(current: &FirewallModel, changes: &[Change], required: 
     changes.iter().any(|change| match change {
         Change::Add { rule, .. } => {
             !rule.action.lets_in()
-                && required
-                    .iter()
-                    .any(|need| need.purpose.is_protected() && rule.covers(need.port, need.protocol))
+                && required.iter().any(|need| {
+                    need.purpose.is_protected() && rule.covers(need.port, need.protocol) && concerns(rule, need)
+                })
         }
         Change::Remove {
             zone,
@@ -257,6 +259,16 @@ fn reach(model: &FirewallModel, need: &RequiredPort) -> Reach {
         .unwrap_or(Reach::Closed)
 }
 
+/// Whether the rule says anything about the addresses that need the port.
+fn concerns(rule: &ModelRule, need: &RequiredPort) -> bool {
+    match (rule.source, need.source) {
+        (RuleSource::Cidr(net), RuleSource::Cidr(wanted)) => {
+            net.prefix_len() == 0 || net.contains(&wanted) || wanted.contains(&net)
+        }
+        _ => true,
+    }
+}
+
 /// First match wins; a rule for some sources only narrows who is left for the rules after it.
 fn zone_reach(zone: &Zone, need: &RequiredPort) -> Reach {
     let (mut some_allowed, mut some_blocked) = (false, false);
@@ -264,10 +276,11 @@ fn zone_reach(zone: &Zone, need: &RequiredPort) -> Reach {
         Entry::Rule(rule) if rule.covers(need.port, need.protocol) => Some(rule),
         _ => None,
     });
-    for rule in rules {
-        let everyone = match rule.source {
-            RuleSource::Any => true,
-            RuleSource::Cidr(net) => net.prefix_len() == 0,
+    for rule in rules.filter(|rule| concerns(rule, need)) {
+        let everyone = match (rule.source, need.source) {
+            (RuleSource::Any, _) => true,
+            (RuleSource::Cidr(net), RuleSource::Any) => net.prefix_len() == 0,
+            (RuleSource::Cidr(net), RuleSource::Cidr(wanted)) => net.prefix_len() == 0 || net.contains(&wanted),
         };
         match (everyone, rule.action.lets_in()) {
             (true, true) if some_blocked => return Reach::Restricted,

@@ -7,6 +7,8 @@ use std::str::FromStr;
 pub const MANAGER_PORT: u16 = 2377;
 /// Swarm's gossip port; every node listens on it, so a joined node can be probed before it is made a manager.
 pub const GOSSIP_PORT: u16 = 7946;
+/// The overlay network's VXLAN data path.
+pub const OVERLAY_PORT: u16 = 4789;
 
 /// The address other nodes should reach a host on: a literal IP in `host`, else its public IP.
 /// `None` lets Docker pick, which only fails on hosts with several addresses.

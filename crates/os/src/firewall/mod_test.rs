@@ -1,4 +1,6 @@
-use super::{FirewallBackend, FirewallRuleSpec, NetworkProtocol, PortSpec, RichRule, RuleAction, RuleSource};
+use super::{
+    FirewallBackend, FirewallRuleSpec, NetworkProtocol, PortSpec, RichRule, RuleAction, RuleComment, RuleSource,
+};
 use crate::OsCli;
 use crate::exec::script::IntoCommand;
 use crate::exec::{CommandExecutor, LocalExecutor};
@@ -164,4 +166,21 @@ fn ports_and_sources_are_validated() {
     );
     let range_without_protocol = spec(RuleAction::Allow, PortSpec::Range(1, 2), None, "");
     assert!(!range_without_protocol.is_valid());
+}
+
+#[test]
+fn a_ufw_comment_comes_after_the_rule() {
+    let executor = CommandExecutor::Local(LocalExecutor::new());
+    let ufw = OsCli::new(&executor).firewall().ufw();
+    let rule = spec(
+        RuleAction::Allow,
+        PortSpec::Single(7443),
+        Some(NetworkProtocol::Udp),
+        "",
+    );
+
+    assert_eq!(
+        ufw.add(rule).prepend().comment(RuleComment::AgentLink).build_str(),
+        "ufw 'prepend' 'allow' '7443/udp' 'comment' 'OpenOxide agent (iroh UDP)'"
+    );
 }

@@ -10,7 +10,7 @@ use ipnet::IpNet;
 use os::OsCli;
 use os::exec::ExecError;
 use os::fail2ban::{JailName, is_ignore_entry, jail_override};
-use os::firewall::{FirewallRuleSpec, NetworkProtocol, PortSpec, RichRule, RuleAction, RuleSource};
+use os::firewall::{FirewallRuleSpec, NetworkProtocol, PortSpec, RichRule, RuleAction, RuleComment, RuleSource};
 use serde::{Deserialize, Serialize};
 
 pub use fail2ban::{ignore_list_covers, parse_ban_ip, parse_ban_target};
@@ -113,13 +113,21 @@ pub async fn edit_firewall(backend: FirewallBackendKind, zone: String, edit: Fir
     }
 }
 
+/// A rule to open before the firewall goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRule {
+    pub spec: FirewallRuleSpec,
+    /// Only ufw keeps comments.
+    pub comment: Option<RuleComment>,
+}
+
 /// Opens `open`, arms a timer that turns the firewall off again, then turns it on. The timer is left
 /// armed for the caller to stop once a new connection has got in.
 #[host_task]
 pub async fn arm_firewall(
     backend: FirewallBackendKind,
     zone: String,
-    open: Vec<FirewallRuleSpec>,
+    open: Vec<OpenRule>,
     has_rules: bool,
     rollback_secs: u64,
 ) -> Result<(), String> {
@@ -128,19 +136,25 @@ pub async fn arm_firewall(
     let is_ufw = backend == FirewallBackendKind::Ufw;
 
     let mut has_rules = has_rules;
-    for spec in open {
+    for OpenRule { spec, comment } in open {
         if is_ufw {
             let add = os.firewall().ufw().add(spec);
             let add = if has_rules { add.prepend() } else { add };
+            let add = match comment {
+                Some(comment) => add.comment(comment),
+                None => add,
+            };
             add.run().await.map_err(host_failure)?;
             has_rules = true;
         } else if let (Some(port), Some(protocol)) = (spec.port, spec.protocol) {
-            os.firewall()
-                .firewalld()
-                .offline_add_port(&zone, port, protocol)
-                .run()
-                .await
-                .map_err(host_failure)?;
+            let firewalld = os.firewall().firewalld();
+            let add = if spec.source == RuleSource::Any {
+                firewalld.offline_add_port(&zone, port, protocol)
+            } else {
+                let rule = RichRule::from_spec(&spec).ok_or("That rule cannot be written for firewalld.")?;
+                firewalld.offline_add_rich(&zone, &rule)
+            };
+            add.run().await.map_err(host_failure)?;
         }
     }
 
