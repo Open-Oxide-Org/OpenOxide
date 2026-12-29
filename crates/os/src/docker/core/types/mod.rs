@@ -11,8 +11,8 @@ pub use port::{Port, Protocol};
 pub use resource_name::{NameError, NetworkName, VolumeName};
 pub use state::{ContainerState, HealthState, Readiness};
 pub use swarm::{
-    GOSSIP_PORT, LocalNodeState, MANAGER_PORT, NodeAvailability, NodeRole, NodeState, Reachability, ResolveImage,
-    SwarmRole, UpdateState, advertise_addr, join_target,
+    GOSSIP_PORT, LocalNodeState, MANAGER_PORT, NodeAvailability, NodeRole, NodeState, OVERLAY_PORT, Reachability,
+    ResolveImage, SwarmRole, UpdateState, advertise_addr, join_target,
 };
 pub use swarm_admin::{AddressPool, CertExpiry, SwarmValueError, UnlockKey};
 

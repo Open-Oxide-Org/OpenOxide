@@ -21,6 +21,10 @@ pub struct Timeouts {
 
     #[env("AGENT_INSTALL_TIMEOUT_SECS", default = 300)]
     pub agent_install_secs: u32,
+
+    /// How long a panel update waits, for all hosts together, for them to dial the new panel.
+    #[env("AGENT_RECONNECT_TIMEOUT_SECS", default = 90)]
+    pub agent_reconnect_secs: u32,
 }
 
 impl Timeouts {
@@ -34,6 +38,10 @@ impl Timeouts {
 
     pub fn ssh_setup(&self) -> Duration {
         seconds(self.ssh_setup_secs)
+    }
+
+    pub fn agent_reconnect(&self) -> Duration {
+        seconds(self.agent_reconnect_secs)
     }
 
     pub fn agent_install(&self) -> Duration {

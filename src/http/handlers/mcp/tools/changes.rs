@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use super::{Caller, Refusal};
 use crate::actions;
+use crate::actions::services::DeleteMode;
 use crate::actions::services::NewService;
 use crate::http::dto::mcp::{
     AddDomainInput, BackupInput, CreateImageServiceInput, DeleteServiceInput, ScaleServiceInput, SetVariablesInput,
@@ -139,8 +140,9 @@ pub(super) async fn delete_service(caller: &Caller<'_>, input: DeleteServiceInpu
         ));
     }
     let id = service.id;
-    match actions::services::destroy(caller.user, service, false).await? {
-        Ok(warnings) => Ok(json!({ "service_id": id, "deleted": true, "warnings": warnings.len() })),
+    // Forcing past an unreachable server is left to a person in the panel or the API.
+    match actions::services::destroy(caller.user, service, false, DeleteMode::HostCleanup).await? {
+        Ok(deleted) => Ok(json!({ "service_id": id, "deleted": true, "warnings": deleted.warnings.len() })),
         // The reason may quote the host's output.
         Err(_) => Err(refused(
             "delete_failed",

@@ -64,10 +64,9 @@ async fn records(owner: &User, team: &Workspace) -> laravel::Result<(Deployment,
         command: "true",
     })
     .await?;
-    update!(schedule {
-        last_output: Some("schedule-output-line".to_string()),
-    })
-    .await?;
+    let path = LogKind::Schedule.path(schedule.id);
+    log_files::write(&path, "schedule-output-line").await?;
+    update!(schedule { log_path: Some(path) }).await?;
 
     Ok((deployment, schedule))
 }

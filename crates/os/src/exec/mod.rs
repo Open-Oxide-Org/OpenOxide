@@ -19,5 +19,6 @@ pub mod arg_builder;
 pub mod error;
 pub mod exec_local;
 pub mod exec_remote;
+pub mod live;
 pub mod script;
 pub mod types;

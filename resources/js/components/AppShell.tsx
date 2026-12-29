@@ -4,6 +4,8 @@ import { UserAvatar } from './shared/UserAvatar';
 import { Link, router, usePage } from '@inertiajs/react';
 import {
     ArrowUpRight,
+    Check,
+    ChevronsUpDown,
     CircleCheckIcon,
     InfoIcon,
     Loader2Icon,
@@ -19,6 +21,7 @@ import { Fragment, type ReactNode, useEffect, useLayoutEffect, useRef, useState 
 import { Toaster } from 'sonner';
 import { useDashboardPresence } from '../hooks/useDashboardPresence';
 import { DashboardRealtimeConnected, useDashboardRealtime } from '../hooks/useDashboardRealtime';
+import { AVATAR_RING } from '../lib/avatarRing';
 import { useDarkMode } from '../lib/appearance';
 import { HELP_LINKS } from '../lib/helpLinks';
 import { type SidebarContext, usePageContext } from '../lib/pageContextNav';
@@ -28,6 +31,7 @@ import { RedesignedSidebarPanel } from './SidebarRedesigned';
 import { NotificationInbox } from './NotificationInbox';
 import { AppearanceSheet } from './AppearanceSheet';
 import { AppearanceButton, ModeToggle } from './ThemeMenu';
+import { ForceDeleteDialog, type UnreachableDelete } from './ForceDeleteDialog';
 import type { AppVersion } from './update/SidebarVersion';
 import { UpdateSheet } from './update/UpdateSheet';
 import { useSystemUpdate } from './update/useSystemUpdate';
@@ -40,9 +44,44 @@ import {
 } from './ui/dropdown';
 import { Sheet, SheetContent, SheetTitle } from './ui/sheet';
 
+function CrumbSwitcher({
+    label,
+    icon,
+    options,
+}: {
+    label: string;
+    icon?: ReactNode;
+    options: { label: string; href: string; icon?: ReactNode; current: boolean }[];
+}) {
+    return (
+        <DropdownMenu>
+            <DropdownMenuTrigger className="-mx-1.5 flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50 aria-expanded:bg-accent">
+                {icon}
+                <span className="truncate">{label}</span>
+                <ChevronsUpDown aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent className="max-w-[min(18rem,calc(100vw-2rem))]">
+                {options.map((option) => (
+                    <DropdownMenuItem
+                        key={option.href}
+                        aria-current={option.current ? 'page' : undefined}
+                        className={cn(option.current && 'bg-accent/70')}
+                        onClick={() => !option.current && router.visit(option.href)}
+                    >
+                        {option.icon}
+                        <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                        {option.current && <Check aria-hidden />}
+                    </DropdownMenuItem>
+                ))}
+            </DropdownMenuContent>
+        </DropdownMenu>
+    );
+}
+
 interface SharedProps {
     [key: string]: unknown;
     status?: string | null;
+    unreachableDelete?: UnreachableDelete | null;
     appVersion?: AppVersion;
     auth?: {
         user?: AccountUser | null;
@@ -173,6 +212,8 @@ export function AppShell({ title, actions, children }: { title?: string; actions
         lastStatusRef.current = status;
         if (/failed|error/i.test(status)) {
             toast.error(status);
+        } else if (/panel only/i.test(status)) {
+            toast.warning(status);
         } else {
             toast.success(status);
         }
@@ -229,29 +270,48 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                                 aria-label="Breadcrumb"
                                 className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground sm:gap-2"
                             >
-                                {pageContext.breadcrumbs.map((crumb, i, all) => (
-                                    <Fragment key={`${i}-${crumb.label}`}>
-                                        {i > 0 && (
-                                            <span aria-hidden="true" className="shrink-0">
-                                                /
-                                            </span>
-                                        )}
-                                        {crumb.href && i < all.length - 1 ? (
-                                            <Link
-                                                prefetch
-                                                href={crumb.href}
-                                                className="truncate transition-colors hover:text-foreground"
-                                            >
-                                                {crumb.label}
-                                            </Link>
-                                        ) : (
-                                            <h1 className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
-                                                {crumb.icon}
-                                                <span className="truncate">{crumb.label}</span>
-                                            </h1>
-                                        )}
-                                    </Fragment>
-                                ))}
+                                {pageContext.breadcrumbs.map((crumb, i, all) => {
+                                    // A phone has no room for the way here beside a switcher.
+                                    const aside = i < all.length - 1 && (all.at(-1)?.options?.length ?? 0) > 1;
+                                    return (
+                                        <Fragment key={`${i}-${crumb.label}`}>
+                                            {i > 0 && (
+                                                <span
+                                                    aria-hidden="true"
+                                                    className={cn(
+                                                        'shrink-0',
+                                                        (all.at(-1)?.options?.length ?? 0) > 1 && 'max-sm:hidden',
+                                                    )}
+                                                >
+                                                    /
+                                                </span>
+                                            )}
+                                            {crumb.href && i < all.length - 1 ? (
+                                                <Link
+                                                    prefetch
+                                                    href={crumb.href}
+                                                    className={cn(
+                                                        'truncate transition-colors hover:text-foreground',
+                                                        aside && 'max-sm:hidden',
+                                                    )}
+                                                >
+                                                    {crumb.label}
+                                                </Link>
+                                            ) : (
+                                                <h1 className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                                                    {crumb.options && crumb.options.length > 1 ? (
+                                                        <CrumbSwitcher {...crumb} options={crumb.options} />
+                                                    ) : (
+                                                        <>
+                                                            {crumb.icon}
+                                                            <span className="truncate">{crumb.label}</span>
+                                                        </>
+                                                    )}
+                                                </h1>
+                                            )}
+                                        </Fragment>
+                                    );
+                                })}
                             </nav>
                         ) : (
                             <h1 className="truncate text-sm font-medium text-foreground">{resolvedTitle}</h1>
@@ -262,14 +322,19 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                         <div className="flex shrink-0 items-center gap-0.5">
                             <ModeToggle />
                             <AppearanceButton onClick={() => setAppearanceOpen(true)} />
-                            <NotificationInbox />
+                            <NotificationInbox live={realtimeConnected} />
                             <DropdownMenu>
                                 <DropdownMenuTrigger
                                     aria-label="Open user menu"
-                                    className="group/avatar -mr-1 ml-1.5 flex size-8 cursor-pointer items-center justify-center rounded-full outline-none"
+                                    className="group/avatar -mr-[3px] ml-1.5 flex size-8 cursor-pointer items-center justify-center rounded-full outline-none"
                                 >
-                                    <span className="rounded-full ring-foreground/15 transition-shadow group-hover/avatar:ring-3 group-focus-visible/avatar:ring-3 group-focus-visible/avatar:ring-ring/60 group-aria-expanded/avatar:ring-3">
-                                        <UserAvatar avatar={user?.avatar_url} />
+                                    <span
+                                        className={cn(
+                                            AVATAR_RING,
+                                            'group-hover/avatar:outline-foreground/35 group-focus-visible/avatar:outline-2 group-focus-visible/avatar:outline-ring/60 group-aria-expanded/avatar:outline-foreground/35',
+                                        )}
+                                    >
+                                        <UserAvatar avatar={user?.avatar_url} size="xs" />
                                     </span>
                                 </DropdownMenuTrigger>
                                 <DropdownMenuContent align="end" sideOffset={6} className="w-64">
@@ -411,6 +476,7 @@ export function AppShell({ title, actions, children }: { title?: string; actions
                     }}
                 />
             </div>
+            <ForceDeleteDialog refused={props.unreachableDelete} />
         </div>
     );
 }

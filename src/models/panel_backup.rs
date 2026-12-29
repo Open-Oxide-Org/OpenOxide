@@ -23,7 +23,8 @@ pub struct PanelBackup {
     /// Identifies the queued or running backup, so a superseded job records nothing.
     #[serde(skip)]
     pub run_id: Option<String>,
-    pub last_output: Option<String>,
+    #[serde(skip)]
+    pub log_path: Option<String>,
     pub last_object_key: Option<String>,
     pub last_run_at: Option<Timestamp>,
     pub created_at: Timestamp,
@@ -31,4 +32,11 @@ pub struct PanelBackup {
 
     #[belongs_to]
     pub destination: BelongsTo<Destination>,
+}
+
+impl PanelBackup {
+    /// The last run's output read from its file.
+    pub async fn last_output(&self) -> String {
+        crate::services::log_files::read(self.log_path.as_deref()).await
+    }
 }

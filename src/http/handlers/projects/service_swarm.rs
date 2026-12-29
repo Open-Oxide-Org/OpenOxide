@@ -114,16 +114,9 @@ async fn save(
         swarm_settings: Some(settings.to_json()),
     })
     .await?;
-    AuditRecorded::emit_changed(
-        user,
-        action,
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-        AuditChange::between(&before, &service).await,
-    )
-    .await;
+    AuditRecorded::on(user, action, &service)
+        .changes(AuditChange::between(&before, &service).await)
+        .await;
     Ok(Json(view(&service).await?))
 }
 

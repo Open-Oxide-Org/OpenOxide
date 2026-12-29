@@ -7,7 +7,7 @@ use laravel::prelude::*;
 use laravel::validation::invalid;
 use serde_json::json;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::models::{DnsProvider, DnsProviderPolicy, DnsRecord, DnsZone, Project, User};
 use crate::services::dns::Dns;
 use crate::services::domains;
@@ -32,15 +32,9 @@ pub async fn create_record(
         "ttl": record.ttl,
         "proxied": record.proxied,
     });
-    AuditRecorded::emit(
-        user,
-        "dns.record_created",
-        "infrastructure",
-        "dns_record",
-        Some(&record.name),
-        Some(&details.to_string()),
-    )
-    .await;
+    AuditRecorded::on(user, "dns.record_created", (AuditResource::DnsRecord, &record.name))
+        .detail(&details.to_string())
+        .await;
 
     Ok(())
 }

@@ -130,6 +130,15 @@ const rank = (value: string) => {
     return index === -1 ? OPERATION_ORDER.length : index;
 };
 
+/** The mark a filter option carries, for the same value in a table cell. */
+export function facetMark(key: Facet, value: string, engine: DatabaseEngine): ReactNode {
+    const facet = FACETS.find((candidate) => candidate.key === key);
+    if (!facet) return null;
+    const of = { query: value, state: value, user: value, database: value } as QueryEntry;
+    const group = facet.value(of, engine);
+    return group ? facet.icon(group) : null;
+}
+
 /** The rows left by the search and filters, and each filter's options counted against the others. */
 export function filterQueries(
     entries: QueryEntry[],

@@ -7,6 +7,7 @@ pub mod command;
 pub mod install;
 pub mod installed;
 pub mod list;
+pub mod matches;
 pub mod name;
 pub mod package_builder;
 pub mod preview;
@@ -24,10 +25,13 @@ pub use command::{AptEnv, AptOption, PackageCommand};
 pub use install::PackageInstallBuilder;
 pub use installed::PackageCheckInstalledBuilder;
 pub use list::{InstalledPackage, PackageListFieldsBuilder, PackageListInstalledBuilder, parse_installed};
+pub use matches::{
+    MAX_CANDIDATES, MAX_QUERY, MIN_QUERY, PackageCandidate, PackageMatchesBuilder, PackageQuery, parse_matches,
+};
 pub use name::PackageName;
 pub use package_builder::PackageBuilder;
 pub use preview::{PackagePreviewRemoveBuilder, RemovalPreview, parse_apt_removals};
-pub use release::{detect_manager_strict, manager_for_release};
+pub use release::{detect_manager_strict, detect_search_manager, manager_for_release};
 pub use remove::PackageRemoveBuilder;
 pub use search::PackageSearchBuilder;
 pub use security::{PackageListSecurityBuilder, is_security_suite, parse_security};
@@ -89,6 +93,9 @@ impl<'a> PackageCli<'a> {
     }
     pub fn search(&self, query: impl IntoCommand) -> PackageSearchBuilder<'a> {
         PackageSearchBuilder::new(self.executor, query)
+    }
+    pub fn matches(&self, manager: PackageManager, query: PackageQuery) -> PackageMatchesBuilder<'a> {
+        PackageMatchesBuilder::new(self.executor, manager, query)
     }
     pub fn update_index(&self) -> PackageUpdateIndexBuilder<'a> {
         PackageUpdateIndexBuilder::new(self.executor)

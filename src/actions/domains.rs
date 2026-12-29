@@ -4,7 +4,7 @@ use laravel::model::{create, update};
 use laravel::validation::invalid;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::services::SaveServiceDomain;
 use crate::jobs::SyncRoutes;
 use crate::models::{AuditChange, CertificateType, Server, Service, ServiceDomain, User};
@@ -180,15 +180,9 @@ pub async fn create(
     .await?;
     sync_routes(service).await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.domain_added",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(host),
-    )
-    .await;
+    AuditRecorded::on(user, "service.domain_added", service)
+        .detail(host)
+        .await;
 
     Ok(SavedDomain { domain, dns_note })
 }
@@ -224,16 +218,9 @@ pub async fn update(
     .await?;
     sync_routes(service).await?;
 
-    AuditRecorded::emit_changed(
-        user,
-        "service.domain_updated",
-        "deployments",
-        "service_domain",
-        Some(&host),
-        None,
-        AuditChange::between(&before, &domain).await,
-    )
-    .await;
+    AuditRecorded::on(user, "service.domain_updated", (AuditResource::ServiceDomain, &host))
+        .changes(AuditChange::between(&before, &domain).await)
+        .await;
 
     Ok(SavedDomain { domain, dns_note })
 }
@@ -243,15 +230,7 @@ pub async fn delete(user: &User, service: &Service, domain: ServiceDomain) -> la
     domain.delete().await?;
     sync_routes(service).await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.domain_deleted",
-        "deployments",
-        "service_domain",
-        Some(&host),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "service.domain_deleted", (AuditResource::ServiceDomain, &host)).await;
 
     Ok(())
 }

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use agent_proto::EndpointId;
 use laravel::model::update;
 use os::OsCli;
 use os::archive::tar::{TarCompression, TarOverwritePolicy};
@@ -14,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::config::agent::Agent;
 use crate::models::{AgentRelease, Server, SshKey};
-use crate::services::agent::{self, mtls, releases};
+use crate::services::agent::{self, identity, releases};
 use crate::services::ssh::{build_auth, connect_error, shell_command, trusted_host_key};
 
 const SERVICE: &str = "openoxide-host";
@@ -22,7 +23,12 @@ pub(crate) const UNIT: &str = include_str!("../../deploy/openoxide-host.service"
 const UNIT_PATH: &str = "/etc/systemd/system/openoxide-host.service";
 const BINARY_PATH: &str = "/usr/local/bin/openoxide-host";
 const ENV_PATH: &str = "/etc/openoxide/agent.env";
-// The env file is never restored: its token must match what the panel holds now.
+/// Written by the host from its key; see `host_runner::identity`.
+const IDENTITY_PATH: &str = "/var/lib/openoxide/identity.pub";
+const IDENTITY_KEY_PATH: &str = "/var/lib/openoxide/identity.key";
+/// The host writes its identity moments after systemd reports it started.
+const IDENTITY_ATTEMPTS: u32 = 20;
+// The env file is never restored: its panel address must match what the panel holds now.
 const PREVIOUS_BINARY_PATH: &str = "/usr/local/bin/openoxide-host.prev";
 const PREVIOUS_UNIT_PATH: &str = "/etc/systemd/system/openoxide-host.service.prev";
 /// Printed when an install replaces a different binary, so a failure is worth rolling back.
@@ -101,6 +107,8 @@ pub async fn install_until(
         )
         .await?;
 
+        record_identity(session, server, stream).await?;
+
         let wait = *laravel::config().section::<Agent>().recovery_wait;
         if was_live && !agent::wait_for_release(server.id, before.agent_connected_at, &release, wait).await {
             return Err(format!(
@@ -131,6 +139,61 @@ pub async fn install_until(
         version: release.version,
         arch,
     })
+}
+
+/// Pairs the server with the key its host made, read over the SSH session that installed it. A
+/// panel that does not listen pairs nothing: the host has nowhere to dial.
+async fn record_identity(
+    session: &RusshSession,
+    server: &Server,
+    stream: Option<&mpsc::Sender<ExecStreamEvent>>,
+) -> Result<(), String> {
+    if releases::panel_address_for(server).is_none() {
+        return Ok(());
+    }
+    let mut attempt = 0;
+    let endpoint_id = loop {
+        attempt += 1;
+        let read = run_as_root(
+            session,
+            server,
+            &read_identity_script(),
+            b"",
+            None,
+            Duration::from_secs(30),
+        )
+        .await;
+        let parsed = read.and_then(|(stdout, _)| {
+            String::from_utf8_lossy(&stdout)
+                .trim()
+                .parse::<EndpointId>()
+                .map_err(|error| format!("openoxide-host wrote no usable identity: {error}"))
+        });
+        match parsed {
+            Ok(id) => break id,
+            Err(error) if attempt >= IDENTITY_ATTEMPTS => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    };
+    let mut current = Server::query()
+        .find_or_fail(server.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    agent::pair(&mut current, &endpoint_id.to_string())
+        .await
+        .map_err(|e| e.to_string())?;
+    emit_log(stream, "==> Paired with the host's identity.\n").await;
+    Ok(())
+}
+
+fn read_identity_script() -> String {
+    let executor = CommandExecutor::Local(LocalExecutor::new());
+    let cli = OsCli::new(&executor);
+
+    sh! {
+        ir!(cli.file(IDENTITY_PATH).read());
+    }
+    .build_str()
 }
 
 struct Staged {
@@ -180,12 +243,12 @@ async fn stage(
             )
         })?;
 
-    let tunnel = releases::tunnel_address_for(server);
-    match tunnel.as_deref() {
+    let panel = identity::panel_env(server).await?;
+    match panel.as_ref().map(|panel| panel.addrs.as_str()) {
         None => {
             emit_log(
                 stream,
-                "==> Warning: OPENOXIDE_TUNNEL_LISTEN is not set, so the host cannot dial the panel. Set it (and OPENOXIDE_PUBLIC_URL to a reachable address) or set a gRPC endpoint on the server; SSH remains the transport meanwhile.\n",
+                "==> Warning: OPENOXIDE_IROH_BIND is not set, so the host cannot dial the panel. Set it (and OPENOXIDE_PUBLIC_URL to a reachable address); SSH remains the transport meanwhile.\n",
             )
             .await;
         }
@@ -194,10 +257,10 @@ async fn stage(
                 && !is_loopback_host(&server.host)
                 && !server.host.eq_ignore_ascii_case("host.docker.internal") =>
         {
-            tracing::warn!(server_id = server.id, %address, "Tunnel address points to loopback; the remote host cannot reach it");
+            tracing::warn!(server_id = server.id, %address, "Panel address points to loopback; the remote host cannot reach it");
             emit_log(
                 stream,
-                &format!("==> Warning: the tunnel address {address} is loopback, so {} cannot dial it; set OPENOXIDE_PUBLIC_URL (or OPENOXIDE_TUNNEL_PUBLIC) to a reachable address.\n", server.host),
+                &format!("==> Warning: the panel address {address} is loopback, so {} cannot dial it directly; set OPENOXIDE_PUBLIC_URL (or OPENOXIDE_IROH_PUBLIC) to a reachable address.\n", server.host),
             )
             .await;
         }
@@ -215,15 +278,7 @@ async fn stage(
     .await?;
 
     let allow_shell = laravel::config().section::<Agent>().allow_shell;
-    let certs = mtls::issue_agent_certs(server).map_err(|e| format!("Could not issue the agent certificates: {e}"))?;
-    let fallback = tunnel.as_ref().and_then(|_| releases::tunnel_fallback_for(server));
-    let env_file = host_env_file(
-        &token,
-        tunnel.as_deref(),
-        fallback.as_deref(),
-        allow_shell,
-        certs.is_some(),
-    );
+    let env_file = host_env_file(&token, panel.as_ref(), allow_shell);
     run_as_root(
         session,
         server,
@@ -233,28 +288,6 @@ async fn stage(
         Duration::from_secs(30),
     )
     .await?;
-
-    if let Some(certs) = &certs {
-        for (path, mode, pem) in [
-            (
-                mtls::REMOTE_CA,
-                FileMode::OwnerReadWriteGroupReadWorldRead,
-                &certs.ca_cert,
-            ),
-            (mtls::REMOTE_CERT, FileMode::OwnerReadWrite, &certs.cert),
-            (mtls::REMOTE_KEY, FileMode::OwnerReadWrite, &certs.key),
-        ] {
-            run_as_root(
-                session,
-                server,
-                &write_cert_script(path, mode),
-                pem.as_bytes(),
-                stream,
-                Duration::from_secs(30),
-            )
-            .await?;
-        }
-    }
 
     // Only a host that is connected now proves the panel is reachable, so only then can a missing
     // reconnect be blamed on the new build.
@@ -349,26 +382,19 @@ pub async fn uninstall(session: &RusshSession, server: &Server) -> Result<(), St
 }
 
 /// `/etc/openoxide/agent.env`: what systemd passes to `openoxide-host`.
-pub(crate) fn host_env_file(
-    token: &str,
-    tunnel: Option<&str>,
-    fallback: Option<&str>,
-    allow_shell: bool,
-    mtls: bool,
-) -> String {
-    let mut env = format!("OPENOXIDE_TOKEN={token}\nOPENOXIDE_GRPC_LISTEN=off\n");
-    if let Some(address) = tunnel {
-        env.push_str(&format!("OPENOXIDE_TUNNEL_URL={address}\n"));
-    }
-    // Its own variable: a host rolled back to an older build ignores it and keeps the primary.
-    if let Some(url) = fallback {
-        env.push_str(&format!("OPENOXIDE_TUNNEL_FALLBACK_URL={url}\n"));
+pub(crate) fn host_env_file(token: &str, panel: Option<&identity::PanelEnv>, allow_shell: bool) -> String {
+    let mut env = format!("OPENOXIDE_TOKEN={token}\n");
+    if let Some(panel) = panel {
+        env.push_str(&format!(
+            "OPENOXIDE_PANEL_ID={}\nOPENOXIDE_PANEL_ADDRS={}\nOPENOXIDE_IROH_RELAY={}\n",
+            panel.id, panel.addrs, panel.relay
+        ));
+        if let Some(url) = &panel.relay_url {
+            env.push_str(&format!("OPENOXIDE_PANEL_RELAY={url}\n"));
+        }
     }
     if allow_shell {
         env.push_str("OPENOXIDE_ALLOW_SHELL=1\n");
-    }
-    if mtls {
-        env.push_str(&self::mtls::host_env());
     }
     env
 }
@@ -378,14 +404,10 @@ fn preflight_script() -> String {
     let executor = CommandExecutor::Local(LocalExecutor::new());
     let cli = OsCli::new(&executor);
     let no_systemd = fail("openoxide-host needs systemd, which is not running on this server");
-    let no_git = fail("git is not installed; run Setup Server to install it");
 
     sh! {
         if !raw!(cli.dir("/run/systemd/system").exists()) {
             ir!(no_systemd);
-        }
-        if !raw!(cli.has_command("git")) {
-            ir!(no_git);
         }
     }
     .build_str()
@@ -399,19 +421,8 @@ fn prepare_env_script() -> String {
         echo("==> Installing OpenOxide host...");
         ir!(cli.dir("/var/lib/openoxide").create());
         ir!(cli.dir("/etc/openoxide").create());
-        ir!(cli.dir(mtls::REMOTE_DIR).create());
         ir!(cli.dir("/opt/openoxide").create());
         ir!(cli.file(ENV_PATH).write_stdin().atomic().mode(FileMode::OwnerReadWrite));
-    }
-    .build_str()
-}
-
-fn write_cert_script(path: &str, mode: FileMode) -> String {
-    let executor = CommandExecutor::Local(LocalExecutor::new());
-    let cli = OsCli::new(&executor);
-
-    sh! {
-        ir!(cli.file(path).write_stdin().atomic().mode(mode));
     }
     .build_str()
 }
@@ -603,16 +614,12 @@ fn uninstall_script() -> String {
         }
         ir!(cli.file(BINARY_PATH).delete());
         ir!(cli.file(ENV_PATH).delete());
-        ir!(cli.file(mtls::REMOTE_KEY).delete());
-        ir!(cli.file(mtls::REMOTE_CERT).delete());
-        ir!(cli.file(mtls::REMOTE_CA).delete());
+        ir!(cli.file(IDENTITY_KEY_PATH).delete());
+        ir!(cli.file(IDENTITY_PATH).delete());
         ir!(cli.file(legacy_binary.as_str()).delete());
         ir!(cli.file(PREVIOUS_BINARY_PATH).delete());
         ir!(cli.file(PREVIOUS_UNIT_PATH).delete());
         // Only when empty: anything an operator added there is theirs.
-        if raw!(cli.dir(mtls::REMOTE_DIR).remove_if_empty()).stderr(OutputTarget::Null) {
-            echo("==> Removed the empty certificate directory.");
-        }
         if raw!(cli.dir("/etc/openoxide").remove_if_empty()).stderr(OutputTarget::Null) {
             echo("==> Removed the empty configuration directory.");
         }

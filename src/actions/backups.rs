@@ -7,10 +7,11 @@ use platform::utils::backup::database::ENCRYPTED_SUFFIX;
 use platform::utils::backup::retention::{self, StoredObject};
 
 use crate::actions::log_cleanup;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::services::SaveServiceBackup;
 use crate::jobs::{BackupOperation, RunPanelBackup, RunServiceBackup};
+use crate::listeners;
 use crate::models::{
     AuditChange, Destination, DestinationPolicy, PanelBackup, Project, ScheduleStatus, Server, Service, ServiceBackup,
     ServiceBackupRun, ServiceKind, User,
@@ -281,6 +282,7 @@ async fn claim(backup_id: u64, plan: Plan) -> laravel::Result<()> {
         })
         .await?;
 
+        listeners::backup_changed(backup_id).await;
         RunServiceBackup {
             backup_id,
             run_id,
@@ -423,15 +425,9 @@ pub async fn create_rule(user: &User, service: &Service, form: &SaveServiceBacku
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.backup_created",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(&form.name),
-    )
-    .await;
+    AuditRecorded::on(user, "service.backup_created", service)
+        .detail(&form.name)
+        .await;
 
     Ok(backup)
 }
@@ -469,15 +465,12 @@ pub async fn update_rule(
         .await?;
     }
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         user,
         "service.backup_updated",
-        "deployments",
-        "service_backup",
-        Some(&form.name),
-        None,
-        AuditChange::between(&before, &backup).await,
+        (AuditResource::ServiceBackup, &form.name),
     )
+    .changes(AuditChange::between(&before, &backup).await)
     .await;
 
     Ok(backup)
@@ -492,16 +485,9 @@ pub async fn set_enabled(user: &User, mut backup: ServiceBackup, enabled: bool) 
     } else {
         "service.backup_paused"
     };
-    AuditRecorded::emit_changed(
-        user,
-        action,
-        "deployments",
-        "service_backup",
-        Some(&backup.name),
-        None,
-        AuditChange::between(&before, &backup).await,
-    )
-    .await;
+    AuditRecorded::on(user, action, (AuditResource::ServiceBackup, &backup.name))
+        .changes(AuditChange::between(&before, &backup).await)
+        .await;
 
     Ok(backup)
 }
@@ -510,15 +496,7 @@ pub async fn set_enabled(user: &User, mut backup: ServiceBackup, enabled: bool) 
 pub async fn run(user: &User, backup: &ServiceBackup) -> laravel::Result<()> {
     queue_backup(backup.id).await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.backup_run",
-        "deployments",
-        "service_backup",
-        Some(&backup.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "service.backup_run", (AuditResource::ServiceBackup, &backup.name)).await;
 
     Ok(())
 }
@@ -529,15 +507,7 @@ pub async fn delete_rule(user: &User, backup: ServiceBackup) -> laravel::Result<
     backup.delete().await?;
     log_cleanup::remove(logs).await;
 
-    AuditRecorded::emit(
-        user,
-        "service.backup_deleted",
-        "deployments",
-        "service_backup",
-        Some(&name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "service.backup_deleted", (AuditResource::ServiceBackup, &name)).await;
 
     Ok(())
 }

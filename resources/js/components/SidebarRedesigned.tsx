@@ -741,12 +741,12 @@ export function RedesignedSidebarPanel({
                             <div className={pad}>
                                 {withTip(
                                     collapsed,
-                                    `Back to ${sidebarContext.label}`,
+                                    `Back to ${sidebarContext.backLabel}`,
                                     <Link
                                         prefetch
                                         href={sidebarContext.backHref}
                                         onClick={onNavigate}
-                                        aria-label={`Back to ${sidebarContext.label}`}
+                                        aria-label={`Back to ${sidebarContext.backLabel}`}
                                         className={`${ROW} ${QUIET} ${collapsed ? RAIL : ''}`}
                                     >
                                         <ChevronLeft
@@ -755,7 +755,7 @@ export function RedesignedSidebarPanel({
                                         />
                                         {!collapsed && (
                                             <span className="min-w-0 flex-1 truncate text-left font-medium text-foreground">
-                                                {sidebarContext.label}
+                                                Back to {sidebarContext.backLabel}
                                             </span>
                                         )}
                                     </Link>,

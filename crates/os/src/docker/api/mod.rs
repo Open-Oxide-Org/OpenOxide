@@ -13,7 +13,7 @@ pub use mapping::{ApiRequest, ResponseShape, encode_query_public, map_cli_args};
 pub use mutations::{parse_bytes, parse_duration_ns, patch_swarm_spec};
 pub use socket::{DockerIo, DockerSocket};
 pub(crate) use stream::check_error_lines;
-pub use transport::DockerApi;
+pub use transport::{DockerApi, DockerReply};
 
 pub const API_VERSION: &str = "v1.52";
 

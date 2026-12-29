@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use agent_grpc::v1::{DatabaseHistoryPoint, DbMetricsStatus};
+use agent_proto::rpc::{DatabaseHistoryPoint, DbMetricsStatus};
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;

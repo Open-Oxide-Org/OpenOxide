@@ -176,7 +176,7 @@ impl DatabaseDump {
     }
 
     /// Where a dump is staged. A Postgres image decides where its data is mounted, so that is read
-    /// from the running container; only the gRPC host, which cannot pipe, needs it.
+    /// from the running container; only the agent host, which cannot pipe, needs it.
     pub async fn located_scratch(&self, executor: &CommandExecutor) -> Option<Scratch> {
         let mut scratch = self.scratch.clone()?;
         let stages = matches!(executor, CommandExecutor::Agent(_));

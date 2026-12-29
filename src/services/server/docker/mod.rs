@@ -13,7 +13,10 @@ pub mod volumes;
 use std::fmt;
 use std::time::Duration;
 
+use agent_proto::rpc::ReadDockerRequest;
+use agent_proto::{Code, Status};
 use os::docker::DockerCli;
+use os::docker::inventory::{self, Inventory, InventoryKind};
 use os::exec::ExecError;
 use serde_json::Value;
 
@@ -25,8 +28,7 @@ pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const PRUNE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const USAGE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
-/// The host agent refuses a command with more than 128 arguments.
-pub const IDS_PER_COMMAND: usize = 100;
+pub use os::docker::inventory::IDS_PER_COMMAND;
 const MASKED: &str = "********";
 
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +116,32 @@ impl ImageReference {
 pub fn cli(server: &Server, timeout: Duration) -> Result<DockerCli, DockerFailure> {
     let executor = ServerExecutor::new(server).map_err(DockerFailure::Unreachable)?;
     Ok(executor.docker(timeout))
+}
+
+/// What one view reads: in one call where the host can gather it, else a command at a time.
+pub(super) async fn read_inventory(
+    server: &Server,
+    docker: &DockerCli,
+    kind: InventoryKind,
+) -> Result<Inventory, DockerFailure> {
+    let executor = ServerExecutor::new(server).map_err(DockerFailure::Unreachable)?;
+    let request = ReadDockerRequest { kind };
+    let call = executor.typed(async |client| client.read_docker(request).await);
+    match tokio::time::timeout(LIST_TIMEOUT, call)
+        .await
+        .map_err(|_| DockerFailure::Unreachable("The server did not answer in time.".into()))?
+    {
+        Some(reply) => reply.map_err(host_failure),
+        None => Ok(inventory::read(docker, kind).await?),
+    }
+}
+
+fn host_failure(status: Status) -> DockerFailure {
+    match status.code() {
+        Code::NotFound => DockerFailure::NotFound,
+        Code::FailedPrecondition => DockerFailure::Refused(status.message().to_owned()),
+        _ => DockerFailure::Unreachable(status.message().to_owned()),
+    }
 }
 
 /// Hides the value of every variable in each `Env` list of an inspect report.

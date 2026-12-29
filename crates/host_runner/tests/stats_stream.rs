@@ -1,7 +1,7 @@
 //! `StreamContainerStats` with `stream: true`, against a fake Docker socket.
 mod common;
 
-use agent_grpc::v1::StreamStatsRequest;
+use agent_proto::rpc::StreamStatsRequest;
 use common::start_host_with;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -127,7 +127,7 @@ async fn streaming_follows_containers_and_closes_sockets_with_the_viewer() {
             }
         }
     });
-    let mut host = start_host_with(false, |policy| {
+    let host = start_host_with(false, |policy| {
         policy.unix_sockets = vec![socket.clone()];
         policy.bin_dirs.clear();
     })
@@ -140,8 +140,7 @@ async fn streaming_follows_containers_and_closes_sockets_with_the_viewer() {
             ..Default::default()
         })
         .await
-        .unwrap()
-        .into_inner();
+        .unwrap();
 
     // The first socket sample has no CPU delta and is not reported as 0%.
     let line = frames.message().await.unwrap().unwrap().json_line;

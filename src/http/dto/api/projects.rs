@@ -19,6 +19,8 @@ pub struct PatchProject {
 #[laravel::query]
 pub struct DeleteProjectQuery {
     pub cascade: Option<bool>,
+    /// Delete the records of services whose server cannot be reached to clean them up.
+    pub force: Option<bool>,
 }
 
 #[derive(Serialize)]

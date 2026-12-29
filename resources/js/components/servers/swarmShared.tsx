@@ -1,6 +1,6 @@
 import { useHttp, usePage } from '@inertiajs/react';
-import { Check, Copy, Loader2, LogOut, Pencil, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import { Box, Check, Copy, Loader2, LogOut, Pencil, ShieldCheck, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useContext } from 'react';
 import { copyText } from '../../lib/clipboard';
 import { errorMessage } from '../../lib/errorMessage';
 import { echoEnabled } from '../../lib/reverb';
@@ -25,6 +25,7 @@ import type {
     SwarmSnapshotEvent,
     StaleReason,
 } from './swarmTypes';
+import { DashboardRealtimeConnected } from '../../hooks/useDashboardRealtime';
 
 export type { SwarmClusterRef } from './swarmTypes';
 
@@ -85,14 +86,19 @@ export const PENDING_COPY: Record<
 export const AVAILABILITY_TONE: Record<string, DotTone> = {
     active: 'success',
     pause: 'warning',
-    drain: 'info',
+    drain: 'danger',
 };
 
 export function NodeRole({ node }: { node: SwarmNode }) {
     return (
-        <DotLabel className="capitalize" tone={node.role === 'manager' ? 'info' : 'muted'}>
-            {node.leader ? 'leader' : node.role}
-        </DotLabel>
+        <span className="inline-flex min-w-0 items-center gap-1.5 capitalize">
+            {node.role === 'manager' ? (
+                <ShieldCheck aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+                <Box aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+            <span className="truncate">{node.leader ? 'leader' : node.role}</span>
+        </span>
     );
 }
 
@@ -392,6 +398,7 @@ export function useSwarmCluster(
     clusters?: SwarmClusterRef[],
     initial?: ClusterSnapshot[],
 ) {
+    const connected = useContext(DashboardRealtimeConnected);
     const requestSync = useHttp<Record<string, number[]>, { pending: number[] }>({});
     const act = useHttp<Record<string, string>, unknown>({});
     // The stored snapshots paint first; sockets and syncs only ever replace them.
@@ -490,10 +497,10 @@ export function useSwarmCluster(
     }, [idsKey]);
     useEffect(() => {
         if (ids.length === 0 || !loading) return;
-        const timer = setInterval(() => void pull(), echoEnabled ? SAFETY_POLL_MS : POLL_MS);
+        const timer = setInterval(() => void pull(), connected ? SAFETY_POLL_MS : POLL_MS);
         return () => clearInterval(timer);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [idsKey, loading, pull]);
+    }, [idsKey, loading, pull, connected]);
 
     /** Asks for a fresh read; concurrent asks from any session share one sync and one broadcast. */
     const refresh = useCallback(() => {
@@ -600,7 +607,7 @@ export function useSwarmCluster(
     const running = Object.keys(operations).length;
     useEffect(() => {
         if (running === 0) return;
-        const timer = setInterval(() => void pull(), echoEnabled ? SAFETY_POLL_MS : POLL_MS);
+        const timer = setInterval(() => void pull(), connected ? SAFETY_POLL_MS : POLL_MS);
         const expire = setTimeout(
             () => {
                 setOperations({});
@@ -613,7 +620,7 @@ export function useSwarmCluster(
             clearTimeout(expire);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [running === 0]);
+    }, [running === 0, connected]);
 
     const activity = useMemo(() => {
         const labels: Record<string, string> = {};

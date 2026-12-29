@@ -3,7 +3,7 @@ use laravel::model::update;
 use laravel::prelude::*;
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::workspaces::CreateMemberAccount;
 use crate::http::handlers::workspace_invitations::{authorize_change, authorize_grant};
 use crate::models::{InvitationStatus, User, Workspace, WorkspaceInvitation};
@@ -45,13 +45,10 @@ pub async fn store(
         opened => opened?,
     }
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "workspace.member_created",
-        "access",
-        "workspace",
-        Some(&form.email),
-        None,
+        (AuditResource::Workspace, &form.email),
     )
     .await;
 

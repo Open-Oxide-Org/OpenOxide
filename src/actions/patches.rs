@@ -4,7 +4,7 @@ use laravel::model::{create, update};
 use laravel::validation::invalid;
 use os::git::handles::is_object_id;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::services::SaveServicePatch;
 use crate::models::{AuditChange, PatchOperation, Service, ServicePatch, User};
 use crate::services::deploy::{MAX_PATCH_BYTES, MAX_PATCHES, MAX_SERVICE_PATCH_BYTES, PatchPath};
@@ -79,7 +79,7 @@ async fn check<'a>(
 }
 
 async fn audit(user: &User, action: &str, service: &Service, path: &str) {
-    AuditRecorded::emit(user, action, "deployments", "service", Some(&service.name), Some(path)).await;
+    AuditRecorded::on(user, action, service).detail(path).await;
 }
 
 pub async fn create(user: &User, service: &Service, form: &SaveServicePatch) -> laravel::Result<ServicePatch> {
@@ -116,15 +116,12 @@ pub async fn update(
         base_blob: checked.base_blob,
     })
     .await?;
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         user,
         "service.patch_updated",
-        "deployments",
-        "service_patch",
-        Some(&patch.path),
-        None,
-        AuditChange::between(&before, &patch).await,
+        (AuditResource::ServicePatch, &patch.path),
     )
+    .changes(AuditChange::between(&before, &patch).await)
     .await;
 
     Ok(patch)
@@ -141,16 +138,9 @@ pub async fn set_enabled(user: &User, mut patch: ServicePatch, enabled: bool) ->
     } else {
         "service.patch_disabled"
     };
-    AuditRecorded::emit_changed(
-        user,
-        action,
-        "deployments",
-        "service_patch",
-        Some(&patch.path),
-        None,
-        AuditChange::between(&before, &patch).await,
-    )
-    .await;
+    AuditRecorded::on(user, action, (AuditResource::ServicePatch, &patch.path))
+        .changes(AuditChange::between(&before, &patch).await)
+        .await;
 
     Ok(patch)
 }
@@ -159,15 +149,7 @@ pub async fn set_enabled(user: &User, mut patch: ServicePatch, enabled: bool) ->
 pub async fn delete(user: &User, patch: ServicePatch) -> laravel::Result<()> {
     let path = patch.path.clone();
     patch.delete().await?;
-    AuditRecorded::emit(
-        user,
-        "service.patch_deleted",
-        "deployments",
-        "service_patch",
-        Some(&path),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "service.patch_deleted", (AuditResource::ServicePatch, &path)).await;
 
     Ok(())
 }

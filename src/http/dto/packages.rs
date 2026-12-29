@@ -40,8 +40,15 @@ pub struct RebootServer {
 }
 
 #[laravel::query]
+pub struct FindPackages {
+    pub q: Option<String>,
+}
+
+#[laravel::query]
 pub struct SearchPackages {
     pub query: Option<String>,
+    /// Comma-separated exact names, to ask which of them are installed.
+    pub names: Option<String>,
     pub refresh: Option<u8>,
 }
 

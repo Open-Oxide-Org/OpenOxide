@@ -16,6 +16,7 @@ pub fn configure() -> ApplicationBuilder {
         std::process::id(),
         APPS.fetch_add(1, Ordering::Relaxed)
     ));
+    let identity_dir = std::env::temp_dir().join(format!("openoxide-test-identity-{}", std::process::id()));
     crate::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -27,6 +28,12 @@ pub fn configure() -> ApplicationBuilder {
             ("FEATURE_STORE", "memory"),
             ("INERTIA_SSR", "false"),
             ("MAIL_MAILER", "log"),
+            (
+                "OPENOXIDE_AGENT_IDENTITY_DIR",
+                identity_dir.to_str().unwrap_or("storage/app/private/agent-identity"),
+            ),
+            // Tests never reach a public relay.
+            ("OPENOXIDE_IROH_RELAY", "disabled"),
             ("OPENOXIDE_LOG_DIR", log_dir.to_str().unwrap_or("storage/app/logs")),
             ("OTEL_SDK_DISABLED", "true"),
             ("QUEUE_CONNECTION", "sync"),

@@ -367,15 +367,7 @@ pub enum RuleKind {
     Rich,
 }
 
-/// The zone names of `firewall-cmd --get-active-zones`.
-pub fn parse_active_zones(output: &str) -> Vec<String> {
-    output
-        .lines()
-        .filter(|line| !line.starts_with(char::is_whitespace))
-        .filter_map(|line| line.split_whitespace().next())
-        .map(str::to_string)
-        .collect()
-}
+pub use os::firewall::parse_active_zones;
 
 /// One zone of `--list-all`, from the running firewall or the permanent configuration.
 pub fn parse_zone(name: &str, listing: &str, is_default: bool) -> ZoneListing {

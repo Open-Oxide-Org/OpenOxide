@@ -191,7 +191,7 @@ export function FirewallDialogs({
                 tone="default"
                 title="Enable firewall"
                 confirmLabel="Enable"
-                description={`Connections no rule allows will be blocked on ${serverName}. SSH is checked first, and the firewall turns off again if the panel cannot reconnect.${docker}`}
+                description={`Connections no rule allows will be blocked on ${serverName}. SSH, the OpenOxide UDP port and Swarm ports are allowed first, and the firewall turns off again if the panel cannot reconnect.${docker}`}
             />
             <ConfirmDialog
                 open={pending?.kind === 'toggle' && !pending.enabled}

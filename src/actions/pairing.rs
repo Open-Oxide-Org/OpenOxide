@@ -7,7 +7,7 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use url::form_urlencoded;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource, PairingChanged};
 use crate::http::dto::api::pairing::{
     ClaimPairingToken, PairedDevice, PairingClaimResource, PairingClaimStatusResource, PairingStatusResource,
     PairingTokenResource,
@@ -94,6 +94,16 @@ pub async fn issue(
         scopes,
         expires_at,
     })
+}
+
+async fn changed(pairing: &PairingCode) {
+    let event = PairingChanged {
+        user_id: pairing.user_id,
+        id: pairing.id,
+    };
+    if let Err(error) = event.dispatch().await {
+        tracing::warn!(%error, "Could not broadcast the pairing change");
+    }
 }
 
 fn refused() -> laravel::Error {
@@ -186,6 +196,7 @@ pub async fn exchange(code: &str, device_name: &str) -> laravel::Result<PairedDe
     if used != 1 {
         return Err(refused());
     }
+    changed(&pairing).await;
 
     let expires_at = token_limit(&pairing);
     let token = format!("oxo_{}", laravel::str::random(TOKEN_CHARS));
@@ -205,7 +216,7 @@ pub async fn exchange(code: &str, device_name: &str) -> laravel::Result<PairedDe
 }
 
 async fn audit(user: &User, action: &str, device_name: &str) {
-    AuditRecorded::emit(user, action, "access", "api_token", Some(device_name), None).await;
+    AuditRecorded::on(user, action, (AuditResource::ApiToken, &device_name)).await;
 }
 
 fn paired(
@@ -261,6 +272,7 @@ pub async fn claim(input: ClaimPairingToken, ip: Option<String>) -> laravel::Res
     if claimed != 1 {
         return Err(refused());
     }
+    changed(&pairing).await;
 
     Ok(PairingClaimResource {
         claim_id,
@@ -308,6 +320,7 @@ pub async fn collect(claim_id: &str, poll_secret: &str) -> laravel::Result<Pairi
             device: None,
         });
     }
+    changed(&pairing).await;
 
     let record = match pairing.issued_token_id {
         Some(id) => ApiToken::find(id).await?,
@@ -438,6 +451,7 @@ pub async fn approve(
         record.delete().await?;
         return Err(not_claimed());
     }
+    changed(&pairing).await;
     audit(user, "api_token.paired", &record.name).await;
 
     status(user, id).await
@@ -457,6 +471,7 @@ pub async fn deny(user: &User, id: u64) -> laravel::Result<PairingStatusResource
     if denied != 1 {
         return Err(not_claimed());
     }
+    changed(&pairing).await;
     audit(
         user,
         "api_token.pairing_denied",

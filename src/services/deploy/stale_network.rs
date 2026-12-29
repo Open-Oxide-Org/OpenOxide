@@ -5,20 +5,7 @@ use os::docker::DockerCli;
 use os::exec::ExecError;
 
 use super::plan::ComposePlan;
-
-pub fn is_stale_network_error(message: &str) -> bool {
-    let attaching =
-        message.contains("failed to set up container networking") || message.contains("Could not attach to network");
-    let words: Vec<&str> = message.split_whitespace().collect();
-    words.windows(4).any(|words| {
-        let [subject, network, not, found] = words else {
-            return false;
-        };
-        // Outside an attach failure only an id is trusted: a missing named network is a config error.
-        let is_id = network.len() >= 12 && network.chars().all(|c| c.is_ascii_hexdigit());
-        *subject == "network" && *not == "not" && found.starts_with("found") && (attaching || is_id)
-    })
-}
+pub use host_tasks::is_stale_network_error;
 
 /// Whether a stopped container of the project last failed to start on a deleted network. A container
 /// that cannot be listed or read counts as no, leaving the operation itself to report the problem.

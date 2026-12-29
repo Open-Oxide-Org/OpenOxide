@@ -34,8 +34,7 @@ pub async fn overview(server: &Server) -> Result<SwarmOverview, DockerFailure> {
         ..SwarmOverview::default()
     };
     if status.manager {
-        overview.nodes = nodes(&docker).await?;
-        overview.services = services(server, &docker).await?;
+        (overview.nodes, overview.services) = tokio::try_join!(nodes(&docker), services(server, &docker))?;
     }
     Ok(overview)
 }

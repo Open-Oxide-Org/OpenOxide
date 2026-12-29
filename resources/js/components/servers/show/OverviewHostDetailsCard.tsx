@@ -1,4 +1,4 @@
-import { Check, ChevronRight, Copy, Download, ShieldCheck } from 'lucide-react';
+import { Check, ChevronRight, Copy, Package, ShieldCheck } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { copyText } from '../../../lib/clipboard';
 import { formatWhen, fullDate } from '../../../lib/deployment-format';
@@ -34,7 +34,7 @@ const SWARM_ROLE: Record<NonNullable<OverviewServer['swarm_role']>, string> = {
 
 const LINKS = [
     { id: 'firewall', label: 'Firewall', hint: 'Rules and ports', Icon: ShieldCheck },
-    { id: 'updates', label: 'Updates', hint: 'System packages', Icon: Download },
+    { id: 'updates', label: 'Packages', hint: 'System packages', Icon: Package },
 ] as const;
 
 const FOCUS = 'outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset';

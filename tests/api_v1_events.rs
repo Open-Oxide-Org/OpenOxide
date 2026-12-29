@@ -162,6 +162,8 @@ async fn sample(server_id: u64) -> laravel::Result<()> {
         disk_total: 4,
         load1: 0.5,
         containers_running: 2,
+        net_rx: 0,
+        net_tx: 0,
         recorded_at: "2026-12-28T00:00:00Z".to_string(),
     }
     .dispatch()

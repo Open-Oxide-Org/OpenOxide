@@ -9,7 +9,8 @@ export const CONTEXT_GROUPS = [
 export type ContextGroupId = (typeof CONTEXT_GROUPS)[number]['id'];
 
 export interface SidebarContext {
-    label: string;
+    /** Names where `backHref` leads; the sidebar shows it as "Back to …". */
+    backLabel: string;
     backHref: string;
     items: {
         id: string;
@@ -21,7 +22,13 @@ export interface SidebarContext {
     onSelect: (id: string) => void;
 }
 
-type Breadcrumbs = { label: string; href?: string; icon?: ReactNode }[];
+type Breadcrumbs = {
+    label: string;
+    href?: string;
+    icon?: ReactNode;
+    /** Pages beside the last crumb; with more than one, it becomes a switcher between them. */
+    options?: { label: string; href: string; icon?: ReactNode; current: boolean }[];
+}[];
 
 type PageContextState = (SidebarContext & { breadcrumbs?: Breadcrumbs }) | { breadcrumbs: Breadcrumbs };
 

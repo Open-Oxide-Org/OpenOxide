@@ -1,5 +1,6 @@
 import type { CompletionSource } from '@codemirror/autocomplete';
 import { diagnosticCount } from '@codemirror/lint';
+import { closeSearchPanel, openSearchPanel, searchPanelOpen } from '@codemirror/search';
 import { EditorState, Prec, Transaction } from '@codemirror/state';
 import { EditorView, keymap, type ViewUpdate } from '@codemirror/view';
 import CodeMirror from '@uiw/react-codemirror';
@@ -33,6 +34,8 @@ interface YamlCodeEditorProps {
     completions?: CompletionSource;
     /** Shows the IDE status bar, with this content on its left. */
     status?: ReactNode;
+    /** Ctrl+F opens the search panel even while focus is elsewhere in the same dialog. */
+    findShortcut?: boolean;
 }
 
 const singleLineOnly = [
@@ -70,6 +73,7 @@ export function YamlCodeEditor({
     templateVariables,
     completions,
     status,
+    findShortcut = false,
 }: YamlCodeEditorProps) {
     const hasStatusBar = status !== undefined;
     const linting = lint && language === 'yaml' && (!readOnly || hasStatusBar);
@@ -142,6 +146,34 @@ export function YamlCodeEditor({
         readOnly && readOnlyHint
             ? { onKeyDown: attemptsEdit, onPaste: showHint, onCut: showHint, onDrop: showHint }
             : {};
+
+    useEffect(() => {
+        if (!findShortcut) return;
+        const onKey = (event: globalThis.KeyboardEvent) => {
+            if (event.defaultPrevented || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f') return;
+            const view = viewRef.current;
+            if (!view?.dom.getClientRects().length) return;
+            const dialog = document.activeElement?.closest('[role="dialog"]');
+            if (dialog && !dialog.contains(view.dom)) return;
+            event.preventDefault();
+            openSearchPanel(view);
+        };
+        // Capture on window runs before the dialog's own Escape handling, which would close it.
+        const onEscape = (event: globalThis.KeyboardEvent) => {
+            const view = viewRef.current;
+            if (event.key !== 'Escape' || !view?.dom.contains(document.activeElement)) return;
+            if (!searchPanelOpen(view.state)) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            closeSearchPanel(view);
+        };
+        window.addEventListener('keydown', onKey);
+        window.addEventListener('keydown', onEscape, true);
+        return () => {
+            window.removeEventListener('keydown', onKey);
+            window.removeEventListener('keydown', onEscape, true);
+        };
+    }, [findShortcut]);
 
     const save = useRef(onSave);
     useEffect(() => {

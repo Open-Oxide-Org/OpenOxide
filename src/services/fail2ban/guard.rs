@@ -3,7 +3,7 @@
 
 use std::net::IpAddr;
 
-use ipnet::IpNet;
+pub use host_tasks::{ignore_list_covers as covers, parse_ban_ip as parse_ip};
 
 /// The addresses a ban is checked against.
 #[derive(Debug, Default)]
@@ -31,11 +31,6 @@ pub enum Refusal {
 pub enum Warning {
     KnownServer,
     ConnectedSsh,
-}
-
-/// One address, with an IPv4-mapped IPv6 one read as IPv4. Blocks and zones are not addresses.
-pub fn parse_ip(text: &str) -> Option<IpAddr> {
-    text.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
 }
 
 /// Loopback, unspecified, multicast, broadcast or link-local.
@@ -66,13 +61,6 @@ pub fn check(ip: IpAddr, protected: &Protected) -> Result<Option<Warning>, Refus
         return Ok(Some(Warning::KnownServer));
     }
     Ok(holds(&protected.ssh_clients).then_some(Warning::ConnectedSsh))
-}
-
-/// Whether an ignore list already holds the address, by itself or inside a block.
-pub fn covers(entries: &[String], ip: IpAddr) -> bool {
-    entries
-        .iter()
-        .any(|entry| parse_ip(entry) == Some(ip) || entry.parse::<IpNet>().is_ok_and(|block| block.contains(&ip)))
 }
 
 /// The addresses in `ip -o addr show` output.

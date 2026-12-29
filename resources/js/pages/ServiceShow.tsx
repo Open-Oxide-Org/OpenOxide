@@ -69,7 +69,8 @@ import { type ContextGroupId, setPageContext } from '../lib/pageContextNav';
 import { requestId } from '../lib/requestId';
 import type { WorkspaceSharedProps } from '../components/workspace/settings-shared';
 import { canManageWorkspace } from '../types/workspace';
-import { ServiceIcon } from '../components/shared/ServiceIcon';
+import { ServiceIcon, type ServiceIconSource } from '../components/shared/ServiceIcon';
+import { useLiveUpdates } from '../hooks/useLiveUpdates';
 
 interface ServiceShowProps {
     project: ProjectItem;
@@ -96,6 +97,8 @@ interface ServiceShowProps {
     studioTargets: StudioTarget[] | null;
     /** This project's services whose containers are Swarm tasks. */
     clusterServices?: number[];
+    /** The services of this one's environment, itself included. */
+    siblings?: (ServiceIconSource & { id: number; name: string })[];
 }
 
 const TAB_ICONS: Record<ServiceTabId, LucideIcon> = {
@@ -181,6 +184,7 @@ export default function ServiceShow({
     dependencies: recordedDependencies,
     studioTargets: declaredTargets,
     clusterServices = [],
+    siblings = [],
 }: ServiceShowProps) {
     const [deployRequestPending, setDeployRequestPending] = useState(false);
     const [confirmDeploy, setConfirmDeploy] = useState(false);
@@ -218,12 +222,13 @@ export default function ServiceShow({
         ...dependency,
         status: dependencyStatus(dependency) as ServiceDependency['status'],
     }));
-    // Builds and failures only reach the recorded status, so keep it fresh while neighbours are shown.
+    // Builds and failures only reach the recorded status, which is polled while nothing pushes it.
+    const live = useLiveUpdates();
     useEffect(() => {
-        if (recordedDependencies.length === 0) return;
+        if (live || recordedDependencies.length === 0) return;
         const timer = setInterval(() => router.reload({ only: ['dependencies'] }), 10_000);
         return () => clearInterval(timer);
-    }, [recordedDependencies.length]);
+    }, [live, recordedDependencies.length]);
     const containers = containersFor(loadedService);
     const tasks = tasksFor(loadedService.id);
     const usage = usageFor(loadedService);
@@ -323,12 +328,11 @@ export default function ServiceShow({
         }
     }, [activeTab, tabs, targets]);
 
-    const contextLabel = service.kind === 'compose' ? 'Compose' : service.kind === 'database' ? 'Database' : 'Service';
-
     const tabsKey = tabs.join('|');
+    const siblingsKey = siblings.map((sibling) => `${sibling.id}:${sibling.name}`).join('|');
     useEffect(() => {
         setPageContext({
-            label: contextLabel,
+            backLabel: 'Project',
             backHref: `/projects/${project.id}`,
             items: tabs.map((tab) => ({
                 id: tab,
@@ -343,12 +347,18 @@ export default function ServiceShow({
                 {
                     label: service.name,
                     icon: <ServiceIcon service={service} className="size-4" />,
+                    options: siblings.map((sibling) => ({
+                        label: sibling.name,
+                        href: `/services/${sibling.id}`,
+                        icon: <ServiceIcon service={sibling} className="size-4" />,
+                        current: sibling.id === service.id,
+                    })),
                 },
             ],
             onSelect: (id) => setActiveTab(id as ServiceTabId),
         });
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [contextLabel, project.id, project.name, service, tabsKey, effectiveTab]);
+    }, [project.id, project.name, service, siblingsKey, tabsKey, effectiveTab]);
 
     useEffect(() => () => setPageContext(null), []);
 

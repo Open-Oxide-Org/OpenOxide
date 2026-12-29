@@ -6,12 +6,12 @@ mod support;
 use std::time::Duration;
 
 use app::models::{Project, Server, ServerTransport, Service, SshKey, User};
-use app::services::terminal;
+use app::services::terminal::{self, TerminalTransport};
 use futures_util::{SinkExt, StreamExt};
 use host_runner::service::HostConfig;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
-use support::{spawn_host, tunnel_listener, wait_until_live};
+use support::{panel_listener, spawn_host, wait_until_live};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
@@ -129,21 +129,23 @@ async fn the_browser_terminal_uses_the_grpc_shell_and_falls_back_to_ssh_when_the
     .await?;
 
     // Host connected: gRPC `Shell`.
-    let panel_addr = tunnel_listener().await;
+    let panel_addr = panel_listener().await;
     let power_off = spawn_host(
         panel_addr,
-        format!("{}.s3cret", server.id),
+        server.id,
         "terminal-1",
         HostConfig {
             allow_shell: true,
             ..Default::default()
         },
-    );
+    )
+    .await;
     let server = wait_until_live(server.id).await;
 
     let (ticket, port) = terminal::open_session(&server, user.id, 80, 24, Some("sh"))
         .await
         .unwrap();
+    assert_eq!(terminal::transport_of(&ticket), Some(TerminalTransport::Agent));
     let mut socket = attach(&ticket, port).await;
     socket
         .send(Message::Binary(b"echo who-$(id -un)-end\n".to_vec().into()))
@@ -201,7 +203,7 @@ async fn the_browser_terminal_uses_the_grpc_shell_and_falls_back_to_ssh_when_the
     assert!(!matches!(reused.next().await, Some(Ok(Message::Binary(_)))));
 
     // Host gone: SSH PTY.
-    let _ = power_off.send(());
+    power_off.power_off();
     let id = server.id;
     support::eventually("host disconnected", || async move {
         !app::services::agent::is_live(&Server::find(id).await.unwrap().unwrap())
@@ -212,6 +214,7 @@ async fn the_browser_terminal_uses_the_grpc_shell_and_falls_back_to_ssh_when_the
     let (ticket, port) = terminal::open_session(&server, user.id, 100, 30, Some("sh"))
         .await
         .unwrap();
+    assert_eq!(terminal::transport_of(&ticket), Some(TerminalTransport::SshFallback));
     let mut socket = attach(&ticket, port).await;
     socket
         .send(Message::Binary(b"echo who-$(id -un)-end\n".to_vec().into()))

@@ -1,5 +1,5 @@
 import { Link } from '@inertiajs/react';
-import { Loader2, LogOut, Plus, RefreshCw, TriangleAlert, Waypoints } from 'lucide-react';
+import { Globe, Loader2, LogOut, Network, Plus, RefreshCw, TriangleAlert, Waypoints } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatWhen, fullDate } from '../../../lib/deployment-format';
@@ -12,6 +12,7 @@ import { useNetworkRequest } from '../../networks/useNetworkRequest';
 import { type ApiResult, swarmRequest } from '../../services/swarm/api';
 import { Button } from '../../ui/button';
 import { DotLabel } from '../../ui/dot-label';
+import { iconOption } from '../../shared/OptionIcons';
 import { SearchSelect } from '../../ui/search-select';
 import { TableEmpty } from '../../ui/table';
 import type { ClusterSnapshot, SwarmStatus } from '../swarmTypes';
@@ -211,10 +212,9 @@ export function NetworkSection({
                                 if (inCluster) setMoving(next as AddressSource);
                                 else move(next as AddressSource, false);
                             }}
-                            options={(['public', 'mesh'] as const).map((value) => ({
-                                value,
-                                label: SOURCE_LABEL[value],
-                            }))}
+                            options={(['public', 'mesh'] as const).map((value) =>
+                                iconOption(value, SOURCE_LABEL[value], value === 'public' ? Globe : Network),
+                            )}
                         />
                     ) : (
                         SOURCE_LABEL[source]

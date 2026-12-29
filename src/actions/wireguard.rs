@@ -2,6 +2,7 @@
 //! each is authorized and audited here.
 
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use laravel::cache;
 use laravel::db;
@@ -11,7 +12,7 @@ use laravel::prelude::*;
 use os::wireguard::{WireGuardKeypair, WireGuardPeerBuilder};
 
 use crate::actions::server_leases;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::wireguard::{DeviceConfig, StoreNetwork, StorePeer, UpdateNetwork, UpdatePeer};
 use crate::jobs::SyncWireguardNetwork;
@@ -34,7 +35,9 @@ fn invalid(field: &str, message: impl Into<String>) -> laravel::Error {
 }
 
 async fn audit(user: &User, action: &str, network: &WireguardNetwork, detail: Option<&str>) {
-    AuditRecorded::emit(user, action, "infrastructure", "network", Some(&network.name), detail).await;
+    AuditRecorded::on(user, action, (AuditResource::Network, &network.name))
+        .maybe_detail(detail)
+        .await;
 }
 
 fn keypair() -> laravel::Result<WireGuardKeypair> {
@@ -158,7 +161,7 @@ pub async fn delete_network(user: &User, network: WireguardNetwork) -> laravel::
         }
         let name = network.name.clone();
         network.delete().await?;
-        AuditRecorded::emit(user, "network.deleted", "infrastructure", "network", Some(&name), None).await;
+        AuditRecorded::on(user, "network.deleted", (AuditResource::Network, &name)).await;
         Ok(())
     })
     .await
@@ -502,8 +505,11 @@ pub async fn device_config(user: &User, network: &WireguardNetwork, peer_id: u64
     })
 }
 
+/// A host that stops answering must not keep its server from being deleted.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Before a server is deleted: take it out of its mesh and off the other hosts.
-pub async fn forget_server(server: &Server) -> laravel::Result<()> {
+pub async fn forget_server(server: &Server, reachable: bool) -> laravel::Result<()> {
     let Some(peer) = WireguardPeer::query()
         .filter(WireguardPeer::server_id.eq(Some(server.id)))
         .first()
@@ -517,9 +523,15 @@ pub async fn forget_server(server: &Server) -> laravel::Result<()> {
     let port = sync::port_of(&network, &peer);
     let opened = peer.firewall_rule_added;
     // Best effort: an unreachable or busy host must not keep the server from being deleted.
-    let held = server_leases::holding(server.id, 300, apply::teardown(server, port, opened)).await?;
-    if let Some(Err(error)) = held {
-        tracing::warn!(server = server.id, ?error, "The mesh was not removed from the host");
+    if reachable {
+        let teardown = tokio::time::timeout(TEARDOWN_TIMEOUT, apply::teardown(server, port, opened));
+        match server_leases::holding(server.id, 300, teardown).await? {
+            Some(Ok(Err(error))) => {
+                tracing::warn!(server = server.id, ?error, "The mesh was not removed from the host");
+            }
+            Some(Err(_)) => tracing::warn!(server = server.id, "Removing the mesh from the host timed out"),
+            _ => {}
+        }
     }
     changing(network.id, async {
         peer.delete().await?;

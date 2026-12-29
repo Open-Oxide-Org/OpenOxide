@@ -207,6 +207,13 @@ const shellHighlight = HighlightStyle.define([
     { tag: [tags.operator, tags.punctuation], color: 'var(--vsc-number)' },
 ]);
 
+// INI and unit files: `[Section]` headers, `Key=` names and their values.
+const propertiesHighlight = HighlightStyle.define([
+    { tag: tags.heading, color: 'var(--vsc-type)', fontWeight: '600' },
+    { tag: tags.definition(tags.variableName), color: 'var(--vsc-key)' },
+    { tag: tags.quote, color: 'var(--vsc-string)' },
+]);
+
 // Quoted identifiers stand apart from string literals.
 const sqlHighlight = HighlightStyle.define([{ tag: tags.special(tags.string), color: 'var(--vsc-key)' }]);
 
@@ -623,6 +630,7 @@ export function codeExtensions(
         syntaxHighlighting(highlight),
         language === 'yaml' ? yamlScalars : [],
         language === 'shell' ? syntaxHighlighting(shellHighlight) : [],
+        language === 'properties' ? syntaxHighlighting(propertiesHighlight) : [],
         templatePlaceholders,
         indentGuides,
     ];

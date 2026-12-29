@@ -1,5 +1,6 @@
+use laravel::Enum;
 use laravel::time::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::models::{
     MetricRange, Server, ServerMetric, ServerSetup, ServerSetupStatus, Service, ServiceKind, ServiceStatus,
@@ -64,6 +65,9 @@ pub struct ServerListing {
     /// Filled by the server list only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_setup: Option<SetupSummary>,
+    /// Services assigned here, which decide how a delete is confirmed. Server list only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_count: Option<usize>,
 }
 
 /// A server's newest usage reading.
@@ -132,6 +136,7 @@ impl ServerListing {
             net_tx_rate: usage.and_then(|usage| usage.net_rates).map(|(_, tx)| tx),
             sampled_at: usage.map(|usage| usage.sampled_at),
             latest_setup: None,
+            service_count: None,
             server,
         }
     }
@@ -310,4 +315,26 @@ pub struct ContainerHistoryResponse {
     /// `false` while the host that keeps the history cannot be asked.
     pub available: bool,
     pub containers: Vec<ContainerHistory>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitListing {
+    Full,
+    /// The quick listing shown while the rest is read.
+    Brief,
+}
+
+impl From<UnitListing> for os::service::UnitDetail {
+    fn from(listing: UnitListing) -> Self {
+        match listing {
+            UnitListing::Full => Self::Full,
+            UnitListing::Brief => Self::Brief,
+        }
+    }
+}
+
+#[laravel::query]
+pub struct UnitsQuery {
+    pub detail: Option<UnitListing>,
 }

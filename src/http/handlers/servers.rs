@@ -6,6 +6,7 @@ pub mod cleanups;
 pub mod cluster_cleanups;
 pub mod container_metrics;
 pub mod containers;
+pub mod disk_usage;
 pub mod docker;
 pub mod fail2ban;
 pub mod fail2ban_bans;
@@ -19,10 +20,15 @@ pub mod file_uploads;
 pub mod files;
 pub mod firewall_rules;
 pub mod firewalls;
+pub mod host_log_units;
+pub mod host_logs;
 pub mod networks;
 pub mod package_removals;
 pub mod package_runs;
+pub mod package_search;
 pub mod packages;
+pub mod process_signals;
+pub mod processes;
 pub mod reboots;
 pub mod schedules;
 pub mod setup;
@@ -32,6 +38,10 @@ pub mod swarm_drain_previews;
 pub mod swarm_join_tokens;
 pub mod swarm_joins;
 pub mod swarm_nodes;
+pub mod systemd_actions;
+pub mod systemd_logs;
+pub mod systemd_timers;
+pub mod systemd_units;
 pub mod updates;
 
 use std::collections::HashMap;
@@ -58,7 +68,7 @@ use crate::models::{
     User, Workspace,
 };
 use crate::services::agent::{self as agent_service, AgentRegistry, history};
-use crate::services::{server, ssh, swarm as cluster, terminal};
+use crate::services::{log_files, server, ssh, swarm as cluster, terminal};
 
 /// An SSH-only server's newest sample is shown while it is this recent.
 const SSH_SAMPLE_FRESH_SECONDS: u64 = 300;
@@ -83,13 +93,14 @@ pub async fn index(Authenticated(user): Authenticated<User>, registry: Inject<Ag
     )?;
     let mut servers = with_latest_metrics(&registry, servers).await?;
     attach_latest_setups(&mut servers).await?;
+    attach_service_counts(&mut servers).await?;
 
     Ok(inertia::render(
         "Servers",
         props! {
             servers => servers,
             sshKeys => ssh_keys,
-            schedules => schedules,
+            schedules => log_files::embed_each(&schedules, "last_output", |s| s.log_path.as_deref()).await,
         },
     ))
 }
@@ -109,6 +120,20 @@ async fn attach_latest_setups(servers: &mut [ServerListing]) -> laravel::Result<
         .collect();
     for listing in servers {
         listing.latest_setup = latest.remove(&listing.server.id).map(SetupSummary::from);
+    }
+    Ok(())
+}
+
+async fn attach_service_counts(servers: &mut [ServerListing]) -> laravel::Result<()> {
+    let ids: Vec<Option<u64>> = servers.iter().map(|listing| Some(listing.server.id)).collect();
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for service in Service::query().filter(Service::server_id.is_in(ids)).get().await? {
+        if let Some(server_id) = service.server_id {
+            *counts.entry(server_id).or_default() += 1;
+        }
+    }
+    for listing in servers {
+        listing.service_count = Some(counts.get(&listing.server.id).copied().unwrap_or(0));
     }
     Ok(())
 }
@@ -309,7 +334,7 @@ pub async fn terminal_open(
     // A host shell is root on the machine, so it takes whoever manages the server, not any member.
     user.authorize(ServerPolicy::administer, &server).await?;
 
-    // The SSH key is only the fallback transport; a live gRPC host needs none.
+    // The SSH key is only the fallback transport; a live agent host needs none.
     authorized_key(&user, &server).await?;
 
     let cols = form.cols.unwrap_or(100);
@@ -320,7 +345,11 @@ pub async fn terminal_open(
     terminal_audit::record(&user, &server, TerminalTarget::Host, error).await;
 
     match opened {
-        Ok((ticket, ws_port)) => Ok((StatusCode::OK, Json(json!({ "ticket": ticket, "ws_port": ws_port })))),
+        Ok((ticket, ws_port)) => {
+            let transport = terminal::transport_of(&ticket);
+            let body = json!({ "ticket": ticket, "ws_port": ws_port, "transport": transport });
+            Ok((StatusCode::OK, Json(body)))
+        }
         Err(err) => Err(ApiError::response(StatusCode::BAD_GATEWAY, "terminal_failed", err)),
     }
 }

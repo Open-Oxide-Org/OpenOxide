@@ -11,6 +11,7 @@ pub mod deploy_service;
 pub mod install_certificate;
 pub mod panel_backup;
 pub mod probe_server_health;
+pub mod resource_alert;
 pub mod retention;
 pub mod run_package_operation;
 pub mod run_schedule;
@@ -25,14 +26,15 @@ pub mod sync_swarm;
 pub mod sync_wireguard;
 
 pub use agent::{
-    CheckAgentHeartbeat, PruneAgentCommands, PruneServerMetrics, ReconcileAgentVersions, RecoverAgent, RollUpMetrics,
-    UpdateAgent,
+    CheckAgentHeartbeat, EnsureHostTools, PruneAgentCommands, PruneServerMetrics, ReconcileAgentVersions, RecoverAgent,
+    RollUpMetrics, UpdateAgent,
 };
 pub use analytics::{PruneServiceAnalytics, SyncAccessLogs};
 pub use deploy_service::DeployService;
 pub use install_certificate::{InstallCertificate, RemoveCertificate};
 pub use panel_backup::RunPanelBackup;
 pub use probe_server_health::ProbeServerHealth;
+pub use resource_alert::SendResourceAlert;
 pub use retention::{
     OptimizeDatabase, PruneAuditLogs, PruneDeployments, PruneOrphanLogs, PruneQueueTables, PruneScheduleRuns,
     PruneWorkflowRuns,

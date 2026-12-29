@@ -288,6 +288,7 @@ export default function DnsProviders({
                                         />
                                     </Td>
                                     <Td className="max-md:hidden">
+                                        {DNS_PROVIDER_OPTIONS.find((o) => o.value === p.provider_type)?.icon}
                                         <Chip>{providerLabel(p.provider_type)}</Chip>
                                     </Td>
                                     <Td muted>{p.zones_count ?? 0}</Td>

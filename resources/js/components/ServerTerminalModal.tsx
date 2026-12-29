@@ -24,6 +24,8 @@ import {
     tabLabel,
     type TerminalStatus,
     type TerminalTab,
+    type TerminalTransport,
+    TRANSPORT_LABEL,
     updateTab,
 } from './terminalTabs';
 
@@ -227,7 +229,7 @@ function TerminalSession({
     const terminals = useRef(new Map<number, Terminal>());
 
     const tab = activeTab(session);
-    const { shell, composeService, taskId, status, error: errorMsg } = tab;
+    const { shell, composeService, taskId, status, transport, error: errorMsg } = tab;
     const patch = (values: Partial<TerminalTab>) => setSession((s) => updateTab(s, s.activeId, values));
 
     const onStatus = useCallback((id: number, status: TerminalStatus, error?: string) => {
@@ -235,8 +237,13 @@ function TerminalSession({
             const current = s.tabs.find((t) => t.id === id);
             // A failed socket also closes; the failure is what the user needs to see.
             if (!current || (status === 'closed' && current.status === 'error')) return s;
-            return updateTab(s, id, { status, error: error ?? null });
+            // A new attempt may be carried differently from the last one.
+            const reset = status === 'connecting' ? { transport: null } : {};
+            return updateTab(s, id, { status, error: error ?? null, ...reset });
         });
+    }, []);
+    const onTransport = useCallback((id: number, transport: TerminalTransport) => {
+        setSession((s) => updateTab(s, id, { transport }));
     }, []);
     const onTerminal = useCallback((id: number, term: Terminal | null) => {
         if (term) terminals.current.set(id, term);
@@ -255,6 +262,8 @@ function TerminalSession({
 
     const title = container ? container.name : server.name;
     const target = `${server.username}@${server.host}:${server.port}`;
+    // The host service runs as root; only SSH logs in as the server's user.
+    const hostTarget = transport === 'agent' ? `root@${server.host}` : transport ? target : server.host;
 
     return (
         <>
@@ -272,12 +281,13 @@ function TerminalSession({
                             >
                                 <span className={cn('size-1.5 rounded-full', state.dot)} />
                                 {state.label}
+                                {transport && ` · ${TRANSPORT_LABEL[transport]}`}
                             </span>
                         </div>
                         <SheetDescription className="truncate font-mono text-xs">
                             {container
                                 ? `${composeService ? `compose service ${composeService}` : `docker exec -it ${container.containerName}`} · ${target}`
-                                : `Host shell · ${target}`}
+                                : `Host shell · ${hostTarget}`}
                         </SheetDescription>
                     </div>
                     <Button
@@ -416,6 +426,7 @@ function TerminalSession({
                         active={t.id === tab.id}
                         expanded={expanded}
                         onStatus={onStatus}
+                        onTransport={onTransport}
                         onTerminal={onTerminal}
                     />
                 ))}

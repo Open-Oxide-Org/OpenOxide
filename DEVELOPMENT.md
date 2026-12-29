@@ -29,12 +29,12 @@ This guide covers setting up, running, and navigating the OpenOxide workspace lo
 | `resources/js/` | Inertia v3 + React 19 + TypeScript + Tailwind v4 frontend |
 | `database/migrations/` | 92 portable SQLite/Postgres schema migrations |
 | `crates/host_runner` | `openoxide-host` static Linux agent |
-| `crates/agent_grpc` | Tonic/Prost gRPC definitions & mTLS helpers (`proto/openoxide/agent/v1/agent.proto`) |
+| `crates/agent_proto` | Panel to host protocol over `iroh` (QUIC streams, `serde_json` messages) |
 | `crates/wasm_monitor` | WASM guest monitor (`wit/openoxide-host.wit`; built separately for `wasm32-unknown-unknown`) |
 | `crates/os` (`oxos`) | Typed OS, Docker, Git, rclone, archive, systemd, and SSH (`russh`) builders |
 | `crates/builder` | Typed build and deploy plans |
 | `crates/dns` | 7 DNS provider clients |
-| `crates/platform` | Shared backup and mTLS helpers |
+| `crates/platform` | Shared backup helpers |
 | `crates/sh_macros` | `sh!` / `ir!()` typed shell-script DSL macros |
 | `tests/` | HTTP feature & integration tests |
 
@@ -53,7 +53,7 @@ Default ports (override via `.env` / environment):
 | Panel (proxying Vite + Reverb) | `http://127.0.0.1:18000` |
 | Reverb WebSocket | `127.0.0.1:18080` |
 | Vite dev server | `127.0.0.1:15173` |
-| Agent tunnel listener | `127.0.0.1:17443` |
+| Agent link listener (UDP) | `127.0.0.1:17443` |
 | Local Docker registry | `127.0.0.1:15000` |
 | MinIO S3 API / Console | `127.0.0.1:19000` / `19001` |
 | HashiCorp Vault (dev mode) | `127.0.0.1:18200` |

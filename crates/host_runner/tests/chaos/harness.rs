@@ -1,25 +1,18 @@
-use agent_grpc::AgentServiceClient;
-use agent_grpc::client::{Bearer, Client};
-use agent_grpc::v1::*;
+use agent_proto::codec::{self, FrameKind};
+use agent_proto::message::{Open, StreamKind};
+use agent_proto::rpc::*;
+use agent_proto::transport::{HostSession, Network, PanelListener, RelayChoice};
+use agent_proto::{AgentClient, Code, PROTOCOL_VERSION, SecretKey, Status, wire};
+use iroh::endpoint::{RecvStream, SendStream};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const TOKEN: &str = "CANARY-TOK-7f3a";
-pub const ADDR: &str = "127.0.0.1:50999";
 pub const SOCKET: &str = "/tmp/sock/docker.sock";
 pub const DATA: &str = "/var/lib/openoxide";
 pub const WORK: &str = "/tmp/work";
-
-/// A client for the daemon's opt-in loopback listener.
-pub async fn connect(token: Option<&str>) -> Result<Client, tonic::transport::Error> {
-    let channel = tonic::transport::Endpoint::from_shared(format!("http://{ADDR}"))?
-        .connect()
-        .await?;
-    Ok(AgentServiceClient::with_interceptor(channel, Bearer::new(token)))
-}
 
 /// Panics unless the sandbox of `scripts/host-chaos.sh` is what surrounds us.
 pub fn require() {
@@ -123,6 +116,8 @@ pub struct Options {
 }
 
 pub struct Daemon {
+    session: Arc<Mutex<Option<HostSession>>>,
+    accept: tokio::task::JoinHandle<()>,
     pub child: Child,
     pub pid: u32,
     log: PathBuf,
@@ -153,8 +148,7 @@ impl Daemon {
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", "/tmp")
-            .env("OPENOXIDE_GRPC_LISTEN", ADDR)
-            .env("OPENOXIDE_TOKEN", TOKEN)
+            .env("OPENOXIDE_IROH_RELAY", "disabled")
             .env("OPENOXIDE_DOCKER_SOCKET", SOCKET)
             .env("OPENOXIDE_ALLOW_SHELL", "1")
             .env("OPENOXIDE_DATA_DIR", DATA)
@@ -165,16 +159,32 @@ impl Daemon {
         cmd
     }
 
-    pub async fn start(options: Options) -> Daemon {
+    pub async fn start(mut options: Options) -> Daemon {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if !options.keep_data {
             wipe(DATA);
         }
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let log = PathBuf::from(format!("/tmp/out/stderr-{}-{n}.log", std::process::id()));
+        let network = Network {
+            relay: RelayChoice::Disabled,
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+        };
+        let panel = PanelListener::bind(SecretKey::generate(), &network).await.unwrap();
+        options.env.extend([
+            ("OPENOXIDE_PANEL_ID".into(), panel.endpoint().id().to_string()),
+            (
+                "OPENOXIDE_PANEL_ADDRS".into(),
+                panel.endpoint().bound_sockets()[0].to_string(),
+            ),
+        ]);
+        let session = Arc::new(Mutex::new(None));
+        let accept = tokio::spawn(accept(panel, session.clone()));
         let child = Self::command(&options, &log).spawn().unwrap();
         let pid = child.id();
         let mut daemon = Daemon {
+            session,
+            accept,
             child,
             pid,
             log,
@@ -182,9 +192,8 @@ impl Daemon {
         };
         let started = Instant::now();
         loop {
-            if let Ok(mut client) = connect(Some(TOKEN)).await
-                && client.get_agent_info(AgentInfoRequest::default()).await.is_ok()
-            {
+            let linked = daemon.session.lock().unwrap().is_some();
+            if linked && ping(&daemon.client().await).await.is_ok() {
                 break;
             }
             assert!(
@@ -201,8 +210,19 @@ impl Daemon {
         daemon
     }
 
-    pub async fn client(&self) -> Client {
-        connect(Some(TOKEN)).await.expect("connect")
+    /// The panel's handle on the daemon's latest link.
+    pub async fn client(&self) -> AgentClient {
+        self.session.lock().unwrap().as_ref().expect("no link").client()
+    }
+
+    pub fn connection(&self) -> iroh::endpoint::Connection {
+        self.session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("no link")
+            .connection()
+            .clone()
     }
 
     pub fn vitals(&self) -> Vitals {
@@ -227,7 +247,6 @@ impl Daemon {
         );
         let log = self.stderr();
         assert!(!log.contains("panicked at"), "[{id}] daemon panicked: {log}");
-        assert!(!log.contains(TOKEN), "[{id}] token in the log");
         let v = self.vitals();
         note(
             id,
@@ -276,12 +295,50 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        self.accept.abort();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// `GetAgentInfo` every 100 ms: it needs no I/O, so a delay means the async thread is blocked.
+/// Keeps the daemon's newest link, as the panel would.
+async fn accept(panel: PanelListener, latest: Arc<Mutex<Option<HostSession>>>) {
+    while let Some(incoming) = panel.accept().await {
+        if let Ok((session, ())) = PanelListener::handshake(incoming, async |_| Some(())).await {
+            *latest.lock().unwrap() = Some(session);
+        }
+    }
+}
+
+/// A call that needs no I/O on the host.
+pub async fn ping(client: &AgentClient) -> Result<(), Status> {
+    match client.cancel_exec(CancelExecRequest::default()).await {
+        Err(status) if status.code() == Code::Unavailable => Err(status),
+        _ => Ok(()),
+    }
+}
+
+/// An upload driven by hand: declares `declared` bytes and sends only `data`. Dropping the pair
+/// after a reset is a panel that gave up.
+pub async fn raw_upload(daemon: &Daemon, destination: &str, data: &[u8], declared: u64) -> (SendStream, RecvStream) {
+    let (mut send, recv) = daemon.connection().open_bi().await.unwrap();
+    let open = Open {
+        protocol: PROTOCOL_VERSION,
+        stream: StreamKind::UploadFile,
+        accept: Default::default(),
+    };
+    codec::write_message(&mut send, &open).await.unwrap();
+    let header = FileUploadHeader {
+        destination: destination.into(),
+        total_size: declared,
+        ..Default::default()
+    };
+    wire::write_header(&mut send, &header, declared).await.unwrap();
+    codec::write_chunks(&mut send, FrameKind::Data, data).await.unwrap();
+    (send, recv)
+}
+
+/// A call that needs no I/O every 100 ms: it needs no I/O, so a delay means the async thread is blocked.
 pub struct Probe {
     samples: Arc<Mutex<Vec<Duration>>>,
     task: tokio::task::JoinHandle<()>,
@@ -289,17 +346,13 @@ pub struct Probe {
 
 impl Probe {
     pub async fn start(daemon: &Daemon) -> Probe {
-        let mut client = daemon.client().await;
+        let client = daemon.client().await;
         let samples = Arc::new(Mutex::new(Vec::new()));
         let out = samples.clone();
         let task = tokio::spawn(async move {
             loop {
                 let started = Instant::now();
-                let answered = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    client.get_agent_info(AgentInfoRequest::default()),
-                )
-                .await;
+                let answered = tokio::time::timeout(Duration::from_secs(5), ping(&client)).await;
                 let took = if matches!(answered, Ok(Ok(_))) {
                     started.elapsed()
                 } else {
@@ -341,34 +394,29 @@ pub fn exec(command: &str, timeout_seconds: u32) -> ExecTaskRequest {
 
 /// Runs a command to its final frame: `(stdout, stderr, exit code, error)`.
 pub async fn run(
-    client: &mut Client,
+    client: &AgentClient,
     request: ExecTaskRequest,
-) -> Result<(Vec<u8>, Vec<u8>, i32, String), tonic::Status> {
-    let mut stream = client.exec_task(request).await?.into_inner();
+) -> Result<(Vec<u8>, Vec<u8>, i32, String), agent_proto::Status> {
+    let mut stream = client.exec_task(request).await?;
     let (mut out, mut err) = (Vec::new(), Vec::new());
     while let Some(frame) = stream.message().await? {
-        match frame.kind() {
-            ExecTaskOutputKind::ExecTaskOutputStdout => out.extend(frame.data),
-            ExecTaskOutputKind::ExecTaskOutputStderr => err.extend(frame.data),
+        match frame.kind {
+            ExecTaskOutputKind::Stdout => out.extend(frame.data),
+            ExecTaskOutputKind::Stderr => err.extend(frame.data),
             _ => return Ok((out, err, frame.exit_code, frame.error)),
         }
     }
     Ok((out, err, -2, "stream ended without a final frame".into()))
 }
 
-pub async fn history(client: &mut Client) -> Result<GetMetricsHistoryResponse, tonic::Status> {
+pub async fn history(client: &AgentClient) -> Result<GetMetricsHistoryResponse, agent_proto::Status> {
     client
         .get_metrics_history(GetMetricsHistoryRequest {
-            range: MetricsRange::Hour.into(),
+            range: MetricsRange::Hour,
             include_containers: true,
             include_databases: true,
         })
         .await
-        .map(tonic::Response::into_inner)
-}
-
-pub fn has_history(info: &AgentInfoResponse) -> bool {
-    info.capabilities.iter().any(|c| c == "metrics_history")
 }
 
 pub async fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {

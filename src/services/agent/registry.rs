@@ -1,5 +1,5 @@
-use agent_grpc::client::Client;
-use agent_grpc::sever::LinkCut;
+use agent_proto::AgentClient;
+use agent_proto::transport::CloseCode;
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,24 +7,24 @@ use super::types::Metrics;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
-pub struct GrpcConn {
-    pub client: Client,
+pub struct Link {
+    pub client: AgentClient,
     pub replaced: oneshot::Sender<()>,
 }
 
-struct GrpcEntry {
+struct Entry {
     link: u64,
-    client: Client,
+    client: AgentClient,
     replaced: Option<oneshot::Sender<()>>,
 }
 
-/// Live `host_runner` links of this web process. Register it once with `app.instance(..)`.
+/// Live `openoxide-host` links of this web process. Register it once with `app.instance(..)`.
 #[derive(Default)]
 pub struct AgentRegistry {
-    grpc: DashMap<u64, GrpcEntry>,
+    links: DashMap<u64, Entry>,
     metrics: DashMap<u64, Metrics>,
-    /// Sockets of this server's tunnels, including replaced ones that open streams keep alive.
-    cuts: DashMap<u64, Vec<LinkCut>>,
+    /// Connections of this server's links, including replaced ones that open streams keep alive.
+    connections: DashMap<u64, Vec<AgentClient>>,
     next_link: AtomicU64,
     /// Last output frame taken from each running command, so a new link resumes after it.
     resume: DashMap<u64, u64>,
@@ -34,20 +34,25 @@ pub struct AgentRegistry {
 }
 
 impl AgentRegistry {
-    /// Last writer wins: a redialed tunnel replaces the stale one. Returns this link's id, which
-    /// `remove_grpc` needs: a host redials under the same instance id, so only the link id tells the
+    /// Last writer wins: a redialed host replaces the stale link. Returns this link's id, which
+    /// `remove` needs: a host redials under the same instance id, so only the link id tells the
     /// replaced session's teardown apart from the live one it must not touch.
-    pub fn register_grpc(&self, server_id: u64, conn: GrpcConn) -> u64 {
+    pub fn register(&self, server_id: u64, conn: Link) -> u64 {
         let link = self.next_link.fetch_add(1, Ordering::Relaxed) + 1;
-        let entry = GrpcEntry {
+        {
+            let mut connections = self.connections.entry(server_id).or_default();
+            connections.retain(|client| !client.is_closed());
+            connections.push(conn.client.clone());
+        }
+        let entry = Entry {
             link,
             client: conn.client,
             replaced: Some(conn.replaced),
         };
-        if let Some(GrpcEntry {
+        if let Some(Entry {
             replaced: Some(replaced),
             ..
-        }) = self.grpc.insert(server_id, entry)
+        }) = self.links.insert(server_id, entry)
         {
             let _ = replaced.send(());
         }
@@ -61,19 +66,13 @@ impl AgentRegistry {
         lock.lock_owned().await
     }
 
-    pub fn track_link(&self, server_id: u64, cut: LinkCut) {
-        let mut cuts = self.cuts.entry(server_id).or_default();
-        cuts.retain(|cut| !cut.is_closed());
-        cuts.push(cut);
-    }
-
-    /// Closes every tunnel of a server whose credential no longer stands, and ends its session.
+    /// Closes every connection of a server whose credential no longer stands, and ends its session.
     pub fn disconnect(&self, server_id: u64) {
-        if let Some((_, cuts)) = self.cuts.remove(&server_id) {
-            cuts.into_iter().for_each(LinkCut::sever);
+        if let Some((_, clients)) = self.connections.remove(&server_id) {
+            clients.iter().for_each(|client| client.close(CloseCode::Unauthorized));
         }
         let replaced = self
-            .grpc
+            .links
             .get_mut(&server_id)
             .and_then(|mut entry| entry.replaced.take());
         if let Some(replaced) = replaced {
@@ -82,8 +81,11 @@ impl AgentRegistry {
     }
 
     /// Removes the entry only while it still belongs to `link`; a replaced session removes nothing.
-    pub fn remove_grpc(&self, server_id: u64, link: u64) -> bool {
-        let removed = self.grpc.remove_if(&server_id, |_, entry| entry.link == link).is_some();
+    pub fn remove(&self, server_id: u64, link: u64) -> bool {
+        let removed = self
+            .links
+            .remove_if(&server_id, |_, entry| entry.link == link)
+            .is_some();
         if removed {
             self.metrics.remove(&server_id);
         }
@@ -91,12 +93,12 @@ impl AgentRegistry {
     }
 
     pub fn is_connected(&self, server_id: u64) -> bool {
-        self.grpc.contains_key(&server_id)
+        self.links.contains_key(&server_id)
     }
 
-    /// The live gRPC client for a server, if its `host_runner` is connected to this process.
-    pub fn grpc_client(&self, server_id: u64) -> Option<Client> {
-        self.grpc.get(&server_id).map(|entry| entry.client.clone())
+    /// The live client for a server, if its host is connected to this process.
+    pub fn client(&self, server_id: u64) -> Option<AgentClient> {
+        self.links.get(&server_id).map(|entry| entry.client.clone())
     }
 
     pub fn record_output_seq(&self, command_id: u64, seq: u64) {

@@ -21,18 +21,15 @@ use super::settings::{Constraint, ConstraintKey, Context, ModeKind, SwarmSetting
 use crate::jobs::deploy_log::DeployLog;
 use crate::models::{Server, Service};
 use crate::services::deploy::engine::with_postgres_data;
-use crate::services::deploy::error::DeployError;
-use crate::services::deploy::execute::{
-    detect_runtime_in, docker_login, ensure_dir, fetch_and_build, head_commit, pull_image,
-};
+use crate::services::deploy::execute::{detect_runtime_in, docker_login, fetch_and_build, head_commit, pull_image};
 use crate::services::deploy::plan::{ContainerPlan, DeployPlan, Released, SwarmPlan, SwarmRecord, container_name};
 use crate::services::deploy::registry::RegistryLogin;
 use crate::services::deploy::remove_stack_objects;
-use crate::services::deploy::retry;
 use crate::services::deploy::rollout::Swap;
 use crate::services::deploy::source::RepositoryAuth;
 use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm::{self, NodeState, PlacementTarget, SwarmNode, SwarmStatus};
+use host_tasks::{DeployError, ensure_dir, retry};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -630,7 +627,7 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
         }
         DeployPlan::Image { .. } => {
             // Pulled here too so a bad reference shows in the log before the stack is touched.
-            pull_image(&target_docker, &image, log).await?;
+            pull_image(&target.commands, &image, log).await?;
         }
         DeployPlan::Database { data_dir, .. } if data_is_here => {
             log.step(format!("Preparing data directory {data_dir} on {target_name}"))
@@ -642,7 +639,7 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
     let located;
     let (container, swarm_plan) = if let DeployPlan::Database { postgres: true, .. } = plan {
         // Pulled to read where this image keeps its data; every node gets the same image.
-        pull_image(&target_docker, &image, log).await?;
+        pull_image(&target.commands, &image, log).await?;
         located = with_postgres_data(&target_docker, container).await?;
         (&located, located.swarm.as_ref().unwrap_or(swarm_plan))
     } else {

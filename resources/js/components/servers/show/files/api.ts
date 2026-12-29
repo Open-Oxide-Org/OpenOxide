@@ -51,7 +51,7 @@ export class FileRequestError extends Error {
     }
 }
 
-async function send(url: string, method = 'GET', body?: FormData | object): Promise<Response> {
+export async function send(url: string, method = 'GET', body?: FormData | object): Promise<Response> {
     const json = body !== undefined && !(body instanceof FormData);
     let response: Response;
     try {
@@ -146,7 +146,7 @@ export const joinPath = (directory: string, name: string) => `${directory.replac
 export const parentPath = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
 export const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1) || '/';
 
-export const isFolder = (entry: FileEntry) =>
+export const isFolder = (entry: Pick<FileEntry, 'type' | 'target_type'>) =>
     entry.type === 'directory' || (entry.type === 'symlink' && entry.target_type === 'directory');
 
 export const isOpenable = (entry: FileEntry) =>

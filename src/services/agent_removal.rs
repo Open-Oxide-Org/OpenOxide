@@ -16,6 +16,8 @@ pub enum AgentCleanup {
     SkippedNoAgent,
     SkippedLocal,
     SkippedNoSshKey,
+    /// Nothing is sent to a host that is known to be down.
+    SkippedOffline,
     /// Another server record reaches the same machine and still needs the host.
     SkippedSharedHost,
     Failed(String),
@@ -28,6 +30,7 @@ impl fmt::Display for AgentCleanup {
             Self::SkippedNoAgent => f.write_str("skipped_no_agent"),
             Self::SkippedLocal => f.write_str("skipped_local"),
             Self::SkippedNoSshKey => f.write_str("skipped_no_ssh_key"),
+            Self::SkippedOffline => f.write_str("skipped_offline"),
             Self::SkippedSharedHost => f.write_str("skipped_shared_host"),
             Self::Failed(reason) => write!(f, "failed: {reason}"),
         }
@@ -41,6 +44,7 @@ impl AgentCleanup {
             Self::Uninstalled | Self::SkippedNoAgent => None,
             Self::SkippedLocal => Some("openoxide-host was kept because this is the panel's own machine.".into()),
             Self::SkippedNoSshKey => Some("openoxide-host was not removed: the server has no SSH key.".into()),
+            Self::SkippedOffline => Some("openoxide-host was not removed: the server is offline.".into()),
             Self::SkippedSharedHost => {
                 Some("openoxide-host was kept because another server record uses this machine.".into())
             }
@@ -49,13 +53,17 @@ impl AgentCleanup {
     }
 }
 
-pub async fn uninstall(server: &Server, key: laravel::Result<Option<SshKey>>) -> AgentCleanup {
-    attempt(server, key)
+pub async fn uninstall(server: &Server, reachable: bool, key: laravel::Result<Option<SshKey>>) -> AgentCleanup {
+    attempt(server, reachable, key)
         .await
         .unwrap_or_else(|error| AgentCleanup::Failed(error.to_string()))
 }
 
-async fn attempt(server: &Server, key: laravel::Result<Option<SshKey>>) -> laravel::Result<AgentCleanup> {
+async fn attempt(
+    server: &Server,
+    reachable: bool,
+    key: laravel::Result<Option<SshKey>>,
+) -> laravel::Result<AgentCleanup> {
     // The other records on this machine: the panel's own, and any at the same address.
     let others = Server::query()
         .filter(Server::id.ne(server.id))
@@ -72,6 +80,9 @@ async fn attempt(server: &Server, key: laravel::Result<Option<SshKey>>) -> larav
     }
     if server.agent_token.is_none() && server.agent_status == AgentStatus::Disconnected {
         return Ok(AgentCleanup::SkippedNoAgent);
+    }
+    if !reachable {
+        return Ok(AgentCleanup::SkippedOffline);
     }
     let Some(key) = key? else {
         return Ok(AgentCleanup::SkippedNoSshKey);

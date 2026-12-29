@@ -26,6 +26,11 @@ const KINDS: Record<Kind, { label: string; icon: typeof AppWindow }> = {
     database: { label: 'Database', icon: Database },
 };
 
+function KindIcon({ kind }: { kind: Kind }) {
+    const Icon = KINDS[kind].icon;
+    return <Icon aria-hidden className="size-3.5 shrink-0" />;
+}
+
 const KIND_FILTERS = [
     allOption<'all' | Kind>('all', 'All types'),
     iconOption<'all' | Kind>('app', KINDS.app.label, KINDS.app.icon),
@@ -126,7 +131,10 @@ export function AppsSection({ applications }: { applications: ServerApplication[
                                     mono
                                 />
                             </Td>
-                            <Td muted>{KINDS[app.kind].label}</Td>
+                            <Td muted>
+                                <KindIcon kind={app.kind} />
+                                <span className="truncate">{KINDS[app.kind].label}</span>
+                            </Td>
                             <Td>
                                 <StateDot state={app.status} />
                             </Td>

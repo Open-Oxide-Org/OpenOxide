@@ -236,6 +236,11 @@ export default function Projects({ projects, tags }: { projects: Project[]; tags
                                     ))}
                                 </Td>
                                 <Td align="right" mono muted>
+                                    {project.services_count ? (
+                                        <Layers aria-hidden className="size-3.5 shrink-0" />
+                                    ) : (
+                                        <CircleSlash aria-hidden className="size-3.5 shrink-0" />
+                                    )}
                                     {project.services_count ?? 0}
                                 </Td>
                                 <Td align="right">

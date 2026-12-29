@@ -10,7 +10,7 @@ shift || true
 
 target=$HOME/.cache/openoxide-chaos/target
 CARGO_TARGET_DIR=$target CC_x86_64_unknown_linux_musl=$PWD/scripts/musl-cc.sh \
-    cargo build -q -p host_runner --features tls --profile agent --target x86_64-unknown-linux-musl
+    cargo build -q -p host_runner --profile agent --target x86_64-unknown-linux-musl
 bin=$target/x86_64-unknown-linux-musl/agent/openoxide-host
 
 work=$(mktemp -d /tmp/oxchaos.XXXXXX)

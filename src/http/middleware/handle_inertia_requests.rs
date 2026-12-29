@@ -4,9 +4,10 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::Serialize;
 
+use crate::http::dto::deletion::{UNREACHABLE_DELETE, UnreachableDelete};
 use crate::http::handlers::notifications::unread_count;
 use crate::http::handlers::workspaces::WorkspaceSettings;
-use crate::models::{User, Workspace, WorkspaceRole};
+use crate::models::{User, Workspace, WorkspaceMember, WorkspaceRole};
 use crate::services::git::BITBUCKET_ENABLED;
 use crate::services::update::{current_version, release};
 
@@ -62,6 +63,9 @@ impl inertia::Middleware for HandleInertiaRequests {
             status => request.session().ok().and_then(|session| session.get::<String>("status")),
             // A server whose delete was refused, so the page can offer to force it.
             blockedServer => request.session().ok().and_then(|session| session.get::<u64>("blocked_server")),
+            // A delete refused because the server is unreachable, so the page can offer to force it.
+            unreachableDelete => request.session().ok()
+                .and_then(|session| session.get::<UnreachableDelete>(UNREACHABLE_DELETE)),
         })
     }
 
@@ -107,6 +111,8 @@ struct WorkspaceSummary {
 struct Workspaces {
     active: WorkspaceSummary,
     all: Vec<WorkspaceSummary>,
+    /// Dashboard events go to a resource's owner, so only a sole member sees all of them.
+    solo: bool,
 }
 
 async fn workspaces(user: &User) -> laravel::Result<Workspaces> {
@@ -115,6 +121,10 @@ async fn workspaces(user: &User) -> laravel::Result<Workspaces> {
     let starred = listed
         .iter()
         .any(|(w, _, starred)| *starred && w.id == active.workspace.id);
+    let members = WorkspaceMember::query()
+        .filter(WorkspaceMember::workspace_id.eq(active.workspace.id))
+        .count()
+        .await?;
     let all = listed
         .into_iter()
         .map(|(workspace, role, starred)| summary(workspace, role, starred))
@@ -123,6 +133,7 @@ async fn workspaces(user: &User) -> laravel::Result<Workspaces> {
     Ok(Workspaces {
         active: summary(active.workspace, active.role, starred),
         all,
+        solo: members <= 1,
     })
 }
 

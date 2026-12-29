@@ -3,7 +3,7 @@ use laravel::inertia::{self, Page, props};
 use laravel::model::{create, update};
 use laravel::prelude::*;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::tags::SaveTag;
 use crate::models::{AuditChange, Tag, TagPolicy, User, Workspace};
 
@@ -33,7 +33,7 @@ pub async fn store(Authenticated(user): Authenticated<User>, Valid(form): Valid<
     })
     .await?;
 
-    AuditRecorded::emit(&user, "tag.created", "settings", "tag", Some(&form.name), None).await;
+    AuditRecorded::on(&user, "tag.created", (AuditResource::Tag, &form.name)).await;
 
     Ok(redirect!(index).with("status", "Tag created."))
 }
@@ -56,16 +56,9 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "tag.updated",
-        "settings",
-        "tag",
-        Some(&tag.name),
-        None,
-        AuditChange::between(&before, &tag).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "tag.updated", (AuditResource::Tag, &tag.name))
+        .changes(AuditChange::between(&before, &tag).await)
+        .await;
 
     Ok(redirect!(index).with("status", "Tag updated."))
 }
@@ -75,7 +68,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, tag: Tag) -> lara
     let name = tag.name.clone();
     tag.delete().await?;
 
-    AuditRecorded::emit(&user, "tag.deleted", "settings", "tag", Some(&name), None).await;
+    AuditRecorded::on(&user, "tag.deleted", (AuditResource::Tag, &name)).await;
 
     Ok(redirect!(index).with("status", "Tag deleted."))
 }

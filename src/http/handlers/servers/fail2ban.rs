@@ -145,20 +145,9 @@ pub(super) async fn change(
         ApiError::response(status, code, refused.to_string())
     })?;
 
-    let detail = match &applied.error {
-        Some(error) => format!("{} (failed: {error})", applied.detail),
-        None => applied.detail.clone(),
-    };
-    let detail: String = detail.chars().take(500).collect();
-    AuditRecorded::emit(
-        &user,
-        action,
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(&detail),
-    )
-    .await;
+    AuditRecorded::on(&user, action, &server)
+        .outcome(applied.detail, applied.error.as_ref())
+        .await;
 
     match applied.error {
         Some(error) => Err(ApiError::response(StatusCode::BAD_GATEWAY, "fail2ban_failed", error)),

@@ -1,9 +1,8 @@
-//! The `DbStudio` RPC: host-side dispatch and the panel-side encoding of the same messages.
+//! The `DbStudio` call: host-side dispatch and the panel-side encoding of the same messages.
 
-use agent_grpc::v1;
-use agent_grpc::v1::db_studio_request::Operation;
-use agent_grpc::v1::db_studio_response::Result as Reply;
-use tonic::{Code, Status};
+use agent_proto::rpc as v1;
+use agent_proto::rpc::{DbOperation as Operation, DbStudioResult as Reply};
+use agent_proto::{Code, Status};
 
 use super::{
     DbEngine, DbTarget, SchemaItem, SchemaPage, SchemaRequest, StudioError, StudioQueryRequest, StudioQueryResult,
@@ -36,7 +35,7 @@ fn engine_from_wire(engine: v1::DbStudioEngine) -> Option<DbEngine> {
 
 fn target_from_wire(target: v1::DbStudioTarget) -> Result<DbTarget, Status> {
     Ok(DbTarget {
-        engine: engine_from_wire(target.engine()).ok_or_else(|| Status::invalid_argument("Unknown engine."))?,
+        engine: engine_from_wire(target.engine).ok_or_else(|| Status::invalid_argument("Unknown engine."))?,
         port: u16::try_from(target.port).map_err(|_| Status::invalid_argument("Invalid port."))?,
         host: target.host,
         database: target.database,
@@ -126,7 +125,7 @@ pub async fn serve(request: v1::DbStudioRequest) -> Result<v1::DbStudioResponse,
 fn request(target: &DbTarget, operation: Operation) -> v1::DbStudioRequest {
     v1::DbStudioRequest {
         target: Some(v1::DbStudioTarget {
-            engine: engine_to_wire(target.engine).into(),
+            engine: engine_to_wire(target.engine),
             host: target.host.clone(),
             port: target.port.into(),
             database: target.database.clone(),

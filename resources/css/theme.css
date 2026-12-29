@@ -443,11 +443,11 @@
     isolation: isolate;
 }
 
-.erd-canvas .react-flow__edges > svg:has([data-relation='near'], .erd-lights) {
+.erd-canvas .react-flow__edges > svg[data-raise='near'] {
     z-index: 1 !important;
 }
 
-.erd-canvas .react-flow__edges > svg:has([data-relation='focus']) {
+.erd-canvas .react-flow__edges > svg[data-raise='focus'] {
     z-index: 2 !important;
 }
 
@@ -464,8 +464,20 @@
     stroke-dasharray: calc(3 * var(--erd-px)) calc(5 * var(--erd-px));
 }
 
-.erd-wire[data-relation='dim'] :is(.erd-rest, .erd-marks > *) {
+/* What stands out is marked; everything else fades from the one attribute on the canvas. */
+.erd-canvas[data-focusing='all'] .erd-wire[data-relation='idle'] :is(.erd-rest, .erd-marks > *) {
     stroke: var(--erd-wire-dim);
+}
+
+/* The card stays opaque, so only what is on it fades. */
+.erd-canvas[data-focusing] [data-table]:not([data-emphasis]) > * {
+    opacity: 0.45;
+}
+
+/* Fading hundreds of cards and lines at once stutters: in a large schema they change in one step. */
+.erd-canvas[data-large] [data-table] > *,
+.erd-canvas[data-large] .erd-wire[data-relation='idle'] :is(.erd-rest, .erd-marks > *) {
+    transition: none;
 }
 
 .erd-wire:is([data-relation='near'], [data-relation='focus']) .erd-marks > * {
@@ -507,21 +519,9 @@
     --erd-from: 1.01;
 }
 
-/* ─ The lights: the line itself lit up, never any wider; they stand out because the line is a quiet track ─ */
+/* ─ The lights, painted on one canvas above the diagram (diagramLights.ts) ─ */
 .erd-lights {
     pointer-events: none;
-}
-
-.erd-lights stop {
-    stop-color: var(--info);
-}
-
-.erd-lights .erd-light-tip {
-    stop-color: var(--erd-light);
-}
-
-.erd-stream {
-    animation: erd-fade 400ms ease-out 280ms backwards;
 }
 
 /* ─ A new arrangement: lines draw themselves in once the cards are down ─ */

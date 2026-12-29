@@ -11,8 +11,8 @@
 - **Database:** SQLite (bundled; only compiled database driver in current builds)
 - **Network ports:**
   - `8000/tcp` — Panel HTTP UI, `/api/v1`, proxied Reverb WebSocket, and terminal WebSocket
-  - `7443/tcp` — Optional dial-out mTLS gRPC tunnel listener for managed servers behind NAT
-- **Persistent storage:** Writable volume/directory for `storage/` (SQLite DB, file logs, `agent-ca/`, `app-key`, staged agent binaries)
+  - `7443/udp` — `iroh` listener that `openoxide-host` dials (hosts fall back to the relay when it is closed)
+- **Persistent storage:** Writable volume/directory for `storage/` (SQLite DB, file logs, `private/agent-identity/`, `app-key`, staged agent binaries)
 
 ## Managed Servers
 

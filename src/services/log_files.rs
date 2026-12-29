@@ -19,6 +19,10 @@ pub enum LogKind {
     BackupRun,
     WorkflowRun,
     PackageRun,
+    Schedule,
+    ServiceBackup,
+    PanelBackup,
+    CleanupRun,
 }
 
 impl LogKind {
@@ -31,6 +35,10 @@ impl LogKind {
             Self::BackupRun => "backup-runs",
             Self::WorkflowRun => "workflow-runs",
             Self::PackageRun => "package-runs",
+            Self::Schedule => "schedules",
+            Self::ServiceBackup => "service-backups",
+            Self::PanelBackup => "panel-backups",
+            Self::CleanupRun => "cleanup-runs",
         }
     }
 
@@ -82,7 +90,9 @@ pub async fn append(log_path: &str, text: &str) -> io::Result<()> {
         fs::create_dir_all(parent).await?;
     }
     let mut handle = fs::OpenOptions::new().create(true).append(true).open(file).await?;
-    handle.write_all(text.as_bytes()).await
+    handle.write_all(text.as_bytes()).await?;
+    // Tokio writes behind; readers are told only once it is in the file.
+    handle.flush().await
 }
 
 /// The whole log; empty when there is no path or the file is gone.
@@ -108,6 +118,90 @@ pub async fn read_from(log_path: Option<&str>, from: usize) -> (String, usize) {
             .count();
         let text = String::from_utf8_lossy(&bytes[skip..]).into_owned();
         Ok::<_, io::Error>((text, (start as usize) + bytes.len()))
+    };
+    read.await.unwrap_or_default()
+}
+
+/// What a log page first loads, and the least a list row carries.
+pub const TAIL_BYTES: u64 = 16 * 1024;
+/// How much each "load older" read adds.
+pub const OLDER_BYTES: u64 = 64 * 1024;
+
+/// Which part of a log to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkAt {
+    /// The newest lines.
+    Tail,
+    /// What ends at this byte, never reaching back past `after`.
+    Before { before: u64, after: u64 },
+    /// What was written since this byte; the tail when the file grew too far past it, and an
+    /// empty piece at its end when it shrank.
+    From(u64),
+}
+
+/// A piece of a log. `start` and `offset` are the file positions of its first and past its last byte.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LogChunk {
+    pub text: String,
+    pub start: u64,
+    pub offset: u64,
+}
+
+/// The span of a `size` byte log that `at` asks for, and a position before it that is known to be
+/// a boundary.
+pub fn bounds(size: u64, at: ChunkAt) -> (u64, u64, u64) {
+    match at {
+        ChunkAt::Before { before, after } => {
+            let end = before.min(size);
+            let after = after.min(end);
+            (end.saturating_sub(OLDER_BYTES).max(after), end, after)
+        }
+        ChunkAt::From(from) if size.saturating_sub(from) <= OLDER_BYTES => (from.min(size), size, from.min(size)),
+        ChunkAt::Tail | ChunkAt::From(_) => (size.saturating_sub(TAIL_BYTES), size, 0),
+    }
+}
+
+/// The chunk in `bytes`, which begin one byte before `start` when `start` is past `floor`.
+pub fn piece(bytes: &[u8], start: u64, floor: u64) -> LogChunk {
+    let lead = u64::from(start > floor);
+    let skip = if lead == 0 {
+        0
+    } else {
+        match bytes.iter().position(|byte| *byte == b'\n') {
+            Some(newline) if newline + 1 < bytes.len() => newline + 1,
+            _ => {
+                1 + bytes
+                    .iter()
+                    .skip(1)
+                    .take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000)
+                    .count()
+            }
+        }
+    };
+    let skip = skip.min(bytes.len());
+    LogChunk {
+        text: String::from_utf8_lossy(&bytes[skip..]).into_owned(),
+        start: start - lead + skip as u64,
+        offset: start - lead + bytes.len() as u64,
+    }
+}
+
+/// A bounded piece of the log. One that starts mid-file starts on a line, unless a single line
+/// is longer than the whole piece.
+pub async fn chunk(log_path: Option<&str>, at: ChunkAt) -> LogChunk {
+    let Some(file) = log_path.and_then(resolve) else {
+        return LogChunk::default();
+    };
+    let read = async {
+        let mut handle = fs::File::open(file).await?;
+        let size = handle.metadata().await?.len();
+        let (start, end, floor) = bounds(size, at);
+        // One byte early shows whether `start` already begins a line.
+        let lead = u64::from(start > floor);
+        handle.seek(io::SeekFrom::Start(start - lead)).await?;
+        let mut bytes = Vec::new();
+        handle.take(end - start + lead).read_to_end(&mut bytes).await?;
+        Ok::<_, io::Error>(piece(&bytes, start, floor))
     };
     read.await.unwrap_or_default()
 }
@@ -155,22 +249,34 @@ pub async fn delete_all(paths: Vec<String>) {
     }
 }
 
-/// The record as JSON with its log file's text under `key`, which keeps the shape the pages
-/// had when the text lived in the table.
+/// The record as JSON with the end of its log file under `key`. When the file holds more,
+/// `{key}_start` says where the text begins, so a page can ask for what came before.
 pub async fn embed<T: Serialize>(record: &T, key: &str, log_path: Option<&str>) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or_default();
     if let Value::Object(map) = &mut value {
-        let text = read(log_path).await;
+        let tail = chunk(log_path, ChunkAt::Tail).await;
+        if tail.start > 0 {
+            map.insert(format!("{key}_start"), tail.start.into());
+        }
         map.insert(
             key.to_string(),
-            if text.is_empty() {
+            if tail.text.is_empty() {
                 Value::Null
             } else {
-                Value::String(text)
+                Value::String(tail.text)
             },
         );
     }
     value
+}
+
+/// [`embed`] over a list.
+pub async fn embed_each<T: Serialize>(records: &[T], key: &str, log_path: fn(&T) -> Option<&str>) -> Vec<Value> {
+    let mut values = Vec::with_capacity(records.len());
+    for record in records {
+        values.push(embed(record, key, log_path(record)).await);
+    }
+    values
 }
 
 /// The ids that have a log file of this kind.

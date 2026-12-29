@@ -15,15 +15,17 @@ use crate::actions::services::{
     remote_failed, stack,
 };
 pub(crate) use crate::actions::services::{ContainerOperation, operate_container};
+use crate::actions::services::{DeleteMode, DeleteRefusal};
 use crate::actions::terminal_audit::{self, TerminalTarget};
-use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope};
+use crate::events::{AuditRecorded, AuditResource, DashboardInvalidated, DashboardScope};
+use crate::http::dto::deletion::{DeleteTarget, UNREACHABLE_DELETE, UnreachableDelete};
 use crate::http::dto::deployments::ClearDeploymentsQuery;
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::git_providers::SshKeyOption;
 use crate::http::dto::servers::OpenTerminalInput;
 use crate::http::dto::services::{
     ContainerLogsQuery, ContainerLogsResponse, DeleteServiceQuery, DependencyDirection, InstallTemplate,
-    RotateWebhookResponse, ServiceDependency, ServiceSecrets, ServiceView, StoreService, UpdateService,
+    RotateWebhookResponse, ServiceDependency, ServiceSecrets, ServiceSibling, ServiceView, StoreService, UpdateService,
 };
 use crate::http::handlers::{projects, servers};
 use crate::jobs::deploy_service::{ComposePlan, compose_service_names, container_name};
@@ -181,15 +183,19 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
                 .collect(),
         ),
     };
+    let project_services = project.services().get().await?;
     // Their containers may be on any node, so the page reads their state from the tasks.
-    let cluster_services: Vec<u64> = project
-        .services()
-        .get()
-        .await?
+    let cluster_services: Vec<u64> = project_services
         .iter()
         .filter(|sibling| runs_tasks(sibling))
         .map(|sibling| sibling.id)
         .collect();
+    let mut siblings: Vec<ServiceSibling> = project_services
+        .into_iter()
+        .filter(|sibling| sibling.environment_id == service.environment_id)
+        .map(ServiceSibling::from)
+        .collect();
+    siblings.sort_by_cached_key(|sibling| sibling.name.to_lowercase());
     let takes_patches = service.takes_patches();
     let service_view = ServiceView::new(service, &servers);
     let servers = servers
@@ -224,12 +230,13 @@ pub async fn show(Authenticated(user): Authenticated<User>, service: Service) ->
             takesPatches => takes_patches,
             redirects => redirects,
             securities => securities,
-            backups => backups,
-            backupRuns => backup_runs_with_output(backup_runs).await,
+            backups => log_files::embed_each(&backups, "last_output", |b| b.log_path.as_deref()).await,
+            backupRuns => log_files::embed_each(&backup_runs, "output", |run| run.log_path.as_deref()).await,
             deployments => crate::http::handlers::deployments::with_logs(deployments).await,
-            schedules => schedules,
+            schedules => log_files::embed_each(&schedules, "last_output", |s| s.log_path.as_deref()).await,
             dependencies => dependencies,
             clusterServices => cluster_services,
+            siblings => siblings,
             studioTargets => studio_targets,
         },
     ))
@@ -446,15 +453,7 @@ pub async fn install_template(
     })
     .await?;
 
-    AuditRecorded::emit(
-        &user,
-        "service.created",
-        "deployments",
-        "service",
-        Some(&form.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "service.created", (AuditResource::Service, &form.name)).await;
 
     if form.deploy {
         let service = Service::query().with(Service::project).find_or_fail(service.id).await?;
@@ -530,16 +529,9 @@ pub async fn rotate_webhook(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "service.webhook_rotated",
-        "deployments",
-        "service",
-        Some(&service.name),
-        None,
-        AuditChange::between(&before, &service).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "service.webhook_rotated", &service)
+        .changes(AuditChange::between(&before, &service).await)
+        .await;
 
     Ok(Json(RotateWebhookResponse { token }))
 }
@@ -596,15 +588,9 @@ pub async fn clear_deployments(
         .after_commit()
         .await;
 
-    AuditRecorded::emit(
-        &user,
-        "service.deployments_cleared",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(&format!("{deleted} deleted, {skipped} active kept")),
-    )
-    .await;
+    AuditRecorded::on(&user, "service.deployments_cleared", &service)
+        .detail(&format!("{deleted} deleted, {skipped} active kept"))
+        .await;
 
     let status = match skipped {
         0 => format!("Deployment history cleared ({deleted} deleted)."),
@@ -615,7 +601,10 @@ pub async fn clear_deployments(
 
 /// The output of one member of a compose stack, looked up among the stack's own so a request cannot
 /// name any other container on the host.
-async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str) -> laravel::Result<String> {
+const LOG_TAIL: usize = 200;
+const MAX_LOG_TAIL: usize = 2000;
+
+async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str, tail: usize) -> laravel::Result<String> {
     let failed = |error| remote_failed("logs", error);
     let gone = || {
         ApiError::response(
@@ -634,7 +623,13 @@ async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str) -> l
         {
             return Err(gone());
         }
-        let out = docker.services().logs(name).tail("200").run().await.map_err(failed)?;
+        let out = docker
+            .services()
+            .logs(name)
+            .tail(tail.to_string())
+            .run()
+            .await
+            .map_err(failed)?;
         return Ok(out.stdout + &out.stderr);
     }
 
@@ -653,15 +648,13 @@ async fn member_logs(docker: &DockerCli, stack: &ComposePlan, member: &str) -> l
     if !listed.stdout.lines().any(|name| name.trim() == member) {
         return Err(gone());
     }
-    docker.container(member).logs().tail(200).output().await.map_err(failed)
-}
-
-async fn backup_runs_with_output(runs: Vec<ServiceBackupRun>) -> Vec<serde_json::Value> {
-    let mut values = Vec::with_capacity(runs.len());
-    for run in &runs {
-        values.push(log_files::embed(run, "output", run.log_path.as_deref()).await);
-    }
-    values
+    docker
+        .container(member)
+        .logs()
+        .tail(tail)
+        .output()
+        .await
+        .map_err(failed)
 }
 
 pub async fn logs(
@@ -682,9 +675,10 @@ pub(crate) async fn container_logs(
     query: &ContainerLogsQuery,
 ) -> laravel::Result<String> {
     let docker = executor.docker(CONTAINER_TIMEOUT);
+    let tail = query.tail.map_or(LOG_TAIL, |tail| tail.clamp(1, MAX_LOG_TAIL));
     if service.on_swarm() && service.kind != ServiceKind::Compose {
         let name = format!("{}_app", crate::services::deploy::swarm::stack_name(service.id as i64));
-        let logs = service_logs(&docker, &name, 200)
+        let logs = service_logs(&docker, &name, tail)
             .await
             .map_err(|error| remote_failed("service logs", error))?;
         let logs = match query.replica.as_deref().filter(|replica| !replica.is_empty()) {
@@ -697,20 +691,20 @@ pub(crate) async fn container_logs(
     let logs = if service.kind == ServiceKind::Compose {
         let stack = stack(service)?;
         if let Some(member) = &query.container {
-            let logs = member_logs(&docker, &stack, member).await?;
+            let logs = member_logs(&docker, &stack, member, tail).await?;
             return Ok(logs);
         }
         if stack.stack {
-            stack_logs(&docker, &stack.project, 200).await
+            stack_logs(&docker, &stack.project, tail).await
         } else {
             let compose = docker.compose();
             let logs = compose.logs_all().project(stack.project).file(stack.file);
-            let logs = logs.env_file(stack.env_path).no_color().tail(200);
+            let logs = logs.env_file(stack.env_path).no_color().tail(tail);
             logs.output().await.map(|out| out.stdout + &out.stderr)
         }
     } else {
         let container = docker.container(container_name(service.id));
-        container.logs().tail(200).output().await
+        container.logs().tail(tail).output().await
     }
     .map_err(|error| remote_failed("logs", error))?;
 
@@ -898,10 +892,11 @@ pub async fn terminal_open(
     terminal_audit::record(&user, server, target, error).await;
 
     match opened {
-        Ok((ticket, ws_port)) => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({ "ticket": ticket, "ws_port": ws_port })),
-        )),
+        Ok((ticket, ws_port)) => {
+            let transport = terminal::transport_of(&ticket);
+            let body = serde_json::json!({ "ticket": ticket, "ws_port": ws_port, "transport": transport });
+            Ok((StatusCode::OK, Json(body)))
+        }
         Err(err) => Err(ApiError::response(StatusCode::BAD_GATEWAY, "terminal_failed", err)),
     }
 }
@@ -916,15 +911,29 @@ pub async fn destroy(
     let project_id = service.project_id;
 
     let remove_volumes = query.remove_volumes.unwrap_or(false);
-    let warnings = match actions::services::destroy(&user, service, remove_volumes).await? {
-        Ok(warnings) => warnings,
-        Err(reason) => return Ok(Redirect::back().with("status", format!("Delete failed: {reason}"))),
+    let service_id = service.id;
+    let mode = DeleteMode::from_force(query.force.unwrap_or(false));
+    let deleted = match actions::services::destroy(&user, service, remove_volumes, mode).await? {
+        Ok(deleted) => deleted,
+        Err(refusal) => {
+            let back = Redirect::back().with("status", format!("Delete failed: {refusal}"));
+            return Ok(match refusal {
+                DeleteRefusal::HostUnreachable { .. } => back.with(
+                    UNREACHABLE_DELETE,
+                    UnreachableDelete::now(DeleteTarget::Service, service_id),
+                ),
+                _ => back,
+            });
+        }
     };
 
-    let status = if warnings.is_empty() {
+    let warnings = deleted.warnings.join("; ");
+    let status = if deleted.skipped_host.is_some() {
+        format!("Service deleted from the panel only. {warnings}")
+    } else if warnings.is_empty() {
         "Service deleted.".to_string()
     } else {
-        format!("Service deleted, but cleanup was incomplete: {}", warnings.join("; "))
+        format!("Service deleted, but cleanup was incomplete: {warnings}")
     };
     Ok(redirect!(projects::show, project_id).with("status", status))
 }

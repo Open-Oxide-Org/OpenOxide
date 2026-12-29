@@ -45,6 +45,7 @@ import {
     type ServiceMountItem,
 } from './types';
 import { DataTable, PaginationFooter, Th, Tr, Td, usePagination, CellTitle, CellIcon } from '../ui/table';
+import { useLiveUpdates } from '../../hooks/useLiveUpdates';
 
 const sourceLabel = (b: ServiceBackupItem) =>
     b.compose_service ? `${b.compose_service} (${b.db_type})` : b.volume_name;
@@ -89,11 +90,12 @@ export function BackupsTab({
     const [restoring, setRestoring] = useState<RestoreTarget | null>(null);
     const [logId, setLogId] = useState<number | null>(null);
     const running = backups.some((b) => b.last_status === 'queued' || b.last_status === 'running');
+    const live = useLiveUpdates();
     useEffect(() => {
-        if (!running) return;
+        if (!running || live) return;
         const timer = window.setInterval(() => router.reload({ only: ['backups', 'backupRuns'] }), 3000);
         return () => window.clearInterval(timer);
-    }, [running]);
+    }, [running, live]);
     const openEdit = (b: ServiceBackupItem) => {
         setEditing(b);
         setSheetOpen(true);

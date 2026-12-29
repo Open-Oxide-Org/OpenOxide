@@ -78,3 +78,43 @@ fn the_agent_installer_pins_the_same_versions() {
         assert!(installer.contains(&pin), "{pin}");
     }
 }
+
+/// The real steps against a stub `apt-get`, on a `PATH` holding nothing else.
+#[test]
+fn a_missing_package_is_installed_and_a_failed_install_fails_only_its_script() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let apt = dir.path().join("apt-get");
+    let calls = dir.path().join("calls");
+    std::fs::write(
+        &apt,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {}\ncase \" $* \" in *\" git \"*) exit 1 ;; esac\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&apt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |tool: HostTool| {
+        // The lookup also searches the system directories, where this machine's own tools are.
+        let lookup = format!("if ! command -v {} >/dev/null; then", tool.program());
+        let script = script(tool)
+            .lines()
+            .map(|line| if line.starts_with("if ! PATH=") { &lookup } else { line })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Command::new("/bin/sh")
+            .args(["-c", &format!("set -e\n{script}")])
+            .env_clear()
+            .env("PATH", dir.path())
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    assert!(run(HostTool::Unzip));
+    assert!(!run(HostTool::Git));
+    let calls = std::fs::read_to_string(calls).unwrap();
+    assert!(calls.contains("install -y unzip"), "{calls}");
+}

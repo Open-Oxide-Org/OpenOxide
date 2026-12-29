@@ -32,3 +32,12 @@ pub async fn detect_manager_strict(executor: &CommandExecutor) -> Option<Package
     os.has_command(tool).run().await.ok()?;
     Some(manager)
 }
+
+/// [`detect_manager_strict`], plus apk, which the index can be searched with but not changed.
+pub async fn detect_search_manager(executor: &CommandExecutor) -> Option<PackageManager> {
+    if let Some(manager) = detect_manager_strict(executor).await {
+        return Some(manager);
+    }
+    crate::OsCli::new(executor).has_command("apk").run().await.ok()?;
+    Some(PackageManager::Apk)
+}

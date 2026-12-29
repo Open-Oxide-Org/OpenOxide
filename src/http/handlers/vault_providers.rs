@@ -5,7 +5,7 @@ use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::vault::{SaveVaultProvider, TestVaultInput, UpdateVaultProvider};
 use crate::models::{AuditChange, User, VaultProvider, VaultProviderPolicy, Workspace};
@@ -79,13 +79,10 @@ pub async fn store(
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "vault_provider.created",
-        "settings",
-        "vault_provider",
-        Some(&form.name),
-        None,
+        (AuditResource::VaultProvider, &form.name),
     )
     .await;
 
@@ -154,15 +151,12 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         &user,
         "vault_provider.updated",
-        "settings",
-        "vault_provider",
-        Some(&vault_provider.name),
-        None,
-        AuditChange::between(&before, &vault_provider).await,
+        (AuditResource::VaultProvider, &vault_provider.name),
     )
+    .changes(AuditChange::between(&before, &vault_provider).await)
     .await;
 
     Ok(redirect!(index).with("status", "Vault provider updated."))
@@ -180,15 +174,7 @@ pub async fn destroy(
     let name = vault_provider.name.clone();
     vault_provider.delete().await?;
 
-    AuditRecorded::emit(
-        &user,
-        "vault_provider.deleted",
-        "settings",
-        "vault_provider",
-        Some(&name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "vault_provider.deleted", (AuditResource::VaultProvider, &name)).await;
 
     Ok(redirect!(index).with("status", "Vault provider deleted."))
 }

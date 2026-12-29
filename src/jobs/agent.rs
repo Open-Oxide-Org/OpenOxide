@@ -12,6 +12,7 @@ use crate::jobs::run_package_operation::resume_package_runs;
 use crate::jobs::setup_server::expire_stale_setups;
 use crate::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerStatus, SshKey};
 use crate::services::agent::{history, releases};
+use crate::services::server::host_tools;
 use crate::services::{agent, log_files, ssh_agent};
 
 const PENDING_COMMAND_TTL: u64 = 120;
@@ -20,7 +21,7 @@ const UNLEASED_COMMAND_TTL: u64 = 600;
 const UPDATING_GRACE: u64 = 180;
 const PRUNE_CHUNK: u64 = 1000;
 
-/// Upgrades `openoxide-host` over its tunnel when the host can replace itself, else reinstalls it over
+/// Upgrades `openoxide-host` over its link when the host can replace itself, else reinstalls it over
 /// SSH. Either way a build that does not dial back is rolled back.
 #[derive(Queueable)]
 pub struct UpdateAgent {
@@ -59,24 +60,69 @@ impl UpdateAgent {
         .await?;
 
         if agent::update::available(server.id).await? {
-            return agent::update::apply(&server, &release)
+            agent::update::apply(&server, &release)
                 .await
-                .map_err(laravel::Error::msg);
+                .map_err(laravel::Error::msg)?;
+        } else if !self.update_over_ssh(&mut server).await? {
+            return Ok(());
         }
-        self.update_over_ssh(&mut server).await
+        EnsureHostTools { server_id: server.id }.dispatch().await?;
+        Ok(())
     }
 
-    async fn update_over_ssh(&self, server: &mut Server) -> laravel::Result<()> {
+    /// Whether the host was reached and now has the new build.
+    async fn update_over_ssh(&self, server: &mut Server) -> laravel::Result<bool> {
         let key_id = server
             .ssh_key_id
             .ok_or_else(|| laravel::abort_with(422, "Server has no SSH key"))?;
         let key = SshKey::query().find_or_fail(key_id).await?;
 
-        let session = ssh_agent::connect(server, &key).await.map_err(laravel::Error::msg)?;
+        // An unreachable host is left alone rather than retried: the hourly reconcile asks again.
+        let session = match ssh_agent::connect(server, &key).await {
+            Ok(session) => session,
+            Err(error) => {
+                update!(server {
+                    agent_error: Some(format!("Agent update skipped: {error}"))
+                })
+                .await?;
+                return Ok(false);
+            }
+        };
         ssh_agent::install(&session, server, None)
             .await
             .map_err(laravel::Error::msg)?;
-        Ok(())
+        Ok(true)
+    }
+}
+
+/// Installs the host tools an upgraded server lacks. Whatever cannot be installed is reported on
+/// the server, and nothing already running there is touched.
+#[derive(Queueable)]
+pub struct EnsureHostTools {
+    pub server_id: u64,
+}
+
+#[job(retry_for = 1.hours(), max_errors = 2, backoff = 1.minutes(), timeout = 25.minutes())]
+impl EnsureHostTools {
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        let ensure = host_tools::ensure(self.server_id);
+        match server_leases::holding(self.server_id, 1530, ensure).await? {
+            Some(warning) => {
+                let Some(warning) = warning? else {
+                    return Ok(());
+                };
+                update!(Server::query().filter(Server::id.eq(self.server_id)) {
+                    agent_error: Some(warning),
+                    updated_at: laravel::now(),
+                })
+                .await?;
+                Ok(())
+            }
+            None => {
+                attempt.release(2.minutes());
+                Ok(())
+            }
+        }
     }
 }
 
@@ -287,10 +333,14 @@ async fn mark_down(server: &mut Server, reason: &str, ssh_reachable: bool) -> la
     })
     .await?;
 
+    alert_stale(server, reason.to_string()).await
+}
+
+/// Alerts once per outage, whichever check noticed it first.
+pub(super) async fn alert_stale(server: &mut Server, reason: String) -> laravel::Result<()> {
     if server.stale_alerted_at.is_some() {
         return Ok(());
     }
-
     update!(server {
         stale_alerted_at: Some(laravel::now())
     })
@@ -299,7 +349,7 @@ async fn mark_down(server: &mut Server, reason: &str, ssh_reachable: bool) -> la
         server_id: server.id,
         user_id: server.user_id,
         server_name: server.name.clone(),
-        reason: reason.to_string(),
+        reason,
     }
     .dispatch()
     .await;

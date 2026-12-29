@@ -10,10 +10,51 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug, Default)]
 pub struct LocalExecutor {
     non_interactive_sudo: bool,
+    contained: bool,
 }
 impl LocalExecutor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For reads served to someone else: a clean environment, output that is never traced, and
+    /// every process of a command killed when it is cancelled or its future is dropped. Covers
+    /// [`run`](Self::run) and [`run_cancelled`](Self::run_cancelled).
+    pub fn contained() -> Self {
+        Self {
+            contained: true,
+            ..Self::default()
+        }
+    }
+
+    async fn run_contained<I, S>(&self, program: &str, args: I, cancel: &CancellationToken) -> ExecResult<ExecOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.command(program, args);
+        command
+            .env_clear()
+            .env("PATH", CONTAINED_PATH)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: `setsid` is async-signal-safe and touches nothing of the parent's.
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let child = command.spawn().map_err(|source| io_command(program, source))?;
+        let mut session = SessionGuard(child.id().and_then(|pid| i32::try_from(pid).ok()));
+        tokio::select! {
+            output = child.wait_with_output() => {
+                session.0 = None;
+                checked(output.map_err(|source| io_command(program, source))?)
+            }
+            () = cancel.cancelled() => Err(ExecError::StreamCancelled),
+        }
     }
 
     /// Runs commands through `sudo -n` without making the parent process root.
@@ -61,6 +102,9 @@ impl LocalExecutor {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        if self.contained {
+            return self.run_contained(program, args, &CancellationToken::new()).await;
+        }
         let res = checked(
             self.command(program, args)
                 .output()
@@ -87,6 +131,9 @@ impl LocalExecutor {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        if self.contained {
+            return self.run_contained(program, args, cancel).await;
+        }
         let mut c = self.command(program, args);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         tracing::debug!(program, "starting local command");
@@ -227,6 +274,29 @@ impl LocalExecutor {
         Ok(status)
     }
 }
+const CONTAINED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Kills everything in a command's session, unless disarmed. A process group would not do:
+/// `timeout` moves its child into one of its own.
+struct SessionGuard(Option<i32>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let Some(session) = self.0 else { return };
+        let members: Vec<i32> = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            // SAFETY: `getsid` only reads.
+            .filter(|pid| unsafe { libc::getsid(*pid) } == session)
+            .collect();
+        for pid in members.into_iter().chain([session]) {
+            // SAFETY: signals a process of the session this guard started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
 async fn read_pipe_with_trace(
     program: String,
     stream: &'static str,

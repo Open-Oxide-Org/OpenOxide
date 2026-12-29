@@ -3,6 +3,15 @@ export const MAX_TERMINAL_TABS = 8;
 export type TerminalShell = 'bash' | 'sh';
 export type TerminalStatus = 'connecting' | 'connected' | 'closed' | 'error';
 
+/** What carries a session, as the server reports it. */
+export type TerminalTransport = 'agent' | 'ssh' | 'ssh_fallback';
+
+export const TRANSPORT_LABEL: Record<TerminalTransport, string> = {
+    agent: 'Agent',
+    ssh: 'SSH',
+    ssh_fallback: 'SSH fallback',
+};
+
 export interface TerminalTarget {
     shell: TerminalShell;
     composeService?: string;
@@ -15,6 +24,7 @@ export interface TerminalTab extends TerminalTarget {
     attempt: number;
     status: TerminalStatus;
     error: string | null;
+    transport: TerminalTransport | null;
 }
 
 export interface TerminalTabs {
@@ -32,6 +42,7 @@ const newTab = (id: number, { shell, composeService, taskId }: TerminalTarget): 
     attempt: 0,
     status: 'connecting',
     error: null,
+    transport: null,
 });
 
 export function initialTabs(target: TerminalTarget): TerminalTabs {

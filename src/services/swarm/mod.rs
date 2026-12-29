@@ -1,7 +1,7 @@
 //! Docker Swarm on a managed server: cluster status, bootstrap and node management.
 //!
 //! Every operation goes through the typed `os` docker builders over the server's transport, so a
-//! host reached by gRPC or SSH behaves the same. A server that is not in a Swarm stays a plain
+//! host reached by the agent or SSH behaves the same. A server that is not in a Swarm stays a plain
 //! standalone Docker host; nothing here is required for it to deploy.
 
 pub mod address;

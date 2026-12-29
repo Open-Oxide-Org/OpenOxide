@@ -303,7 +303,13 @@ export function ScriptSchedules({
                                 <Td>
                                     <ScheduleState enabled={item.enabled} />
                                 </Td>
-                                <Td muted>{item.last_status ? <LastRun status={item.last_status} /> : 'Never run'}</Td>
+                                <Td muted>
+                                    {item.last_status ? (
+                                        <LastRun status={item.last_status} />
+                                    ) : (
+                                        <DotLabel tone="muted">Never run</DotLabel>
+                                    )}
+                                </Td>
                                 <Td align="right">
                                     <RowMenu
                                         label={item.name}

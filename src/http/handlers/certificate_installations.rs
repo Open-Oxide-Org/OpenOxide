@@ -12,15 +12,9 @@ pub async fn store(Authenticated(user): Authenticated<User>, certificate: Certif
 
     actions::certificates::queue_install(certificate.id).await?;
     let target = serde_json::json!({ "server_id": certificate.server_id }).to_string();
-    AuditRecorded::emit(
-        &user,
-        "certificate.install_requested",
-        "infrastructure",
-        "certificate",
-        Some(&certificate.name),
-        Some(&target),
-    )
-    .await;
+    AuditRecorded::on(&user, "certificate.install_requested", &certificate)
+        .detail(&target)
+        .await;
 
     Ok(Redirect::back().with("status", "Certificate installation queued."))
 }

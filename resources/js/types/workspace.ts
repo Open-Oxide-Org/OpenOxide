@@ -40,6 +40,8 @@ export interface WorkspaceSettingsData {
 }
 
 export interface SharedWorkspaces {
+    /** The viewer is the workspace's only member. */
+    solo: boolean;
     active: WorkspaceSummary;
     all: WorkspaceSummary[];
 }

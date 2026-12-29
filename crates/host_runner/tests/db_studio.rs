@@ -364,10 +364,10 @@ fn another_database_is_selected_only_by_a_plain_name() {
 
 #[test]
 fn a_schema_page_carries_the_databases_and_an_older_agent_sends_none() {
-    use agent_grpc::v1;
+    use agent_proto::rpc::{DbSchemaPage, DbStudioResponse, DbStudioResult};
 
-    let reply = |databases: Vec<String>| v1::DbStudioResponse {
-        result: Some(v1::db_studio_response::Result::Schema(v1::DbSchemaPage {
+    let reply = |databases: Vec<String>| DbStudioResponse {
+        result: Some(DbStudioResult::Schema(DbSchemaPage {
             database: Some("app_db".into()),
             databases,
             ..Default::default()

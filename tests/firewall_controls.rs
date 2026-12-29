@@ -240,22 +240,17 @@ async fn an_admin_adds_a_rule_and_it_is_audited(app: Application) -> laravel::Re
 }
 
 #[laravel::test]
-async fn a_change_that_would_lock_ssh_out_sends_no_command(app: Application) -> laravel::Result<()> {
+async fn a_deny_over_a_protected_port_sends_no_command(app: Application) -> laravel::Result<()> {
     let owner = User::factory().create().await?;
     let server = live_server(&owner).await?;
     let path = format!("/servers/{}/firewall", server.id);
-
-    let request = app.put(&path).acting_as(&owner).json(json!({ "enabled": true }));
-    let (response, scripts) = on_host(&server, STOPPED, async { request.await }).await;
-    response.assert_status(409).assert_json_path("code", "ssh_not_allowed");
-    assert!(changes(&scripts).is_empty(), "{scripts:?}");
 
     let request = app
         .post(format!("{path}/rules"))
         .acting_as(&owner)
         .json(json!({ "action": "deny", "port": 1, "port_end": 65535, "protocol": "tcp" }));
     let (response, scripts) = on_host(&server, RUNNING, async { request.await }).await;
-    response.assert_status(409).assert_json_path("code", "ssh_not_allowed");
+    response.assert_status(409).assert_json_path("code", "protected_port");
     assert!(changes(&scripts).is_empty(), "{scripts:?}");
     assert!(audit_actions().await?.is_empty());
 
@@ -291,7 +286,7 @@ async fn enabling_opens_ssh_arms_a_rollback_and_disarms_it(app: Application) -> 
         audit_actions().await?,
         [(
             "server.firewall_enabled".to_string(),
-            Some("firewall enabled, allow 22/tcp from any".to_string())
+            Some("firewall enabled, allow 22/tcp from any, allow 7443/udp from any".to_string())
         )]
     );
 
@@ -367,7 +362,7 @@ async fn deleting_goes_by_the_rule_itself_and_refuses_a_stale_one(app: Applicati
 
     let request = app.delete(format!("{base}/rules/{}", fingerprint(0))).acting_as(&owner);
     let (response, scripts) = on_host(&server, RUNNING, async { request.await }).await;
-    response.assert_status(409).assert_json_path("code", "ssh_not_allowed");
+    response.assert_status(409).assert_json_path("code", "protected_port");
     assert!(changes(&scripts).is_empty());
 
     let request = app
@@ -455,6 +450,130 @@ async fn a_stopped_firewalld_is_shown_inactive_and_opens_ssh_offline_before_star
     let position = |needle: &str| scripts.iter().position(|script| script.contains(needle)).unwrap();
     assert!(position("firewall-offline-cmd --zone=public --add-port=22/tcp") < position("systemd-run"));
     assert!(position("systemd-run") < position("systemctl --now enable firewalld"));
+
+    Ok(())
+}
+
+/// Enables ufw with no flag asked for and returns what the host was sent.
+async fn enable_as_swarm_node(app: &Application, server: &Server, owner: &User) -> Vec<String> {
+    let request = app
+        .put(format!("/servers/{}/firewall", server.id))
+        .acting_as(owner)
+        .json(json!({ "enabled": true }));
+    let (response, scripts) = on_host(server, STOPPED, async { request.await }).await;
+    response.assert_ok();
+    scripts
+}
+
+async fn swarm_server(owner: &User, role: &str, host: &str, node: &str) -> laravel::Result<Server> {
+    let mut server = live_server(owner).await?;
+    update!(server {
+        host: host,
+        swarm_state: Some("active"),
+        swarm_role: Some(role),
+        swarm_node_id: Some(node),
+        swarm_cluster_id: Some("cluster-1"),
+    })
+    .await?;
+    Ok(server)
+}
+
+#[laravel::test]
+async fn a_swarm_of_one_opens_no_cluster_ports(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let server = swarm_server(&owner, "manager", "203.0.113.9", "a").await?;
+
+    let scripts = enable_as_swarm_node(&app, &server, &owner).await;
+
+    for port in ["2377", "7946", "4789"] {
+        assert!(
+            !scripts.iter().any(|script| script.contains(port)),
+            "{port}: {scripts:?}"
+        );
+    }
+    for rule in [
+        "allow 22/tcp comment SSH",
+        "allow 7443/udp comment OpenOxide agent (iroh UDP)",
+    ] {
+        assert!(
+            scripts.iter().any(|script| script.contains(rule)),
+            "{rule}: {scripts:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_swarm_node_opens_cluster_ports_to_its_peers_only(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let manager = swarm_server(&owner, "manager", "203.0.113.9", "a").await?;
+    let worker = swarm_server(&owner, "worker", "203.0.113.10", "b").await?;
+    let peer_rules = |peer: &str, port: &str, protocol: &str, comment: &str| {
+        format!("allow proto {protocol} from {peer} to any port {port} comment {comment}")
+    };
+    let shared = [
+        ("7946", "tcp", "Docker Swarm discovery"),
+        ("7946", "udp", "Docker Swarm discovery"),
+        ("4789", "udp", "Docker Swarm overlay (VXLAN)"),
+    ];
+
+    for (server, peer) in [(&manager, "203.0.113.10"), (&worker, "203.0.113.9")] {
+        let scripts = enable_as_swarm_node(&app, server, &owner).await;
+        let enabled = scripts
+            .iter()
+            .position(|script| script.contains("ufw --force enable"))
+            .unwrap();
+        let opened = |rule: &str| scripts[..enabled].iter().any(|script| script.contains(rule));
+
+        for (port, protocol, comment) in shared {
+            assert!(
+                opened(&peer_rules(peer, port, protocol, comment)),
+                "{port}: {scripts:?}"
+            );
+        }
+        let management = peer_rules(peer, "2377", "tcp", "Docker Swarm management");
+        assert_eq!(opened(&management), server.id == manager.id, "{scripts:?}");
+        assert!(!scripts.iter().any(|script| {
+            ["allow 2377", "allow 7946", "allow 4789"]
+                .iter()
+                .any(|open| script.contains(open))
+        }));
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_firewall_is_not_enabled_past_a_node_with_no_known_address(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let worker = swarm_server(&owner, "worker", "203.0.113.10", "b").await?;
+
+    let request = app
+        .put(format!("/servers/{}/firewall", worker.id))
+        .acting_as(&owner)
+        .json(json!({ "enabled": true }));
+    let (response, scripts) = on_host(&worker, STOPPED, async { request.await }).await;
+
+    response
+        .assert_status(409)
+        .assert_json_path("code", "firewall_unavailable");
+    assert!(changes(&scripts).is_empty(), "{scripts:?}");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_report_marks_protected_rules(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let server = live_server(&owner).await?;
+
+    let request = app.get(format!("/servers/{}/firewall", server.id)).acting_as(&owner);
+    let (response, _) = on_host(&server, RUNNING, async { request.await }).await;
+    response
+        .assert_ok()
+        .assert_json_path("report.rules.0.protected", true)
+        .assert_json_path("report.rules.1.protected", false);
 
     Ok(())
 }

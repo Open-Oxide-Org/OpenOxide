@@ -1,7 +1,7 @@
 //! Restart count and start time come from `GET /containers/{id}/json`, which is asked at most
 //! once a minute per container; state and health follow the cheaper container list.
 
-use super::{docker, exec::Policy};
+use super::docker;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -46,19 +46,12 @@ pub struct InfoCache {
 impl InfoCache {
     /// What the list says about `container`, completed by its cached inspection. A failed
     /// inspection is retried on the next call.
-    pub fn details(
-        &self,
-        policy: &Policy,
-        socket: &str,
-        container: &Container,
-        deadline: Instant,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Details {
+    pub async fn details(&self, socket: &str, container: &Container, deadline: Instant) -> Details {
         let mut details = container.details();
         let cached = self.entries().get(&container.id).cloned();
         let inspected = match cached {
             Some((at, inspected)) if at.elapsed() < REFRESH_EVERY => Some(inspected),
-            stale => match docker::inspect::<Inspected>(policy, socket, container, deadline, cancelled) {
+            stale => match docker::inspect::<Inspected>(socket, container, deadline).await {
                 Ok(inspected) => {
                     let mut entries = self.entries();
                     entries.retain(|_, (at, _)| at.elapsed() < FORGET_AFTER);

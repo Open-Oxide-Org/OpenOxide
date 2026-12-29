@@ -26,7 +26,10 @@ import { deploymentTone, formatDuration, formatWhen, fullDate, TONE_STYLE } from
 import { revealScrollbar } from '../lib/revealScrollbar';
 import { cn } from '../lib/utils';
 import { shownStatus } from '../lib/servers';
-import type { AgentStatus } from '../types/agent';
+import { runsOnCluster, useLiveContainers } from '../components/shared/liveContainers';
+import { useLiveServerMetrics } from '../hooks/useLiveServerMetrics';
+import { useLiveUpdates } from '../hooks/useLiveUpdates';
+import type { AgentMetrics, AgentStatus } from '../types/agent';
 
 interface OverviewServer {
     id: number;
@@ -51,6 +54,9 @@ interface OverviewProject {
 interface OverviewService extends ServiceIconSource {
     id: number;
     project_id: number;
+    server_id: number | null;
+    deploy_mode: string;
+    compose_type: string | null;
     name: string;
     status: 'idle' | 'building' | 'running' | 'failed' | 'stopped';
     server_status: OverviewServer['status'] | null;
@@ -87,7 +93,10 @@ interface Props {
     activity: Activity;
 }
 
-/** How often the live figures are read again. */
+/** A pushed reading joins the chart this often, as recorded history does. */
+const SAMPLE_EVERY_MS = 60_000;
+const HISTORY_POINTS = 60;
+/** How often the live figures are read again while nothing pushes them. */
 const POLL_MS = 15_000;
 const LIVE_PROPS = ['servers', 'services', 'selectedServer', 'history'];
 const LISTED_PROJECTS = 3;
@@ -572,20 +581,90 @@ function Timeline({ deployments }: { deployments: OverviewDeployment[] }) {
     );
 }
 
+/** Traffic rates between two readings; none where a counter was not read or has restarted. */
+function trafficRates(previous: MetricSample | undefined, next: MetricSample) {
+    const seconds = previous ? (Date.parse(next.recorded_at) - Date.parse(previous.recorded_at)) / 1000 : 0;
+    const rate = (before = 0, after = 0) =>
+        seconds > 0 && before > 0 && after >= before ? (after - before) / seconds : undefined;
+    return { net_rx_rate: rate(previous?.net_rx, next.net_rx), net_tx_rate: rate(previous?.net_tx, next.net_tx) };
+}
+
+/** The recorded last hour, extended with what the server has pushed since. */
+function useExtendedHistory(serverId: number | null, history: MetricSample[], metrics: AgentMetrics | null) {
+    const [pushed, setPushed] = useState<{ serverId: number | null; samples: MetricSample[] }>({
+        serverId,
+        samples: [],
+    });
+    useEffect(() => {
+        if (!metrics) return;
+        setPushed((previous) => {
+            const samples = previous.serverId === serverId ? previous.samples : [];
+            const last = samples.at(-1) ?? history.at(-1);
+            if (last && Date.now() - Date.parse(last.recorded_at) < SAMPLE_EVERY_MS) return previous;
+            const sample = { ...metrics, recorded_at: new Date().toISOString() };
+            return {
+                serverId,
+                samples: [...samples.slice(1 - HISTORY_POINTS), { ...sample, ...trafficRates(last, sample) }],
+            };
+        });
+    }, [serverId, history, metrics]);
+
+    const newest = history.length ? Date.parse(history[history.length - 1].recorded_at) : 0;
+    const added = pushed.serverId === serverId ? pushed.samples : [];
+    return [...history, ...added.filter((sample) => Date.parse(sample.recorded_at) > newest)].slice(-HISTORY_POINTS);
+}
+
 export default function Overview({
     servers: listed,
     selectedServer,
-    history,
+    history: recorded,
     projects,
-    services,
+    services: listedServices,
     environmentCount,
     deployments,
     activity,
 }: Props) {
     const workspace = usePage<WorkspaceSharedProps>().props.auth.workspaces.active;
-    usePoll(POLL_MS, { only: LIVE_PROPS });
+    const live = useLiveUpdates();
+    const { start, stop } = usePoll(POLL_MS, { only: LIVE_PROPS }, { autoStart: false });
+    useEffect(() => {
+        if (!live) start();
+        return stop;
+    }, [live, start, stop]);
 
-    const servers = listed.map((server) => ({ ...server, status: shownStatus(server) }));
+    const { metricsFor, feeds: metricFeeds } = useLiveServerMetrics(
+        listed.map((server) => server.id),
+        { statusProp: 'servers' },
+    );
+    const {
+        containersFor,
+        usageFor,
+        feeds: containerFeeds,
+    } = useLiveContainers(
+        // An offline server pushes nothing, so watching it would only fall back to asking it.
+        listedServices.map((service) => (service.server_status === 'offline' ? null : service.server_id)),
+        listedServices.filter(runsOnCluster).map((service) => service.id),
+    );
+    const history = useExtendedHistory(selectedServer, recorded, metricsFor(selectedServer));
+    const servers = listed.map((server) => {
+        const metrics = metricsFor(server.id);
+        return {
+            ...server,
+            status: shownStatus(server),
+            ...(metrics && {
+                cpu_percent: metrics.cpu_percent,
+                mem_used: metrics.mem_used,
+                mem_total: metrics.mem_total,
+                disk_percent: percentOf(metrics.disk_used, metrics.disk_total) ?? server.disk_percent,
+            }),
+        };
+    });
+    const services = listedServices.map((service) => {
+        // Once its containers report, no usage means none is running, not that the last figure holds.
+        if (!containersFor(service)) return service;
+        const usage = usageFor(service);
+        return { ...service, cpu_percent: usage?.cpu_percent ?? null, mem_used: usage?.mem_used ?? null };
+    });
     const offline = servers.filter((server) => server.status === 'offline');
     const online = servers.filter((server) => server.status === 'online').length;
     const failed = services.filter((service) => service.status === 'failed');
@@ -618,6 +697,8 @@ export default function Overview({
     return (
         <>
             <Head title="Overview" />
+            {metricFeeds}
+            {containerFeeds}
             <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto">
                 <header className="flex shrink-0 flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
                     <div className="min-w-0">

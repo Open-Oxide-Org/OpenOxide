@@ -1,4 +1,4 @@
-//! The gRPC host has no shell: tools must arrive as a program, arguments and stdin.
+//! The agent host has no shell: tools must arrive as a program, arguments and stdin.
 use async_trait::async_trait;
 use oxos::OsCli;
 use oxos::exec::{AgentCommandRequest, AgentExecutor, AgentTransport, CommandExecutor, ExecResult, ExecStreamEvent};

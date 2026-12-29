@@ -3,8 +3,9 @@
 
 use std::collections::HashSet;
 
+use crate::models::server_cleanup::ServerCleanupRun;
 use crate::models::{
-    AgentCommand, Deployment, Schedule, ScheduleRunRecord, ServerPackageRun, ServerSetup, ServiceBackup,
+    AgentCommand, Deployment, PanelBackup, Schedule, ScheduleRunRecord, ServerPackageRun, ServerSetup, ServiceBackup,
     ServiceBackupRun, WorkflowRun,
 };
 use crate::services::log_files::{self, LogKind};
@@ -39,10 +40,12 @@ pub async fn service(service_id: u64) -> laravel::Result<Vec<String>> {
 
 pub async fn schedule_runs(schedule_ids: Vec<u64>) -> laravel::Result<Vec<String>> {
     let rows = ScheduleRunRecord::query()
-        .filter(ScheduleRunRecord::schedule_id.is_in(schedule_ids))
+        .filter(ScheduleRunRecord::schedule_id.is_in(schedule_ids.clone()))
         .get()
         .await?;
-    Ok(rows.into_iter().filter_map(|row| row.log_path).collect())
+    // A schedule's own last output goes with its runs.
+    let own = schedule_ids.into_iter().map(|id| LogKind::Schedule.path(id));
+    Ok(rows.into_iter().filter_map(|row| row.log_path).chain(own).collect())
 }
 
 pub async fn workflow_runs(workflow_ids: Vec<u64>) -> laravel::Result<Vec<String>> {
@@ -55,10 +58,11 @@ pub async fn workflow_runs(workflow_ids: Vec<u64>) -> laravel::Result<Vec<String
 
 pub async fn backup_runs(backup_ids: Vec<u64>) -> laravel::Result<Vec<String>> {
     let rows = ServiceBackupRun::query()
-        .filter(ServiceBackupRun::service_backup_id.is_in(backup_ids))
+        .filter(ServiceBackupRun::service_backup_id.is_in(backup_ids.clone()))
         .get()
         .await?;
-    Ok(rows.into_iter().filter_map(|row| row.log_path).collect())
+    let own = backup_ids.into_iter().map(|id| LogKind::ServiceBackup.path(id));
+    Ok(rows.into_iter().filter_map(|row| row.log_path).chain(own).collect())
 }
 
 pub async fn server(server_id: u64) -> laravel::Result<Vec<String>> {
@@ -90,6 +94,14 @@ pub async fn server(server_id: u64) -> laravel::Result<Vec<String>> {
         .get()
         .await?;
     paths.extend(schedule_runs(schedules.iter().map(|schedule| schedule.id).collect()).await?);
+    paths.extend(
+        ServerCleanupRun::query()
+            .filter(ServerCleanupRun::server_id.eq(server_id))
+            .get()
+            .await?
+            .into_iter()
+            .filter_map(|row| row.log_path),
+    );
     Ok(paths)
 }
 
@@ -100,6 +112,46 @@ pub async fn remove(paths: Vec<String>) {
 
 /// Removes files whose row no longer exists (a user, project or other cascade took it).
 pub async fn sweep_orphans() -> laravel::Result<()> {
+    sweep(LogKind::Schedule, async |ids| {
+        Ok(Schedule::query()
+            .filter(Schedule::id.is_in(ids))
+            .get()
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect())
+    })
+    .await?;
+    sweep(LogKind::ServiceBackup, async |ids| {
+        Ok(ServiceBackup::query()
+            .filter(ServiceBackup::id.is_in(ids))
+            .get()
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect())
+    })
+    .await?;
+    sweep(LogKind::PanelBackup, async |ids| {
+        Ok(PanelBackup::query()
+            .filter(PanelBackup::id.is_in(ids))
+            .get()
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect())
+    })
+    .await?;
+    sweep(LogKind::CleanupRun, async |ids| {
+        Ok(ServerCleanupRun::query()
+            .filter(ServerCleanupRun::id.is_in(ids))
+            .get()
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect())
+    })
+    .await?;
     sweep(LogKind::Deployment, async |ids| {
         Ok(Deployment::query()
             .filter(Deployment::id.is_in(ids))

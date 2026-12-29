@@ -22,15 +22,7 @@ pub async fn store(
     };
     let workflow = actions::workflows::create_from_export(&user, export).await?;
 
-    AuditRecorded::emit(
-        &user,
-        "workflow.created",
-        "deployments",
-        "workflow",
-        Some(&workflow.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "workflow.created", &workflow).await;
 
     Ok(redirect!(workflows::show, workflow.id).with("status", "Workflow created from template."))
 }

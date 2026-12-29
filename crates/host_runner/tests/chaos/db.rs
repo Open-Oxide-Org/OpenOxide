@@ -1,7 +1,7 @@
 use crate::fake_db::{self, FakeDb, Mode};
 use crate::fake_docker::FakeDocker;
 use crate::harness::*;
-use agent_grpc::v1::DbMetricsStatus;
+use agent_proto::rpc::DbMetricsStatus;
 use host_runner::db_metrics::{Database, Poller};
 use host_runner::db_studio::{self, DbEngine, DbTarget, StudioQueryRequest};
 use std::sync::atomic::Ordering;
@@ -154,22 +154,20 @@ fn s6_result_bomb() {
     scenario(async {
         let daemon = Daemon::start(Options::default()).await;
         let server = fake_db::redis(Mode::Bomb(300 << 20)).await;
-        let mut client = daemon.client().await;
-        let request = agent_grpc::v1::DbStudioRequest {
-            target: Some(agent_grpc::v1::DbStudioTarget {
-                engine: agent_grpc::v1::DbStudioEngine::Redis.into(),
+        let client = daemon.client().await;
+        let request = agent_proto::rpc::DbStudioRequest {
+            target: Some(agent_proto::rpc::DbStudioTarget {
+                engine: agent_proto::rpc::DbStudioEngine::Redis,
                 host: "127.0.0.1".into(),
                 port: server.port.into(),
                 ..Default::default()
             }),
-            operation: Some(agent_grpc::v1::db_studio_request::Operation::Query(
-                agent_grpc::v1::DbQuery {
-                    query: "GET big".into(),
-                    read_only: true,
-                    timeout_secs: 20,
-                    ..Default::default()
-                },
-            )),
+            operation: Some(agent_proto::rpc::DbOperation::Query(agent_proto::rpc::DbQuery {
+                query: "GET big".into(),
+                read_only: true,
+                timeout_secs: 20,
+                ..Default::default()
+            })),
         };
         let result = client.db_studio(request).await;
         let v = daemon.vitals();
@@ -283,22 +281,14 @@ fn s1b_hung_inspects_hide_no_database() {
             .lock()
             .unwrap()
             .extend((0..3).map(|i| format!("c{i:05}")));
-        let policy = host_runner::capabilities::exec::Policy {
-            unix_sockets: vec![SOCKET.into()],
-            ..Default::default()
-        };
         let listed: Vec<wasm_monitor::docker_stats::Container> = serde_json::from_value(serde_json::Value::Array(
             (0..8)
                 .map(|i| serde_json::json!({"Id": format!("c{i:05}"), "Names": [format!("/openoxide-svc-{i}")]}))
                 .collect(),
         ))
         .unwrap();
-        let found = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            host_runner::db_metrics::discovery::discover(&policy, SOCKET, &listed, deadline)
-        })
-        .await
-        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let found = host_runner::db_metrics::discovery::discover(SOCKET, &listed, deadline).await;
         note(
             "S1b",
             format!("3 hung inspects before 5 healthy: {} databases found", found.len()),
@@ -374,24 +364,22 @@ fn s4_scram_bomb() {
         let mut daemon = Daemon::start(Options::default()).await;
         let (port, server) = scram_bomb().await;
         let probe = Probe::start(&daemon).await;
-        let mut client = daemon.client().await;
-        let request = agent_grpc::v1::DbStudioRequest {
-            target: Some(agent_grpc::v1::DbStudioTarget {
-                engine: agent_grpc::v1::DbStudioEngine::Mongodb.into(),
+        let client = daemon.client().await;
+        let request = agent_proto::rpc::DbStudioRequest {
+            target: Some(agent_proto::rpc::DbStudioTarget {
+                engine: agent_proto::rpc::DbStudioEngine::Mongodb,
                 host: "127.0.0.1".into(),
                 port: port.into(),
                 user: Some("root".into()),
                 password: Some("p".into()),
                 ..Default::default()
             }),
-            operation: Some(agent_grpc::v1::db_studio_request::Operation::Query(
-                agent_grpc::v1::DbQuery {
-                    query: r#"{"ping":1}"#.into(),
-                    read_only: true,
-                    timeout_secs: 2,
-                    ..Default::default()
-                },
-            )),
+            operation: Some(agent_proto::rpc::DbOperation::Query(agent_proto::rpc::DbQuery {
+                query: r#"{"ping":1}"#.into(),
+                read_only: true,
+                timeout_secs: 2,
+                ..Default::default()
+            })),
         };
         let started = Instant::now();
         let result = tokio::time::timeout(Duration::from_secs(10), client.db_studio(request)).await;

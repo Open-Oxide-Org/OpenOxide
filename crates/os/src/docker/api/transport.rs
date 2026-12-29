@@ -10,6 +10,17 @@ use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use tokio::sync::{OnceCell, mpsc};
 
+const MAX_BOUNDED_HEAD_BYTES: usize = 32 * 1024;
+
+/// A reply read by [`DockerApi::get_bounded`].
+#[derive(Debug)]
+pub struct DockerReply {
+    pub status: u16,
+    pub body: Vec<u8>,
+    /// The daemon had more to say than the limit allowed.
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct DockerApi {
     socket: DockerSocket,
@@ -139,6 +150,52 @@ impl DockerApi {
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, DockerError> {
         crate::docker::decode(self.request("GET", path, None).await?)
+    }
+
+    /// `GET`s the unversioned `path`, keeping at most `limit` body bytes, whatever the status.
+    ///
+    /// The connection is driven by the returned future, so dropping it (a timeout or a caller that
+    /// went away) closes the socket.
+    pub async fn get_bounded(&self, path: &str, limit: usize) -> Result<DockerReply, DockerError> {
+        let failed = |e: hyper::Error| DockerError::Docker(e.to_string());
+        let stream = self.socket.connect().await?;
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(MAX_BOUNDED_HEAD_BYTES)
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(failed)?;
+        let request = Request::get(path)
+            .header("Host", "docker")
+            .header("Connection", "close")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .map_err(|e| DockerError::Docker(e.to_string()))?;
+        let read = async {
+            let response = sender.send_request(request).await.map_err(failed)?;
+            let status = response.status().as_u16();
+            let mut incoming = response.into_body();
+            let (mut body, mut truncated) = (Vec::new(), false);
+            while !truncated && let Some(frame) = incoming.frame().await {
+                if let Ok(data) = frame.map_err(failed)?.into_data() {
+                    let room = limit - body.len();
+                    truncated = data.len() > room;
+                    body.extend_from_slice(&data[..data.len().min(room)]);
+                }
+            }
+            Ok(DockerReply {
+                status,
+                body,
+                truncated,
+            })
+        };
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            result = &mut read => result,
+            closed = connection => {
+                closed.map_err(failed)?;
+                read.await
+            }
+        }
     }
 
     /// `POST`s `body` and takes over the connection, as `exec` start and container attach do.

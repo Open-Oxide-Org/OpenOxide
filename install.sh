@@ -32,7 +32,7 @@
 #              `openoxide` systemd service (needs systemd, curl, tar; root or sudo). Sets up the local "Host" the
 #              same way, with the key in <dir>/storage/app/local-ssh and the panel on 127.0.0.1.
 #   OPENOXIDE_INSTALL_MODE=swarm|docker|binary also selects the mode.
-# Options via environment: PORT (8000), TUNNEL_PORT (7443, docker), OPENOXIDE_HOST (address the panel is reached on),
+# Options via environment: PORT (8000), TUNNEL_PORT (7443/udp, docker and swarm: hosts dial it), OPENOXIDE_HOST (address the panel is reached on),
 #   OPENOXIDE_VERSION (latest), OPENOXIDE_DIR (/opt/openoxide for binary; ~/openoxide, or the running install, for
 #   docker outside a checkout), OPENOXIDE_IMAGE. Set ones are saved in .env, so later re-runs keep them.
 # With `curl ... | bash` put them after the pipe: `curl ... | PORT=9000 bash`.
@@ -279,7 +279,7 @@ access_summary() {
     if [ -n "$lan_ip" ] && [ "$lan_ip" != "$host" ]; then
         printf '    %-21s%s%s%s\n' "On the same network" "$c_link" "$(url_of "$lan_ip" "$2")" "$c_off"
     fi
-    printf '\n    %sNot loading? Open TCP %s in the firewall / cloud security group (also %s for remote hosts, 80 and 443 for app domains).%s\n' \
+    printf '\n    %sNot loading? Open TCP %s in the firewall / cloud security group (also UDP %s for remote hosts, TCP 80 and 443 for app domains).%s\n' \
         "$c_dim" "$2" "$3" "$c_off"
 }
 
@@ -295,6 +295,77 @@ trap '[ -n "$err_cmd" ] || { err_line=$LINENO; err_cmd=$BASH_COMMAND; }' ERR
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required: $2"; }
 random() { openssl rand -hex "$1" 2>/dev/null || head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
+# Run privileged commands directly as root, through sudo otherwise.
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"
+    else need sudo "run as root or install sudo"; sudo "$@"; fi
+}
+
+in_container() { [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }
+
+os_id() { sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d "\"'"; }
+
+# get.docker.com rejects several distros the panel otherwise supports.
+install_engine() {
+    local pm=dnf
+    command -v dnf >/dev/null 2>&1 || pm=yum
+    case "$(os_id)" in
+        rocky|almalinux|ol)
+            as_root "$pm" install -y dnf-plugins-core \
+                && as_root "$pm" config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo \
+                && as_root "$pm" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin ;;
+        amzn|opencloudos) as_root "$pm" install -y docker ;;
+        alpine) as_root apk add --no-cache docker docker-cli-compose docker-cli-buildx && { as_root rc-update add docker default || true; } ;;
+        arch|archarm|manjaro) as_root pacman -S --noconfirm docker docker-compose docker-buildx ;;
+        opensuse*|sles) as_root zypper --non-interactive install docker docker-compose docker-buildx ;;
+        *) need curl "install curl"; echo "Downloading the Docker install script (get.docker.com)"; curl -fsSL https://get.docker.com | as_root sh ;;
+    esac
+}
+
+# Amazon Linux and OpenCloudOS package Docker without the Compose plugin.
+install_compose_plugin() {
+    case "$(os_id)" in amzn|opencloudos) ;; *) return 0 ;; esac
+    ! "${docker_cmd[@]}" compose version >/dev/null 2>&1 || return 0
+    need curl "install curl"
+    local bin=/usr/local/lib/docker/cli-plugins/docker-compose
+    echo "Downloading the docker compose plugin"
+    as_root mkdir -p "${bin%/*}" \
+        && as_root curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o "$bin.new" \
+        && as_root chmod 755 "$bin.new" && as_root mv "$bin.new" "$bin" \
+        || die "could not install the docker compose plugin: https://docs.docker.com/compose/install/linux/"
+}
+
+ensure_docker() {
+    [ "$(uname -s)" = Linux ] || command -v docker >/dev/null 2>&1 || die "install Docker Desktop first: https://docs.docker.com/get-docker/"
+    if ! command -v docker >/dev/null 2>&1; then
+        ! in_container || die "this is a container; run the installer on the host (VM or server) itself"
+        echo "Docker not found, installing it..."
+        install_engine || die "Docker installation failed: https://docs.docker.com/engine/install/"
+    fi
+    if ! docker info >/dev/null 2>&1 && ! as_root docker info >/dev/null 2>&1; then
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            as_root systemctl enable --now docker 3>&- 4>&- || true
+        else
+            as_root service docker start 3>&- 4>&- || true
+        fi
+        for _ in $(seq 1 15); do as_root docker info >/dev/null 2>&1 && break; sleep 1; done
+    fi
+    # Without access to the socket (not root, not in the docker group) fall back to sudo for every docker call.
+    if docker info >/dev/null 2>&1; then docker_cmd=(docker)
+    elif as_root docker info >/dev/null 2>&1; then docker_cmd=(sudo docker)
+    else die "cannot reach the Docker daemon (is it running?)"; fi
+    if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
+        warn "Docker from snap is not supported for server setup; replace it with Docker Engine (snap remove docker)."
+    fi
+    install_compose_plugin
+    "${docker_cmd[@]}" compose version || die "the docker compose plugin is missing: https://docs.docker.com/compose/install/linux/"
+    # Non-root users: join the docker group for future shells (this run keeps using sudo docker).
+    if [ "$(id -u)" -ne 0 ] && [ "${docker_cmd[0]}" = sudo ] && getent group docker >/dev/null 2>&1 && [[ " $(id -nG) " != *" docker "* ]]; then
+        as_root usermod -aG docker "${USER:-$(id -un)}" \
+            && note "Added ${USER:-$(id -un)} to the docker group (takes effect on next login)." || true
+    fi
+}
+
 # Keep in step with `HostTool` in crates/platform/src/utils/setup/tools.rs.
 nixpacks_version=1.41.0
 railpack_version=0.15.4
@@ -308,26 +379,53 @@ download_tool() {
         || warn "could not install $2; the panel installs it when a command needs it"
 }
 
+# The first package manager this machine has.
+package_manager() {
+    local pm
+    for pm in apt-get dnf yum apk zypper pacman; do
+        ! command -v "$pm" >/dev/null 2>&1 || { printf '%s\n' "$pm"; return 0; }
+    done
+    return 1
+}
+
+# The package that provides program "$2" under package manager "$1".
+package_of() {
+    case "$2:$1" in
+        ssh:apt-get|ssh:apk) echo openssh-client ;;
+        ssh:pacman) echo openssh ;;
+        ssh:*) echo openssh-clients ;;
+        ss:dnf|ss:yum) echo iproute ;;
+        ss:*) echo iproute2 ;;
+        *) echo "$2" ;;
+    esac
+}
+
+pm_install() {
+    case "$1" in
+        apt-get) $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$2" ;;
+        apk) $sudo apk add --no-cache "$2" ;;
+        zypper) $sudo zypper --non-interactive install "$2" ;;
+        pacman) $sudo pacman -S --noconfirm --needed "$2" ;;
+        *) $sudo "$1" install -y "$2" ;;
+    esac
+}
+
 # Installs whatever the host agent runs that this machine lacks. A failure here does not stop enrollment.
 install_host_tools() {
-    local tool package pm="" missing=()
-    for tool in git ssh openssl tar unzip rclone; do
-        command -v "$tool" >/dev/null 2>&1 && continue
-        package="$tool"
-        [ "$tool" != ssh ] || { command -v apt-get >/dev/null 2>&1 && package=openssh-client || package=openssh-clients; }
-        missing+=("$package")
+    local tool package pm missing=()
+    for tool in curl git ssh openssl tar gzip unzip ss rclone; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
     if [ "${#missing[@]}" -gt 0 ]; then
-        if command -v apt-get >/dev/null 2>&1; then
-            pm="env DEBIAN_FRONTEND=noninteractive apt-get"
-            $sudo $pm update || true
-        elif command -v dnf >/dev/null 2>&1; then pm=dnf
-        fi
-        for package in "${missing[@]}"; do
-            if [ -z "$pm" ]; then warn "install $package yourself"; continue; fi
+        pm="$(package_manager)" || pm=""
+        [ "$pm" != apt-get ] || $sudo apt-get update || true
+        for tool in "${missing[@]}"; do
+            if [ -z "$pm" ]; then warn "no supported package manager; install $tool yourself"; continue; fi
+            package="$(package_of "$pm" "$tool")"
+            [ "$tool" != curl ] || pm_install "$pm" ca-certificates || true
             # RHEL and its rebuilds only carry rclone in EPEL.
-            $sudo $pm install -y "$package" \
-                || { [ "$package" = rclone ] && $sudo $pm install -y epel-release && $sudo $pm install -y rclone; } \
+            pm_install "$pm" "$package" \
+                || { [ "$tool" = rclone ] && pm_install "$pm" epel-release && pm_install "$pm" rclone; } \
                 || warn "could not install $package"
         done
     fi
@@ -339,11 +437,17 @@ install_host_tools() {
     download_tool "$github/buildpacks/pack/releases/download/v$pack_version/pack-v$pack_version-linux$suffix.tgz" pack
 }
 
+# Deployments need Docker Engine with the Compose plugin. Run apart, so a failure does not stop enrollment.
+install_agent_docker() {
+    local docker_cmd=()
+    (ensure_docker) || warn "Docker could not be set up; install Docker Engine with the Compose plugin: https://docs.docker.com/engine/install/"
+}
+
 # Enrolls this machine as a server of an existing panel. DESTDIR stages the files under another root
 # and leaves systemd alone, for packaging and tests.
 install_agent() {
     local dest="${DESTDIR:-}" sudo="" arch
-    step_total=6
+    step_total=7
     [ -z "$dest" ] || step_total=4
     step "Checking system requirements"
     [ "$(uname -s)" = Linux ] || die "the host agent supports Linux only"
@@ -354,7 +458,7 @@ install_agent() {
     case "$panel_url" in
         https://*|http://127.0.0.1:*|http://localhost:*) ;;
         http://*) [ "${OPENOXIDE_ALLOW_INSECURE_ENROLL:-0}" = 1 ] \
-            || die "refusing to enroll over plain http (the reply carries a private key); use https or set OPENOXIDE_ALLOW_INSECURE_ENROLL=1" ;;
+            || die "refusing to enroll over plain http (the join token and the panel identity could be swapped in transit); use https or set OPENOXIDE_ALLOW_INSECURE_ENROLL=1" ;;
         *) die "usage: install.sh --agent https://panel.example.com" ;;
     esac
     case "$(uname -m)" in
@@ -369,46 +473,60 @@ install_agent() {
     step_done "$(system_summary)"
     [ -z "$sudo" ] || prime_sudo
 
-    step "Enrolling with the panel"
+    step "Downloading openoxide-host"
     local tmp; tmp="$(mktemp -d)"
     tmp_dir="$tmp"
     umask 077
-    echo "Enrolling with $panel_url"
     # The token travels on stdin so it never shows in the process list.
-    printf '{"token":"%s","arch":"%s"}' "$OPENOXIDE_JOIN_TOKEN" "$arch" \
+    printf 'header = "Authorization: Bearer %s"\n' "$OPENOXIDE_JOIN_TOKEN" \
+        | curl -fsS -K - "$panel_url/api/v1/agent/binary?arch=$arch" -o "$tmp/openoxide-host" \
+        || die "could not download openoxide-host: the join token may be expired or already used; create a new one in the panel"
+    $sudo mkdir -p "$dest/usr/local/bin" "$dest/etc/openoxide" "$dest/etc/systemd/system" \
+        "$dest/var/lib/openoxide" "$dest/opt/openoxide"
+    # Staged beside the old binary, which keeps running until enrollment succeeds; /tmp may be noexec.
+    $sudo install -m 755 "$tmp/openoxide-host" "$dest/usr/local/bin/openoxide-host.new"
+    step_done
+
+    step "Enrolling with the panel"
+    echo "Enrolling with $panel_url"
+    # The private key stays on this machine; only its public id is sent.
+    local endpoint_id
+    endpoint_id="$($sudo env OPENOXIDE_DATA_DIR="$dest/var/lib/openoxide" "$dest/usr/local/bin/openoxide-host.new" identity)" \
+        || die "openoxide-host could not create its identity"
+    case "$endpoint_id" in ""|*[!A-Za-z0-9]*) die "openoxide-host printed an unexpected identity" ;; esac
+    printf '{"token":"%s","arch":"%s","endpoint_id":"%s"}' "$OPENOXIDE_JOIN_TOKEN" "$arch" "$endpoint_id" \
         | curl -fsS -H 'Content-Type: application/json' -H 'Accept: application/json' --data-binary @- \
             "$panel_url/api/v1/agent/enroll" -o "$tmp/bundle" \
         || die "enrollment failed: the token may be expired or already used; create a new one in the panel"
     bundle_value() { sed -n "s/^$1=//p" "$tmp/bundle"; }
     local part
-    for part in ENV UNIT CA CERT KEY; do bundle_value "$part" | base64 -d > "$tmp/$part"; done
+    for part in ENV UNIT; do bundle_value "$part" | base64 -d > "$tmp/$part"; done
     [ -s "$tmp/ENV" ] && [ -s "$tmp/UNIT" ] || die "the panel sent an incomplete reply"
-    step_done "$panel_url"
-
-    step "Downloading openoxide-host"
-    printf 'header = "Authorization: Bearer %s"\n' "$(bundle_value AGENT_TOKEN)" \
-        | curl -fsS -K - "$panel_url/api/v1/agent/binary?arch=$arch" -o "$tmp/openoxide-host" \
-        || die "could not download openoxide-host; create a new join token and retry"
-    echo "$(bundle_value SHA256)  $tmp/openoxide-host" | sha256sum -c - >/dev/null || die "sha256 verification failed"
-    step_done "sha256 verified"
+    verified() { echo "$(bundle_value SHA256)  $tmp/openoxide-host" | sha256sum -c - >/dev/null 2>&1; }
+    if ! verified; then
+        # Enrolling can publish a newer build than the one downloaded before it.
+        printf 'header = "Authorization: Bearer %s"\n' "$(bundle_value AGENT_TOKEN)" \
+            | curl -fsS -K - "$panel_url/api/v1/agent/binary?arch=$arch" -o "$tmp/openoxide-host" \
+            || die "could not download openoxide-host; create a new join token and retry"
+        verified || die "sha256 verification failed"
+        $sudo install -m 755 "$tmp/openoxide-host" "$dest/usr/local/bin/openoxide-host.new"
+    fi
+    step_done "$panel_url, sha256 verified"
 
     if [ -z "$dest" ]; then
+        step "Installing Docker"
+        install_agent_docker
+        step_done
         step "Installing host tools"
         install_host_tools
         step_done
     fi
 
     step "Installing openoxide-host"
-    $sudo mkdir -p "$dest/usr/local/bin" "$dest/etc/openoxide/certs" "$dest/etc/systemd/system" \
-        "$dest/var/lib/openoxide" "$dest/opt/openoxide"
     $sudo install -m 600 "$tmp/ENV" "$dest/etc/openoxide/agent.env"
-    if [ -s "$tmp/CERT" ]; then
-        $sudo install -m 644 "$tmp/CA" "$dest/etc/openoxide/certs/ca.crt"
-        $sudo install -m 600 "$tmp/CERT" "$dest/etc/openoxide/certs/agent.crt"
-        $sudo install -m 600 "$tmp/KEY" "$dest/etc/openoxide/certs/agent.key"
-    fi
+    # Certificates from installs that used mTLS.
+    $sudo rm -rf "$dest/etc/openoxide/certs"
     $sudo install -m 644 "$tmp/UNIT" "$dest/etc/systemd/system/openoxide-host.service"
-    $sudo install -m 755 "$tmp/openoxide-host" "$dest/usr/local/bin/openoxide-host.new"
     $sudo mv -f "$dest/usr/local/bin/openoxide-host.new" "$dest/usr/local/bin/openoxide-host"
     step_done "${dest:+staged under $dest}"
     if [ -z "$dest" ]; then
@@ -541,76 +659,6 @@ apply_address() {
     env_set "$file" PORT "$port"
 }
 
-# Run privileged commands directly as root, through sudo otherwise.
-as_root() {
-    if [ "$(id -u)" -eq 0 ]; then "$@"
-    else need sudo "run as root or install sudo"; sudo "$@"; fi
-}
-
-in_container() { [ -f /.dockerenv ] || [ -f /run/.containerenv ]; }
-
-os_id() { sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d "\"'"; }
-
-# get.docker.com rejects several distros the panel otherwise supports.
-install_engine() {
-    local pm=dnf
-    command -v dnf >/dev/null 2>&1 || pm=yum
-    case "$(os_id)" in
-        rocky|almalinux|ol)
-            as_root "$pm" install -y dnf-plugins-core \
-                && as_root "$pm" config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo \
-                && as_root "$pm" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin ;;
-        amzn|opencloudos) as_root "$pm" install -y docker ;;
-        alpine) as_root apk add --no-cache docker docker-cli-compose && { as_root rc-update add docker default || true; } ;;
-        arch|archarm|manjaro) as_root pacman -S --noconfirm docker docker-compose ;;
-        *) need curl "install curl"; echo "Downloading the Docker install script (get.docker.com)"; curl -fsSL https://get.docker.com | as_root sh ;;
-    esac
-}
-
-# Amazon Linux and OpenCloudOS package Docker without the Compose plugin.
-install_compose_plugin() {
-    case "$(os_id)" in amzn|opencloudos) ;; *) return 0 ;; esac
-    ! "${docker_cmd[@]}" compose version >/dev/null 2>&1 || return 0
-    need curl "install curl"
-    local bin=/usr/local/lib/docker/cli-plugins/docker-compose
-    echo "Downloading the docker compose plugin"
-    as_root mkdir -p "${bin%/*}" \
-        && as_root curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o "$bin.new" \
-        && as_root chmod 755 "$bin.new" && as_root mv "$bin.new" "$bin" \
-        || die "could not install the docker compose plugin: https://docs.docker.com/compose/install/linux/"
-}
-
-ensure_docker() {
-    [ "$(uname -s)" = Linux ] || command -v docker >/dev/null 2>&1 || die "install Docker Desktop first: https://docs.docker.com/get-docker/"
-    if ! command -v docker >/dev/null 2>&1; then
-        ! in_container || die "this is a container; run the installer on the host (VM or server) itself"
-        echo "Docker not found, installing it..."
-        install_engine || die "Docker installation failed: https://docs.docker.com/engine/install/"
-    fi
-    if ! docker info >/dev/null 2>&1 && ! as_root docker info >/dev/null 2>&1; then
-        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-            as_root systemctl enable --now docker 3>&- 4>&- || true
-        else
-            as_root service docker start 3>&- 4>&- || true
-        fi
-        for _ in $(seq 1 15); do as_root docker info >/dev/null 2>&1 && break; sleep 1; done
-    fi
-    # Without access to the socket (not root, not in the docker group) fall back to sudo for every docker call.
-    if docker info >/dev/null 2>&1; then docker_cmd=(docker)
-    elif as_root docker info >/dev/null 2>&1; then docker_cmd=(sudo docker)
-    else die "cannot reach the Docker daemon (is it running?)"; fi
-    if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
-        warn "Docker from snap is not supported for server setup; replace it with Docker Engine (snap remove docker)."
-    fi
-    install_compose_plugin
-    "${docker_cmd[@]}" compose version || die "the docker compose plugin is missing: https://docs.docker.com/compose/install/linux/"
-    # Non-root users: join the docker group for future shells (this run keeps using sudo docker).
-    if [ "$(id -u)" -ne 0 ] && [ "${docker_cmd[0]}" = sudo ] && getent group docker >/dev/null 2>&1 && [[ " $(id -nG) " != *" docker "* ]]; then
-        as_root usermod -aG docker "${USER:-$(id -un)}" \
-            && note "Added ${USER:-$(id -un)} to the docker group (takes effect on next login)." || true
-    fi
-}
-
 docker_step() {
     local found=" already installed"
     command -v docker >/dev/null 2>&1 || found=" installed"
@@ -622,6 +670,11 @@ docker_step() {
 port_in_use() {
     # No `grep -q`: with pipefail its early exit can turn a match into a failed pipeline.
     if command -v ss >/dev/null 2>&1; then ss -tln 2>/dev/null | awk '{print $4}' | grep -E "[:.]$1\$" >/dev/null
+    else return 1; fi
+}
+
+udp_port_in_use() {
+    if command -v ss >/dev/null 2>&1; then ss -uln 2>/dev/null | awk '{print $4}' | grep -E "[:.]$1\$" >/dev/null
     else return 1; fi
 }
 
@@ -947,7 +1000,9 @@ install_docker() {
     # Checked before anything is saved; a port our own panel already publishes is fine.
     local p
     for p in "$port" "$tunnel"; do
-        if port_in_use "$p" && [ -z "$("${d[@]}" ps -q --filter label=com.docker.compose.project=openoxide --filter "publish=$p")" ]; then
+        local in_use=port_in_use
+        [ "$p" != "$tunnel" ] || in_use=udp_port_in_use
+        if "$in_use" "$p" && [ -z "$("${d[@]}" ps -q --filter label=com.docker.compose.project=openoxide --filter "publish=$p")" ]; then
             die "port $p is already in use; free it or set PORT=... (web) / TUNNEL_PORT=... (host tunnel)"
         fi
     done
@@ -1262,19 +1317,19 @@ install_binary() {
     local port="${PORT:-$(env_get "$envfile" PORT)}"
     port="${port:-8000}"
     local listen
-    listen="$(env_get "$envfile" OPENOXIDE_TUNNEL_LISTEN)"
+    listen="$(env_get "$envfile" OPENOXIDE_IROH_BIND)"
+    # Installs from the gRPC tunnel keep their port, now over UDP.
+    [ -n "$listen" ] || listen="$(env_get "$envfile" OPENOXIDE_TUNNEL_LISTEN)"
     local existing=1
     $sudo test -f "$dir/.env" || { existing=0; listen=0.0.0.0:7443; }
 
     $sudo systemctl stop openoxide 2>/dev/null || true
     # With our service stopped, any listener left belongs to something else.
     local p
-    for p in "$port" "${listen##*:}"; do
-        if [ -n "$p" ] && port_in_use "$p"; then
-            $sudo systemctl start openoxide 2>/dev/null || true
-            die "port $p is already in use (a Docker install, or another service); free it or set PORT=..."
-        fi
-    done
+    if port_in_use "$port" || { [ -n "$listen" ] && udp_port_in_use "${listen##*:}"; }; then
+        $sudo systemctl start openoxide 2>/dev/null || true
+        die "port $port or UDP ${listen##*:} is already in use (a Docker install, or another service); free it or set PORT=..."
+    fi
     $sudo mkdir -p "$dir"
     # Replace code and assets; keep .env and storage/ (database, certificate authority, keys).
     for item in openoxide-laravel public resources database VERSION .env.example; do
@@ -1317,11 +1372,16 @@ REVERB_SCHEME=http
 REVERB_SERVER_HOST=127.0.0.1
 REVERB_SERVER_PORT=8080
 REVERB_INTERNAL_URL=http://127.0.0.1:8080
-OPENOXIDE_TUNNEL_LISTEN=0.0.0.0:7443
+OPENOXIDE_IROH_BIND=0.0.0.0:7443
 ENV
         echo "Created $dir/.env (APP_URL=$(url_of "$host" "$port"))."
     fi
     $sudo cat "$dir/.env" > "$envfile"
+    if [ "$existing" = 1 ]; then
+        [ -z "$listen" ] || env_set "$envfile" OPENOXIDE_IROH_BIND "$listen"
+        local legacy
+        for legacy in LISTEN PORT PUBLIC WS; do env_set "$envfile" "OPENOXIDE_TUNNEL_$legacy"; done
+    fi
     if [ "$existing" = 1 ] && [ -n "${PORT:-}${OPENOXIDE_HOST:-}" ]; then
         apply_address "$envfile" "$port"
         env_set "$envfile" SERVER_PORT "$port"

@@ -3,15 +3,24 @@ name = "platform"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Backups, server setup, Traefik, git providers, AI clients and mTLS for OpenOxide"
+description = "Backups, server setup, Traefik, git providers, AI clients for OpenOxide"
+
+[features]
+default = ["full"]
+# What only the panel needs. `openoxide-host` builds without it, for backups and host setup alone.
+full = ["os/ssh", "dep:chrono", "dep:jsonwebtoken", "dep:reqwest", "dep:rig-core"]
 
 [dependencies]
-os = { package = "oxos", path = "../os" }
-chrono = { version = "0.4.45", features = ["serde"] }
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
-rcgen = { version = "0.13", default-features = false, features = ["pem", "ring", "x509-parser"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "query", "form", "rustls-no-provider"] }
-rig-core = { version = "0.41.0", default-features = false, features = ["derive", "reqwest"] }
+os = { package = "oxos", path = "../os", default-features = false }
+chrono = { version = "0.4.45", features = ["serde"], optional = true }
+jsonwebtoken = { version = "10", optional = true, default-features = false, features = ["rust_crypto", "use_pem"] }
+reqwest = { version = "0.13.4", optional = true, default-features = false, features = [
+    "json",
+    "query",
+    "form",
+    "rustls-no-provider",
+] }
+rig-core = { version = "0.41.0", optional = true, default-features = false, features = ["derive", "reqwest"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

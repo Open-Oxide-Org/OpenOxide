@@ -1,36 +1,37 @@
 //! The one place that decides how the panel talks to a server.
 //!
-//! A live `host_runner` (gRPC) carries every operation unless the server is pinned to SSH; any
+//! A live `openoxide-host` carries every operation unless the server is pinned to SSH; any
 //! other state falls back to SSH (`oxos` + `russh`) unless the server is pinned to the agent.
 //! Deployments, the proxy and the browser terminal all go through [`ServerExecutor`].
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_grpc::client::Client;
-use agent_grpc::v1::{
+use agent_proto::message::Capability;
+use agent_proto::rpc::{
     AttachExecRequest, CancelExecRequest, ExecTaskOutput, ExecTaskOutputKind, ExecTaskRequest, FileUploadHeader,
-    FileUploadMessage, RunScriptRequest, ShellMessage, ShellOpen, ShellResize, file_upload_message, shell_message,
+    RunScriptRequest, RunTaskRequest, ShellMessage, ShellOpen, TerminalEnv,
 };
-use agent_grpc::{Code, MAX_CHUNK_BYTES, Status, v1};
+use agent_proto::{AgentClient, Code, Status, Streaming};
 use async_trait::async_trait;
 use laravel::context::Context;
 use laravel::model::{create, update};
 use os::docker::handles::containers::{ExecEvent, ExecInput};
 use os::docker::{DockerApi, DockerCli, DockerSocket};
+use os::env::locale::DEFAULT_LOCALE;
+use os::env::terminal::ColorVar;
 use os::exec::{
     AgentCommandRequest, AgentExecutor, AgentTransport, CommandExecutor, ExecError, ExecResult, ExecStreamEvent,
 };
 use os::ssh::{RusshSession, RusshTerminal, execute_russh_cmd_stream};
 use platform::utils::setup::HostTool;
 use tokio::sync::{Mutex, OnceCell, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::config::timeouts::Timeouts;
 use crate::models::{AgentCommand, AgentCommandStatus, Server, ServerTransport, SshKey};
 use crate::services::agent::commands::CommandKind;
 use crate::services::agent::session::{MAX_OUTPUT_BYTES, split_truncated};
-use crate::services::agent::{self, AgentRegistry, grpc::shell_join};
+use crate::services::agent::{self, AgentRegistry, link::shell_join};
 use crate::services::{log_files, server, ssh, ssh_agent};
 
 const POLL_EVERY: Duration = Duration::from_millis(200);
@@ -42,6 +43,8 @@ pub const REATTACH_GRACE: Duration = Duration::from_secs(600);
 const REATTACH_EVERY: Duration = Duration::from_millis(300);
 /// What a command fails with on a host that predates `RunScript`.
 pub const SCRIPTS_UNSUPPORTED: &str = "This agent cannot run scripts; update it.";
+/// What a task fails with on a host that predates `RunTask`.
+pub const TASKS_UNSUPPORTED: &str = "This agent cannot run tasks; update it.";
 const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 const NO_KEY: &str = "Agent is offline and the server has no SSH key attached for fallback.";
 
@@ -52,7 +55,7 @@ fn deploy_command_secs() -> u32 {
 /// Which transport an operation uses for a server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
-    Grpc,
+    Agent,
     Ssh,
 }
 
@@ -60,7 +63,7 @@ pub enum Route {
 pub fn route_for(transport: ServerTransport, agent_live: bool) -> Result<Route, String> {
     match (transport, agent_live) {
         (ServerTransport::Ssh, _) => Ok(Route::Ssh),
-        (_, true) => Ok(Route::Grpc),
+        (_, true) => Ok(Route::Agent),
         (ServerTransport::Agent, false) => Err("Agent is not connected.".to_string()),
         (ServerTransport::Auto, false) => Ok(Route::Ssh),
     }
@@ -78,10 +81,6 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn stdout_text(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
-    }
-
     /// Stdout on success, otherwise the failure detail the caller can show.
     pub fn into_success(self) -> Result<String, String> {
         if self.code == 0 {
@@ -166,17 +165,40 @@ impl ServerExecutor {
             timeout_seconds: u32::try_from(timeout.as_secs().max(1)).unwrap_or(u32::MAX),
         };
         match self.route {
-            Route::Grpc => self.grpc_exec(request, output).await.map_err(|e| e.to_string()),
+            Route::Agent => self.agent_exec(request, output).await.map_err(|e| e.to_string()),
             Route::Ssh => self.ssh_exec(request, output).await,
+        }
+    }
+
+    /// Hands a `host_tasks` task to the agent once; its events arrive as stdout lines. A host that
+    /// predates the call or the task answers [`TASKS_UNSUPPORTED`], having started nothing.
+    pub async fn run_task(
+        &self,
+        task: String,
+        command_id: String,
+        timeout_seconds: u32,
+        output: mpsc::Sender<ExecStreamEvent>,
+    ) -> ExecResult<i32> {
+        match self.agent_client().await {
+            Some(client) => {
+                let request = RunTaskRequest {
+                    stdin: task.into_bytes(),
+                    timeout_seconds,
+                    command_id,
+                    detach: true,
+                };
+                run_over_link(self.server.id, client, Start::Task(request), output).await
+            }
+            None => exec_over_mailbox(self.server.id, CommandKind::Task { task }, timeout_seconds, output).await,
         }
     }
 
     /// Writes `bytes` to `destination` on the server (the host only accepts its upload roots).
     pub async fn upload(&self, destination: &str, bytes: Vec<u8>) -> Result<(), String> {
-        if self.route == Route::Grpc
-            && let Some(mut client) = self.grpc_client().await
+        if self.route == Route::Agent
+            && let Some(client) = self.agent_client().await
         {
-            return upload_over_grpc(&mut client, self.server.id, destination, bytes).await;
+            return upload_over_link(&client, destination, bytes).await;
         }
         // No link in this process (queue worker) or SSH route: `tee` streams the bytes either way.
         let output = self
@@ -213,15 +235,15 @@ impl ServerExecutor {
             Some(name @ ("bash" | "sh" | "ash" | "zsh")) => Some(name),
             _ => None,
         };
-        if self.route == Route::Grpc
-            && let Some(client) = self.grpc_client().await
+        if self.route == Route::Agent
+            && let Some(client) = self.agent_client().await
         {
-            match open_grpc_shell(client, self.server.id, container, cols, rows, shell).await {
+            match open_agent_shell(client, container, cols, rows, shell).await {
                 Ok(open) => return Ok(open),
                 Err(error) if self.server.transport == ServerTransport::Agent => return Err(error),
-                Err(error) => tracing::info!(server = self.server.id, %error, "gRPC shell unavailable; using SSH"),
+                Err(error) => tracing::info!(server = self.server.id, %error, "Agent shell unavailable; using SSH"),
             }
-        } else if self.server.transport == ServerTransport::Agent && self.route == Route::Grpc {
+        } else if self.server.transport == ServerTransport::Agent && self.route == Route::Agent {
             return Err("The host link is not held by this process; retry in a moment.".into());
         }
 
@@ -301,7 +323,7 @@ impl ServerExecutor {
     /// An `os` command executor for deployments, backed by the same route.
     pub async fn command_executor(&self) -> Result<CommandExecutor, String> {
         match self.route {
-            Route::Grpc => Ok(self.transport_executor(deploy_command_secs())),
+            Route::Agent => Ok(self.transport_executor(deploy_command_secs())),
             Route::Ssh => self.ssh_command_executor().await,
         }
     }
@@ -323,6 +345,14 @@ impl ServerExecutor {
             return self.ssh_command_executor().await;
         }
         let executor = self.over_agent(deploy_command_secs(), true);
+        // Only a host without the flag (too old, shells off, or linked elsewhere) is asked.
+        if self
+            .agent_client()
+            .await
+            .is_some_and(|client| client.has(Capability::Script))
+        {
+            return Ok(executor);
+        }
         match executor.run("true", std::iter::empty::<&str>()).await {
             Ok(_) => Ok(executor),
             Err(error) if error.to_string().contains(SCRIPTS_UNSUPPORTED) => self.ssh_command_executor().await,
@@ -336,7 +366,7 @@ impl ServerExecutor {
     /// [`script_executor`](Self::script_executor) that never goes through the mailbox, for work
     /// whose bytes must arrive whole and stay out of the panel's logs.
     pub async fn direct_script_executor(&self) -> Result<CommandExecutor, String> {
-        if self.route == Route::Grpc && self.grpc_client().await.is_none() {
+        if self.route == Route::Agent && self.agent_client().await.is_none() {
             return Err("The agent link is not ready in this process. Try again in a moment.".into());
         }
         self.script_executor().await
@@ -356,7 +386,7 @@ impl ServerExecutor {
         CommandExecutor::Agent(AgentExecutor::new(transport).with_timeout_seconds(timeout_seconds))
     }
 
-    /// An `os` command executor over SSH, for work the gRPC host does not allow.
+    /// An `os` command executor over SSH, for work the agent host does not allow.
     pub async fn ssh_command_executor(&self) -> Result<CommandExecutor, String> {
         if self.server.transport == ServerTransport::Agent {
             return Err("This operation runs over SSH. Change the server's transport from agent-only.".into());
@@ -369,10 +399,25 @@ impl ServerExecutor {
         })
     }
 
+    /// One typed call answered by the host itself, without a shell. `None` when there is no link
+    /// in this process or the host predates the call, so the caller takes its own fallback.
+    pub async fn typed<T, F>(&self, call: impl FnOnce(AgentClient) -> F) -> Option<Result<T, Status>>
+    where
+        F: Future<Output = Result<T, Status>>,
+    {
+        if self.route != Route::Agent {
+            return None;
+        }
+        match call(self.agent_client().await?).await {
+            Err(status) if status.code() == Code::Unimplemented => None,
+            reply => Some(reply),
+        }
+    }
+
     /// The host link, when this process is the one holding it.
-    pub async fn grpc_client(&self) -> Option<Client> {
+    pub async fn agent_client(&self) -> Option<AgentClient> {
         let registry = laravel::resolve::<AgentRegistry>().await.ok()?;
-        registry.grpc_client(self.server.id)
+        registry.client(self.server.id)
     }
 
     async fn ssh_credentials(&self) -> Result<(Server, SshKey), String> {
@@ -426,7 +471,7 @@ impl ServerExecutor {
     ///
     /// A host without the tool refuses before starting anything, so it is installed and the command
     /// sent once more.
-    async fn grpc_exec(&self, request: AgentCommandRequest, output: mpsc::Sender<ExecStreamEvent>) -> ExecResult<i32> {
+    async fn agent_exec(&self, request: AgentCommandRequest, output: mpsc::Sender<ExecStreamEvent>) -> ExecResult<i32> {
         let error = match self.send_exec(request.clone(), output.clone()).await {
             Err(error) => error,
             done => return done,
@@ -446,7 +491,7 @@ impl ServerExecutor {
     }
 
     async fn send_exec(&self, request: AgentCommandRequest, output: mpsc::Sender<ExecStreamEvent>) -> ExecResult<i32> {
-        match self.grpc_client().await {
+        match self.agent_client().await {
             Some(client) => {
                 let task = ExecTaskRequest {
                     command: shell_join(&request.program, &request.args),
@@ -456,7 +501,7 @@ impl ServerExecutor {
                     detach: true,
                     ..Default::default()
                 };
-                run_over_grpc(self.server.id, client, Start::Exec(task), output).await
+                run_over_link(self.server.id, client, Start::Exec(task), output).await
             }
             None => {
                 exec_over_mailbox(
@@ -470,13 +515,13 @@ impl ServerExecutor {
         }
     }
 
-    async fn grpc_script(
+    async fn agent_script(
         &self,
         request: AgentCommandRequest,
         output: mpsc::Sender<ExecStreamEvent>,
     ) -> ExecResult<i32> {
         let script = shell_join(&request.program, &request.args);
-        match self.grpc_client().await {
+        match self.agent_client().await {
             Some(client) => {
                 let task = RunScriptRequest {
                     script,
@@ -485,7 +530,7 @@ impl ServerExecutor {
                     command_id: laravel::str::random(32),
                     detach: true,
                 };
-                run_over_grpc(self.server.id, client, Start::Script(task), output).await
+                run_over_link(self.server.id, client, Start::Script(task), output).await
             }
             None => {
                 let kind = CommandKind::Script {
@@ -521,11 +566,12 @@ fn mailbox_stdin(stdin: Vec<u8>) -> ExecResult<Option<String>> {
     })
 }
 
-// ---- gRPC ------------------------------------------------------------------------------------
+// ---- agent -------------------------------------------------------------------------------------
 
 enum Start {
     Exec(ExecTaskRequest),
     Script(RunScriptRequest),
+    Task(RunTaskRequest),
 }
 
 impl Start {
@@ -533,6 +579,7 @@ impl Start {
         match self {
             Self::Exec(task) => &task.command_id,
             Self::Script(task) => &task.command_id,
+            Self::Task(task) => &task.command_id,
         }
     }
 
@@ -540,6 +587,7 @@ impl Start {
         match self {
             Self::Exec(task) => task.timeout_seconds,
             Self::Script(task) => task.timeout_seconds,
+            Self::Task(task) => task.timeout_seconds,
         }
     }
 }
@@ -554,9 +602,9 @@ pub fn is_link_error(status: &Status) -> bool {
 
 /// Starts a detached command and follows it to its end, rejoining it when the link drops.
 /// Dropping the future kills the command.
-async fn run_over_grpc(
+async fn run_over_link(
     server_id: u64,
-    mut client: Client,
+    client: AgentClient,
     start: Start,
     output: mpsc::Sender<ExecStreamEvent>,
 ) -> ExecResult<i32> {
@@ -569,7 +617,7 @@ async fn run_over_grpc(
             context,
             armed: true,
         });
-        let result = follow(server_id, &mut client, start, &command_id, &output).await;
+        let result = follow(server_id, &client, start, &command_id, &output).await;
         if let Some(guard) = &mut abandoned {
             guard.armed = false;
         }
@@ -584,23 +632,28 @@ async fn run_over_grpc(
 
 async fn follow(
     server_id: u64,
-    client: &mut Client,
+    client: &AgentClient,
     start: Start,
     command_id: &str,
     output: &mpsc::Sender<ExecStreamEvent>,
 ) -> ExecResult<i32> {
+    let unsupported = match start {
+        Start::Task(_) => TASKS_UNSUPPORTED,
+        _ => SCRIPTS_UNSUPPORTED,
+    };
     let refused = |status: Status| {
         ExecError::Agent(match status.code() {
-            Code::Unimplemented => SCRIPTS_UNSUPPORTED.to_string(),
+            Code::Unimplemented => unsupported.to_string(),
             _ => status.message().to_string(),
         })
     };
     let opened = match start {
         Start::Exec(task) => client.exec_task(task).await,
         Start::Script(task) => client.run_script(task).await,
+        Start::Task(task) => client.run_task(task).await,
     };
     let mut stream = match opened {
-        Ok(response) => Some(response.into_inner()),
+        Ok(stream) => Some(stream),
         Err(status) if is_link_error(&status) => None,
         Err(status) => return Err(refused(status)),
     };
@@ -629,38 +682,34 @@ async fn follow(
 
 /// `Some` once the command has ended.
 async fn deliver(frame: ExecTaskOutput, output: &mpsc::Sender<ExecStreamEvent>) -> Option<ExecResult<i32>> {
-    match ExecTaskOutputKind::try_from(frame.kind) {
-        Ok(ExecTaskOutputKind::ExecTaskOutputStdout) => {
+    match frame.kind {
+        ExecTaskOutputKind::Stdout => {
             let _ = output.send(ExecStreamEvent::Stdout(frame.data)).await;
         }
-        Ok(ExecTaskOutputKind::ExecTaskOutputStderr) => {
+        ExecTaskOutputKind::Stderr => {
             let _ = output.send(ExecStreamEvent::Stderr(frame.data)).await;
         }
-        Ok(ExecTaskOutputKind::ExecTaskOutputExit) => return Some(Ok(frame.exit_code)),
-        Ok(ExecTaskOutputKind::ExecTaskOutputError) => return Some(Err(ExecError::Agent(frame.error))),
-        _ => {}
+        ExecTaskOutputKind::Exit => return Some(Ok(frame.exit_code)),
+        ExecTaskOutputKind::Error => return Some(Err(ExecError::Agent(frame.error))),
+        ExecTaskOutputKind::Unspecified => {}
     }
     None
 }
 
 /// Waits for the host to link again and rejoins the command after `after_seq`.
-async fn reattach(
-    server_id: u64,
-    command_id: &str,
-    after_seq: u64,
-) -> ExecResult<agent_grpc::client::Streaming<ExecTaskOutput>> {
+async fn reattach(server_id: u64, command_id: &str, after_seq: u64) -> ExecResult<Streaming<ExecTaskOutput>> {
     let registry = laravel::resolve::<AgentRegistry>()
         .await
         .map_err(|error| ExecError::Agent(error.to_string()))?;
     let deadline = tokio::time::Instant::now() + REATTACH_GRACE;
     while tokio::time::Instant::now() < deadline {
-        if let Some(mut client) = registry.grpc_client(server_id) {
+        if let Some(client) = registry.client(server_id) {
             let request = AttachExecRequest {
                 command_id: command_id.to_string(),
                 after_seq,
             };
             match client.attach_exec(request).await {
-                Ok(response) => return Ok(response.into_inner()),
+                Ok(stream) => return Ok(stream),
                 Err(status) if is_link_error(&status) => {}
                 Err(status) => {
                     return Err(ExecError::Agent(format!("Agent disconnected: {}", status.message())));
@@ -693,7 +742,7 @@ impl Drop for CancelRemote {
                 };
                 let deadline = tokio::time::Instant::now() + REATTACH_GRACE;
                 while tokio::time::Instant::now() < deadline {
-                    if let Some(mut client) = registry.grpc_client(server_id) {
+                    if let Some(client) = registry.client(server_id) {
                         let request = CancelExecRequest {
                             command_id: command_id.clone(),
                         };
@@ -709,29 +758,14 @@ impl Drop for CancelRemote {
     }
 }
 
-async fn upload_over_grpc(
-    client: &mut Client,
-    server_id: u64,
-    destination: &str,
-    bytes: Vec<u8>,
-) -> Result<(), String> {
-    let header = FileUploadMessage {
-        message: Some(file_upload_message::Message::Header(FileUploadHeader {
-            server_id: i64::try_from(server_id).unwrap_or_default(),
-            destination: destination.to_string(),
-            total_size: bytes.len() as u64,
-            checksum_sha256: String::new(),
-        })),
+async fn upload_over_link(client: &AgentClient, destination: &str, bytes: Vec<u8>) -> Result<(), String> {
+    let header = FileUploadHeader {
+        destination: destination.to_string(),
+        total_size: bytes.len() as u64,
+        checksum_sha256: agent::releases::hex_digest(&bytes),
     };
-    let chunks = bytes
-        .chunks(MAX_CHUNK_BYTES)
-        .map(|part| FileUploadMessage {
-            message: Some(file_upload_message::Message::Data(part.to_vec())),
-        })
-        .collect::<Vec<_>>();
-    let messages = std::iter::once(header).chain(chunks);
     client
-        .upload_file(futures_util::stream::iter(messages))
+        .upload_file(header, &bytes)
         .await
         .map(drop)
         .map_err(|status| format!("Upload failed: {}", status.message()))
@@ -927,8 +961,8 @@ impl AgentTransport for PanelTransport {
             .clone()
             .scope(async {
                 match self.executor.route {
-                    Route::Grpc if self.script => self.executor.grpc_script(request, output).await,
-                    Route::Grpc => self.executor.grpc_exec(request, output).await,
+                    Route::Agent if self.script => self.executor.agent_script(request, output).await,
+                    Route::Agent => self.executor.agent_exec(request, output).await,
                     Route::Ssh => self.executor.ssh_exec(request, output).await.map_err(ExecError::Agent),
                 }
             })
@@ -944,7 +978,7 @@ pub struct Shell {
 }
 
 enum ShellKind {
-    Grpc {
+    Agent {
         input: mpsc::Sender<ShellMessage>,
         output: Mutex<mpsc::Receiver<Vec<u8>>>,
         exit: Arc<std::sync::Mutex<Option<i32>>>,
@@ -964,7 +998,7 @@ enum ShellKind {
 impl Shell {
     pub fn transport(&self) -> &'static str {
         match self.kind {
-            ShellKind::Grpc { .. } => "grpc",
+            ShellKind::Agent { .. } => "agent",
             ShellKind::Ssh { .. } | ShellKind::Exec { .. } => "ssh",
         }
     }
@@ -972,7 +1006,7 @@ impl Shell {
     /// Next chunk of PTY output; `None` once the shell has ended.
     pub async fn read_next(&self) -> Option<Vec<u8>> {
         match &self.kind {
-            ShellKind::Grpc { output, .. } => output.lock().await.recv().await,
+            ShellKind::Agent { output, .. } => output.lock().await.recv().await,
             ShellKind::Exec { output, exit, .. } => match output.lock().await.recv().await? {
                 ExecEvent::Output(data) => Some(data),
                 ExecEvent::Exit(code) => {
@@ -986,13 +1020,7 @@ impl Shell {
 
     pub async fn write(&self, data: &[u8]) -> Result<(), String> {
         match &self.kind {
-            ShellKind::Grpc { input, .. } => {
-                send_shell(
-                    input,
-                    shell_message::Payload::Input(v1::ShellInput { data: data.to_vec() }),
-                )
-                .await
-            }
+            ShellKind::Agent { input, .. } => send_shell(input, ShellMessage::Input(data.to_vec())).await,
             ShellKind::Exec { input, .. } => send_exec(input, ExecInput::Data(data.to_vec())).await,
             ShellKind::Ssh { terminal, .. } => terminal.write(data).await.map_err(|e| e.to_string()),
         }
@@ -1000,13 +1028,14 @@ impl Shell {
 
     pub async fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         match &self.kind {
-            ShellKind::Grpc { input, .. } => {
+            ShellKind::Agent { input, .. } => {
+                let (cols, rows) = (cols.clamp(10, 500), rows.clamp(5, 200));
                 send_shell(
                     input,
-                    shell_message::Payload::Resize(ShellResize {
-                        cols: u32::from(cols.clamp(10, 500)),
-                        rows: u32::from(rows.clamp(5, 200)),
-                    }),
+                    ShellMessage::Resize {
+                        cols: cols.into(),
+                        rows: rows.into(),
+                    },
                 )
                 .await
             }
@@ -1021,16 +1050,16 @@ impl Shell {
     /// The shell's exit code once it has ended (not surfaced by an SSH PTY).
     pub fn exit_code(&self) -> Option<i32> {
         match &self.kind {
-            ShellKind::Grpc { exit, .. } => *exit.lock().unwrap_or_else(|e| e.into_inner()),
+            ShellKind::Agent { exit, .. } => *exit.lock().unwrap_or_else(|e| e.into_inner()),
             ShellKind::Exec { exit, .. } => *exit.lock().unwrap_or_else(|e| e.into_inner()),
             ShellKind::Ssh { .. } => None,
         }
     }
 }
 
-async fn send_shell(input: &mpsc::Sender<ShellMessage>, payload: shell_message::Payload) -> Result<(), String> {
+async fn send_shell(input: &mpsc::Sender<ShellMessage>, message: ShellMessage) -> Result<(), String> {
     input
-        .send(ShellMessage { payload: Some(payload) })
+        .send(message)
         .await
         .map_err(|_| "The shell has ended.".to_string())
 }
@@ -1042,60 +1071,64 @@ async fn send_exec(input: &mpsc::Sender<ExecInput>, message: ExecInput) -> Resul
         .map_err(|_| "The shell has ended.".to_string())
 }
 
-async fn open_grpc_shell(
-    mut client: Client,
-    server_id: u64,
+/// What the browser terminal is: the host's own UTF-8 locale still wins over `lang`.
+fn terminal_env() -> TerminalEnv {
+    let color = |var: ColorVar| Some(var.value().to_string());
+    TerminalEnv {
+        term: color(ColorVar::Term),
+        colorterm: color(ColorVar::ColorTerm),
+        clicolor: color(ColorVar::CliColor),
+        lang: Some(DEFAULT_LOCALE.to_string()),
+    }
+}
+
+async fn open_agent_shell(
+    client: AgentClient,
     container: Option<&str>,
     cols: u16,
     rows: u16,
     shell: Option<&str>,
 ) -> Result<Shell, String> {
     let (input, requests) = mpsc::channel::<ShellMessage>(64);
-    send_shell(
-        &input,
-        shell_message::Payload::Open(ShellOpen {
-            server_id: i64::try_from(server_id).unwrap_or_default(),
-            container: container.unwrap_or_default().to_string(),
-            shell: shell.unwrap_or_default().to_string(),
-            cols: u32::from(cols.clamp(10, 500)),
-            rows: u32::from(rows.clamp(5, 200)),
-            host: container.is_none(),
-        }),
-    )
-    .await?;
+    let open = ShellOpen {
+        container: container.unwrap_or_default().to_string(),
+        shell: shell.unwrap_or_default().to_string(),
+        cols: u32::from(cols.clamp(10, 500)),
+        rows: u32::from(rows.clamp(5, 200)),
+        env: terminal_env(),
+    };
 
     let mut responses = client
-        .shell(ReceiverStream::new(requests))
+        .shell(open, requests)
         .await
-        .map_err(|status| format!("Shell unavailable: {}", status.message()))?
-        .into_inner();
+        .map_err(|status| format!("Shell unavailable: {}", status.message()))?;
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
     let exit = Arc::new(std::sync::Mutex::new(None));
     let exit_slot = exit.clone();
     tokio::spawn(async move {
         while let Ok(Some(message)) = responses.message().await {
-            match message.payload {
-                Some(shell_message::Payload::Stdout(out) | shell_message::Payload::Stderr(out)) => {
-                    if out_tx.send(out.data).await.is_err() {
+            match message {
+                ShellMessage::Output(data) => {
+                    if out_tx.send(data).await.is_err() {
                         return;
                     }
                 }
-                Some(shell_message::Payload::Exit(done)) => {
-                    *exit_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(done.exit_code);
+                ShellMessage::Exit { exit_code } => {
+                    *exit_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit_code);
                     return;
                 }
-                Some(shell_message::Payload::Error(error)) => {
-                    let _ = out_tx.send(format!("\r\n[{}]\r\n", error.message).into_bytes()).await;
+                ShellMessage::Error { message } => {
+                    let _ = out_tx.send(format!("\r\n[{message}]\r\n").into_bytes()).await;
                     return;
                 }
-                _ => {}
+                ShellMessage::Input(_) | ShellMessage::Resize { .. } | ShellMessage::Close => {}
             }
         }
     });
 
     Ok(Shell {
-        kind: ShellKind::Grpc {
+        kind: ShellKind::Agent {
             input,
             output: Mutex::new(out_rx),
             exit,

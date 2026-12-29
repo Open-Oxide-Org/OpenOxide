@@ -1,6 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use host_tasks::{
+    ComposeFiles, ComposeUp, ContainerSpec, DeployError, ImageSource, PullImage, RegistrySignIn, RolloutContainer,
+    Secret, ensure_dir, retry,
+};
 use laravel::storage;
 use os::OsCli;
 use os::archive::tar::TarCompression;
@@ -13,45 +17,27 @@ use secrecy::ExposeSecret;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::{self, ArchiveKind, MAX_ARCHIVE_BYTES};
-use super::compose_restore::{self, Access, ComposeUndo, Previous, wait_until_up};
+use super::compose_restore::{self, Access, ComposeUndo, Previous};
 use super::detect;
-use super::engine::with_postgres_data;
-use super::error::{DeployError, is_transient};
 use super::patches;
 use super::plan::{ComposePlan, ComposeSource, ContainerPlan, DeployPlan, DropSource, Released, stack_build};
-use super::query_insights;
 use super::registry::RegistryLogin;
-use super::retry;
-use super::rollout::{STARTUP_LOG_LINES, Swap, checkout_commit, roll_out, sync_repository};
+use super::rollout::{Swap, checkout_commit, sync_repository};
+use super::rollout_task;
 use super::source::RepositoryAuth;
 use super::stack;
-use super::stale_network::is_stale_network_error;
 use super::stream::{follow, follow_plan};
 use super::swarm::execute::SwarmDeploy;
+use crate::config::timeouts::Timeouts;
 use crate::jobs::deploy_log::DeployLog;
-use crate::services::agent::types::TRAEFIK_IMAGE;
-use crate::services::proxy::ensure_network;
+use crate::services::agent::types::{TRAEFIK_IMAGE, TRAEFIK_NETWORK};
 use crate::services::server::executor::{Route, ServerExecutor};
+use crate::services::server::host_files;
 use crate::services::swarm::{ClusterRoute, PlacementTarget};
 
 const KEY_DIR: &str = "/opt/openoxide/keys";
 const MANIFEST_BYTES: u64 = 256 * 1024;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
-
-pub(super) async fn ensure_dir(cli: &OsCli<'_>, dir: &str) -> Result<(), String> {
-    let out = cli
-        .dir_api()
-        .dir(dir)
-        .create()
-        .with_parents()
-        .run()
-        .await
-        .map_err(|e| format!("mkdir failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("mkdir failed: {}", out.stderr));
-    }
-    Ok(())
-}
 
 pub(super) async fn write_remote_file(cli: &OsCli<'_>, path: &str, content: &str) -> Result<(), String> {
     let out = cli
@@ -79,42 +65,11 @@ pub(super) async fn write_env_file(cli: &OsCli<'_>, path: &str, content: &str) -
         .map_err(|e| format!("write {path} failed: {e}"))
 }
 
-async fn write_mount_files(cli: &OsCli<'_>, container: &ContainerPlan) -> Result<(), String> {
-    for (path, content) in &container.options.files {
-        if let Some((dir, _)) = path.rsplit_once('/') {
-            ensure_dir(cli, dir).await?;
-        }
-        // World-readable, as the container may not run as root.
-        cli.file_api()
-            .file(path.as_str())
-            .write_stdin()
-            .mode(FileMode::OwnerReadWriteGroupReadWorldRead)
-            .atomic()
-            .execute(content)
-            .await
-            .map_err(|e| format!("write {path} failed: {e}"))?;
-    }
-    Ok(())
-}
-
-/// A failed pull fails the deployment, as an older image on the host may not be what was asked for.
-pub(super) async fn pull_image(docker: &DockerCli, image: &str, log: &mut DeployLog) -> Result<(), String> {
-    log.step(format!("Pulling image {image}")).await;
-    let images = docker.images();
-    let mut delays = retry::delays();
-    loop {
-        let pull = images.pull(image).cancel_with(CancellationToken::new());
-        match follow(log, |sender| pull.stream(sender)).await {
-            Ok(()) => return Ok(()),
-            Err(error) => match delays.next().filter(|_| is_transient(&error)) {
-                Some(delay) => {
-                    log.step("Pull was interrupted; trying again").await;
-                    tokio::time::sleep(delay).await;
-                }
-                None => return Err(DeployError::Pull(error).into()),
-            },
-        }
-    }
+pub(super) async fn pull_image(executor: &CommandExecutor, image: &str, log: &mut DeployLog) -> Result<(), String> {
+    let task = PullImage {
+        image: image.to_string(),
+    };
+    rollout_task::here(executor, task, log).await
 }
 
 /// Puts the provider's SSH key, if that is how it authenticates, on the host and returns what git
@@ -158,7 +113,7 @@ fn repository_url<'a>(configured: &'a str, auth: Option<&'a RepositoryAuth>) -> 
 }
 
 /// Replaces `dir` with the contents of the uploaded archive. The archive is checked again here and
-/// repacked, that clean copy is sent to the host over the server's own link (gRPC upload, or SSH), and the copy sent is removed
+/// repacked, that clean copy is sent to the host over the server's own link (agent upload, or SSH), and the copy sent is removed
 /// whether or not it unpacked.
 async fn unpack_drop(
     cli: &OsCli<'_>,
@@ -236,119 +191,25 @@ async fn warn_overwritten_env(compose: &ComposePlan, checkout: &str, log: &mut D
     }
 }
 
-async fn report_compose(docker: &DockerCli, plan: &ComposePlan, log: &mut DeployLog) {
-    log.step("Service status").await;
-    let compose = docker.compose();
-    let ps = compose
-        .ps()
-        .project(&plan.project)
-        .file(&plan.file)
-        .env_file(&plan.env_path);
-    match ps.all().run().await {
-        Ok(out) => log.output(&out.stdout),
-        Err(error) => log.output(&format!("Could not read service status: {error}")),
-    }
-
-    log.step(format!("Service logs (last {STARTUP_LOG_LINES} lines each)"))
-        .await;
-    let logs = compose
-        .logs_all()
-        .project(&plan.project)
-        .file(&plan.file)
-        .env_file(&plan.env_path)
-        .no_color()
-        .tail(STARTUP_LOG_LINES);
-    match logs.output().await {
-        Ok(out) => {
-            log.output(&out.stdout);
-            log.output(&out.stderr);
-        }
-        Err(error) => log.output(&format!("Could not read service logs: {error}")),
-    }
-}
-
+/// `docker compose up` and the wait for its containers, run on the host when its agent can.
 pub(super) async fn compose_up(
-    docker: &DockerCli,
+    access: &Access<'_>,
     compose: &ComposePlan,
     pull: bool,
     log: &mut DeployLog,
 ) -> Result<(), String> {
-    let compose_cli = docker.compose();
-    if compose.command.is_empty() {
-        log.step("Running docker compose up").await;
-        let cancel = CancellationToken::new();
-        let up = || {
-            let mut up = compose_cli
-                .up()
-                .project(&compose.project)
-                .file(&compose.file)
-                .env_file(&compose.env_path)
-                .detach()
-                .remove_orphans()
-                .cancel_with(cancel.clone());
-            // Images built from the repository would otherwise be reused from the last commit.
-            if matches!(compose.source, ComposeSource::Git { .. }) {
-                up = up.build();
-            }
-            if pull {
-                up = up.pull_always();
-            }
-            up
-        };
-        match follow(log, |sender| up().stream(sender)).await {
-            Err(ExecError::CommandFailed { stderr, .. }) if is_stale_network_error(&stderr) => {
-                log.step("Containers are attached to a deleted network; removing them (volumes are kept)")
-                    .await;
-                compose_cli
-                    .down()
-                    .project(&compose.project)
-                    .file(&compose.file)
-                    .env_file(&compose.env_path)
-                    .remove_orphans()
-                    .run()
-                    .await
-                    .map_err(|e| format!("docker compose down failed: {e}"))?;
-                log.step("Running docker compose up again").await;
-                follow(log, |sender| up().stream(sender))
-                    .await
-                    .map_err(|e| format!("docker compose up failed: {e}"))?;
-            }
-            result => result.map_err(|e| format!("docker compose up failed: {e}"))?,
-        }
-    } else {
-        log.step(format!(
-            "Running custom command: docker compose {}",
-            compose.command.join(" ")
-        ))
-        .await;
-        let out = compose_cli
-            .custom(compose.command.iter().cloned())
-            .project(&compose.project)
-            .file(&compose.file)
-            .env_file(&compose.env_path)
-            .run()
-            .await
-            .map_err(|e| format!("docker compose command failed: {e}"))?;
-        log.output(&out.stdout);
-        log.output(&out.stderr);
-    }
-
-    let up = wait_until_up(docker, compose, log).await;
-    report_compose(docker, compose, log).await;
-    up?;
-    log.step("Compose stack started").await;
-    Ok(())
-}
-
-fn ready_summary(plan: &ContainerPlan) -> String {
-    let Some(publish) = &plan.publish else {
-        return format!("Ready: {} is up, no host port published", plan.name);
+    let task = ComposeUp {
+        files: ComposeFiles {
+            project: compose.project.clone(),
+            file: compose.file.clone(),
+            env_path: compose.env_path.clone(),
+        },
+        custom: compose.command.clone(),
+        build: matches!(compose.source, ComposeSource::Git { .. }),
+        pull,
+        ready_cap_secs: laravel::config().section::<Timeouts>().deploy_secs,
     };
-    let host = publish.host_ip.unwrap_or("0.0.0.0");
-    format!(
-        "Ready: {} is up, {host}:{} -> container port {}",
-        plan.name, publish.host, publish.container
-    )
+    rollout_task::hand_over(access.link, access.executor, task, access.swap, log).await
 }
 
 pub(crate) async fn registry_sign_in(
@@ -361,20 +222,8 @@ pub(crate) async fn registry_sign_in(
 }
 
 pub(crate) async fn docker_login(registry: &RegistryLogin, executor: &CommandExecutor) -> Result<(), String> {
-    let cli = OsCli::new(executor);
-    let docker = cli.docker();
-    let system = docker.system();
-    retry::transient(|| {
-        // Docker Hub is the CLI's default and rejects its own host name here.
-        let mut login = system.login().username(&registry.username).password(&registry.password);
-        if registry.host != "docker.io" {
-            login = login.registry(&registry.host);
-        }
-        login.run()
-    })
-    .await
-    .map_err(DeployError::Login)?;
-    Ok(())
+    let docker = OsCli::new(executor).docker();
+    host_tasks::docker_login(&docker, &registry.host, &registry.username, registry.password.expose()).await
 }
 
 /// Fetches an application's source and builds its image on this host; shared by standalone and
@@ -587,7 +436,64 @@ async fn write_stack_placement(
     Ok(Some(path))
 }
 
+/// Hands the built or chosen image to the task that runs it, on the host when its agent can.
+async fn rollout(
+    plan: &ContainerPlan,
+    source: ImageSource,
+    registry: Option<&RegistryLogin>,
+    link: &ServerExecutor,
+    executor: &CommandExecutor,
+    swap: &Swap,
+    log: &mut DeployLog,
+) -> Result<(), String> {
+    let config = laravel::config();
+    let timeouts = config.section::<Timeouts>();
+    let task = RolloutContainer {
+        container: spec(plan),
+        source,
+        registry: registry.map(|registry| RegistrySignIn {
+            host: registry.host.clone(),
+            username: registry.username.clone(),
+            password: Secret::new(registry.password.expose()),
+        }),
+        proxy_network: TRAEFIK_NETWORK.to_string(),
+        ready_cap_secs: timeouts.deploy_secs,
+        restore_secs: timeouts.restore_secs,
+    };
+    rollout_task::run(link, executor, task, swap, log).await
+}
+
+fn spec(plan: &ContainerPlan) -> ContainerSpec {
+    ContainerSpec {
+        name: plan.name.clone(),
+        service_id: plan.service_id,
+        image: plan.image.clone(),
+        env: plan.env.clone(),
+        publish: plan.publish.as_ref().map(|publish| host_tasks::Publish {
+            host_ip: publish.host_ip.map(str::to_string),
+            host: publish.host,
+            container: publish.container,
+        }),
+        network: plan.network.map(str::to_string),
+        mount: plan.mount.clone(),
+        entrypoint: plan.entrypoint.map(str::to_string),
+        command: plan.command.clone(),
+        memory: plan.memory,
+        cpus: plan.cpus,
+        options: plan.options.clone(),
+    }
+}
+
+/// Whether [`execute`] signs in to the registry itself, as part of the task that pulls.
+pub(crate) fn signs_in_on_rollout(plan: &DeployPlan) -> bool {
+    matches!(
+        plan,
+        DeployPlan::Image { .. } | DeployPlan::Release { .. } | DeployPlan::Database { .. }
+    )
+}
+
 /// Logs as it goes, so a failed step still shows what ran before it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     plan: &DeployPlan,
     executor: &CommandExecutor,
@@ -595,6 +501,7 @@ pub(crate) async fn execute(
     swap: &Swap,
     uploader: &ServerExecutor,
     cluster: Option<&ClusterRoute>,
+    registry: Option<&RegistryLogin>,
     log: &mut DeployLog,
 ) -> Result<(), String> {
     let cli = OsCli::new(executor);
@@ -603,17 +510,19 @@ pub(crate) async fn execute(
     match plan {
         DeployPlan::App { container, .. } => {
             fetch_and_build(plan, &cli, executor, auth, uploader, swap, log).await?;
-            ensure_network(&docker).await?;
-            write_mount_files(&cli, container).await?;
-            roll_out(&docker, container, swap, log).await?;
-            log.step(ready_summary(container)).await;
+            rollout(container, ImageSource::Built, None, uploader, executor, swap, log).await?;
         }
         DeployPlan::Compose(compose) => {
             let cluster = cluster.filter(|_| compose.stack);
             if let Some(cluster) = cluster {
                 stack::preflight(&docker, cluster, log).await?;
             }
-            let access = Access { executor, auth, swap };
+            let access = Access {
+                link: uploader,
+                executor,
+                auth,
+                swap,
+            };
             // Read before anything is overwritten.
             let previous = match compose_restore::snapshot(&cli, &docker, uploader, compose).await {
                 Ok(previous) => previous,
@@ -649,13 +558,12 @@ pub(crate) async fn execute(
                     _ => None,
                 };
                 let overrides: Vec<String> = built.into_iter().chain(placement).collect();
-                stack::deploy(&docker, compose, &overrides, log).await?;
+                stack::deploy(uploader, executor, compose, &overrides, swap, log).await?;
             } else {
                 swap.set_compose(undo(true));
                 stack::remove_previous(&docker, &compose.project, log).await?;
-                if let Err(error) = compose_up(&docker, compose, compose.pull, log).await {
-                    let message =
-                        compose_restore::restore(&previous, &cli, &docker, compose, &access, error, log).await;
+                if let Err(error) = compose_up(&access, compose, compose.pull, log).await {
+                    let message = compose_restore::restore(&previous, &cli, compose, &access, error, log).await;
                     swap.set_compose(None);
                     return Err(message);
                 }
@@ -663,46 +571,21 @@ pub(crate) async fn execute(
             }
         }
         DeployPlan::Image { container } => {
-            ensure_network(&docker).await?;
-            // Pulled before the rollout so the old container keeps serving during the download.
-            pull_image(&docker, &container.image, log).await?;
-            write_mount_files(&cli, container).await?;
-            roll_out(&docker, container, swap, log).await?;
-            log.step(ready_summary(container)).await;
+            rollout(container, ImageSource::Pulled, registry, uploader, executor, swap, log).await?;
         }
         DeployPlan::Release { container } => {
-            log.step(format!("Rolling back to image {}", container.image)).await;
-            retry::transient(|| async { docker.image(&container.image).inspect().await })
-                .await
-                .map_err(DeployError::ImageGone)?;
-            ensure_network(&docker).await?;
-            write_mount_files(&cli, container).await?;
-            roll_out(&docker, container, swap, log).await?;
-            log.step(ready_summary(container)).await;
+            rollout(container, ImageSource::Kept, registry, uploader, executor, swap, log).await?;
         }
         DeployPlan::Database {
             data_dir,
             postgres,
             container,
         } => {
-            log.step(format!("Preparing data directory {data_dir}")).await;
-            ensure_dir(&cli, data_dir).await?;
-            ensure_network(&docker).await?;
-            // Pulled before the rollout so the old container keeps serving during the download.
-            pull_image(&docker, &container.image, log).await?;
-            let located;
-            let container = if *postgres {
-                located = with_postgres_data(&docker, container).await?;
-                &located
-            } else {
-                container
+            let source = ImageSource::Database {
+                data_dir: data_dir.clone(),
+                postgres: *postgres,
             };
-            write_mount_files(&cli, container).await?;
-            roll_out(&docker, container, swap, log).await?;
-            if *postgres {
-                query_insights::enable_statements(&docker, &container.name, &container.env, log).await;
-            }
-            log.step(ready_summary(container)).await;
+            rollout(container, source, registry, uploader, executor, swap, log).await?;
         }
     }
 
@@ -716,13 +599,36 @@ pub(super) async fn head_commit(cli: &OsCli<'_>, dir: &str) -> Option<String> {
 
 /// The runtime named by the manifest files at the top of `dir`; unreadable files count as absent.
 pub(super) async fn detect_runtime_in(server: &ServerExecutor, cli: &OsCli<'_>, dir: &str) -> Option<String> {
-    let mut manifests = Vec::new();
-    for name in detect::MANIFESTS {
-        if let Some(content) = read_manifest(server, cli, dir, name).await {
-            manifests.push((name.to_string(), content));
+    let manifests = match read_manifests(server, dir).await {
+        Some(manifests) => manifests,
+        None => {
+            let mut manifests = Vec::new();
+            for name in detect::MANIFESTS {
+                if let Some(content) = read_manifest(server, cli, dir, name).await {
+                    manifests.push((name.to_string(), content));
+                }
+            }
+            manifests
         }
-    }
+    };
     detect::detect_runtime(&manifests).map(str::to_string)
+}
+
+/// Every manifest in one call to the host; `None` when it cannot take it.
+async fn read_manifests(server: &ServerExecutor, dir: &str) -> Option<Vec<(String, String)>> {
+    let reads = detect::MANIFESTS
+        .iter()
+        .map(|name| host_files::whole(name, MANIFEST_BYTES + 1))
+        .collect();
+    let content = host_files::read(server, dir, reads).await?.ok()?;
+    Some(
+        detect::MANIFESTS
+            .iter()
+            .zip(content.entries())
+            .filter(|(_, (info, _))| info.found && info.size <= MANIFEST_BYTES)
+            .map(|(name, (_, bytes))| (name.to_string(), String::from_utf8_lossy(bytes).into_owned()))
+            .collect(),
+    )
 }
 
 async fn read_manifest(server: &ServerExecutor, cli: &OsCli<'_>, dir: &str, name: &str) -> Option<String> {
@@ -740,12 +646,28 @@ pub(super) async fn read_remote_file(
     dir: &str,
     path: &str,
 ) -> Result<Option<String>, String> {
+    let too_large = || format!("{path} is larger than {} KiB.", MANIFEST_BYTES / 1024);
+    if let Some(relative) = path.strip_prefix(dir).and_then(|rest| rest.strip_prefix('/'))
+        && let Some(content) =
+            host_files::read(server, dir, vec![host_files::whole(relative, MANIFEST_BYTES + 1)]).await
+    {
+        // As over a command, a file that cannot be read counts as missing.
+        let Ok(content) = content else {
+            return Ok(None);
+        };
+        return match content.entries().next() {
+            Some((info, _)) if info.size > MANIFEST_BYTES => Err(too_large()),
+            Some((info, bytes)) if info.found => Ok(Some(String::from_utf8_lossy(bytes).into_owned())),
+            _ => Ok(None),
+        };
+    }
     // One byte more than allowed tells a file at the limit from one that was cut.
     let read = cli.file_api().file(path).read().max_bytes(MANIFEST_BYTES + 1);
     let out = match server.route() {
         Route::Ssh => read.execute().await,
-        // The gRPC host only runs allow-listed programs, so the file is read in a throwaway container.
-        Route::Grpc => {
+        // An agent without the file calls only runs allow-listed programs, so the file is read in a
+        // throwaway container.
+        Route::Agent => {
             let (program, args) = read.command();
             server
                 .docker(MANIFEST_TIMEOUT)
@@ -764,7 +686,7 @@ pub(super) async fn read_remote_file(
         .as_ref()
         .is_some_and(|content| content.len() as u64 > MANIFEST_BYTES)
     {
-        return Err(format!("{path} is larger than {} KiB.", MANIFEST_BYTES / 1024));
+        return Err(too_large());
     }
     Ok(content)
 }

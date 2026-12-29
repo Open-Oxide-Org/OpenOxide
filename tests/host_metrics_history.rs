@@ -4,7 +4,7 @@ mod support;
 
 use std::sync::Arc;
 
-use agent_grpc::v1::{ContainerHistoryPoint, ServerHistoryPoint};
+use agent_proto::rpc::{ContainerHistoryPoint, ServerHistoryPoint};
 use app::models::{AgentStatus, ContainerMetric, Resolution, Server, ServerMetric, User};
 use app::services::agent::AgentRegistry;
 use host_runner::metrics_store::MetricsStore;
@@ -80,8 +80,8 @@ async fn history_is_read_from_the_host_and_not_stored_by_the_panel(app: Applicat
             .record(&point, &[("openoxide-svc-7".to_string(), container)])
             .unwrap();
     }
-    let token = format!("{}.s3cret", server.id);
-    let power = spawn_host_with_history(tunnel_listener().await, token, "historian-1", store);
+    let token = server.id;
+    let power = spawn_host_with_history(panel_listener().await, token, "historian-1", store).await;
     wait_until_live(server.id).await;
     wait_for_live_usage(&server).await?;
 
@@ -138,8 +138,8 @@ async fn an_older_host_still_has_its_samples_stored_by_the_panel(app: Applicatio
         agent_version: Some("0.0.1")
     })
     .await?;
-    let token = format!("{}.s3cret", server.id);
-    let _power = spawn_host(tunnel_listener().await, token, "elder-1", HostConfig::default());
+    let token = server.id;
+    let _power = spawn_host(panel_listener().await, token, "elder-1", HostConfig::default()).await;
     wait_until_live(server.id).await;
     eventually("a stored sample", || async {
         let rows = ServerMetric::query().filter(ServerMetric::server_id.eq(server.id));

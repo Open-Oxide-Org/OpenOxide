@@ -21,7 +21,7 @@ pub async fn store(
 ) -> laravel::Result<Json<Value>> {
     let server = administered(&user, server_id).await?;
     let id = DockerObjectId::parse(&container).map_err(docker_error)?;
-    // The SSH key is only the fallback transport; a live gRPC host needs none.
+    // The SSH key is only the fallback transport; a live agent host needs none.
     servers::authorized_key(&user, &server).await?;
 
     let mut name = id.to_string();
@@ -40,5 +40,8 @@ pub async fn store(
 
     let (ticket, ws_port) =
         opened.map_err(|error| ApiError::response(StatusCode::BAD_GATEWAY, "terminal_failed", error))?;
-    Ok(Json(json!({ "ticket": ticket, "ws_port": ws_port })))
+    let transport = terminal::transport_of(&ticket);
+    Ok(Json(
+        json!({ "ticket": ticket, "ws_port": ws_port, "transport": transport }),
+    ))
 }

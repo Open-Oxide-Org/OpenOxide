@@ -17,15 +17,7 @@ pub async fn store(
 
     match proxy::create_directory(&server, &input.path).await {
         Ok(path) => {
-            AuditRecorded::emit(
-                &user,
-                "infra.traefik_directory_created",
-                "infrastructure",
-                "server",
-                Some(&server.name),
-                None,
-            )
-            .await;
+            AuditRecorded::on(&user, "infra.traefik_directory_created", &server).await;
             Ok((StatusCode::CREATED, Json(json!({ "ok": true, "path": path }))))
         }
         Err(error) => Err(super::failed(error)),

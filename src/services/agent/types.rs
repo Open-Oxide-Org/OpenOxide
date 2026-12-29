@@ -1,4 +1,4 @@
-//! Plain data shared by the gRPC session, the proxy service and the panel UI.
+//! Plain data shared by the agent session, the proxy service and the panel UI.
 
 use platform::utils::traefik::static_config::{AccessLog, StaticConfig};
 use serde::{Deserialize, Serialize};

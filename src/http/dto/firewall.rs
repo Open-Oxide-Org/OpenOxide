@@ -102,6 +102,7 @@ pub fn refusal_code(refused: &crate::services::firewall::control::Refused) -> (S
         Refused::NoChange(_) => "no_change",
         Refused::Invalid(_) => return (StatusCode::UNPROCESSABLE_ENTITY, "invalid_rule"),
         Refused::RulesChanged => "rules_changed",
+        Refused::Protected => "protected_port",
         Refused::SshNotAllowed(_) => "ssh_not_allowed",
         Refused::SshRestricted(_) => "ssh_restricted",
         Refused::UnknownRule(_) => "unknown_rule",

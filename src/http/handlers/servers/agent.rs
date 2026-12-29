@@ -72,6 +72,7 @@ pub async fn destroy(
         agent_connected_at: None::<laravel::time::Timestamp>,
         agent_version: None::<String>,
         agent_token: Some(secret.as_str()),
+        agent_endpoint_id: None::<String>,
     })
     .await?;
     registry.disconnect(server.id);
@@ -87,15 +88,7 @@ pub async fn destroy(
         }
     }
 
-    AuditRecorded::emit(
-        &user,
-        "server.agent_removed",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "server.agent_removed", &server).await;
 
     Ok(redirect!(servers::index).with("status", note))
 }

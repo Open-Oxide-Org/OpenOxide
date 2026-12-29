@@ -1,5 +1,5 @@
 import { router, usePage } from '@inertiajs/react';
-import { Layers, Mail, Trash2, UserCheck, Users } from 'lucide-react';
+import { Layers, Trash2, Users } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import {
     ROLE_LABEL,
@@ -9,6 +9,7 @@ import {
 } from '../../types/workspace';
 import { FilterMenu, ListRegion, Toolbar, ToolbarSearch } from '../ListKit';
 import { DotLabel } from '../servers/swarmShared';
+import { StatusDot } from '../shared/OptionIcons';
 import { UserAvatar } from '../shared/UserAvatar';
 import {
     CellTitle,
@@ -39,8 +40,8 @@ export type StatusFilter = 'all' | 'active' | 'pending';
 
 const STATUS_FILTERS: { value: StatusFilter; label: string; icon: ReactNode }[] = [
     { value: 'all', label: 'All statuses', icon: <Layers className="size-3.5" /> },
-    { value: 'active', label: 'Active', icon: <UserCheck className="size-3.5" /> },
-    { value: 'pending', label: 'Pending', icon: <Mail className="size-3.5" /> },
+    { value: 'active', label: 'Active', icon: <StatusDot tone="success" /> },
+    { value: 'pending', label: 'Pending', icon: <StatusDot tone="warning" /> },
 ];
 
 type Person =

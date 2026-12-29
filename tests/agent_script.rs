@@ -12,8 +12,7 @@ use app::services::server::inspection::{Inspected, firewall};
 use host_runner::service::HostConfig;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
-use support::{spawn_host, tunnel_listener, wait_until_live};
-use tokio::sync::oneshot;
+use support::{panel_listener, spawn_host, wait_until_live};
 
 async fn owner(email: &str) -> laravel::Result<User> {
     create!(User {
@@ -34,13 +33,13 @@ async fn server_for(user: &User) -> laravel::Result<Server> {
     .await
 }
 
-async fn link(server: &Server, allow_shell: bool) -> (Server, oneshot::Sender<()>) {
-    let address = tunnel_listener().await;
+async fn link(server: &Server, allow_shell: bool) -> (Server, support::Host) {
+    let address = panel_listener().await;
     let config = HostConfig {
         allow_shell,
         ..HostConfig::default()
     };
-    let power = spawn_host(address, format!("{}.s3cret", server.id), "edge-1", config);
+    let power = spawn_host(address, server.id, "edge-1", config).await;
     (wait_until_live(server.id).await, power)
 }
 
@@ -77,9 +76,9 @@ async fn a_server_schedule_runs_over_the_tunnel(app: Application) -> laravel::Re
         ran.last_status,
         Some(ScheduleStatus::Succeeded),
         "{:?}",
-        ran.last_output
+        ran.last_output().await
     );
-    assert!(ran.last_output.unwrap_or_default().contains("from-42"));
+    assert!(ran.last_output().await.contains("from-42"));
     Ok(())
 }
 
@@ -103,7 +102,7 @@ async fn a_host_without_shells_refuses_scripts(_app: Application) -> laravel::Re
     let outcome = run_cleanup(&server, &[CleanupTarget::Networks], CleanupTrigger::Manual)
         .await
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
-    assert_eq!(outcome.run.status, CleanupStatus::Failed);
+    assert_eq!(outcome.run.run.status, CleanupStatus::Failed);
     Ok(())
 }
 

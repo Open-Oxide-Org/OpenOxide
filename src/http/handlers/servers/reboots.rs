@@ -103,5 +103,5 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, server: Server) -
 }
 
 async fn audit(user: &User, server: &Server, action: &str) {
-    AuditRecorded::emit(user, action, "infrastructure", "server", Some(&server.name), None).await;
+    AuditRecorded::on(user, action, server).await;
 }

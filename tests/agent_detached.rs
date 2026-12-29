@@ -13,8 +13,7 @@ use app::services::server::executor::ServerExecutor;
 use host_runner::service::HostConfig;
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use support::{eventually, spawn_host, tunnel_listener, wait_until_live};
-use tokio::sync::oneshot;
+use support::{eventually, panel_listener, spawn_host, wait_until_live};
 
 fn shell_host() -> HostConfig {
     HostConfig {
@@ -23,7 +22,7 @@ fn shell_host() -> HostConfig {
     }
 }
 
-async fn linked() -> laravel::Result<(Server, oneshot::Sender<()>)> {
+async fn linked() -> laravel::Result<(Server, support::Host)> {
     let user = create!(User {
         name: "Detached Owner",
         email: "detached@example.com",
@@ -37,8 +36,8 @@ async fn linked() -> laravel::Result<(Server, oneshot::Sender<()>)> {
         agent_token: Some("s3cret"),
     })
     .await?;
-    let address = tunnel_listener().await;
-    let power = spawn_host(address, format!("{}.s3cret", server.id), "edge-1", shell_host());
+    let address = panel_listener().await;
+    let power = spawn_host(address, server.id, "edge-1", shell_host()).await;
     Ok((wait_until_live(server.id).await, power))
 }
 

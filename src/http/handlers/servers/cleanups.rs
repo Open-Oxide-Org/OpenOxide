@@ -10,7 +10,7 @@ use crate::http::dto::errors::ApiError;
 use crate::http::dto::server_cleanups::{RunCleanup, SaveCleanupSettings};
 use crate::http::dto::snapshot::Reread;
 use crate::models::server_cleanup::{
-    CleanupTrigger, ServerCleanupRun, ServerCleanupSettings, get_or_default_settings, list_runs_for_server,
+    CleanupRecord, CleanupTrigger, ServerCleanupSettings, get_or_default_settings, list_runs_for_server,
     upsert_settings,
 };
 use crate::models::{AuditChange, Server, ServerPolicy, User};
@@ -27,7 +27,7 @@ pub struct CleanupReport {
     error: Option<String>,
     disk_usage: Option<DockerDiskUsage>,
     settings: ServerCleanupSettings,
-    runs: Vec<ServerCleanupRun>,
+    runs: Vec<CleanupRecord>,
     measured_at: i64,
     stale: bool,
 }
@@ -41,7 +41,7 @@ pub struct CleanupSettingsSaved {
 pub struct CleanupRan {
     reclaimed_bytes: i64,
     disk_usage: Option<DockerDiskUsage>,
-    run: ServerCleanupRun,
+    run: CleanupRecord,
 }
 
 pub async fn show(
@@ -63,12 +63,17 @@ pub async fn show(
         Inspected::Unavailable { reason } => (None, Some(reason)),
     };
 
+    let mut runs = Vec::new();
+    for run in list_runs_for_server(server.id, RECENT_RUNS).await? {
+        runs.push(run.into_record().await);
+    }
+
     Ok(Json(CleanupReport {
         available: disk_usage.is_some(),
         error,
         disk_usage,
         settings: get_or_default_settings(server.id).await?,
-        runs: list_runs_for_server(server.id, RECENT_RUNS).await?,
+        runs,
         measured_at: usage.measured_at,
         stale: usage.stale,
     }))
@@ -83,16 +88,9 @@ pub async fn update(
     let before = get_or_default_settings(server.id).await?;
     let settings = upsert_settings(server.id, form.enabled, form.schedule.trim(), form.targets).await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "server.cleanup_settings_updated",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        None,
-        AuditChange::between(&before, &settings).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "server.cleanup_settings_updated", &server)
+        .changes(AuditChange::between(&before, &settings).await)
+        .await;
 
     Ok(Json(CleanupSettingsSaved { settings }))
 }
@@ -122,7 +120,7 @@ pub async fn run(
     })?;
 
     Ok(Json(CleanupRan {
-        reclaimed_bytes: outcome.run.reclaimed_bytes,
+        reclaimed_bytes: outcome.run.run.reclaimed_bytes,
         disk_usage: outcome.disk_usage,
         run: outcome.run,
     }))

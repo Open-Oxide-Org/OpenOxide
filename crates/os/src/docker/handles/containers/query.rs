@@ -68,7 +68,7 @@ crate::impl_builder_opts!(ContainerQuery);
 
 // ── RestartPolicy ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RestartPolicy {
     No,
     Always,

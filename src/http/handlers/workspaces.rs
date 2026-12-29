@@ -5,7 +5,7 @@ use laravel::validation::invalid;
 use serde::Serialize;
 
 use crate::actions::account_sessions;
-use crate::events::{AuditRecorded, DashboardInvalidated, DashboardScope, WorkspaceRevoked};
+use crate::events::{AuditRecorded, AuditResource, DashboardInvalidated, DashboardScope, WorkspaceRevoked};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::SaveWorkspace;
 use crate::http::handlers::overview;
@@ -127,15 +127,7 @@ pub async fn store(
     let workspace = Workspace::open(&user, form.name.trim(), false).await?;
     workspace.switch_to(&user).await?;
 
-    AuditRecorded::emit(
-        &user,
-        "workspace.created",
-        "access",
-        "workspace",
-        Some(&workspace.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "workspace.created", &workspace).await;
 
     Ok(redirect!(overview::show).with("status", "Workspace created."))
 }
@@ -153,16 +145,9 @@ pub async fn update(
     let before = workspace.clone();
     update!(workspace { name: name }).await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "workspace.updated",
-        "access",
-        "workspace",
-        Some(name),
-        None,
-        AuditChange::between(&before, &workspace).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "workspace.updated", (AuditResource::Workspace, &name))
+        .changes(AuditChange::between(&before, &workspace).await)
+        .await;
 
     Ok(Redirect::back().with("status", "Workspace updated."))
 }
@@ -199,7 +184,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
         .await?;
     workspace.delete().await?;
 
-    AuditRecorded::emit(&user, "workspace.deleted", "access", "workspace", Some(&name), None).await;
+    AuditRecorded::on(&user, "workspace.deleted", (AuditResource::Workspace, &name)).await;
 
     Ok(redirect!(overview::show).with("status", "Workspace deleted."))
 }

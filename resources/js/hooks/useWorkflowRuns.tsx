@@ -1,8 +1,9 @@
 import { router, usePage } from '@inertiajs/react';
 import { useEcho } from '@laravel/echo-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useContext } from 'react';
 import { type WorkflowRun, type WorkflowRunEvent, isRunActive } from '../components/workflows/types';
 import { echoEnabled } from '../lib/reverb';
+import { DashboardRealtimeConnected } from './useDashboardRealtime';
 
 /** Pushes every `workflow.run` broadcast of the signed-in user; render it only when Echo is configured. */
 function WorkflowRealtime({ userId, onEvent }: { userId: number; onEvent: (event: WorkflowRunEvent) => void }) {
@@ -47,7 +48,8 @@ export function useWorkflowRuns(workflowId: number, ownerId: number, initial: Wo
     };
 
     const active = runs.some((run) => isRunActive(run.status));
-    const live = echoEnabled && userId === ownerId;
+    const connected = useContext(DashboardRealtimeConnected);
+    const live = connected && userId === ownerId;
     useEffect(() => {
         if (live) return;
         if (!active && userId === ownerId) return;

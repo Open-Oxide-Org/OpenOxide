@@ -33,7 +33,7 @@ export function DeploymentLogsSheet({
 
 function DeploymentLogs({ deployment, service }: { deployment: DeploymentItem; service?: ServiceIconSource }) {
     const tone = TONE_STYLE[deploymentTone(deployment.status)];
-    const logs = useDeploymentLogs(deployment, tone.pulse, () => router.reload());
+    const { text: logs, older } = useDeploymentLogs(deployment, tone.pulse, () => router.reload());
 
     return (
         <>
@@ -87,6 +87,7 @@ function DeploymentLogs({ deployment, service }: { deployment: DeploymentItem; s
             <LogViewer
                 key={deployment.id}
                 logs={logs}
+                older={older}
                 live={tone.pulse}
                 emptyText={tone.pulse ? 'Waiting for deployment output...' : 'No logs recorded for this deployment.'}
                 className="flex-1"

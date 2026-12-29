@@ -8,7 +8,7 @@ use laravel::prelude::*;
 use laravel::validation::invalid;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::dns::{SaveDnsProvider, TestDnsInput, TestSavedDnsInput, UpdateDnsProvider};
 use crate::models::{AuditChange, DnsProvider, DnsProviderPolicy, DnsZone, User, Workspace};
@@ -99,15 +99,7 @@ pub async fn store(
     })
     .await?;
 
-    AuditRecorded::emit(
-        &user,
-        "dns_provider.created",
-        "infrastructure",
-        "dns_provider",
-        Some(&form.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "dns_provider.created", (AuditResource::DnsProvider, &form.name)).await;
 
     Ok(redirect!(index).with("status", "DNS provider added."))
 }
@@ -144,15 +136,12 @@ pub async fn update(
     }
     update!(dns_provider { name: &name }).await?;
 
-    AuditRecorded::emit_changed(
+    AuditRecorded::on(
         &user,
         "dns_provider.updated",
-        "infrastructure",
-        "dns_provider",
-        Some(&dns_provider.name),
-        None,
-        AuditChange::between(&before, &dns_provider).await,
+        (AuditResource::DnsProvider, &dns_provider.name),
     )
+    .changes(AuditChange::between(&before, &dns_provider).await)
     .await;
 
     Ok(redirect!(index).with("status", "DNS provider updated."))
@@ -163,15 +152,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, dns_provider: Dns
     let name = dns_provider.name.clone();
     dns_provider.delete().await?;
 
-    AuditRecorded::emit(
-        &user,
-        "dns_provider.deleted",
-        "infrastructure",
-        "dns_provider",
-        Some(&name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "dns_provider.deleted", (AuditResource::DnsProvider, &name)).await;
 
     Ok(redirect!(index).with("status", "DNS provider deleted."))
 }

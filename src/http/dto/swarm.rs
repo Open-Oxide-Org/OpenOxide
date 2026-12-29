@@ -5,11 +5,6 @@ pub struct LeaveSwarmQuery {
     pub force: Option<bool>,
 }
 
-#[laravel::query]
-pub struct RemoveNodeQuery {
-    pub force: Option<bool>,
-}
-
 #[laravel::input]
 #[validate(authenticated)]
 pub struct UpdateSwarmNode {

@@ -3,6 +3,19 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { type FileEntry, isFolder, isOpenable } from './api';
 import type { MenuAnchor } from './EntryViews';
 
+/** Delete as every file menu offers it: greyed, with the reason, where it is not allowed. */
+export function DeleteItem({ blocked, onClick }: { blocked: string | null; onClick: () => void }) {
+    return (
+        <DropdownMenuItem variant="destructive" disabled={blocked !== null} onClick={onClick}>
+            <Trash2 />
+            <span className="flex flex-col">
+                Delete
+                {blocked && <span className="text-[11px] text-muted-foreground">{blocked}</span>}
+            </span>
+        </DropdownMenuItem>
+    );
+}
+
 export interface MenuTarget {
     entry: FileEntry;
     anchor: MenuAnchor;
@@ -51,18 +64,16 @@ export function EntryMenu({
                             Copy path
                         </DropdownMenuItem>
                         {entry.removable && (
-                            <>
-                                <DropdownMenuItem onClick={() => onRename(entry)}>
-                                    <Pencil />
-                                    Rename
-                                </DropdownMenuItem>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem variant="destructive" onClick={() => onDelete(entry)}>
-                                    <Trash2 />
-                                    Delete
-                                </DropdownMenuItem>
-                            </>
+                            <DropdownMenuItem onClick={() => onRename(entry)}>
+                                <Pencil />
+                                Rename
+                            </DropdownMenuItem>
                         )}
+                        <DropdownMenuSeparator />
+                        <DeleteItem
+                            blocked={entry.removable ? null : 'Protected path'}
+                            onClick={() => onDelete(entry)}
+                        />
                     </>
                 )}
             </DropdownMenuContent>

@@ -3,13 +3,15 @@ import { Head, router } from '@inertiajs/react';
 import {
     Activity,
     Boxes,
+    Cog,
     BrushCleaning,
-    Download,
     FolderOpen,
     LayoutDashboard,
+    ListTree,
     MoreVertical,
     Package,
     RefreshCw,
+    ScrollText,
     ShieldBan,
     ShieldCheck,
     Terminal,
@@ -17,12 +19,13 @@ import {
     Waypoints,
     Wrench,
 } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useContext } from 'react';
 import { ServerTerminalModal } from '../components/lazy';
 import { ConfirmDialog, ToolbarButton } from '../components/ListKit';
 import { OsLogo } from '../components/OsLogo';
 import { ForceRemoveDialog } from '../components/servers/ForceRemoveDialog';
 import { type MetricSample, percentOf } from '../components/servers/ServerMonitoring';
+import { SetupSheet, type SetupRequest } from '../components/servers/SetupSheet';
 import { type ServerApplication, StateDot } from '../components/servers/ServerSections';
 import { AppsSection } from '../components/servers/show/AppsSection';
 import { CleanupSection } from '../components/servers/show/CleanupSection';
@@ -31,9 +34,12 @@ import { DOCKER_VIEWS, type DockerView } from '../components/servers/show/docker
 import { Fail2BanSection } from '../components/servers/show/Fail2BanSection';
 import { FileTreeSection } from '../components/servers/show/FileTreeSection';
 import { FirewallSection } from '../components/servers/show/FirewallSection';
+import { HostLogsSection } from '../components/servers/show/HostLogsSection';
 import { type MonitoringRange, MonitoringSection, RangeSwitcher } from '../components/servers/show/MonitoringSection';
 import { NetworkSection } from '../components/servers/show/NetworkSection';
 import { OverviewSection } from '../components/servers/show/OverviewSection';
+import { ProcessesSection } from '../components/servers/show/ProcessesSection';
+import { SystemdSection } from '../components/servers/show/SystemdSection';
 import { UpdatesSection } from '../components/servers/show/UpdatesSection';
 import { useLiveContainers } from '../components/shared/liveContainers';
 import { TestConnectionIcon } from '../components/shared/TestConnectionButton';
@@ -53,6 +59,7 @@ import { setPageContext } from '../lib/pageContextNav';
 import { echoEnabled } from '../lib/reverb';
 import { cn } from '../lib/utils';
 import type { AgentStatus } from '../types/agent';
+import { DashboardRealtimeConnected } from '../hooks/useDashboardRealtime';
 
 interface ServerRecord {
     id: number;
@@ -90,6 +97,16 @@ const SECTIONS = [
         admin: true,
     },
     { id: 'monitoring', label: 'Monitoring', icon: Activity, description: 'Resource usage and host metrics.' },
+    // Command lines can carry secrets, so only those who administer the server see processes.
+    {
+        id: 'processes',
+        label: 'Processes',
+        icon: ListTree,
+        description: 'Running processes on this server.',
+        admin: true,
+    },
+    { id: 'systemd', label: 'Systemd', icon: Cog, description: 'Units and timers on this server.', admin: true },
+    { id: 'logs', label: 'Logs', icon: ScrollText, description: 'Host journal of this server.', admin: true },
     { id: 'firewall', label: 'Firewall', icon: ShieldCheck, description: 'Firewall rules and listening ports.' },
     {
         id: 'network',
@@ -99,7 +116,7 @@ const SECTIONS = [
         admin: true,
     },
     { id: 'fail2ban', label: 'Fail2Ban', icon: ShieldBan, description: 'Banned addresses and jails.', admin: true },
-    { id: 'updates', label: 'Updates', icon: Download, description: 'System packages.' },
+    { id: 'updates', label: 'Packages', icon: Package, description: 'System packages.' },
 ] as const;
 
 type SectionId = (typeof SECTIONS)[number]['id'];
@@ -171,7 +188,9 @@ function ServerShowPage({
     const [dockerView, setDockerView] = useState<DockerView>(
         () => parseHash(window.location.hash.slice(1)).view ?? 'containers',
     );
+    const showingMetrics = section === 'monitoring';
     const [terminal, setTerminal] = useState(false);
+    const [setup, setSetup] = useState<SetupRequest | null>(null);
     const [cleanup, setCleanup] = useState(() => window.location.hash === CLEANUP_HASH);
     const [confirmDelete, setConfirmDelete] = useState(false);
     const [confirmForce, setConfirmForce] = useState(false);
@@ -180,21 +199,23 @@ function ServerShowPage({
     const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null);
     // A section that drills into one of its items replaces the title with where that is.
     const [titleSlot, setTitleSlot] = useState<HTMLDivElement | null>(null);
+    const openSetup = (intent: SetupRequest['intent']) => setSetup({ server, intent, key: Date.now() });
 
     const { metricsFor, feeds: metricFeeds } = useLiveServerMetrics([server.id], { statusProp: 'server' });
     const { serverContainers, feeds: containerFeeds } = useLiveContainers([server.id]);
     const liveMetrics = metricsFor(server.id);
     const containers = serverContainers(server.id);
 
+    const connected = useContext(DashboardRealtimeConnected);
     // Without a push channel the page asks for fresh figures instead.
     useEffect(() => {
-        if (echoEnabled) return;
+        if (connected) return;
         const timer = window.setInterval(
             () => router.reload({ only: ['server', 'history', 'historyAvailable'] }),
             RELOAD_MS,
         );
         return () => window.clearInterval(timer);
-    }, []);
+    }, [connected]);
 
     const [pushed, setPushed] = useState<MetricSample[]>([]);
     const lastSampled = useRef(0);
@@ -222,7 +243,7 @@ function ServerShowPage({
 
     // Pushed readings carry no traffic, so shown charts also fetch what the server has recorded since.
     const refresh = useRef<{ cancel: () => void } | null>(null);
-    const charting = (section === 'overview' || section === 'monitoring') && echoEnabled && !loadingHistory;
+    const charting = (section === 'overview' || showingMetrics) && echoEnabled && !loadingHistory;
     useEffect(() => {
         if (!charting) return;
         const timer = window.setInterval(() => {
@@ -297,7 +318,7 @@ function ServerShowPage({
 
     useEffect(() => {
         setPageContext({
-            label: 'Server',
+            backLabel: 'Servers',
             backHref: '/servers',
             items: sections.map(({ id, label, icon }) => ({ id, label, icon })),
             active: section,
@@ -328,10 +349,15 @@ function ServerShowPage({
                 className={cn(
                     'mx-auto flex h-full w-full max-w-[1920px] min-w-0 flex-col gap-5',
                     // The charts grow the page and scroll with it; other sections scroll inside themselves.
-                    section === 'monitoring' ? 'min-h-fit' : 'min-h-0',
+                    showingMetrics ? 'min-h-fit' : 'min-h-0',
                 )}
             >
-                <header className="flex shrink-0 items-center justify-between gap-4">
+                <header
+                    className={cn(
+                        'flex shrink-0 items-center justify-between gap-4',
+                        section === 'files' && 'max-lg:flex-wrap max-lg:gap-y-3 lg:[&>:first-child]:shrink-0',
+                    )}
+                >
                     <div className="flex min-w-0 items-center gap-3.5">
                         {section === 'overview' && (
                             <div className="shrink-0 [&>div]:size-9 [&>div]:rounded-none [&>div]:border-0 [&>div]:bg-transparent [&>div>*]:size-9">
@@ -372,10 +398,21 @@ function ServerShowPage({
                         section === 'network' ||
                         section === 'fail2ban' ||
                         section === 'updates' ||
+                        section === 'processes' ||
+                        section === 'systemd' ||
+                        section === 'files' ||
                         (section === 'docker' && canAdminister)) && (
-                        <div ref={setHeaderSlot} className="flex shrink-0 items-center gap-2" />
+                        <div
+                            ref={setHeaderSlot}
+                            className={cn(
+                                'flex items-center',
+                                section === 'files'
+                                    ? 'min-w-0 gap-3 empty:hidden max-lg:w-full sm:gap-6'
+                                    : 'shrink-0 gap-2',
+                            )}
+                        />
                     )}
-                    {section === 'monitoring' && (
+                    {showingMetrics && (
                         <div className="flex shrink-0 items-center gap-2">
                             <RangeSwitcher
                                 range={currentRange}
@@ -448,18 +485,18 @@ function ServerShowPage({
                                         }
                                     />
                                     <DropdownMenuContent align="end" className="w-44">
-                                        <DropdownMenuItem
-                                            className="gap-2 text-xs"
-                                            onClick={() => router.visit(`/servers?setup=${server.id}`)}
-                                        >
+                                        <DropdownMenuItem className="gap-2 text-xs" onClick={() => openSetup('ask')}>
                                             <Wrench className="size-3.5" /> Setup server
+                                        </DropdownMenuItem>
+                                        <DropdownMenuItem className="gap-2 text-xs" onClick={() => openSetup('logs')}>
+                                            <ScrollText className="size-3.5" /> Setup logs
                                         </DropdownMenuItem>
                                         <DropdownMenuSeparator />
                                         <DropdownMenuItem
                                             variant="destructive"
                                             className="gap-2 text-xs"
                                             onClick={() =>
-                                                record.status === 'offline'
+                                                record.status === 'offline' || applications.length > 0
                                                     ? setConfirmForce(true)
                                                     : setConfirmDelete(true)
                                             }
@@ -492,7 +529,10 @@ function ServerShowPage({
                     />
                 )}
                 {section === 'services' && <AppsSection applications={applications} />}
-                {section === 'monitoring' && (
+                {section === 'processes' && <ProcessesSection serverId={server.id} headerSlot={headerSlot} />}
+                {section === 'systemd' && <SystemdSection serverId={server.id} headerSlot={headerSlot} />}
+                {section === 'logs' && <HostLogsSection serverId={server.id} />}
+                {showingMetrics && (
                     <MonitoringSection
                         samples={samples}
                         cpu={cpu}
@@ -524,9 +564,9 @@ function ServerShowPage({
                     <Firewall
                         serverId={server.id}
                         serverName={server.name}
-                        sshPort={server.port}
                         canAdminister={canAdminister}
                         headerSlot={section === 'firewall' ? headerSlot : null}
+                        onSelectSection={selectSection}
                         active={section === 'firewall'}
                     />
                 </Lazy>
@@ -549,7 +589,12 @@ function ServerShowPage({
                     />
                 </Lazy>
                 <Lazy active={section === 'files'}>
-                    <Files serverId={server.id} canAdminister={canAdminister} active={section === 'files'} />
+                    <Files
+                        serverId={server.id}
+                        canAdminister={canAdminister}
+                        active={section === 'files'}
+                        headerSlot={section === 'files' ? headerSlot : null}
+                    />
                 </Lazy>
                 <Lazy active={section === 'updates'}>
                     <Updates
@@ -575,6 +620,7 @@ function ServerShowPage({
                     </div>
                 </SheetContent>
             </Sheet>
+            <SetupSheet request={setup} onClose={() => setSetup(null)} />
             <ServerTerminalModal server={terminal ? server : null} onClose={() => setTerminal(false)} />
             <ConfirmDialog
                 open={confirmDelete}
@@ -583,7 +629,10 @@ function ServerShowPage({
                 title="Delete Server"
                 description={`Are you sure you want to delete "${server.name}" (${server.host})?`}
             />
-            <ForceRemoveDialog server={confirmForce ? record : null} onClose={() => setConfirmForce(false)} />
+            <ForceRemoveDialog
+                server={confirmForce ? { ...record, service_count: applications.length } : null}
+                onClose={() => setConfirmForce(false)}
+            />
         </>
     );
 }

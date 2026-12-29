@@ -20,7 +20,7 @@ type Scope =
     | 'settings'
     | 'networks';
 
-interface Invalidation {
+export interface Invalidation {
     scope: Scope;
     id?: number | null;
     project_id?: number | null;
@@ -48,9 +48,9 @@ const PAGE_SCOPES: Record<string, PageScopes> = {
     },
     ServiceShow: {
         projects: ['project', 'environments'],
-        services: ['service', 'domains', 'ports', 'mounts', 'redirects'],
-        deployments: ['deployments', 'service'],
-        servers: ['servers', 'destinations'],
+        services: ['service', 'domains', 'ports', 'mounts', 'redirects', 'dependencies'],
+        deployments: ['deployments', 'service', 'dependencies'],
+        servers: ['servers', 'destinations', 'dependencies'],
         git_providers: ['gitProviders'],
         registries: ['registries'],
         certificates: ['domains'],
@@ -59,8 +59,9 @@ const PAGE_SCOPES: Record<string, PageScopes> = {
     },
     Deployments: { deployments: ['deployments'], services: ['deployments'], projects: ['deployments'] },
     DeploymentShow: { deployments: ['deployment', 'done'], services: ['deployment'] },
-    Servers: { servers: ['servers'], ssh_keys: ['sshKeys'] },
-    ServerShow: { servers: ['server'] },
+    Servers: { servers: ['servers'], ssh_keys: ['sshKeys'], schedules: ['schedules'] },
+    ServerShow: { servers: ['server'], schedules: ['schedules'] },
+    ScheduleShow: { schedules: ['schedule'] },
     Networks: {
         networks: ['network', 'peers', 'availableServers'],
         servers: ['peers', 'availableServers'],
@@ -99,11 +100,13 @@ interface DashboardProps {
     project?: { id: number };
     service?: { id: number };
     deployment?: { id: number; service_id: number; service?: { project_id: number } | null };
+    dependencies?: { service_id: number }[];
 }
 
 const DEBOUNCE_MS = 150;
 const EVENT = '.dashboard.invalidated';
 const REVOKED = '.workspace.revoked';
+export const INVALIDATED = 'dashboard:invalidated';
 
 export const DashboardRealtimeConnected = createContext(false);
 
@@ -131,7 +134,12 @@ export function useDashboardRealtime(userId: number | undefined) {
             service: props.service?.id ?? props.deployment?.service_id,
             deployment: props.deployment?.id,
         };
-        if (event && !matches(event, ids)) return;
+        if (event && !matches(event, ids)) {
+            // A linked service is shown here too, but only as a neighbour.
+            const neighbour = event.service_id ?? (event.scope === 'services' ? event.id : null);
+            if (!props.dependencies?.some((item) => item.service_id === neighbour)) return;
+            return { url, only: ['dependencies'] };
+        }
 
         const only = event ? scopes[event.scope] : Object.values(scopes).flat();
         if (Array.isArray(only) && only.length) return { url, only };
@@ -173,6 +181,7 @@ export function useDashboardRealtime(userId: number | undefined) {
 
         function invalidate(event?: Invalidation) {
             if (!active) return;
+            if (event) window.dispatchEvent(new CustomEvent(INVALIDATED, { detail: event }));
             if (event?.scope === 'settings') window.dispatchEvent(new Event('dashboard:settings-invalidated'));
             if (event?.scope === 'networks') window.dispatchEvent(new Event('dashboard:networks-invalidated'));
             const refresh = getRefresh(event);

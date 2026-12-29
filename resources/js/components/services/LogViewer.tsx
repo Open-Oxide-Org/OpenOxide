@@ -1,10 +1,12 @@
-import { ArrowDownToLine, Check, ChevronRight, Copy, Download, Search, WrapText } from 'lucide-react';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDownToLine, ArrowUp, Check, ChevronRight, Copy, Download, Loader2, Search, WrapText } from 'lucide-react';
+import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { copyText } from '../../lib/clipboard';
+import { type OlderLog, prependedCount } from '../../lib/logChunks';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import { hasAnsi, parseJsonLine, renderMessage, stripAnsi } from '../../lib/logFormat';
 import { Button } from '../ui/button';
+import { JournalLine, type JournalRow, type JournalTone, sourceWidth } from './JournalLine';
 
 const TIME_PATTERN =
     /^\[?(?:[A-Z][a-z]{2} [ \d]\d )?(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?\s+/;
@@ -50,6 +52,13 @@ const LEVEL_STYLE: Record<Level, { label: string; badge: string; row: string }> 
         badge: 'text-destructive',
         row: 'bg-destructive/6 shadow-[inset_2px_0_0_var(--destructive)]',
     },
+};
+
+const JOURNAL_TONES: Partial<Record<Level, JournalTone>> = {
+    trace: 'debug',
+    debug: 'debug',
+    warn: 'warning',
+    error: 'error',
 };
 
 const TEXT_ERROR = /\b(error|fatal|panic|exception|failed|failure|denied)\b|\bERR!/i;
@@ -206,20 +215,29 @@ export function LogViewer({
     live = false,
     emptyText,
     lineClassName,
+    leading,
     filter,
     actions,
     className,
     bodyClassName,
+    older,
+    journal,
 }: {
     logs: string | null | undefined;
     live?: boolean;
     emptyText: ReactNode;
     lineClassName?: (line: string) => string;
+    /** Picks which log is shown; opens the toolbar. */
+    leading?: ReactNode;
     /** Narrows which output `logs` holds; shown beside the line count. */
     filter?: ReactNode;
     actions?: ReactNode;
     className?: string;
     bodyClassName?: string;
+    /** Set when `logs` is only the end of the log. */
+    older?: OlderLog;
+    /** Draws `logs` as journal entries: one row for each of its lines. */
+    journal?: JournalRow[];
 }) {
     const [query, setQuery] = useState('');
     const [wrap, setWrap] = useState(true);
@@ -243,7 +261,32 @@ export function LogViewer({
     const visible = needle
         ? lines.filter((l) => stripAnsi(l.line).toLowerCase().includes(needle.toLowerCase()))
         : lines;
+    const source = useMemo(() => journal && sourceWidth(journal), [journal]);
     const gutter = `${String(lines.length).length + 1}ch`;
+
+    // Older lines arrive above the reader, who stays on the line they were reading.
+    const rowsRef = useRef<HTMLDivElement>(null);
+    const anchor = useRef<{ lines: string[]; needle: string; top: number }>({ lines: [], needle: '', top: 0 });
+    useLayoutEffect(() => {
+        const shown = visible.map((l) => l.line);
+        const rows = rowsRef.current?.children;
+        const previous = anchor.current;
+        const added = previous.needle === needle ? prependedCount(previous.lines, shown) : 0;
+        const body = bodyRef.current;
+        const row = rows?.[added] as HTMLElement | undefined;
+        if (added > 0 && body && row) {
+            if (!follow) body.scrollTop += row.offsetTop - previous.top;
+            setExpanded((open) => new Set([...open].map((number) => number + added)));
+        }
+        anchor.current = { lines: shown, needle, top: (rows?.[0] as HTMLElement | undefined)?.offsetTop ?? 0 };
+        // Only new text or a new search moves lines.
+    }, [lines, needle]);
+
+    const loadOlder = () => {
+        if (!older?.has || older.loading) return;
+        setFollow(false);
+        older.load();
+    };
 
     useEffect(() => {
         if (!follow) return;
@@ -277,16 +320,26 @@ export function LogViewer({
             return next;
         });
 
+    const wholeLog = async () => {
+        if (!older?.has || !older.earlier) return logs ?? '';
+        try {
+            return (await older.earlier()) + (logs ?? '');
+        } catch {
+            toast.error('The whole log could not be read; only the lines shown were taken.');
+            return logs ?? '';
+        }
+    };
+
     const copyLogs = async () => {
-        if (!logs || !(await copyText(stripAnsi(logs)))) return;
+        if (!logs || !(await copyText(stripAnsi(await wholeLog())))) return;
         setCopied(true);
         toast.success('Logs copied to clipboard');
         setTimeout(() => setCopied(false), 1500);
     };
 
-    const downloadLogs = () => {
+    const downloadLogs = async () => {
         if (!logs) return;
-        const url = URL.createObjectURL(new Blob([stripAnsi(logs)], { type: 'text/plain' }));
+        const url = URL.createObjectURL(new Blob([stripAnsi(await wholeLog())], { type: 'text/plain' }));
         const link = document.createElement('a');
         link.href = url;
         link.download = `logs-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
@@ -305,6 +358,8 @@ export function LogViewer({
                 </div>
             )}
             <div className="relative flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-5 py-2.5">
+                {leading}
+
                 <span className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
                     {needle ? `${visible.length} of ${plural(lines.length, 'line')}` : plural(lines.length, 'line')}
                 </span>
@@ -324,9 +379,9 @@ export function LogViewer({
                         }}
                         aria-label="Find in logs"
                         placeholder="Find in logs"
-                        className="h-8 w-full rounded-md border border-border bg-transparent pr-14 pl-8 text-[13px] text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
+                        className="h-8 w-full rounded-md border border-border bg-transparent pr-3 pl-8 text-[13px] sm:pr-14 text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
                     />
-                    <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 font-mono text-[11px] text-muted-foreground select-none">
+                    <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 font-mono max-sm:hidden text-[11px] text-muted-foreground select-none">
                         Ctrl+F
                     </kbd>
                 </div>
@@ -374,7 +429,7 @@ export function LogViewer({
                         aria-label="Download logs"
                         title="Download logs"
                         disabled={!raw}
-                        onClick={downloadLogs}
+                        onClick={() => void downloadLogs()}
                     >
                         <Download className="size-3.5" />
                     </Button>
@@ -386,20 +441,117 @@ export function LogViewer({
                 ref={bodyRef}
                 onScroll={(e) => {
                     const body = e.currentTarget;
-                    setFollow(body.scrollHeight - body.scrollTop - body.clientHeight <= 8);
+                    const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight <= 8;
+                    setFollow(atEnd);
+                    if (!atEnd && body.scrollTop < 80) loadOlder();
                 }}
                 className={cn(
                     'min-h-0 flex-1 overflow-auto py-2 font-mono text-xs leading-5 text-foreground',
                     LOG_SURFACE,
+                    journal && '@container',
                     bodyClassName,
                 )}
+                style={{ overflowAnchor: 'none' }}
             >
+                {older?.has && (
+                    <div className="sticky left-0 flex justify-center pb-1">
+                        <Button type="button" variant="ghost" size="sm" disabled={older.loading} onClick={loadOlder}>
+                            {older.loading ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                                <ArrowUp className="size-3.5" />
+                            )}
+                            Load older
+                        </Button>
+                    </div>
+                )}
                 {visible.length > 0 ? (
-                    <div className={cn(!wrap && 'w-max min-w-full')}>
-                        {visible.map((l) => {
+                    <div
+                        ref={rowsRef}
+                        className={cn(!wrap && 'w-max min-w-full')}
+                        style={{ '--source': source } as CSSProperties}
+                    >
+                        {visible.map((l, i) => {
                             const st = l.structured;
                             const open = expanded.has(l.number);
                             const mark = (part: string) => highlight(part, needle);
+                            const row = journal?.[l.number - 1];
+                            const prefix = l.json?.prefix.slice(row?.prefix.length ?? 0) ?? '';
+                            const onClick = l.json
+                                ? () => {
+                                      if (window.getSelection()?.isCollapsed ?? true) toggleJson(l.number);
+                                  }
+                                : undefined;
+                            const chevron = l.json && (
+                                <ChevronRight
+                                    aria-hidden
+                                    className={cn(
+                                        'mr-1 -ml-1 inline size-3 align-[-2px] text-muted-foreground transition-transform select-none',
+                                        open && 'rotate-90',
+                                    )}
+                                />
+                            );
+                            const json = st ? (
+                                <>
+                                    {l.level && !row && (
+                                        <span
+                                            className={cn('mr-2 font-semibold select-none', LEVEL_STYLE[l.level].badge)}
+                                        >
+                                            {LEVEL_STYLE[l.level].label}
+                                        </span>
+                                    )}
+                                    {prefix.trim() && (
+                                        <span className="mr-2 text-muted-foreground">{mark(prefix.trim())}</span>
+                                    )}
+                                    {st.message && (
+                                        <span className="mr-2 font-medium text-foreground">{mark(st.message)}</span>
+                                    )}
+                                    {!open &&
+                                        st.fields.map(([key, value]) => (
+                                            <span key={key} className="mr-2 inline-block">
+                                                <span className="text-muted-foreground">{mark(key)}=</span>
+                                                <span className="text-foreground/80">{mark(value)}</span>
+                                            </span>
+                                        ))}
+                                    {open && (
+                                        <span className="mt-1 mb-1 block rounded-md border border-border bg-background/60 px-3 py-2 whitespace-pre-wrap">
+                                            <JsonTree text={JSON.stringify(st.value, null, 2)} query={needle} />
+                                        </span>
+                                    )}
+                                </>
+                            ) : l.json ? (
+                                <>
+                                    {renderMessage(prefix, mark)}
+                                    {open ? (
+                                        <span className="mt-1 mb-1 block rounded-md border border-border bg-background/60 px-3 py-2 whitespace-pre-wrap">
+                                            <JsonTree text={l.json.pretty} query={needle} />
+                                        </span>
+                                    ) : (
+                                        mark(l.json.source)
+                                    )}
+                                </>
+                            ) : null;
+                            if (row) {
+                                return (
+                                    <JournalLine
+                                        key={`${row.entry}:${row.part}`}
+                                        row={row}
+                                        previous={journal?.[(visible[i - 1]?.number ?? 0) - 1]}
+                                        tone={row.tone ?? (st?.level ? (JOURNAL_TONES[st.level] ?? null) : null)}
+                                        wrap={wrap}
+                                        searching={needle !== ''}
+                                        mark={mark}
+                                        onClick={onClick}
+                                    >
+                                        {l.json && (
+                                            <>
+                                                {chevron}
+                                                {json}
+                                            </>
+                                        )}
+                                    </JournalLine>
+                                );
+                            }
                             return (
                                 <div
                                     key={l.number}
@@ -425,81 +577,15 @@ export function LogViewer({
                                             lineClassName?.(l.line),
                                             l.json && 'cursor-pointer',
                                         )}
-                                        onClick={
-                                            l.json
-                                                ? () => {
-                                                      if (window.getSelection()?.isCollapsed ?? true)
-                                                          toggleJson(l.number);
-                                                  }
-                                                : undefined
-                                        }
+                                        onClick={onClick}
                                     >
-                                        {l.json && (
-                                            <ChevronRight
-                                                aria-hidden
-                                                className={cn(
-                                                    'mr-1 -ml-1 inline size-3 align-[-2px] text-muted-foreground transition-transform select-none',
-                                                    open && 'rotate-90',
-                                                )}
-                                            />
-                                        )}
+                                        {chevron}
                                         {(st?.time || l.time) && (
                                             <span className="mr-2 text-muted-foreground tabular-nums">
                                                 {mark((st?.time || l.time).trimEnd())}
                                             </span>
                                         )}
-                                        {st ? (
-                                            <>
-                                                {l.level && (
-                                                    <span
-                                                        className={cn(
-                                                            'mr-2 font-semibold select-none',
-                                                            LEVEL_STYLE[l.level].badge,
-                                                        )}
-                                                    >
-                                                        {LEVEL_STYLE[l.level].label}
-                                                    </span>
-                                                )}
-                                                {l.json?.prefix.trim() && (
-                                                    <span className="mr-2 text-muted-foreground">
-                                                        {mark(l.json.prefix.trim())}
-                                                    </span>
-                                                )}
-                                                {st.message && (
-                                                    <span className="mr-2 font-medium text-foreground">
-                                                        {mark(st.message)}
-                                                    </span>
-                                                )}
-                                                {!open &&
-                                                    st.fields.map(([key, value]) => (
-                                                        <span key={key} className="mr-2 inline-block">
-                                                            <span className="text-muted-foreground">{mark(key)}=</span>
-                                                            <span className="text-foreground/80">{mark(value)}</span>
-                                                        </span>
-                                                    ))}
-                                                {open && (
-                                                    <span className="mt-1 mb-1 block rounded-md border border-border bg-background/60 px-3 py-2 whitespace-pre-wrap">
-                                                        <JsonTree
-                                                            text={JSON.stringify(st.value, null, 2)}
-                                                            query={needle}
-                                                        />
-                                                    </span>
-                                                )}
-                                            </>
-                                        ) : l.json ? (
-                                            <>
-                                                {renderMessage(l.json.prefix, mark)}
-                                                {open ? (
-                                                    <span className="mt-1 mb-1 block rounded-md border border-border bg-background/60 px-3 py-2 whitespace-pre-wrap">
-                                                        <JsonTree text={l.json.pretty} query={needle} />
-                                                    </span>
-                                                ) : (
-                                                    mark(l.json.source)
-                                                )}
-                                            </>
-                                        ) : (
-                                            renderMessage(l.text, mark) || ' '
-                                        )}
+                                        {l.json ? json : renderMessage(l.text, mark) || ' '}
                                     </span>
                                 </div>
                             );

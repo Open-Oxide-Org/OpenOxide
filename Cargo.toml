@@ -6,8 +6,10 @@ members = [
     "crates/platform",
     "crates/os",
     "crates/sh_macros",
-    "crates/agent_grpc",
+    "crates/agent_proto",
+    "crates/agent_proto_macros",
     "crates/host_runner",
+    "crates/host_tasks",
     "crates/workflow",
     "crates/wasm_monitor",
     "crates/cli",
@@ -21,8 +23,10 @@ default-members = [
     "crates/platform",
     "crates/os",
     "crates/sh_macros",
-    "crates/agent_grpc",
+    "crates/agent_proto",
+    "crates/agent_proto_macros",
     "crates/host_runner",
+    "crates/host_tasks",
     "crates/workflow",
 ]
 resolver = "3"
@@ -61,8 +65,11 @@ builder = { path = "crates/builder" }
 platform = { path = "crates/platform" }
 dns = { path = "crates/dns" }
 sh_macros = { path = "crates/sh_macros" }
-agent_grpc = { path = "crates/agent_grpc" }
+agent_proto = { path = "crates/agent_proto" }
+# Same minor and features as `agent_proto`, for the connection types.
+iroh = { version = "~1.7", default-features = false, features = ["tls-ring"] }
 workflow = { path = "crates/workflow" }
+host_tasks = { path = "crates/host_tasks" }
 wasm_monitor = { path = "crates/wasm_monitor" }
 # The DB studio drivers, for databases on the panel's own host when no agent is connected.
 host_runner = { path = "crates/host_runner" }
@@ -83,6 +90,7 @@ csv = "1"
 cronexpr = "1"
 async-trait = "0.1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+notify = "8"
 tokio-tungstenite = "0.28"
 tokio-stream = "0.1"
 toml = "0.8"
@@ -144,7 +152,6 @@ wat = "1"
 wiremock = "0.6"
 tempfile = "3"
 proptest = "1"
-tonic = "0.14"
 tokio = { version = "1", features = ["test-util"] }
 
 # Guest modules: `cargo build -p wasm_monitor --target wasm32-unknown-unknown --profile wasm`.

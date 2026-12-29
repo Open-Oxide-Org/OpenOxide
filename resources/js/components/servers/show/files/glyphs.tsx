@@ -18,6 +18,9 @@ interface Look {
     tone: string;
 }
 
+/** What an icon is chosen by. */
+type Drawn = Pick<FileEntry, 'name' | 'type' | 'target_type' | 'mode'>;
+
 const QUIET = 'text-muted-foreground';
 
 const LOOKS: [RegExp, Look][] = [
@@ -34,7 +37,7 @@ const LOOKS: [RegExp, Look][] = [
     [/\.(so|a|o|bin|img|iso|db|sqlite)(\.[\d.]+)?$/i, { icon: Binary, tone: QUIET }],
 ];
 
-function lookOf(entry: FileEntry): Look {
+function lookOf(entry: Drawn): Look {
     if (entry.type === 'other') return { icon: Plug, tone: QUIET };
     const known = LOOKS.find(([pattern]) => pattern.test(entry.name))?.[1];
     if (known) return known;
@@ -107,7 +110,7 @@ export function EntryGlyph({ entry }: { entry: FileEntry }) {
 }
 
 /** The same, at the size of a line of text. */
-export function EntryIcon({ entry }: { entry: FileEntry }) {
+export function EntryIcon({ entry }: { entry: Drawn }) {
     if (isFolder(entry)) return <FolderGlyph className="h-[13px] w-4" />;
     const { icon: Icon, tone } = lookOf(entry);
     return <Icon aria-hidden strokeWidth={1.75} className={cn('size-4 shrink-0', tone)} />;

@@ -107,15 +107,16 @@ pub struct ScheduleRun {
     pub last_run_at: Option<Timestamp>,
 }
 
-impl From<Schedule> for ScheduleRun {
-    fn from(s: Schedule) -> Self {
+/// Without the output, which the handler reads from the log file.
+impl From<&Schedule> for ScheduleRun {
+    fn from(s: &Schedule) -> Self {
         Self {
             id: s.id,
             status: s.last_status,
             done: s
                 .last_status
                 .is_none_or(|status| !ScheduleStatus::ACTIVE.contains(&status)),
-            output: s.last_output,
+            output: None,
             last_run_at: s.last_run_at,
         }
     }

@@ -12,7 +12,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 use wasm_monitor::docker_stats::{Container, Details};
 
-use crate::services::agent::grpc::parse_stats_line;
+use crate::services::agent::link::parse_stats_line;
 use crate::services::agent::types::ContainerStat;
 
 /// How often the container list is compared with the open streams.

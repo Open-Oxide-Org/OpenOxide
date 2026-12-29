@@ -1,14 +1,19 @@
 //! Images on a server.
 
 use os::docker::DockerCli;
+use os::docker::ImageSummary;
 use os::docker::core::Platform;
+use os::docker::inventory::InventoryKind;
 use os::docker::parse_docker_size;
 use serde_json::Value;
 
 use super::ownership::Facts;
 use super::prune::{Guard, Listed, ensure_removable};
 use super::usage::{Attachment, attachments, load_ownership, owner_by_use, users};
-use super::{CHANGE_TIMEOUT, DockerFailure, DockerObjectId, ImageReference, LIST_TIMEOUT, PULL_TIMEOUT, cli, mask_env};
+use super::{
+    CHANGE_TIMEOUT, DockerFailure, DockerObjectId, ImageReference, LIST_TIMEOUT, PULL_TIMEOUT, cli, mask_env,
+    read_inventory,
+};
 use crate::http::dto::docker::{DockerImage, DockerItem, ImagePlatform};
 use crate::models::Server;
 
@@ -26,8 +31,7 @@ struct Image {
     created_at: Option<String>,
 }
 
-async fn rows(docker: &DockerCli) -> Result<Vec<Image>, DockerFailure> {
-    let listed = docker.images().list().no_trunc().list().await?;
+fn grouped(listed: Vec<ImageSummary>) -> Vec<Image> {
     let mut images: Vec<Image> = Vec::new();
     for row in listed {
         let index = match images.iter().position(|image| image.id == row.id) {
@@ -55,7 +59,7 @@ async fn rows(docker: &DockerCli) -> Result<Vec<Image>, DockerFailure> {
             image.repositories.push(row.repository);
         }
     }
-    Ok(images)
+    images
 }
 
 /// `2026-01-02 10:00:00 +0530 IST` as RFC 3339, which the page can read.
@@ -67,8 +71,9 @@ fn timestamp(printed: &str) -> Option<String> {
 }
 
 pub(super) async fn read(server: &Server, docker: &DockerCli) -> Result<Vec<Listed<DockerImage>>, DockerFailure> {
-    let images = rows(docker).await?;
-    let attachments = attachments(docker).await?;
+    let mut inventory = read_inventory(server, docker, InventoryKind::Images).await?;
+    let attachments = attachments(&inventory)?;
+    let images = grouped(std::mem::take(&mut inventory.images));
     let mut facts: Vec<Facts> = attachments.iter().map(|attachment| attachment.facts.clone()).collect();
     facts.extend(images.iter().map(repository_facts));
     let ownership = load_ownership(server, &facts).await?;

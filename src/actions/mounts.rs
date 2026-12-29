@@ -3,7 +3,7 @@
 use laravel::model::{create, update};
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::services::SaveServiceMount;
 use crate::models::{AuditChange, Service, ServiceKind, ServiceMount, User};
 use crate::services::deploy::{is_file_name, is_volume_name};
@@ -67,15 +67,9 @@ pub async fn create(user: &User, service: &Service, form: &SaveServiceMount) -> 
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.mount_added",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(target),
-    )
-    .await;
+    AuditRecorded::on(user, "service.mount_added", service)
+        .detail(target)
+        .await;
 
     Ok(mount)
 }
@@ -100,16 +94,9 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        user,
-        "service.mount_updated",
-        "deployments",
-        "service_mount",
-        Some(&target),
-        None,
-        AuditChange::between(&before, &mount).await,
-    )
-    .await;
+    AuditRecorded::on(user, "service.mount_updated", (AuditResource::ServiceMount, &target))
+        .changes(AuditChange::between(&before, &mount).await)
+        .await;
 
     Ok(mount)
 }
@@ -119,15 +106,7 @@ pub async fn delete(user: &User, mount: ServiceMount) -> laravel::Result<()> {
     let target = mount.target.clone();
     mount.delete().await?;
 
-    AuditRecorded::emit(
-        user,
-        "service.mount_deleted",
-        "deployments",
-        "service_mount",
-        Some(&target),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "service.mount_deleted", (AuditResource::ServiceMount, &target)).await;
 
     Ok(())
 }

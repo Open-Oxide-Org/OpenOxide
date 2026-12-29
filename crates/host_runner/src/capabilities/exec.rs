@@ -1,5 +1,5 @@
 use super::swarm;
-use agent_grpc::EXEC_ALLOWED_PROGRAMS;
+use agent_proto::EXEC_ALLOWED_PROGRAMS;
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;

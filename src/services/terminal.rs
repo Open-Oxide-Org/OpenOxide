@@ -3,19 +3,43 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request as WsRequest, Response as WsResponse};
 
-use crate::models::Server;
+use crate::models::{Server, ServerTransport};
 use crate::services::server::executor::{ServerExecutor, Shell};
 
 /// How long the browser has to attach before the ticket and its shell are dropped.
 pub const TICKET_TTL: Duration = Duration::from_secs(60);
 
+/// What carries a terminal, as the browser names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTransport {
+    Agent,
+    /// SSH by choice, or because the server has no paired host.
+    Ssh,
+    /// SSH although a host is paired with the server.
+    SshFallback,
+}
+
+impl TerminalTransport {
+    fn of(server: &Server, shell: &Shell) -> Self {
+        if shell.transport() == "agent" {
+            Self::Agent
+        } else if server.transport != ServerTransport::Ssh && server.agent_endpoint_id.is_some() {
+            Self::SshFallback
+        } else {
+            Self::Ssh
+        }
+    }
+}
+
 struct Ticket {
+    transport: TerminalTransport,
     shell: Shell,
     user_id: u64,
 }
@@ -31,9 +55,14 @@ fn tickets() -> MutexGuard<'static, HashMap<String, Ticket>> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-fn issue_ticket(shell: Shell, user_id: u64) -> String {
+fn issue_ticket(shell: Shell, transport: TerminalTransport, user_id: u64) -> String {
     let ticket = laravel::str::random(40);
-    tickets().insert(ticket.clone(), Ticket { shell, user_id });
+    let issued = Ticket {
+        transport,
+        shell,
+        user_id,
+    };
+    tickets().insert(ticket.clone(), issued);
 
     // Taken before spawning so the TTL runs from issue, not from the task's first poll...
     let expires_at = Instant::now() + TICKET_TTL;
@@ -49,6 +78,11 @@ fn issue_ticket(shell: Shell, user_id: u64) -> String {
 /// Whether `ticket` is still waiting to be claimed and was issued to `user_id`.
 pub fn is_issued_to(ticket: &str, user_id: u64) -> bool {
     tickets().get(ticket).is_some_and(|issued| issued.user_id == user_id)
+}
+
+/// What carries the shell behind `ticket`, while it waits to be claimed.
+pub fn transport_of(ticket: &str) -> Option<TerminalTransport> {
+    tickets().get(ticket).map(|issued| issued.transport)
 }
 
 #[derive(Deserialize)]
@@ -183,7 +217,7 @@ pub async fn ensure_ws_server() -> Result<u16, String> {
     Ok(port)
 }
 
-/// Opens a PTY on the server — the host's gRPC `Shell` when it is connected, SSH otherwise — and
+/// Opens a PTY on the server — the host's agent `Shell` when it is connected, SSH otherwise — and
 /// returns the ticket the browser presents to the terminal WebSocket. Only `user_id` can redeem it there.
 pub async fn open_session(
     server: &Server,
@@ -221,12 +255,13 @@ async fn open_session_for(
         None => executor.shell(cols, rows, shell).await?,
     };
     let listening_port = ensure_ws_server().await?;
+    let transport = TerminalTransport::of(server, &session);
     tracing::info!(
         server = server.id,
         container = container.unwrap_or(""),
-        transport = session.transport(),
+        transport = ?transport,
         "Terminal session opened"
     );
 
-    Ok((issue_ticket(session, user_id), listening_port))
+    Ok((issue_ticket(session, transport, user_id), listening_port))
 }

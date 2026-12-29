@@ -6,6 +6,7 @@ pub mod allow;
 mod command;
 mod firewalld;
 mod inspect;
+mod probe;
 pub mod rules;
 mod spec;
 mod ufw;
@@ -17,11 +18,12 @@ pub use command::FirewallCommandBuilder;
 pub use firewalld::{FIREWALLD_NOT_RUNNING, FirewalldChange, FirewalldCli, RichRule};
 pub use inspect::{FirewallBackend, FirewallInspectBuilder};
 pub use ipnet::IpNet;
+pub use probe::{FirewallProbe, FirewalldProbe, parse_active_zones, probe};
 pub use rules::FirewallRulesBuilder;
-pub use spec::{FirewallRuleSpec, PortSpec, RuleAction, RuleSource};
+pub use spec::{FirewallRuleSpec, PortSpec, RuleAction, RuleComment, RuleSource};
 pub use ufw::{UfwAddBuilder, UfwCli};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NetworkProtocol {
     Tcp,
     Udp,

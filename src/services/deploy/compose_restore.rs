@@ -1,92 +1,19 @@
 //! Keeps what a compose project was running, so a release that does not come up can be replaced by it.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 
+use host_tasks::{ComposeState, compose_state, ensure_dir};
 use os::OsCli;
 use os::docker::DockerCli;
 use os::exec::CommandExecutor;
 
-use super::compose_health::{ComposeState, compose_state};
-use super::execute::{compose_up, ensure_dir, git_auth, read_remote_file, write_env_file, write_remote_file};
-use super::health_wait::{HEALTHCHECK_FORMAT, ready_limit};
+use super::execute::{compose_up, git_auth, read_remote_file, write_env_file, write_remote_file};
 use super::patches;
 use super::plan::{ComposePlan, ComposeSource};
 use super::rollout::{Swap, bounded, checkout_commit};
 use super::source::RepositoryAuth;
 use crate::jobs::deploy_log::DeployLog;
 use crate::services::server::executor::ServerExecutor;
-
-const POLL: Duration = Duration::from_secs(2);
-/// Consecutive good polls before the project counts as up.
-const STABLE_POLLS: u32 = 3;
-
-pub(super) async fn wait_until_up(
-    docker: &DockerCli,
-    compose: &ComposePlan,
-    log: &mut DeployLog,
-) -> Result<(), String> {
-    log.step("Checking that the containers stay up").await;
-    let mut stable = 0;
-    let mut waiting_on = String::new();
-    let mut limit = ready_limit("");
-    let mut measured = BTreeSet::new();
-    let mut attempt = 0;
-    loop {
-        let containers = docker
-            .compose()
-            .ps()
-            .project(&compose.project)
-            .file(&compose.file)
-            .env_file(&compose.env_path)
-            .all()
-            .list()
-            .await;
-        match containers {
-            // A custom command may start nothing at all.
-            Ok(containers) if containers.is_empty() => return Ok(()),
-            Ok(containers) => {
-                let state = compose_state(&containers);
-                match state {
-                    ComposeState::Up | ComposeState::Finished => stable += 1,
-                    ComposeState::Starting => stable = 0,
-                    ComposeState::Failed(reason) => return Err(format!("Health check failed: {reason}")),
-                }
-                if stable >= STABLE_POLLS {
-                    if state == ComposeState::Finished {
-                        log.step("Every container has exited successfully; nothing is left running")
-                            .await;
-                    }
-                    return Ok(());
-                }
-                for container in containers.iter().filter(|c| c.health == "starting") {
-                    if !measured.insert(container.name.clone()) {
-                        continue;
-                    }
-                    let out = docker
-                        .containers()
-                        .inspect_cmd(&container.name)
-                        .format(HEALTHCHECK_FORMAT)
-                        .run()
-                        .await;
-                    if let Ok(out) = out {
-                        limit = limit.max(ready_limit(out.stdout.trim()));
-                    }
-                }
-            }
-            Err(error) => {
-                stable = 0;
-                waiting_on = format!(" docker compose ps failed: {error}");
-            }
-        }
-        attempt += 1;
-        if attempt * POLL.as_secs() >= limit.as_secs() {
-            return Err(format!("The containers did not become healthy in time.{waiting_on}"));
-        }
-        tokio::time::sleep(POLL).await;
-    }
-}
 
 enum Source {
     Yaml(String),
@@ -119,6 +46,8 @@ pub(super) struct ComposeUndo {
 
 /// What putting a checkout back needs.
 pub(crate) struct Access<'a> {
+    /// Where a compose task is handed over.
+    pub link: &'a ServerExecutor,
     pub executor: &'a CommandExecutor,
     pub auth: Option<&'a RepositoryAuth>,
     pub swap: &'a Swap,
@@ -224,12 +153,15 @@ impl Snapshot {
 pub(super) async fn restore(
     previous: &Previous,
     cli: &OsCli<'_>,
-    docker: &DockerCli,
     compose: &ComposePlan,
     access: &Access<'_>,
     error: String,
     log: &mut DeployLog,
 ) -> String {
+    // Nothing may be put back under a task that is still changing it.
+    if let Err(stop) = access.swap.stop_host_task().await {
+        return format!("{error}\nThe previous version was not restored, as the task on the host did not stop: {stop}");
+    }
     let Previous::Healthy(previous) = previous else {
         return format!("{error}\nThere was no healthy previous version to restore.");
     };
@@ -237,7 +169,7 @@ pub(super) async fn restore(
     let restored = async {
         previous.write_back(cli, compose, access, log).await?;
         // Pulling again could bring back the very image that just failed.
-        compose_up(docker, compose, false, log).await
+        compose_up(access, compose, false, log).await
     }
     .await;
     match restored {
@@ -252,6 +184,7 @@ pub(crate) async fn abandon_compose(
     access: &Access<'_>,
     log: &mut DeployLog,
 ) -> Result<Option<&'static str>, String> {
+    access.swap.stop_host_task().await?;
     let Some(undo) = access.swap.compose() else {
         return Ok(None);
     };
@@ -267,7 +200,7 @@ pub(crate) async fn abandon_compose(
             }
             (Previous::Healthy(previous), true) => {
                 previous.write_back(&cli, compose, access, log).await?;
-                compose_up(&docker, compose, false, log).await?;
+                compose_up(access, compose, false, log).await?;
                 Ok(Some("Restored the previous compose version"))
             }
             (Previous::Nothing, true) => {

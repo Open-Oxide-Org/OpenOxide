@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Where a dump waits between the container and rclone when no shell can pipe them (the gRPC host):
 /// one directory seen from the host and from inside the container, e.g. the bind-mounted data directory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Scratch {
     pub host_dir: String,
     pub container_dir: String,

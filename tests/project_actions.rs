@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use app::actions::services::DeleteMode;
 use app::actions::{environments, projects, variables};
 use app::http::dto::environments::SaveEnvironment;
 use app::http::dto::errors::ApiError;
@@ -88,7 +89,9 @@ async fn a_project_with_services_is_only_deleted_with_cascade(_app: Application)
     })
     .await?;
 
-    let error = projects::delete(&user, created.project, false).await.unwrap_err();
+    let error = projects::delete(&user, created.project, false, DeleteMode::HostCleanup)
+        .await
+        .unwrap_err();
     assert_eq!(
         error.downcast_ref::<ApiError>().map(|error| error.code),
         Some("project_not_empty")
@@ -96,7 +99,11 @@ async fn a_project_with_services_is_only_deleted_with_cascade(_app: Application)
     assert_eq!(audited("project.deleted").await?, 0);
 
     let project = Project::find_or_fail(id).await?;
-    assert_eq!(projects::delete(&user, project, true).await?, Ok(()));
+    assert!(
+        projects::delete(&user, project, true, DeleteMode::HostCleanup)
+            .await?
+            .is_ok()
+    );
     assert!(Project::find(id).await?.is_none());
     assert_eq!(audited("project.deleted").await?, 1);
 

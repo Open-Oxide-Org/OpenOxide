@@ -158,9 +158,9 @@ impl Node {
         let mut exec = ServerExecutor::new(server).map_err(unreachable)?;
         // Without the link in this process, agent output is stored as trimmed text, which would
         // corrupt an archive.
-        if exec.route() == Route::Grpc
+        if exec.route() == Route::Agent
             && server.transport == ServerTransport::Auto
-            && exec.grpc_client().await.is_none()
+            && exec.agent_client().await.is_none()
         {
             let mut over_ssh = server.clone();
             over_ssh.transport = ServerTransport::Ssh;

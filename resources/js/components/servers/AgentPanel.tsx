@@ -17,7 +17,7 @@ import {
     Square,
     Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useContext } from 'react';
 import { useLiveServerMetrics } from '../../hooks/useLiveServerMetrics';
 import { useRetained } from '../../hooks/useRetained';
 import { errorMessage } from '../../lib/errorMessage';
@@ -25,6 +25,7 @@ import { echoEnabled } from '../../lib/reverb';
 import { useEventSource } from '../../hooks/useEventSource';
 import { copyText } from '../../lib/clipboard';
 import { toast } from '../../lib/toast';
+import { cn } from '../../lib/utils';
 import type { AgentCommandRun, AgentMetrics, AgentOverview, AgentStatus, CommandKind } from '../../types/agent';
 import { formatBytes, formatMemoryPair } from '../shared/serviceStats';
 import { Button } from '../ui/button';
@@ -32,6 +33,7 @@ import { DotLabel, type DotTone } from '../ui/dot-label';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 import { SearchSelect } from '../ui/search-select';
 import { iconOption } from '../shared/OptionIcons';
+import { DashboardRealtimeConnected } from '../../hooks/useDashboardRealtime';
 
 const STATUS_TONE: Record<AgentStatus, DotTone> = {
     connected: 'success',
@@ -269,6 +271,7 @@ export function AgentPanel({ server, onClose }: { server: { id: number; name: st
     const [overview, setOverview] = useState<AgentOverview | null>(null);
     const [fetchedMetrics, setMetrics] = useState<AgentMetrics | null>(null);
     const [loading, setLoading] = useState(false);
+    const [upgrading, setUpgrading] = useState(false);
     const serverId = server?.id;
     const { metricsFor, feeds } = useLiveServerMetrics([serverId]);
     const metrics = metricsFor(serverId) ?? fetchedMetrics;
@@ -299,12 +302,13 @@ export function AgentPanel({ server, onClose }: { server: { id: number; name: st
         setMetrics(null);
     }, [shown?.id]);
 
+    const connected = useContext(DashboardRealtimeConnected);
     useEffect(() => {
         load();
-        if (serverId === undefined || echoEnabled) return;
+        if (serverId === undefined || connected) return;
         const timer = window.setInterval(load, 10_000);
         return () => window.clearInterval(timer);
-    }, [serverId, load]);
+    }, [serverId, load, connected]);
 
     const outdated = Boolean(overview?.latest_version && overview.version !== overview.latest_version);
 
@@ -389,15 +393,22 @@ export function AgentPanel({ server, onClose }: { server: { id: number; name: st
                                         type="button"
                                         size="sm"
                                         variant="outline"
+                                        disabled={upgrading}
                                         onClick={() =>
                                             router.post(
                                                 `/servers/${server?.id}/agent/upgrades`,
                                                 {},
-                                                { preserveScroll: true },
+                                                {
+                                                    preserveScroll: true,
+                                                    onStart: () => setUpgrading(true),
+                                                    onFinish: () => setUpgrading(false),
+                                                    onError: (errors) =>
+                                                        toast.error(errors.agent ?? 'The update was not queued.'),
+                                                },
                                             )
                                         }
                                     >
-                                        <RefreshCw className="size-3.5" />
+                                        <RefreshCw className={cn('size-3.5', upgrading && 'animate-spin')} />
                                         Update
                                     </Button>
                                 </div>

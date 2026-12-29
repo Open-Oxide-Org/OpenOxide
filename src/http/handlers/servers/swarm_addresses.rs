@@ -70,15 +70,9 @@ pub async fn store(
         SwarmAddressSource::Public => "public",
         SwarmAddressSource::Mesh => "private network",
     };
-    AuditRecorded::emit(
-        &user,
-        "server.swarm_address_changed",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(detail),
-    )
-    .await;
+    AuditRecorded::on(&user, "server.swarm_address_changed", &server)
+        .detail(detail)
+        .await;
 
     Ok(Json(SwarmAddressChanged {
         source: form.source,

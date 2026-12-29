@@ -9,7 +9,7 @@ use std::str::FromStr;
 /// assert_eq!(Memory::mb(512).to_string(), "512m");
 /// assert_eq!(Memory::gb(2).to_string(), "2g");
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Memory(u64);
 
 impl Memory {

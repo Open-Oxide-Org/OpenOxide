@@ -1,6 +1,8 @@
 //! Host PTY bridge: spawn a program on a pseudo-terminal, stream its output, accept input/resize.
 
+use agent_proto::rpc::TerminalEnv;
 use os::env::locale::terminal_locale;
+use os::env::prompt::color_fallback;
 use os::env::terminal::ColorVar;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -44,13 +46,39 @@ impl Pty {
     /// The session `sshd` would start: a login shell in the home directory, so the same profile
     /// and rc files set up its prompt and colours.
     pub fn login_shell(shell: &Path, cols: u16, rows: u16) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
+        Self::login_shell_with(shell, cols, rows, &TerminalEnv::default())
+    }
+
+    /// [`login_shell`](Self::login_shell) with the colour variables the caller's terminal asks for.
+    /// The host's own UTF-8 locale wins over the caller's.
+    pub fn login_shell_with(
+        shell: &Path,
+        cols: u16,
+        rows: u16,
+        env: &TerminalEnv,
+    ) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
+        Self::login_shell_in(shell, Path::new(&home()), cols, rows, env)
+    }
+
+    /// [`login_shell_with`](Self::login_shell_with) for the dotfiles under `home`. A bash whose rc
+    /// files set up no colours gets them for this session only.
+    pub fn login_shell_in(
+        shell: &Path,
+        home: &Path,
+        cols: u16,
+        rows: u16,
+        env: &TerminalEnv,
+    ) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
         let mut cmd = Command::new(shell);
         cmd.arg(LOGIN_FLAG);
-        let home = home();
-        if Path::new(&home).is_dir() {
+        if home.is_dir() {
             cmd.current_dir(home);
         }
-        Self::start(cmd, Some(shell), cols, rows)
+        cmd.env_clear().env("HOME", home);
+        if shell.file_name().is_some_and(|name| name == "bash") {
+            cmd.env("PROMPT_COMMAND", color_fallback());
+        }
+        Self::start(cmd, Some(shell), cols, rows, env)
     }
 
     pub fn spawn(
@@ -60,8 +88,8 @@ impl Pty {
         rows: u16,
     ) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
         let mut cmd = Command::new(program);
-        cmd.args(args);
-        Self::start(cmd, None, cols, rows)
+        cmd.args(args).env_clear().env("HOME", home());
+        Self::start(cmd, None, cols, rows, &TerminalEnv::default())
     }
 
     fn start(
@@ -69,11 +97,10 @@ impl Pty {
         shell: Option<&Path>,
         cols: u16,
         rows: u16,
+        requested: &TerminalEnv,
     ) -> std::io::Result<(Pty, mpsc::Receiver<PtyEvent>)> {
         let (master, slave) = open_pair(cols, rows)?;
-        cmd.env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", home())
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
@@ -86,6 +113,15 @@ impl Pty {
         }
         for (var, value) in terminal_locale(|name| std::env::var(name).ok()) {
             cmd.env(var.name(), value);
+        }
+        for (name, value) in [
+            ("TERM", &requested.term),
+            ("COLORTERM", &requested.colorterm),
+            ("CLICOLOR", &requested.clicolor),
+        ] {
+            if let Some(value) = value.as_deref().filter(|value| !value.is_empty()) {
+                cmd.env(name, value);
+            }
         }
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {

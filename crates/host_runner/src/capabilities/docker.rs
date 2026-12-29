@@ -1,7 +1,6 @@
-use super::{exec::Policy, http};
-use http::HttpError;
-use os::docker::DockerCli;
+use super::exec::Policy;
 use os::docker::handles::containers::ContainerSocketExecStream;
+use os::docker::{DockerApi, DockerCli, DockerReply};
 use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -9,8 +8,10 @@ use wasm_monitor::docker_stats::{Container, Details, Reading, decode};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DockerError {
+    #[error("timeout")]
+    Timeout,
     #[error(transparent)]
-    Http(#[from] HttpError),
+    Transport(#[from] os::docker::DockerError),
     /// Docker answered, but not with something usable.
     #[error("{0}")]
     Reply(String),
@@ -24,12 +25,14 @@ pub enum DockerError {
 
 /// One list holds every container's labels and mounts, so it outgrows any other reply.
 const MAX_LIST_BYTES: usize = 8 << 20;
+const MAX_REPLY_BYTES: usize = 1 << 20;
+/// The longest any one request is waited for, however much time its caller has left.
+const REQUEST_LIMIT: Duration = Duration::from_secs(3);
 
-pub fn list(
+pub async fn list(
     policy: &Policy,
     include_stopped: bool,
     deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
 ) -> Result<(String, Vec<Container>), DockerError> {
     let path = if include_stopped {
         "/containers/json?all=true"
@@ -41,12 +44,12 @@ pub fn list(
         let Some(socket) = socket.to_str() else {
             continue;
         };
-        if cancelled() || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break;
         }
-        match get_within(MAX_LIST_BYTES, policy, socket, path.to_string(), deadline, cancelled) {
-            Ok((head, body, truncated)) => {
-                let containers = decode(head.status, truncated, &body).map_err(DockerError::Reply)?;
+        match get(socket, path, MAX_LIST_BYTES, deadline).await {
+            Ok(reply) => {
+                let containers = decode(reply.status, reply.truncated, &reply.body).map_err(DockerError::Reply)?;
                 return Ok((socket.into(), containers));
             }
             Err(reason) => error = reason,
@@ -94,92 +97,54 @@ pub fn selected(container: &Container, ids: &[String]) -> bool {
 
 /// An immediate reading and, given the `previous` one, the stats line comparing them.
 /// `None` when the container is gone.
-pub fn reading_line(
-    policy: &Policy,
+pub async fn reading_line(
     socket: &str,
     container: &Container,
     details: &Details,
     previous: Option<&Reading>,
     deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<(Reading, Option<String>)>, DockerError> {
     let path = container.reading_path().map_err(DockerError::Reply)?;
-    let (head, body, truncated) = get(policy, socket, path, deadline, cancelled)?;
+    let reply = get(socket, &path, MAX_REPLY_BYTES, deadline).await?;
     container
-        .reading_line(head.status, truncated, &body, details, previous)
+        .reading_line(reply.status, reply.truncated, &reply.body, details, previous)
         .map_err(DockerError::Reply)
 }
 
 /// The container's counters right now, or `None` when it is gone.
-pub fn reading(
-    policy: &Policy,
-    socket: &str,
-    container: &Container,
-    deadline: Instant,
-) -> Result<Option<Reading>, DockerError> {
+pub async fn reading(socket: &str, container: &Container, deadline: Instant) -> Result<Option<Reading>, DockerError> {
     let path = container.reading_path().map_err(DockerError::Reply)?;
-    let (head, body, truncated) = get(policy, socket, path, deadline, &|| false)?;
+    let reply = get(socket, &path, MAX_REPLY_BYTES, deadline).await?;
     container
-        .reading(head.status, truncated, &body)
+        .reading(reply.status, reply.truncated, &reply.body)
         .map_err(DockerError::Reply)
 }
 
 /// `GET /containers/{id}/json`, decoded as `T`.
-pub fn inspect<T: DeserializeOwned>(
-    policy: &Policy,
+pub async fn inspect<T: DeserializeOwned>(
     socket: &str,
     container: &Container,
     deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
 ) -> Result<T, DockerError> {
     let path = format!("/containers/{}/json", container.id);
-    let (head, body, truncated) = get(policy, socket, path, deadline, cancelled)?;
-    decode(head.status, truncated, &body).map_err(DockerError::Reply)
+    let reply = get(socket, &path, MAX_REPLY_BYTES, deadline).await?;
+    decode(reply.status, reply.truncated, &reply.body).map_err(DockerError::Reply)
 }
 
 /// `GET /networks/{name}`, decoded as `T`.
-pub fn network<T: DeserializeOwned>(
-    policy: &Policy,
-    socket: &str,
-    name: &str,
-    deadline: Instant,
-) -> Result<T, DockerError> {
-    let (head, body, truncated) = get(policy, socket, format!("/networks/{name}"), deadline, &|| false)?;
-    decode(head.status, truncated, &body).map_err(DockerError::Reply)
+pub async fn network<T: DeserializeOwned>(socket: &str, name: &str, deadline: Instant) -> Result<T, DockerError> {
+    let reply = get(socket, &format!("/networks/{name}"), MAX_REPLY_BYTES, deadline).await?;
+    decode(reply.status, reply.truncated, &reply.body).map_err(DockerError::Reply)
 }
 
-fn get(
-    policy: &Policy,
-    socket: &str,
-    path: String,
-    deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(http::Head, Vec<u8>, bool), DockerError> {
-    get_within(http::MAX_BODY_BYTES, policy, socket, path, deadline, cancelled)
-}
-
-fn get_within(
-    limit: usize,
-    policy: &Policy,
-    socket: &str,
-    path: String,
-    deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(http::Head, Vec<u8>, bool), DockerError> {
-    if cancelled() {
-        return Err(HttpError::Cancelled.into());
+async fn get(socket: &str, path: &str, limit: usize, deadline: Instant) -> Result<DockerReply, DockerError> {
+    let until = deadline.min(Instant::now() + REQUEST_LIMIT);
+    if Instant::now() >= until {
+        return Err(DockerError::Timeout);
     }
-    if Instant::now() >= deadline {
-        return Err(HttpError::Timeout.into());
-    }
-    let request = http::HttpRequest {
-        socket: Some(socket.into()),
-        host: None,
-        method: "GET".into(),
-        path,
-        headers: Default::default(),
-        body: None,
-        timeout_ms: Some(Duration::from_secs(3).as_millis() as u64),
-    };
-    Ok(http::request_body_within(limit, policy, &request, deadline, cancelled)?)
+    let api = DockerApi::new(socket);
+    let reply = tokio::time::timeout_at(until.into(), api.get_bounded(path, limit))
+        .await
+        .map_err(|_| DockerError::Timeout)??;
+    Ok(reply)
 }

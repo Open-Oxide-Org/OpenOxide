@@ -38,6 +38,8 @@ curl -sSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/inst
 
 This installs Docker if it is missing and starts the panel on Docker Swarm. Open the URL it prints (port `8000` by default) and register. **The first account becomes the admin**, so do this right away.
 
+To add remote servers, also allow UDP `7443` to the panel so their agents can connect directly. Open TCP `80` and `443` for app domains.
+
 Then:
 
 1. **Check your server.** The machine you installed on is added for you. Add others under **Servers**.
@@ -74,22 +76,21 @@ Removes the panel and the server agent from this machine. Your apps, databases, 
 
 ## Features
 
-Items marked † are on `master` and ship after `v0.1.23`.
-
 ### Apps and deployments
 
 - **Sources:** GitHub, GitLab, Gitea, Bitbucket, any Git URL, a Docker image or an uploaded archive.
 - **Builds:** Dockerfile, Nixpacks, Railpack, Heroku or Paketo buildpacks, or a static site.
 - **Deploys:** push to deploy, live build logs, cancel, and roll back to an earlier deployment.
+- **Patch files:** change, add or delete files on top of your Git checkout before the build, without committing to the repository.
 - **Compose and templates:** run your own Compose files, or pick from a catalog of 500+ templates.
 - **Projects:** group services by environment, share variables, and view them as a canvas, grid or list.
 
 ### Databases
 
-- **Engines:** PostgreSQL, MySQL, MariaDB, MongoDB, Redis and libSQL. Drag a line between two libSQL databases to make one a replica of the other.†
+- **Engines:** PostgreSQL, MySQL, MariaDB, MongoDB, Redis and libSQL. Drag a line between two libSQL databases to make one a replica of the other.
 - **Backups:** scheduled database and volume backups to S3-compatible storage, with restore from the panel. The panel can back itself up too.
 - **Database Studio:** browse and edit data, run queries, inspect table structure and explore relations in a diagram.
-- **Schema explorer:**† tables, views, indexes, functions and triggers in one resizable tree. Right-click to view a definition or generate SQL, or select several tables to diagram only those.
+- **Schema explorer:** tables, views, indexes, functions and triggers in one resizable tree. Right-click to view a definition or generate SQL, or select several tables to diagram only those.
 
 ![Database Studio with the schema explorer open beside a diagram of PostgreSQL tables and their relations](docs/screenshots/database-studio.png)
 
@@ -99,22 +100,33 @@ Items marked † are on `master` and ship after `v0.1.23`.
 - **Packages:** update, install and remove system packages, reboot, and see past runs.
 - **Monitoring:** live CPU, memory, disk and network charts, plus metrics for each container.
 - **Terminal and logs:** open a shell on a server or in a container from your browser.
+- **Files and Docker:** browse files on servers, in containers and in S3 buckets, and inspect what Docker has on each server.
+- **Fail2Ban:** manage it and see banned addresses from the server page.
 - **Cleanup:** clear unused Docker data by hand or automatically.
+- **Host tools:** server setup installs Git, rclone, Nixpacks, Railpack, `pack` and the other tools it needs straight onto the host.
 
 ![Server firewall page listing firewalld rules, ports and what each one is for](docs/screenshots/firewall.png)
 
 #### Servers behind NAT are fine
 
-Each server runs a small agent, `openoxide-host`, that connects **out** to your panel over mutual TLS. The agent needs no open inbound port, so a home lab or a private network works too. Only the panel has to be reachable.
+Each server runs a small agent, `openoxide-host`, that connects **out** to your panel over [iroh](https://www.iroh.computer) (encrypted QUIC). The panel and each agent have their own Ed25519 key and only accept the peer they were paired with. The agent needs no open inbound port, so a home lab or a private network works too. When a direct UDP connection is not possible, traffic goes through a relay.
 
-The agent is one static binary. It checks the SHA-256 of every update and goes back to the previous version if the new one cannot reach the panel. If the agent is offline, OpenOxide can fall back to SSH.
+The agent is one static binary. It checks the SHA-256 of every update and goes back to the previous version if the new one cannot reach the panel. If the agent is offline, OpenOxide falls back to SSH, which is also used to set up servers.
+
+| Panel setting | What it does |
+| --- | --- |
+| `OPENOXIDE_IROH_BIND` | `ip:port` of the UDP socket agents dial (the installer uses `0.0.0.0:7443`; for Docker installs, change the port with `TUNNEL_PORT`). The link is off when empty. |
+| `OPENOXIDE_IROH_PUBLIC` | `host:port` agents are told to dial, if it differs from the panel's public host and listen port. |
+| `OPENOXIDE_IROH_RELAY` | `default` (n0's public relays), `disabled` or your own `https://` relay. |
+
+The panel's private key lives in `storage/app/private/agent-identity`. Back it up: if you lose it, every server has to be paired again.
 
 ### Docker Swarm
 
 - **Clusters:** create one, join servers as managers or workers, and see every node on a map.
 - **Services:** scale, set placement rules, roll back, and see which node runs each task.
-- **Worker deploys:**† pick a worker as the target and the manager places the service there.
-- **Safer maintenance:**† preview what draining a node will do before you do it, and get an alert if the cluster loses quorum.
+- **Worker deploys:** pick a worker as the target and the manager places the service there.
+- **Safer maintenance:** preview what draining a node will do before you do it, and get an alert if the cluster loses quorum.
 
 ### Domains, HTTPS and DNS
 
@@ -153,7 +165,7 @@ Measured at idle on our own installs:
 | Component | RAM | CPU | On disk |
 | --- | --- | --- | --- |
 | **Panel** (release build, SQLite) | ~50–55 MB typical, ~22 MiB on a fresh install¹ | ~0.2% | 1.4 MB database² |
-| **Server agent** (`openoxide-host`) | 7.5–10 MiB³ | 0.2% | ~9.5–9.9 MB static binary |
+| **Server agent** (`openoxide-host`) | 7.5–10 MiB³ | 0.2% | ~13 MB static binary |
 | **Proxy** (`openoxide-traefik`) | ~32 MiB | ~0.03% | – |
 | **External database or cache** | **None needed** | – | – |
 
@@ -168,7 +180,7 @@ docker stats --no-stream            # panel and proxy
 systemctl status openoxide-host     # server agent
 ```
 
-<sub>¹ Empty `v0.1.23` container in `docker stats`; the process itself shows 30 MB RSS. ² `database.sqlite` on an active test panel; it grows with use. ³ Process RSS. `systemctl` can show much more (40.6M in one test) because it also counts page cache.</sub>
+<sub>¹ Empty `v0.1.23` container in `docker stats`; the process itself shows 30 MB RSS. ² `database.sqlite` on an active test panel; it grows with use. ³ Process RSS, measured before the agent moved to iroh. `systemctl` can show much more (40.6M in one test) because it also counts page cache.</sub>
 
 ## Command line
 
@@ -212,6 +224,23 @@ just setup && just dev
 ```
 
 No [`just`](https://github.com/casey/just)? Use `npm run setup && npm run dev`. On macOS, or to keep everything in Docker, use `npm run dev:docker`.
+
+The Docker stack serves the panel on `http://127.0.0.1:18000` and listens for agents on UDP `17443`.
+
+```sh
+RUST_MIN_STACK=16777216 cargo test --workspace   # tests
+npm run types:check && npm run check             # frontend checks
+```
+
+| Path | What is there |
+| --- | --- |
+| `src/`, `resources/js/` | The panel: Laravel for Rust backend, Inertia + React + TypeScript + Tailwind frontend |
+| `crates/host_runner` | The `openoxide-host` agent (`scripts/build-host.sh` builds the static musl binary) |
+| `crates/agent_proto` | Panel to agent protocol over iroh |
+| `crates/os`, `crates/builder` | Typed OS, Docker, Git and SSH builders, and build and deploy plans |
+| `crates/platform`, `crates/dns` | Server setup and backup helpers, DNS provider clients |
+| `crates/cli` | The `openoxide` remote CLI |
+| `crates/push_relay`, `crates/workflow`, `crates/wasm_monitor`, `crates/sh_macros` | Push notification relay, workflow graphs and runner, WASM monitor, shell-script macros |
 
 More in [DEVELOPMENT.md](DEVELOPMENT.md) and [TESTING.md](TESTING.md). For how it works inside, see [ARCHITECTURE.md](ARCHITECTURE.md). For how releases are built and signed, see [RELEASE.md](RELEASE.md).
 

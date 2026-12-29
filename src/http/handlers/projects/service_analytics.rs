@@ -58,16 +58,9 @@ pub async fn update(
         })
         .await?;
 
-        AuditRecorded::emit_changed(
-            &user,
-            "service.updated",
-            "deployments",
-            "service",
-            Some(&service.name),
-            None,
-            AuditChange::between(&before, &service).await,
-        )
-        .await;
+        AuditRecorded::on(&user, "service.updated", &service)
+            .changes(AuditChange::between(&before, &service).await)
+            .await;
     }
 
     let status = if form.enabled {

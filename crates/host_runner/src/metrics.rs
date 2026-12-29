@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_grpc::v1::{CpuBreakdown, ServerMetricPoint, Temperature};
-use tonic::Status;
+use agent_proto::Status;
+use agent_proto::rpc::{CpuBreakdown, ServerMetricPoint, Temperature};
 
 use crate::capabilities::procfs;
 

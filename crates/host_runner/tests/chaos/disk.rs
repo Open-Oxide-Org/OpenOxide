@@ -1,5 +1,5 @@
 use crate::harness::*;
-use agent_grpc::v1::*;
+use agent_proto::rpc::*;
 use host_runner::metrics_store::MetricsStore;
 use std::io::{BufRead, Seek, Write};
 use std::path::Path;
@@ -52,8 +52,8 @@ fn k1_busy_database() {
         db.execute_batch("BEGIN EXCLUSIVE").unwrap();
         let mut readers = tokio::task::JoinSet::new();
         for _ in 0..10 {
-            let mut client = daemon.client().await;
-            readers.spawn(async move { history(&mut client).await.map(drop) });
+            let client = daemon.client().await;
+            readers.spawn(async move { history(&client).await.map(drop) });
         }
         let finished = tokio::time::timeout(Duration::from_secs(8), async {
             while readers.join_next().await.is_some() {}
@@ -256,25 +256,14 @@ fn k3_bad_start() {
             ..Default::default()
         })
         .await;
-        let mut client = daemon.client().await;
-        let info = client
-            .get_agent_info(AgentInfoRequest::default())
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(!has_history(&info));
+        let client = daemon.client().await;
+        assert!(history(&client).await.is_err());
         std::fs::remove_dir(format!("{DATA}/metrics.sqlite")).unwrap();
         let started = Instant::now();
         let mut recovered = false;
         while !recovered && started.elapsed() < Duration::from_secs(125) {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            recovered = has_history(
-                &client
-                    .get_agent_info(AgentInfoRequest::default())
-                    .await
-                    .unwrap()
-                    .into_inner(),
-            );
+            recovered = history(&client).await.is_ok();
         }
         note(
             "K3",
@@ -311,7 +300,7 @@ fn k6_full_history() {
             ..Default::default()
         })
         .await;
-        let mut client = daemon.client().await;
+        let client = daemon.client().await;
         let mut failures = Vec::new();
         for range in [
             MetricsRange::Hour,
@@ -321,7 +310,7 @@ fn k6_full_history() {
         ] {
             let started = Instant::now();
             let request = GetMetricsHistoryRequest {
-                range: range.into(),
+                range,
                 include_containers: true,
                 include_databases: true,
             };
@@ -330,10 +319,7 @@ fn k6_full_history() {
                 "K6",
                 format!(
                     "{range:?}: {:?} in {:?}",
-                    result
-                        .as_ref()
-                        .map(|r| r.get_ref().container_series.len())
-                        .map_err(|e| e.code()),
+                    result.as_ref().map(|r| r.container_series.len()).map_err(|e| e.code()),
                     started.elapsed()
                 ),
             );
@@ -369,9 +355,9 @@ fn k2_disk_full() {
             .filter(|i| store.record(&point(at + i), &containers(at + i, 200, "d")).is_err())
             .count();
         drop(filler);
-        let mut client = daemon.client().await;
-        let readable = history(&mut client).await.map(|h| h.server_points.len());
-        let upload = crate::panel::upload(&mut client, "/var/lib/openoxide/ok", b"x")
+        let client = daemon.client().await;
+        let readable = history(&client).await.map(|h| h.server_points.len());
+        let upload = crate::panel::upload(&client, "/var/lib/openoxide/ok", b"x")
             .await
             .is_ok();
         std::fs::remove_file("/tmp/small/filler").unwrap();

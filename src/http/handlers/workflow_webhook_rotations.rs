@@ -12,16 +12,9 @@ pub async fn store(Authenticated(user): Authenticated<User>, workflow: Workflow)
     let before = workflow.clone();
     let workflow = actions::workflows::rotate_webhook(workflow).await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "workflow.webhook_rotated",
-        "deployments",
-        "workflow",
-        Some(&workflow.name),
-        None,
-        AuditChange::between(&before, &workflow).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "workflow.webhook_rotated", &workflow)
+        .changes(AuditChange::between(&before, &workflow).await)
+        .await;
 
     Ok(Redirect::back().with("status", "Webhook URL rotated."))
 }

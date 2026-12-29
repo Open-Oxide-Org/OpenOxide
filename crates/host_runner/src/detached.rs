@@ -1,8 +1,8 @@
 //! Commands that outlive the stream that started them. Each keeps a bounded tail of its output, so
 //! a panel that lost the link can rejoin by command id and collect what it missed.
 
-use agent_grpc::Status;
-use agent_grpc::v1::{ExecTaskOutput, ExecTaskOutputKind};
+use agent_proto::Status;
+use agent_proto::rpc::{ExecTaskOutput, ExecTaskOutputKind};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -162,10 +162,7 @@ impl Job {
 }
 
 fn is_closing(frame: &ExecTaskOutput) -> bool {
-    matches!(
-        ExecTaskOutputKind::try_from(frame.kind),
-        Ok(ExecTaskOutputKind::ExecTaskOutputExit | ExecTaskOutputKind::ExecTaskOutputError)
-    )
+    matches!(frame.kind, ExecTaskOutputKind::Exit | ExecTaskOutputKind::Error)
 }
 
 #[derive(Default)]

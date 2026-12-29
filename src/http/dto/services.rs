@@ -94,6 +94,8 @@ pub struct StoreService {
 #[laravel::query]
 pub struct DeleteServiceQuery {
     pub remove_volumes: Option<bool>,
+    /// Delete the record even though the server cannot be reached to clean it up.
+    pub force: Option<bool>,
 }
 
 #[laravel::query]
@@ -102,6 +104,8 @@ pub struct ContainerLogsQuery {
     pub container: Option<String>,
     /// A Swarm replica, by slot number or task id; every replica's lines when empty.
     pub replica: Option<String>,
+    /// How many of the newest lines to read.
+    pub tail: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -639,6 +643,38 @@ pub struct DeleteServices {
 pub enum DependencyDirection {
     Outgoing,
     Incoming,
+}
+
+/// A service in the same environment, as the switcher in the page's breadcrumb lists it.
+#[derive(Serialize)]
+pub struct ServiceSibling {
+    pub id: u64,
+    pub name: String,
+    pub kind: ServiceKind,
+    pub db_kind: Option<String>,
+    pub image: Option<String>,
+    pub repo_url: Option<String>,
+    pub template_id: Option<String>,
+    pub template_logo: Option<String>,
+    pub runtime: Option<String>,
+    pub compose_yaml: Option<String>,
+}
+
+impl From<Service> for ServiceSibling {
+    fn from(service: Service) -> Self {
+        Self {
+            id: service.id,
+            name: service.name,
+            kind: service.kind,
+            db_kind: service.db_kind,
+            image: service.image,
+            repo_url: service.repo_url,
+            template_id: service.template_id,
+            template_logo: service.template_logo,
+            runtime: service.runtime,
+            compose_yaml: service.compose_yaml,
+        }
+    }
 }
 
 /// A service this one calls (outgoing) or that calls it (incoming), found from environment variable names alone.

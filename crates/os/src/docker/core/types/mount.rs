@@ -1,6 +1,6 @@
 use std::{fmt, path::Path};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum MountKind {
     Volume,
     Bind,
@@ -23,7 +23,7 @@ enum MountKind {
 /// assert_eq!(Mount::bind_ro("/etc/ssl", "/etc/ssl").to_string(), "/etc/ssl:/etc/ssl:ro");
 /// assert_eq!(Mount::tmpfs("/tmp").to_string(), "type=tmpfs,target=/tmp");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mount {
     kind: MountKind,
     source: String,

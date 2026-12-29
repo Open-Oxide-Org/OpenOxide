@@ -27,13 +27,18 @@ pub async fn show(
 ) -> laravel::Result<Json<Snapshot<FirewallReport>>> {
     user.authorize(ServerPolicy::view, &server).await?;
 
+    let administers = user.can(ServerPolicy::administer, &server).await?;
     let inspected = snapshot::read(server.id, Kind::Firewall, reread.forced(), move || {
         let server = server.clone();
         async move { server::inspection::firewall(&server).await }
     })
     .await?;
 
-    Ok(Json(inspected))
+    // The cache is shared by everyone who views the server, so owners are dropped on the way out.
+    Ok(Json(match administers {
+        true => inspected,
+        false => inspected.map(FirewallReport::without_process_owners),
+    }))
 }
 
 pub async fn update(
@@ -72,20 +77,9 @@ pub(super) async fn change(
         ApiError::response(status, code, refused.to_string())
     })?;
 
-    let detail = match &applied.error {
-        Some(error) => format!("{} (failed: {error})", applied.detail),
-        None => applied.detail.clone(),
-    };
-    let detail: String = detail.chars().take(500).collect();
-    AuditRecorded::emit(
-        &user,
-        action,
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(&detail),
-    )
-    .await;
+    AuditRecorded::on(&user, action, &server)
+        .outcome(applied.detail, applied.error.as_ref())
+        .await;
 
     match applied.error {
         Some(error) => Err(ApiError::response(StatusCode::BAD_GATEWAY, "firewall_failed", error)),

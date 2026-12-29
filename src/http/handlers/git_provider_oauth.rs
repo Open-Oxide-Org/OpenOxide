@@ -3,7 +3,7 @@ use laravel::http::Query;
 use laravel::prelude::*;
 use laravel::url;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::git_providers::OauthCallbackQuery;
 use crate::http::handlers::git_providers;
 use crate::models::{GitProvider, GitProviderPolicy, User};
@@ -71,14 +71,12 @@ pub async fn store(
     if let Err(message) = git::oauth::exchange_code(&mut git_provider, code, &pending.redirect_uri).await {
         return Ok(back(message));
     }
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "git_provider.connected",
-        "infrastructure",
-        "git_provider",
-        Some(&git_provider.name),
-        Some(&git_provider.provider_type),
+        (AuditResource::GitProvider, &git_provider.name),
     )
+    .detail(&git_provider.provider_type)
     .await;
 
     Ok(back("Git provider authorized."))

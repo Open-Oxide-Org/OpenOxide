@@ -9,7 +9,7 @@ use crate::utils::exec::{CommandExecutor, ExecError, ExecOutput, ExecResult, Scr
 use crate::utils::rclone::{RcloneBuilder, RcloneCommand, RcloneTarget};
 use tokio_util::sync::CancellationToken;
 
-/// Where an archive waits between Docker and rclone when no shell can pipe them (the gRPC host).
+/// Where an archive waits between Docker and rclone when no shell can pipe them (the agent host).
 /// It lies under the host's own roots, so the host may read and write it.
 // Pinned, so a new `ubuntu:latest` never changes how archives are written.
 const TAR_IMAGE: &str = "ubuntu:24.04";
@@ -23,7 +23,7 @@ pub enum VolumeServiceTarget {
 }
 
 /// What gets archived: a Docker named volume, or a host directory that is bind-mounted into containers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VolumeSource {
     Volume(String),
     Directory(String),

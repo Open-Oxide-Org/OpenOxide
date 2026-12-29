@@ -22,10 +22,20 @@ import { useEffect, useState } from 'react';
 import { copyText } from '../../../lib/clipboard';
 import { cn } from '../../../lib/utils';
 import { Button } from '../../ui/button';
+import { DotLabel, type DotTone } from '../../ui/dot-label';
 import { Chip, DataTable, RowAction, TableEmpty, Td, Th, Tr } from '../../ui/table';
 import type { FirewalldPort, FirewalldZone, IptablesRuleset } from './firewallText';
 
 type ProtocolFilter = 'all' | 'tcp' | 'udp';
+
+export const PROTOCOL_TONE: Record<Exclude<ProtocolFilter, 'all'>, DotTone> = { tcp: 'info', udp: 'muted' };
+
+/** A protocol cell, dotted like its filter option. */
+export function ProtocolLabel({ protocol }: { protocol: string }) {
+    const tone = PROTOCOL_TONE[protocol as keyof typeof PROTOCOL_TONE];
+    const label = protocol.toUpperCase();
+    return tone ? <DotLabel tone={tone}>{label}</DotLabel> : <>{label || 'Any'}</>;
+}
 
 /** A line of a zone the panel can delete. */
 export interface ZoneRule {
@@ -33,6 +43,18 @@ export interface ZoneRule {
     kind: 'port' | 'service' | 'rich';
     value: string;
     fingerprint: string;
+    protected?: boolean;
+}
+
+export const PROTECTED_HINT = 'Protected: SSH / OpenOxide UDP / Docker Swarm. It cannot be removed or blocked.';
+
+export function ProtectedMark() {
+    return (
+        <span title={PROTECTED_HINT} className="inline-flex shrink-0 items-center gap-1 text-muted-foreground">
+            <Lock aria-hidden className="size-3" />
+            <span className="text-[11px] @max-md:sr-only">Protected</span>
+        </span>
+    );
 }
 
 type Remove = (fingerprint: string, label: string) => void;
@@ -328,6 +350,7 @@ function ZoneTableRow({ row, rule, onRemove }: { row: ZoneRow; rule?: ZoneRule; 
                     >
                         {row.name}
                     </p>
+                    {rule?.protected && <ProtectedMark />}
                     {row.details && (
                         <p className="flex items-center gap-1 text-[11px]/4 whitespace-normal text-muted-foreground sm:hidden">
                             {warning}
@@ -359,6 +382,8 @@ function ZoneTableRow({ row, rule, onRemove }: { row: ZoneRow; rule?: ZoneRule; 
                     {rule && (
                         <RowAction
                             danger
+                            disabled={rule.protected}
+                            title={rule.protected ? PROTECTED_HINT : undefined}
                             label={`Delete ${rule.value}`}
                             onClick={() => onRemove(rule.fingerprint, `${rule.value} in zone ${rule.zone}`)}
                         >
@@ -445,7 +470,7 @@ export function IptablesRules({
                                     <span className="truncate text-xs">{rule.target || '—'}</span>
                                 </Td>
                                 <Td mono muted height={44}>
-                                    {rule.protocol.toUpperCase() || 'Any'}
+                                    <ProtocolLabel protocol={rule.protocol} />
                                 </Td>
                                 <Td mono height={44}>
                                     {rule.port || '—'}

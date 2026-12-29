@@ -3,29 +3,24 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::time::Duration;
 
+use host_tasks::{BanAddress, SetFail2banRunning, UnbanAddress, WhitelistAddresses, WhitelistOutcome};
 use ipnet::IpNet;
 use os::OsCli;
 use os::exec::{CommandExecutor, ExecError};
-use os::fail2ban::{
-    FAIL2BAN_SERVICE, JAIL_OVERRIDE_PATH, JailName, JailProperty, JailStatus, is_ignore_entry, jail_override,
-    parse_affected, parse_ignore_list, parse_jail_status,
-};
-use os::file::FileMode;
-use os::service::ServiceLogsBuilder;
+use os::fail2ban::JailName;
 use os::system::sshd;
+
+pub use host_tasks::parse_ban_target as parse_target;
 
 use crate::actions::server_leases;
 use crate::models::Server;
 use crate::services::fail2ban::guard::{self, Protected, Refusal, Warning};
 use crate::services::fail2ban::inspect::{self, ServiceState};
-use crate::services::server::{inspection, snapshot};
+use crate::services::server::executor::ServerExecutor;
+use crate::services::server::{inspection, snapshot, tasks};
 
 const LEASE_SECONDS: i64 = 180;
-const START_POLLS: u32 = 10;
-const START_POLL_EVERY: Duration = Duration::from_millis(500);
-
 #[derive(Clone, Debug)]
 pub enum Operation {
     Ban {
@@ -120,11 +115,8 @@ fn unavailable(error: ExecError) -> Refused {
     Refused::Unavailable(inspection::failure(&error))
 }
 
-fn failed(error: ExecError) -> String {
-    inspection::failure(&error)
-}
-
 async fn run(server: &Server, operation: Operation) -> Result<Applied, Refused> {
+    let link = ServerExecutor::new(server).map_err(Refused::Unavailable)?;
     let executor = inspect::executor(server).await.map_err(Refused::Unavailable)?;
     let state = inspect::service_state(&executor).await.map_err(unavailable)?;
     if state == ServiceState::Missing {
@@ -133,7 +125,11 @@ async fn run(server: &Server, operation: Operation) -> Result<Applied, Refused> 
 
     if let Operation::SetRunning(running) = operation {
         let detail = format!("fail2ban {}", if running { "started" } else { "stopped" });
-        return Ok(Applied::new(detail, set_running(&executor, running).await));
+        let task = SetFail2banRunning { running };
+        return Ok(Applied::new(
+            detail,
+            tasks::run_over(Some(&link), &executor, task).await,
+        ));
     }
     if state != ServiceState::Running {
         return Err(Refused::NotRunning);
@@ -159,15 +155,33 @@ async fn run(server: &Server, operation: Operation) -> Result<Applied, Refused> 
                 Ok(_) => {}
             }
             let detail = format!("{ip} in {jail}");
-            Ok(Applied::new(detail, ban(&executor, jail, ip).await))
+            let task = BanAddress {
+                jail: jail.to_string(),
+                ip,
+            };
+            Ok(Applied::new(
+                detail,
+                tasks::run_over(Some(&link), &executor, task).await,
+            ))
         }
         Operation::Unban { jail, target } => {
             known(&jail)?;
-            let text = block_text(target);
+            // A single address reads as one, not as a `/32`.
+            let text = match target.prefix_len() == target.max_prefix_len() {
+                true => target.addr().to_string(),
+                false => target.to_string(),
+            };
             let detail = format!("{text} in {jail}");
-            Ok(Applied::new(detail, unban(&executor, jail, target).await))
+            let task = UnbanAddress {
+                jail: jail.to_string(),
+                target,
+            };
+            Ok(Applied::new(
+                detail,
+                tasks::run_over(Some(&link), &executor, task).await,
+            ))
         }
-        Operation::WhitelistPanel => whitelist(&executor, jails).await,
+        Operation::WhitelistPanel => whitelist(&link, &executor, jails).await,
         Operation::SetRunning(_) => unreachable!("handled before the jails are read"),
     }
 }
@@ -216,87 +230,12 @@ async fn protected(server: &Server, executor: &CommandExecutor, admin: Option<Ip
     })
 }
 
-async fn jail_status(executor: &CommandExecutor, jail: &JailName) -> Result<JailStatus, String> {
-    let output = OsCli::new(executor)
-        .fail2ban()
-        .jail(jail.clone())
-        .status()
-        .run()
-        .await
-        .map_err(failed)?;
-    parse_jail_status(&output.stdout).ok_or_else(|| failed(inspect::unreadable("status <jail>")))
-}
-
-/// Whether the jail holds exactly this address or block, however it spells it.
-fn holds(status: &JailStatus, target: IpNet) -> bool {
-    status.banned.iter().any(|entry| parse_target(entry) == Some(target))
-}
-
-/// An address or a block, as an unban takes it.
-pub fn parse_target(text: &str) -> Option<IpNet> {
-    let text = text.trim();
-    text.parse::<IpAddr>()
-        .map(IpNet::from)
-        .or_else(|_| text.parse::<IpNet>())
-        .ok()
-}
-
-fn block_text(target: IpNet) -> String {
-    if target.prefix_len() == target.max_prefix_len() {
-        target.addr().to_string()
-    } else {
-        target.to_string()
-    }
-}
-
-async fn ban(executor: &CommandExecutor, jail: JailName, ip: IpAddr) -> Result<String, String> {
-    let output = OsCli::new(executor)
-        .fail2ban()
-        .jail(jail.clone())
-        .ban(ip)
-        .run()
-        .await
-        .map_err(failed)?;
-    if !holds(&jail_status(executor, &jail).await?, IpNet::from(ip)) {
-        return Err(format!("Fail2Ban did not record the ban of {ip} in {jail}."));
-    }
-    Ok(match parse_affected(&output.stdout) {
-        Some(0) => format!("{ip} was already banned in {jail}."),
-        _ => format!("Banned {ip} in {jail}."),
-    })
-}
-
-async fn unban(executor: &CommandExecutor, jail: JailName, target: IpNet) -> Result<String, String> {
-    let output = OsCli::new(executor)
-        .fail2ban()
-        .jail(jail.clone())
-        .unban(target)
-        .run()
-        .await
-        .map_err(failed)?;
-    let text = block_text(target);
-    if holds(&jail_status(executor, &jail).await?, target) {
-        return Err(format!("{text} is still banned in {jail}."));
-    }
-    Ok(match parse_affected(&output.stdout) {
-        Some(0) => format!("{text} was not banned in {jail}."),
-        _ => format!("Unbanned {text} from {jail}."),
-    })
-}
-
-async fn ignored(executor: &CommandExecutor, jail: &JailName) -> Result<Vec<String>, ExecError> {
-    let output = OsCli::new(executor)
-        .fail2ban()
-        .jail(jail.clone())
-        .get(JailProperty::IgnoreIp)
-        .run()
-        .await?;
-    Ok(parse_ignore_list(&output.stdout))
-}
-
-/// Writes the panel's addresses into every live jail's ignore list, on disk and in the running
-/// server, and lifts any ban they are already under.
-async fn whitelist(executor: &CommandExecutor, jails: Vec<JailName>) -> Result<Applied, Refused> {
+/// Writes the panel's addresses into every live jail's ignore list, and lifts any ban they are under.
+async fn whitelist(
+    link: &ServerExecutor,
+    executor: &CommandExecutor,
+    jails: Vec<JailName>,
+) -> Result<Applied, Refused> {
     let panel = inspect::panel_addresses().await;
     if panel.is_empty() {
         return Err(Refused::NoPanelAddress);
@@ -304,128 +243,21 @@ async fn whitelist(executor: &CommandExecutor, jails: Vec<JailName>) -> Result<A
     if jails.is_empty() {
         return Err(Refused::NoJails);
     }
-    let cli = OsCli::new(executor);
-    if let Err(error) = cli.fail2ban().test_config().run().await {
-        return Err(Refused::BadConfig(format!(
-            "Fail2Ban's configuration already fails `fail2ban-client -t`, so the panel left it alone: {}",
-            failed(error)
-        )));
-    }
-
-    let mut lists = Vec::with_capacity(jails.len());
-    for jail in &jails {
-        let mut entries = ignored(executor, jail).await.map_err(unavailable)?;
-        for ip in &panel {
-            if !guard::covers(&entries, *ip) {
-                entries.push(ip.to_string());
-            }
-        }
-        if !entries.iter().all(|entry| is_ignore_entry(entry)) {
-            return Err(Refused::BadConfig(format!(
-                "Jail {jail} ignores an entry the panel cannot write back. Add the panel's address on the host."
-            )));
-        }
-        lists.push((jail.clone(), entries));
-    }
-    let Some(content) = jail_override(&lists) else {
-        return Err(Refused::BadConfig("The ignore lists could not be written.".into()));
-    };
-
     let addresses = panel.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     let detail = format!("panel {addresses}");
-    let message = format!("Whitelisted {addresses}.");
-    let outcome = write_override(executor, &content)
-        .await
-        .map_err(|error| error.to_string());
-    let outcome = match outcome {
-        Ok(()) => ignore_now(executor, &jails, &panel).await.map(|()| message),
-        Err(error) => Err(error),
+    let task = WhitelistAddresses {
+        jails: jails.iter().map(ToString::to_string).collect(),
+        addresses: panel,
+    };
+    let error = match tasks::run_over(Some(link), executor, task).await {
+        Ok(WhitelistOutcome::BadConfig { reason }) => return Err(Refused::BadConfig(reason)),
+        Ok(WhitelistOutcome::Unavailable { reason }) => return Err(Refused::Unavailable(reason)),
+        Ok(WhitelistOutcome::Applied { error }) => error,
+        Err(error) => Some(error),
+    };
+    let outcome = match error {
+        None => Ok(format!("Whitelisted {addresses}.")),
+        Some(error) => Err(error),
     };
     Ok(Applied::new(detail, outcome))
-}
-
-/// Replaces the panel's override file, putting the old one back if fail2ban rejects the new one.
-async fn write_override(executor: &CommandExecutor, content: &str) -> Result<(), String> {
-    let cli = OsCli::new(executor);
-    let file = || cli.file_api().file(JAIL_OVERRIDE_PATH);
-    let previous = match file().exists().run().await {
-        Ok(_) => Some(file().read().execute().await.map_err(failed)?.stdout),
-        Err(ExecError::CommandFailed { .. }) => None,
-        Err(error) => return Err(failed(error)),
-    };
-    let write = async |content: &str| {
-        file()
-            .write_stdin()
-            .atomic()
-            .mode(FileMode::OwnerReadWriteGroupReadWorldRead)
-            .execute(content)
-            .await
-    };
-    write(content).await.map_err(failed)?;
-
-    let Err(rejected) = cli.fail2ban().test_config().run().await else {
-        return Ok(());
-    };
-    let restored = match previous {
-        Some(previous) => write(&previous).await,
-        None => file().delete().run().await.map(drop),
-    };
-    Err(match restored {
-        Ok(()) => format!(
-            "Fail2Ban rejected the new file, so the panel removed it: {}",
-            failed(rejected)
-        ),
-        Err(error) => format!(
-            "Fail2Ban rejected {JAIL_OVERRIDE_PATH} and it could not be restored; check it on the host: {}",
-            failed(error)
-        ),
-    })
-}
-
-/// The running server learns the addresses without a reload, which would drop runtime state.
-async fn ignore_now(executor: &CommandExecutor, jails: &[JailName], panel: &[IpAddr]) -> Result<(), String> {
-    let fail2ban = OsCli::new(executor).fail2ban();
-    for jail in jails {
-        let current = ignored(executor, jail).await.map_err(failed)?;
-        let banned = jail_status(executor, jail).await?;
-        for ip in panel {
-            if !guard::covers(&current, *ip) {
-                fail2ban
-                    .jail(jail.clone())
-                    .add_ignore(*ip)
-                    .run()
-                    .await
-                    .map_err(failed)?;
-            }
-            if holds(&banned, IpNet::from(*ip)) {
-                unban(executor, jail.clone(), IpNet::from(*ip)).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn set_running(executor: &CommandExecutor, running: bool) -> Result<String, String> {
-    let service = || OsCli::new(executor).service_api().service(FAIL2BAN_SERVICE);
-    if !running {
-        service().disable().now().run().await.map_err(failed)?;
-        return Ok("Fail2Ban stopped.".into());
-    }
-    let started = service().enable().now().run().await.map_err(failed);
-    if started.is_ok() {
-        // The unit is active before its socket answers.
-        for _ in 0..START_POLLS {
-            if inspect::service_state(executor).await.map_err(failed)? == ServiceState::Running {
-                return Ok("Fail2Ban started.".into());
-            }
-            tokio::time::sleep(START_POLL_EVERY).await;
-        }
-    }
-    let log = ServiceLogsBuilder::new(executor, FAIL2BAN_SERVICE.to_string(), "8")
-        .run()
-        .await
-        .map(|output| output.stdout.trim().to_string())
-        .unwrap_or_default();
-    let reason = started.err().unwrap_or_else(|| "Fail2Ban did not stay up.".into());
-    Err(format!("{reason}\n{log}").trim().to_string())
 }

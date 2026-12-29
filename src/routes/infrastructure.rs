@@ -8,13 +8,14 @@ use crate::http::handlers::servers::docker::{
 };
 use crate::http::handlers::servers::{
     agent, agent_commands, agent_upgrades, cleanups, cluster_cleanups, container_metrics, firewall_rules, firewalls,
-    package_removals, package_runs, packages, reboots, setup, swarm, swarm_drain_previews, swarm_join_tokens,
-    swarm_joins, swarm_nodes, updates,
+    package_removals, package_runs, package_search, packages, process_signals, processes, reboots, setup, swarm,
+    swarm_drain_previews, swarm_join_tokens, swarm_joins, swarm_nodes, updates,
 };
 use crate::http::handlers::servers::{
-    file_contents, file_directories, file_downloads, file_renames, file_uploads, files,
+    disk_usage, file_contents, file_directories, file_downloads, file_renames, file_uploads, files,
 };
 use crate::http::handlers::servers::{networks as server_networks, swarm_addresses};
+use crate::http::handlers::servers::{systemd_actions, systemd_logs, systemd_timers, systemd_units};
 use crate::http::handlers::{
     certificate_installations, certificate_regenerations, certificates, infra, proxy_modes, schedule_cancellations,
     schedule_runs, schedules, servers, ssh_keys, swarm_overview, swarm_syncs, tags, workflow_exports, workflow_imports,
@@ -53,6 +54,7 @@ pub fn routes(route: &mut Router) {
         .post("/servers/{server}/setup", setup::store)
         .middleware(setup_limit());
     route.get("/servers/{server}/setup/stream", setup::show);
+    route.get("/servers/{server}/setup/log", setup::log);
     route.get("/servers/{server}/setups", setup::index);
     route.post("/servers/{server}/terminal", servers::terminal_open);
     route.get("/ws/terminal", terminal_proxy);
@@ -103,12 +105,28 @@ pub fn routes(route: &mut Router) {
         .get("/servers/{server}/updates", updates::show)
         .middleware(Timeout::after(2.minutes()));
     route.get("/servers/{server}/packages", packages::index);
+    route.get("/servers/{server}/packages/search", package_search::index);
     route.get("/servers/{server}/packages/{name}/removal", package_removals::show);
     route.get("/servers/{server}/package-runs", package_runs::index);
     route
         .post("/servers/{server}/package-runs", package_runs::store)
         .middleware(server_control_limit());
     route.get("/servers/{server}/package-runs/{run}/stream", package_runs::show);
+    route.get("/servers/{server}/package-runs/{run}/log", package_runs::log);
+    route.get("/servers/{server}/processes", processes::index);
+    route
+        .post("/servers/{server}/processes/{pid}/signal", process_signals::store)
+        .middleware(server_control_limit());
+    route.get("/servers/{server}/systemd/units", systemd_units::index);
+    route.get("/servers/{server}/systemd/units/{unit}", systemd_units::show);
+    route.get("/servers/{server}/systemd/units/{unit}/logs", systemd_logs::show);
+    // A stop waits for the unit, which can pass the default timeout.
+    route
+        .post("/servers/{server}/systemd/units/{unit}/actions", systemd_actions::store)
+        .middleware(server_control_limit())
+        .middleware(Timeout::after(2.minutes()));
+    route.get("/servers/{server}/systemd/timers", systemd_timers::index);
+    crate::http::handlers::servers::host_logs::routes(route);
     route.get("/servers/{server}/reboot", reboots::show);
     route
         .post("/servers/{server}/reboot", reboots::store)
@@ -143,6 +161,7 @@ pub fn routes(route: &mut Router) {
     route.patch("/schedules/{schedule}/enabled", schedules::update_enabled);
     route.post("/schedules/{schedule}/run", schedules::run_now);
     route.get("/schedules/{schedule}/runs", schedule_runs::index);
+    route.get("/schedules/{schedule}/runs/{run}/log", schedule_runs::show);
     route.post("/schedules/{schedule}/cancellations", schedule_cancellations::store);
 
     resource!(workflows);
@@ -219,6 +238,13 @@ fn file_routes(route: &mut Router) {
     // A large transfer over a slow link outlasts the default timeout.
     let transfer = || Timeout::after(5.minutes());
 
+    route.get("/servers/{server}/disk-mounts", disk_usage::index);
+    // A scan walks for up to 45 seconds, past the default timeout.
+    route
+        .get("/servers/{server}/disk-usage", disk_usage::show)
+        .middleware(changes())
+        .middleware(Timeout::after(2.minutes()));
+    route.delete("/servers/{server}/disk-usage", disk_usage::destroy);
     route.get("/servers/{server}/files", files::index);
     route
         .post("/servers/{server}/files", files::store)

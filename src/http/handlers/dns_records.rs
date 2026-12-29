@@ -5,7 +5,7 @@ use laravel::validation::invalid;
 use serde_json::json;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::dns::SaveDnsRecord;
 use crate::models::{AuditChange, DnsProvider, DnsProviderPolicy, DnsRecord, DnsZone, User};
 use crate::services::dns::Dns;
@@ -99,29 +99,17 @@ async fn audit_updated(
             new: json!("provider default"),
         });
     }
-    AuditRecorded::emit_changed(
-        user,
-        "dns.record_updated",
-        "infrastructure",
-        "dns_record",
-        Some(&after.name),
-        Some(&json!({ "zone": zone.name, "type": after.record_type }).to_string()),
-        changes,
-    )
-    .await;
+    AuditRecorded::on(user, "dns.record_updated", (AuditResource::DnsRecord, &after.name))
+        .detail(&json!({ "zone": zone.name, "type": after.record_type }).to_string())
+        .changes(changes)
+        .await;
 }
 
 pub(crate) async fn audit_deleted(user: &User, zone: &DnsZone, record: &DnsRecord) {
     let details = json!({ "zone": zone.name, "type": record.record_type, "content": record.content });
-    AuditRecorded::emit(
-        user,
-        "dns.record_deleted",
-        "infrastructure",
-        "dns_record",
-        Some(&record.name),
-        Some(&details.to_string()),
-    )
-    .await;
+    AuditRecorded::on(user, "dns.record_deleted", (AuditResource::DnsRecord, &record.name))
+        .detail(&details.to_string())
+        .await;
 }
 
 fn ensure_editable(record: &DnsRecord) -> laravel::Result<()> {

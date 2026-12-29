@@ -1,6 +1,7 @@
 import { Link, router, usePage } from '@inertiajs/react';
 import { Bell, CheckCheck } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { echo, echoIsConfigured } from '@laravel/echo-react';
+import { useEffect, useEffectEvent, useState } from 'react';
 import { csrfToken } from '../lib/csrfToken';
 import { formatWhen } from '../lib/deployment-format';
 import { cn } from '../lib/utils';
@@ -23,18 +24,39 @@ interface Inbox {
 }
 
 const POLL_MS = 15_000;
+const EVENT = '.notification.created';
 const DOT = { success: 'bg-success-solid', error: 'bg-danger-solid', warning: 'bg-warning-solid' };
 
 function send(url: string, method: 'POST' | 'PATCH') {
     return fetch(url, { method, headers: { Accept: 'application/json', 'X-XSRF-TOKEN': csrfToken() } });
 }
 
-export function NotificationInbox() {
-    const shared = usePage<{ unreadNotifications?: number }>().props.unreadNotifications ?? 0;
+/** `live` once new notifications are pushed; until then the count is polled. */
+export function NotificationInbox({ live }: { live: boolean }) {
+    const page = usePage<{
+        unreadNotifications?: number;
+        auth?: { user?: { id: number } | null; workspaces?: { active: { id: number } } | null };
+    }>().props;
+    const shared = page.unreadNotifications ?? 0;
+    const userId = page.auth?.user?.id;
     const [open, setOpen] = useState(false);
     const [inbox, setInbox] = useState<Inbox>();
     const [revision, setRevision] = useState(0);
     const unread = inbox?.unread_count ?? shared;
+
+    const onPushed = useEffectEvent((event: { workspace_id: number | null }) => {
+        const workspace = page.auth?.workspaces?.active.id;
+        if (event.workspace_id == null || event.workspace_id === workspace) setRevision((value) => value + 1);
+    });
+    useEffect(() => {
+        if (userId == null || !echoIsConfigured()) return;
+        const channel = echo<'reverb'>().private(`user.${userId}`);
+        const listener = (event: { workspace_id: number | null }) => onPushed(event);
+        channel.listen(EVENT, listener);
+        return () => {
+            channel.stopListening(EVENT, listener);
+        };
+    }, [userId]);
 
     useEffect(() => {
         const controller = new AbortController();
@@ -50,14 +72,16 @@ export function NotificationInbox() {
                 // The badge keeps its last count until the next poll.
                 .catch(() => {});
         void load();
-        const timer = window.setInterval(() => {
-            if (!document.hidden) void load();
-        }, POLL_MS);
+        const timer = live
+            ? undefined
+            : window.setInterval(() => {
+                  if (!document.hidden) void load();
+              }, POLL_MS);
         return () => {
             controller.abort();
             window.clearInterval(timer);
         };
-    }, [open, shared, revision]);
+    }, [open, shared, revision, live]);
 
     const markAll = async () => {
         await send('/notification-reads', 'POST');

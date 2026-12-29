@@ -243,6 +243,10 @@ pub fn routes(route: &mut Router) {
     );
 
     route.post("/services/{service}/backups", projects::service_resources::store_backup);
+    route.get(
+        "/service-backups/{service_backup}/log",
+        projects::service_resources::backup_log,
+    );
     route.patch(
         "/service-backups/{service_backup}/enabled",
         projects::service_resources::update_backup_enabled,

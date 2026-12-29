@@ -22,7 +22,7 @@ export DB_CONNECTION=sqlite DATABASE_URL="sqlite:$work/e2e.db"
 
 # The static agent the sandboxes run (musl, like `scripts/build-host.sh`).
 export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-$PWD/scripts/musl-cc.sh}"
-cargo build -p host_runner --features tls --target x86_64-unknown-linux-musl
+cargo build -p host_runner --target x86_64-unknown-linux-musl
 export OPENOXIDE_HOST_BIN="${OPENOXIDE_HOST_BIN:-$PWD/target/x86_64-unknown-linux-musl/debug/openoxide-host}"
 
 cargo test --test e2e_chaos "$@" -- --ignored --nocapture --test-threads=1

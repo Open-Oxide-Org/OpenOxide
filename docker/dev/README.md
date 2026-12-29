@@ -23,7 +23,7 @@ docker compose --env-file /dev/null -f compose.dev.yml down
 | Panel | `18000` | `OPENOXIDE_DEV_WEB_PORT` |
 | Reverb | `18080` | `OPENOXIDE_DEV_REVERB_PORT` |
 | Vite and HMR | `15173` | `OPENOXIDE_DEV_VITE_PORT` |
-| Reverse tunnel | `17443` | `OPENOXIDE_DEV_TUNNEL_PORT` |
+| Agent link (UDP) | `17443` | `OPENOXIDE_DEV_TUNNEL_PORT` |
 
 ## Agent build
 
@@ -52,7 +52,7 @@ curl --http1.1 --include --no-buffer --max-time 3 \
   'http://127.0.0.1:18080/app/openoxide-dev?protocol=7&client=js&version=8.6.0'
 ```
 
-## SSH and reverse tunnel
+## SSH and agent link
 
 The **Servers** page registers the Docker host automatically, attaches an Ed25519 key, and shows the server with a **This Host** badge. Copy the **Local host SSH** public key from **SSH Keys** to authorize it on the host account listed on the server. With a native installation, use the same **SSH Keys** page to copy the public key.
 
@@ -66,7 +66,7 @@ The script enables `sshd`, allows key-only root login, generates `deploy/.local-
 
 The host SSH daemon must accept connections on the Docker host-gateway address. Set `OPENOXIDE_CURRENT_HOST_PORT` if the daemon uses a different port. For native installations, pass a panel-readable output directory as the script's argument, then set `OPENOXIDE_CURRENT_HOST_KEY` to the generated `id_ed25519` path and `OPENOXIDE_CURRENT_HOST_OWNER_ID` to your account ID. To revoke the credential, remove its entry from root's `authorized_keys`. For a Vagrant guest, add it as a remote server using the connection details from `vagrant ssh-config`.
 
-The reverse tunnel defaults to a loopback publication and advertises the published port to the agent on the Docker host. For a VM or other remote host to dial back, publish on a host IP it can reach and advertise that same endpoint. For example, if the local libvirt bridge address is `192.168.122.1`:
+The agent link's UDP port defaults to a loopback publication and advertises the published port to the agent on the Docker host. For a VM or other remote host to dial back, publish on a host IP it can reach and advertise that same endpoint. For example, if the local libvirt bridge address is `192.168.122.1`:
 
 ```sh
 OPENOXIDE_DEV_TUNNEL_BIND=192.168.122.1 \
@@ -74,9 +74,9 @@ OPENOXIDE_DEV_TUNNEL_PUBLIC=192.168.122.1:17443 \
 docker compose --env-file /dev/null -f compose.dev.yml up -d --wait --wait-timeout 900
 ```
 
-Allow inbound TCP on the published tunnel port from the managed machine if the host firewall filters that path. The SSH connection test and the agent's reverse tunnel are separate checks.
+Allow inbound UDP on the published port from the managed machine if the host firewall filters that path. The SSH connection test and the agent link are separate checks.
 
-## SSH and tunnel verification
+## SSH verification
 
 | Test | Result |
 | --- | --- |
@@ -84,6 +84,5 @@ Allow inbound TCP on the published tunnel port from the managed machine if the h
 | Panel to Fedora through a temporary key-only SSH daemon bound to `172.17.0.1:12223` | HTTP 200. The russh probe identified Fedora Linux 45. |
 | Panel directly to the Vagrant guest at `192.168.122.82:22` | HTTP 422, connection refused on the Docker-to-libvirt path. |
 | Panel to the Vagrant guest through a temporary TCP relay from `172.17.0.1:12222` to `192.168.122.82:22` | HTTP 200. The russh probe identified Ubuntu 24.04.2 LTS. SSH authentication and command execution took place on the guest. |
-| Vagrant guest back to `192.168.122.1:17443` | A temporary `openoxide-host` 0.1.1 process authenticated over the published tunnel. The panel reported `connected` and `live: true`. An invalid token produced `ERR unauthorized`. |
 
 The successful paths required no firewall rule changes on this machine. The probe SSH daemon and relay were temporary. To repeat the Fedora test against the system SSH daemon, start it and ensure it listens on a Docker-reachable interface. For the Vagrant test, allow Docker-to-libvirt forwarding or relay the guest's SSH port through the host. The relay used for verification was `socat TCP4-LISTEN:12222,bind=172.17.0.1,reuseaddr,fork TCP4:192.168.122.82:22`.

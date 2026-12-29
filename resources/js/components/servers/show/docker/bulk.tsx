@@ -3,12 +3,19 @@ import { type ReactNode, useState } from 'react';
 import { csrfToken } from '../../../../lib/csrfToken';
 import { errorMessage } from '../../../../lib/errorMessage';
 import { toast } from '../../../../lib/toast';
+import { cn } from '../../../../lib/utils';
 import { Button } from '../../../ui/button';
 import { Checkbox } from '../../../ui/checkbox';
 import { Td, Th } from '../../../ui/table';
 
 /** Ticked rows of one list. Only rows the search and filters leave on show count as picked. */
-export function useSelection<T>(rows: T[], page: T[], key: (row: T) => string) {
+export function useSelection<T>(
+    rows: T[],
+    page: T[],
+    key: (row: T) => string,
+    /** For a table denser than the default one. */
+    { width = 56, height, className }: { width?: number; height?: number; className?: string } = {},
+) {
     const [checked, setChecked] = useState<ReadonlySet<string>>(() => new Set());
     const picked = rows.filter((row) => checked.has(key(row)));
     const onPage = page.filter((row) => checked.has(key(row))).length;
@@ -25,9 +32,10 @@ export function useSelection<T>(rows: T[], page: T[], key: (row: T) => string) {
 
     return {
         picked,
+        has: (row: T) => checked.has(key(row)),
         clear: () => setChecked(new Set()),
         head: (
-            <Th first width={56} minWidth={56}>
+            <Th first width={width} minWidth={width} className={className}>
                 <Checkbox
                     aria-label="Select all on this page"
                     checked={page.length > 0 && onPage === page.length}
@@ -37,7 +45,7 @@ export function useSelection<T>(rows: T[], page: T[], key: (row: T) => string) {
             </Th>
         ),
         cell: (row: T, name: string) => (
-            <Td first>
+            <Td first height={height} className={className}>
                 {/* The row itself opens something on click. */}
                 <span className="inline-flex" onClick={(event) => event.stopPropagation()}>
                     <Checkbox
@@ -103,11 +111,14 @@ export function BulkBar({
     count,
     running,
     onClear,
+    floating = false,
     children,
 }: {
     count: number;
     running: boolean;
     onClear: () => void;
+    /** Hovers over the rows, above the footer it shares a positioned parent with, so nothing shifts. */
+    floating?: boolean;
     /** The actions. */
     children: ReactNode;
 }) {
@@ -116,9 +127,20 @@ export function BulkBar({
         <div
             role="toolbar"
             aria-label="Bulk actions"
-            className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border/70 px-4 py-2 text-xs"
+            className={cn(
+                'flex shrink-0 items-center gap-2 text-xs',
+                floating
+                    ? 'absolute bottom-full left-1/2 z-20 mb-3 -translate-x-1/2 rounded-xl border border-border bg-popover py-1.5 pr-1.5 pl-3.5 whitespace-nowrap shadow-[0_12px_28px_-6px_rgb(0_0_0/0.3)]'
+                    : 'flex-wrap border-t border-border/70 px-4 py-2',
+            )}
         >
-            <p aria-live="polite" className="mr-auto flex items-center gap-2 font-medium text-foreground tabular-nums">
+            <p
+                aria-live="polite"
+                className={cn(
+                    'flex items-center gap-2 font-medium text-foreground tabular-nums',
+                    floating ? 'mr-1.5' : 'mr-auto',
+                )}
+            >
                 {running && <Loader2 aria-label="Working" className="size-3.5 animate-spin" />}
                 {count} selected
             </p>

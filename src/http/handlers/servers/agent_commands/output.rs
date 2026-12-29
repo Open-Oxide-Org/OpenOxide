@@ -7,9 +7,9 @@ use laravel::prelude::*;
 use serde_json::json;
 
 use crate::models::{AgentCommand, Server, ServerPolicy, User};
-use crate::services::log_files;
+use crate::services::log_files::{self, LogKind};
+use crate::services::log_watch;
 
-const POLL: Duration = Duration::from_millis(400);
 const MAX_STREAM: Duration = Duration::from_secs(900);
 
 /// Streams a command's output as it is written to the mailbox row by the agent session.
@@ -19,6 +19,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, command: AgentComman
 
     Ok(EventStream::channel(async move |sender| {
         let deadline = tokio::time::Instant::now() + MAX_STREAM;
+        let mut changes = log_watch::changes(&LogKind::AgentCommand.path(command.id)).await;
         let mut sent = 0usize;
 
         loop {
@@ -50,7 +51,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, command: AgentComman
             if tokio::time::Instant::now() >= deadline {
                 return Ok(());
             }
-            tokio::time::sleep(POLL).await;
+            changes.wait().await;
         }
     }))
 }

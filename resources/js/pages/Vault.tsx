@@ -643,6 +643,7 @@ export default function Vault({
                                         />
                                     </Td>
                                     <Td className="max-md:hidden">
+                                        <BrandIcon brand={getProvider(p.provider_type).brand} className="size-3.5" />
                                         <Chip>{getProviderLabel(p.provider_type)}</Chip>
                                     </Td>
                                     <Td mono muted className="max-lg:hidden">

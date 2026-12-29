@@ -12,7 +12,7 @@ use host_runner::service::HostConfig;
 use laravel::context::Context;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
-use support::{eventually, spawn_host, tunnel_listener, wait_until_live};
+use support::{eventually, panel_listener, spawn_host, wait_until_live};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::connect_async;
@@ -92,14 +92,15 @@ async fn a_ticket_attaches_only_its_owner_from_the_panel_and_expires_unclaimed(
     })
     .await?;
     let _power_off = spawn_host(
-        tunnel_listener().await,
-        format!("{}.s3cret", server.id),
+        panel_listener().await,
+        server.id,
         "ticket-1",
         HostConfig {
             allow_shell: true,
             ..Default::default()
         },
-    );
+    )
+    .await;
     let server = wait_until_live(server.id).await;
 
     let (ticket, _) = terminal::open_session(&server, owner.id, 80, 24, Some("sh"))

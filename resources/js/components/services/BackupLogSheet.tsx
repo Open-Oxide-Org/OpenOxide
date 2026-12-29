@@ -1,3 +1,4 @@
+import { useOlderLog } from '../../hooks/useOlderLog';
 import { useRetained } from '../../hooks/useRetained';
 import { formatWhen } from '../../lib/deployment-format';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
@@ -6,6 +7,10 @@ import { type ServiceBackupItem } from './types';
 
 export function BackupLogSheet({ backup, onClose }: { backup: ServiceBackupItem | null; onClose: () => void }) {
     const shown = useRetained(backup);
+    const { head, older } = useOlderLog(
+        shown ? `/service-backups/${shown.id}/log` : null,
+        shown?.last_output_start ?? 0,
+    );
 
     return (
         <Sheet open={!!backup} onOpenChange={(open) => !open && onClose()}>
@@ -20,7 +25,8 @@ export function BackupLogSheet({ backup, onClose }: { backup: ServiceBackupItem 
                 </SheetHeader>
                 <div className="flex-1 overflow-y-auto px-6 py-4">
                     <LogViewer
-                        logs={shown?.last_output ?? ''}
+                        logs={head + (shown?.last_output ?? '')}
+                        older={older}
                         emptyText="No output."
                         className="overflow-hidden rounded-md border"
                         bodyClassName="max-h-[60vh]"

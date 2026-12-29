@@ -73,6 +73,8 @@ pub struct Server {
     pub agent_protocol: String,
     #[serde(skip)]
     pub agent_token: Option<Encrypted<String>>,
+    #[serde(skip)]
+    pub agent_endpoint_id: Option<String>,
     pub agent_version: Option<String>,
     #[default]
     pub transport: ServerTransport,
@@ -148,10 +150,6 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn agent_online(&self) -> bool {
-        self.agent_status == AgentStatus::Connected
-    }
-
     /// What people are shown. `status` also covers SSH, which may still reach a host whose agent is
     /// gone; a server that relies on an agent reads as offline until it is back.
     pub fn shown_status(&self) -> ServerStatus {

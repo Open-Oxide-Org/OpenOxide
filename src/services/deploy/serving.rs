@@ -1,12 +1,12 @@
 //! Whether a service is up on its host right now, whatever its last deployment did.
 
+use host_tasks::{ComposeState, compose_state};
 use std::time::Duration;
 
 use os::OsCli;
 use os::docker::TaskState;
 use os::docker::query::filter::ContainerFilter;
 
-use super::compose_health::{ComposeState, compose_state};
 use super::plan::{compose_plan, container_name};
 use super::stack::stack_containers;
 use super::swarm::stack_name;

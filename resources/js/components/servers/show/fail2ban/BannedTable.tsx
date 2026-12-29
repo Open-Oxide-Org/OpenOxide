@@ -32,8 +32,7 @@ export function BannedTable({
 
     return (
         <DataTable
-            storageKey="server-fail2ban-banned"
-            className="min-h-40 flex-initial"
+            storageKey="server-fail2ban-banned-split"
             minWidth={0}
             footer={rows.length > PAGE && <PaginationFooter pagination={pagination} noun="ban" />}
             head={
@@ -42,16 +41,16 @@ export function BannedTable({
                         Address
                     </Th>
                     <Th
-                        width={200}
-                        icon={<ShieldBan className="size-3.5 max-sm:hidden" />}
-                        className="max-sm:w-24! max-sm:min-w-0!"
+                        width={120}
+                        icon={<ShieldBan className="size-3.5 @max-md:hidden" />}
+                        className="@max-md:w-24! @max-md:min-w-0!"
                     >
                         Jail
                     </Th>
-                    <Th width={200} icon={<Clock className="size-3.5" />} className="max-md:hidden">
+                    <Th width={170} icon={<Clock className="size-3.5" />} className="@max-lg:hidden">
                         <span title="Host time">Banned until</span>
                     </Th>
-                    <Th width={64} className="max-sm:w-13! max-sm:min-w-0!">
+                    <Th width={64} className="@max-md:w-13! @max-md:min-w-0!">
                         Actions
                     </Th>
                 </>
@@ -60,17 +59,18 @@ export function BannedTable({
             {pagination.paged.map((row) => (
                 <Tr key={`${row.jail}-${row.ip}`}>
                     <Td first mono height={44}>
-                        <Globe aria-hidden className="size-3.5 shrink-0 text-muted-foreground max-sm:hidden" />
+                        <Globe aria-hidden className="size-3.5 shrink-0 text-muted-foreground @max-md:hidden" />
                         <span className="truncate" title={row.ip}>
                             {row.ip}
                         </span>
                     </Td>
                     <Td muted height={44}>
+                        <ShieldBan aria-hidden className="size-3.5 shrink-0" />
                         <span className="truncate" title={row.jail}>
                             {row.jail}
                         </span>
                     </Td>
-                    <Td mono muted height={44} className="max-md:hidden">
+                    <Td mono muted height={44} className="@max-lg:hidden">
                         {row.permanent ? 'Permanent' : (row.until ?? '—')}
                     </Td>
                     <Td height={44}>

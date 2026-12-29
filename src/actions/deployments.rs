@@ -213,15 +213,7 @@ async fn queue(user: &User, service: &Service, trigger: Trigger<'_>) -> laravel:
             ),
             None => ("deployment.triggered", format!("Deployment #{}", deployment.id)),
         };
-        AuditRecorded::emit(
-            user,
-            action,
-            "deployments",
-            "service",
-            Some(&service.name),
-            Some(&detail),
-        )
-        .await;
+        AuditRecorded::on(user, action, service).detail(&detail).await;
     }
 
     Ok(deployment)
@@ -272,15 +264,9 @@ pub async fn cancel(user: &User, service: &Service, deployment_id: u64) -> larav
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "deployment.cancelled",
-        "deployments",
-        "service",
-        Some(&service.name),
-        Some(&format!("Deployment #{}", deployment.id)),
-    )
-    .await;
+    AuditRecorded::on(user, "deployment.cancelled", service)
+        .detail(&format!("Deployment #{}", deployment.id))
+        .await;
 
     Ok(deployment)
 }

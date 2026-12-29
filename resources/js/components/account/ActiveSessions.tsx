@@ -17,7 +17,6 @@ import { formatWhen, fullDate } from '../../lib/deployment-format';
 import { ConfirmDialog, ListRegion, SearchInput, SectionHeader, Toolbar, ToolbarButton } from '../ListKit';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
-import { DotLabel } from '../ui/dot-label';
 import { Checkbox } from '../ui/checkbox';
 import { SearchSelect, type SearchSelectOption } from '../ui/search-select';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
@@ -470,10 +469,13 @@ export function ActiveSessions() {
                                     </Td>
                                     <Td muted height={48}>
                                         {session.is_current ? (
-                                            <DotLabel tone="success">This device</DotLabel>
+                                            <Monitor aria-hidden className="size-3.5 shrink-0" />
                                         ) : (
-                                            'Signed in'
+                                            <MonitorSmartphone aria-hidden className="size-3.5 shrink-0" />
                                         )}
+                                        <span className="truncate">
+                                            {session.is_current ? 'This device' : 'Signed in'}
+                                        </span>
                                     </Td>
                                     <Td mono muted height={48}>
                                         <span title={ip} className="truncate">

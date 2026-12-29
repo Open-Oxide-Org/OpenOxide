@@ -2,7 +2,7 @@ use laravel::model::update;
 use laravel::prelude::*;
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::workspaces::InviteMember;
 use crate::mail::WorkspaceInvited;
@@ -47,13 +47,10 @@ pub async fn store(
 
     let invitation = WorkspaceInvitation::issue(&active.workspace, &user, &form.email, form.role).await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "workspace.member_invited",
-        "access",
-        "workspace",
-        Some(&form.email),
-        None,
+        (AuditResource::Workspace, &form.email),
     )
     .await;
 
@@ -76,13 +73,10 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
     })
     .await?;
 
-    AuditRecorded::emit(
+    AuditRecorded::on(
         &user,
         "workspace.invitation_revoked",
-        "access",
-        "workspace",
-        Some(&invitation.email),
-        None,
+        (AuditResource::Workspace, &invitation.email),
     )
     .await;
 

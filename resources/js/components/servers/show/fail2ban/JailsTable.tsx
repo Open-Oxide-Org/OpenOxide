@@ -35,27 +35,26 @@ export function JailsTable({
 
     return (
         <DataTable
-            storageKey="server-fail2ban-jails"
-            className="min-h-40 flex-initial"
+            storageKey="server-fail2ban-jails-split"
             minWidth={0}
             head={
                 <>
                     <Th first icon={<ShieldBan className="size-3.5" />}>
                         Jail
                     </Th>
-                    <Th width={150} className="max-sm:w-20! max-sm:min-w-0!">
+                    <Th width={100} className="@max-md:w-20! @max-md:min-w-0!">
                         Banned
                     </Th>
-                    <Th width={150} className="max-md:hidden">
+                    <Th width={140} className="@max-2xl:hidden">
                         Failed
                     </Th>
-                    <Th width={170} className="max-md:hidden">
+                    <Th width={140} className="@max-md:hidden">
                         Status
                     </Th>
-                    <Th width={150} className="max-lg:hidden">
+                    <Th width={130} className="@max-3xl:hidden">
                         Log source
                     </Th>
-                    <Th width={88} className="max-sm:w-20! max-sm:min-w-0!">
+                    <Th width={88} className="@max-md:w-20! @max-md:min-w-0!">
                         Actions
                     </Th>
                 </>
@@ -67,7 +66,7 @@ export function JailsTable({
                 return (
                     <Tr key={jail.name}>
                         <Td first mono height={44}>
-                            <ShieldBan aria-hidden className="size-3.5 shrink-0 text-muted-foreground max-sm:hidden" />
+                            <ShieldBan aria-hidden className="size-3.5 shrink-0 text-muted-foreground @max-md:hidden" />
                             <span className="truncate" title={jail.name}>
                                 {jail.name}
                             </span>
@@ -75,10 +74,10 @@ export function JailsTable({
                         <Td mono height={44}>
                             <Tally now={jail.currently_banned} total={jail.total_banned} />
                         </Td>
-                        <Td mono height={44} className="max-md:hidden">
+                        <Td mono height={44} className="@max-2xl:hidden">
                             <Tally now={jail.currently_failed} total={jail.total_failed} />
                         </Td>
-                        <Td muted height={44} className="max-md:hidden">
+                        <Td muted height={44} className="@max-md:hidden">
                             {panelKnown && !jail.panel_whitelisted ? (
                                 <DotLabel tone="warning" className="text-xs">
                                     Can ban panel
@@ -89,7 +88,7 @@ export function JailsTable({
                                 </DotLabel>
                             )}
                         </Td>
-                        <Td muted height={44} className="max-lg:hidden">
+                        <Td muted height={44} className="@max-3xl:hidden">
                             <source.icon aria-hidden className="size-3.5 shrink-0" />
                             <span className="truncate" title={jail.source.detail}>
                                 {source.label}
@@ -117,7 +116,7 @@ function Tally({ now, total }: { now: number; total: number }) {
     return (
         <span className="truncate tabular-nums">
             {now.toLocaleString()}
-            <span className="text-muted-foreground max-sm:hidden"> / {total.toLocaleString()} total</span>
+            <span className="text-muted-foreground @max-2xl:hidden"> / {total.toLocaleString()} total</span>
         </span>
     );
 }

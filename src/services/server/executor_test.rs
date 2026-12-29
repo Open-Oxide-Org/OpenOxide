@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn live_host_is_preferred_and_ssh_is_the_default_fallback() {
-    assert_eq!(route_for(ServerTransport::Auto, true), Ok(Route::Grpc));
-    assert_eq!(route_for(ServerTransport::Agent, true), Ok(Route::Grpc));
+    assert_eq!(route_for(ServerTransport::Auto, true), Ok(Route::Agent));
+    assert_eq!(route_for(ServerTransport::Agent, true), Ok(Route::Agent));
     assert_eq!(route_for(ServerTransport::Auto, false), Ok(Route::Ssh));
     assert_eq!(route_for(ServerTransport::Ssh, true), Ok(Route::Ssh));
     assert_eq!(route_for(ServerTransport::Ssh, false), Ok(Route::Ssh));

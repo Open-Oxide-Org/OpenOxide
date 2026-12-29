@@ -2,7 +2,7 @@ use laravel::auth::Authenticated;
 use laravel::prelude::*;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::handlers::panel_backups;
 use crate::models::{PanelBackup, User};
 
@@ -14,7 +14,7 @@ pub async fn store(Authenticated(user): Authenticated<User>) -> laravel::Result<
 
     actions::backups::queue_panel(backup.id).await?;
 
-    AuditRecorded::emit(&user, "panel.backup_run", "settings", "panel_backup", None, None).await;
+    AuditRecorded::on(&user, "panel.backup_run", AuditResource::PanelBackup).await;
 
     Ok(redirect!(panel_backups::show).with("status", "Panel backup queued."))
 }

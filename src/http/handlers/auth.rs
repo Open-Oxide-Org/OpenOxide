@@ -8,7 +8,7 @@ use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::validation::ValidRequest;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::auth::{LoginForm, RegisterForm};
 use crate::http::dto::errors::ApiError;
 use crate::http::handlers::overview;
@@ -77,7 +77,7 @@ pub async fn register(auth: Auth<User>, Valid(form): Valid<RegisterForm>) -> lar
 
     auth.login(&user).await?;
 
-    AuditRecorded::emit(&user, "auth.registered", "access", "user", Some(&user.email), None).await;
+    AuditRecorded::on(&user, "auth.registered", (AuditResource::User, &user.email)).await;
 
     Ok(redirect!(overview::show))
 }

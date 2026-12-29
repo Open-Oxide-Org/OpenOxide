@@ -1,0 +1,21 @@
+[package]
+name = "host_tasks"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+agent_proto_macros = { path = "../agent_proto_macros" }
+backon = { version = "1.7", default-features = false, features = ["tokio-sleep"] }
+ipnet = { version = "2.12", features = ["serde"] }
+os = { package = "oxos", path = "../os", default-features = false }
+platform = { path = "../platform", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "test-util"] }

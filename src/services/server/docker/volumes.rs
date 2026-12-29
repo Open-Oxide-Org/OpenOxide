@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use os::docker::{DockerCli, VolumeInspect};
+use os::docker::DockerCli;
+use os::docker::inventory::InventoryKind;
 use serde_json::Value;
 
 use super::ownership::{Facts, Ownership};
@@ -10,7 +11,7 @@ use super::prune::{Guard, Listed, ensure_removable};
 use super::usage::{
     Attachment, attachments, database_failure, labelled, load_ownership, measured, owner_by_use, users,
 };
-use super::{CHANGE_TIMEOUT, DockerFailure, DockerObjectId, IDS_PER_COMMAND, LIST_TIMEOUT, cli};
+use super::{CHANGE_TIMEOUT, DockerFailure, DockerObjectId, LIST_TIMEOUT, cli, read_inventory};
 use crate::http::dto::docker::{DockerItem, DockerOwner, DockerVolume, StoreVolume};
 use crate::models::{Server, Service, ServiceBackup, ServiceMount};
 use crate::services::deploy::is_volume_name;
@@ -59,30 +60,10 @@ fn compose_volume_names(yaml: &str) -> Vec<String> {
         .collect()
 }
 
-/// The volumes a command at a time, so that the host agent accepts it.
-async fn inspected(docker: &DockerCli) -> Result<Vec<VolumeInspect>, DockerFailure> {
-    let listed = docker.volumes().list().list().await?;
-    let names: Vec<String> = listed.into_iter().map(|volume| volume.name).collect();
-    let mut volumes = Vec::with_capacity(names.len());
-    for chunk in names.chunks(IDS_PER_COMMAND) {
-        let batch = docker
-            .volumes()
-            .inspect_cmd(chunk[0].as_str())
-            .volumes(chunk[1..].iter().map(String::as_str))
-            .list()
-            .await?;
-        volumes.extend(batch);
-    }
-    Ok(volumes)
-}
-
 pub(super) async fn read(server: &Server, docker: &DockerCli) -> Result<Vec<Listed<DockerVolume>>, DockerFailure> {
-    // A volume can be removed between listing it and reading it.
-    let volumes = match inspected(docker).await {
-        Err(DockerFailure::NotFound) => inspected(docker).await,
-        result => result,
-    }?;
-    let attachments = attachments(docker).await?;
+    let mut inventory = read_inventory(server, docker, InventoryKind::Volumes).await?;
+    let attachments = attachments(&inventory)?;
+    let volumes = std::mem::take(&mut inventory.volumes);
     let services = Service::query().get().await.map_err(database_failure)?;
     let declared = declared_by_services(&services).await.map_err(database_failure)?;
     let existing: HashSet<u64> = services.iter().map(|service| service.id).collect();

@@ -38,30 +38,26 @@ pub struct Agent {
     #[env("OPENOXIDE_AGENT_AUTO_HEAL_COOLDOWN_SECONDS", seconds, default = 1800)]
     pub auto_heal_cooldown: ExactDuration,
 
-    /// `host:port` the panel listens on for dial-out `host_runner` tunnels (NAT / private VMs). Off when empty.
+    /// `ip:port` of the UDP socket hosts dial. Off when empty.
+    #[env("OPENOXIDE_IROH_BIND")]
+    pub iroh_bind: Option<String>,
+
+    /// The bind address of releases up to v0.1.24. A dashboard update keeps the old `.env` and
+    /// Compose file, so without it an upgraded panel would stop listening.
     #[env("OPENOXIDE_TUNNEL_LISTEN")]
-    pub tunnel_listen: Option<String>,
+    pub legacy_tunnel_listen: Option<String>,
 
-    /// The port hosts reach the tunnel listener on when it is published under another one (Docker).
-    #[env("OPENOXIDE_TUNNEL_PORT")]
-    pub tunnel_port: Option<u16>,
+    /// `host:port` hosts are told to dial when it differs from the public host + listen port.
+    #[env("OPENOXIDE_IROH_PUBLIC")]
+    pub iroh_public: Option<String>,
 
-    /// `host:port` dial-out hosts connect to when it differs from the public host + tunnel listen port.
-    #[env("OPENOXIDE_TUNNEL_PUBLIC")]
-    pub tunnel_public: Option<String>,
+    /// `default` (n0's public relays), `disabled` or an `https://` relay.
+    #[env("OPENOXIDE_IROH_RELAY", default = "default")]
+    pub iroh_relay: String,
 
-    /// Also accept tunnels as a WebSocket on the panel's web port (`/agent-tunnel`), and give newly installed
-    /// hosts that address as a fallback when the panel's public URL is `https://`. Needs mTLS.
-    #[env("OPENOXIDE_TUNNEL_WS", default = false)]
-    pub tunnel_ws: bool,
-
-    /// Require mutual TLS on the tunnel listener, and provision hosts with CA-signed certs.
-    #[env("OPENOXIDE_AGENT_MTLS", default = true)]
-    pub mtls: bool,
-
-    /// Directory holding the panel's root CA and identity (private keys; keep it out of backups you share).
-    #[env("OPENOXIDE_AGENT_CA_DIR", default = "storage/app/agent-ca")]
-    pub ca_dir: String,
+    /// Holds the panel's private key; back it up, losing it means pairing every host again.
+    #[env("OPENOXIDE_AGENT_IDENTITY_DIR", default = "storage/app/private/agent-identity")]
+    pub identity_dir: String,
 
     /// Enables the browser terminal as a root shell on the host (`OPENOXIDE_ALLOW_SHELL=1`).
     #[env("OPENOXIDE_AGENT_ALLOW_SHELL", default = true)]
@@ -73,4 +69,15 @@ pub struct Agent {
     /// How long finished agent commands are listed.
     #[env("OPENOXIDE_COMMAND_RETENTION_DAYS", default = 7)]
     pub command_retention_days: u32,
+}
+
+impl Agent {
+    /// The `ip:port` to listen on for hosts, if any.
+    pub fn listen_bind(&self) -> Option<&str> {
+        [&self.iroh_bind, &self.legacy_tunnel_listen]
+            .into_iter()
+            .filter_map(|bind| bind.as_deref())
+            .map(str::trim)
+            .find(|bind| !bind.is_empty())
+    }
 }

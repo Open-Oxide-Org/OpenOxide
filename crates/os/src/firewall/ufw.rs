@@ -1,5 +1,5 @@
 use super::command::FirewallCommandBuilder;
-use super::spec::FirewallRuleSpec;
+use super::spec::{FirewallRuleSpec, RuleComment};
 use crate::exec::CommandExecutor;
 use crate::exec::script::IntoCommand;
 use crate::exec::{ExecOutput, ExecResult};
@@ -36,6 +36,11 @@ impl<'a> UfwAddBuilder<'a> {
     /// Puts the rule first: ufw stops at the first match.
     pub fn prepend(self) -> Self {
         Self(self.0.leading("prepend"))
+    }
+
+    /// ufw takes the comment as the rule's last words.
+    pub fn comment(self, comment: RuleComment) -> Self {
+        Self(self.0.trailing(["comment", comment.as_str()]))
     }
 
     pub async fn run(self) -> ExecResult<ExecOutput> {

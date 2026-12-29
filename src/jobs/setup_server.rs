@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use builder::LineSplitter;
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
 use os::exec::ExecStreamEvent;
@@ -8,8 +9,10 @@ use tokio::sync::mpsc;
 use crate::actions::server_leases;
 use crate::config::timeouts::Timeouts;
 use crate::events::AuditRecorded;
+use crate::listeners;
 use crate::models::{ProxyStatus, Server, ServerSetup, ServerSetupStatus, ServerStatus, SshKey, User};
 use crate::services::log_files::{self, LogKind};
+use crate::services::log_watch;
 use crate::services::{agent, proxy, server, ssh, swarm};
 
 const AGENT_CONNECT_WAIT: Duration = Duration::from_secs(25);
@@ -20,9 +23,19 @@ const TRAEFIK_WAIT: Duration = Duration::from_secs(150);
 const STALE_SETUP_GRACE: u64 = 420;
 
 pub async fn expire_stale_setups() -> laravel::Result<()> {
+    let stale = ServerSetup::query()
+        .filter(
+            ServerSetup::status.is_in([ServerSetupStatus::Queued, ServerSetupStatus::Running])
+                & ServerSetup::updated_at.lt(agent::seconds_ago(job_seconds() + STALE_SETUP_GRACE)),
+        )
+        .get()
+        .await?;
+    if stale.is_empty() {
+        return Ok(());
+    }
     update!(ServerSetup::query().filter(
-        ServerSetup::status.is_in([ServerSetupStatus::Queued, ServerSetupStatus::Running])
-            & ServerSetup::updated_at.lt(agent::seconds_ago(job_seconds() + STALE_SETUP_GRACE))
+        ServerSetup::id.is_in(stale.iter().map(|setup| setup.id).collect::<Vec<_>>())
+            & ServerSetup::status.is_in([ServerSetupStatus::Queued, ServerSetupStatus::Running])
     ) {
         status: ServerSetupStatus::Failed,
         message: Some("Setup did not finish in time."),
@@ -30,6 +43,9 @@ pub async fn expire_stale_setups() -> laravel::Result<()> {
         updated_at: laravel::now(),
     })
     .await?;
+    for setup in stale {
+        listeners::setup_changed(setup.server_id).await;
+    }
 
     Ok(())
 }
@@ -59,6 +75,7 @@ impl SetupServer {
 
         let mut setup = ServerSetup::query().find_or_fail(self.setup_id).await?;
         let server_id = setup.server_id;
+        listeners::setup_changed(server_id).await;
         let lease = job_seconds().cast_signed() + 30;
         match server_leases::holding(server_id, lease, self.set_up(&mut setup)).await? {
             Some(result) => result,
@@ -89,19 +106,25 @@ impl SetupServer {
         let key = SshKey::query().find_or_fail(key_id).await?;
 
         let (tx, mut rx) = mpsc::channel::<ExecStreamEvent>(128);
-        let mut output = String::new();
+        let mut streamed = SetupOutput::default();
         let record = async {
+            let mut saved = 0;
             while let Some(event) = rx.recv().await {
-                append(&mut output, event);
+                streamed.push(event);
                 while let Ok(event) = rx.try_recv() {
-                    append(&mut output, event);
+                    streamed.push(event);
                 }
-                save_output(setup, &output).await?;
+                if streamed.text.len() > saved {
+                    save_output(setup, &streamed.text).await?;
+                    saved = streamed.text.len();
+                }
             }
             Ok::<(), laravel::Error>(())
         };
         let (outcome, recorded) = tokio::join!(ssh::setup_server_stream(&server, &key, Some(tx)), record);
         recorded?;
+        let mut output = streamed.finish();
+        save_output(setup, &output).await?;
 
         let probe = match outcome {
             Ok(probe) => probe,
@@ -111,6 +134,8 @@ impl SetupServer {
                     last_checked_at: Some(laravel::now()),
                 })
                 .await?;
+                output.push_str(&format!("==> Setup failed: {error}\n"));
+                save_output(setup, &output).await?;
                 return finish(setup, ServerSetupStatus::Failed, &error).await;
             }
         };
@@ -150,18 +175,41 @@ impl SetupServer {
             "Traefik not running"
         };
 
-        AuditRecorded::emit(
-            &user,
-            "server.setup",
-            "infrastructure",
-            "server",
-            Some(&server.name),
-            Some(&docker),
-        )
-        .await;
+        AuditRecorded::on(&user, "server.setup", &server).detail(&docker).await;
 
         let message = format!("Server setup complete ({docker}, {agent_note}, {proxy_note}).");
         finish(setup, ServerSetupStatus::Succeeded, &message).await
+    }
+}
+
+/// Setup output as whole lines: chunks end anywhere, so writing them as they come would let stderr
+/// cut a stdout line in two.
+#[derive(Default)]
+pub struct SetupOutput {
+    pub text: String,
+    stdout: LineSplitter,
+    stderr: LineSplitter,
+}
+
+impl SetupOutput {
+    pub fn push(&mut self, event: ExecStreamEvent) {
+        let lines = match event {
+            ExecStreamEvent::Stdout(bytes) => self.stdout.push(&bytes),
+            ExecStreamEvent::Stderr(bytes) => self.stderr.push(&bytes),
+        };
+        for line in lines {
+            self.text.push_str(&line);
+            self.text.push('\n');
+        }
+    }
+
+    /// The whole output, including lines that never got their newline.
+    pub fn finish(mut self) -> String {
+        for line in self.stdout.finish().into_iter().chain(self.stderr.finish()) {
+            self.text.push_str(&line);
+            self.text.push('\n');
+        }
+        self.text
     }
 }
 
@@ -250,11 +298,6 @@ pub async fn save_output(setup: &mut ServerSetup, output: &str) -> laravel::Resu
     Ok(())
 }
 
-fn append(output: &mut String, event: ExecStreamEvent) {
-    let (ExecStreamEvent::Stdout(bytes) | ExecStreamEvent::Stderr(bytes)) = event;
-    output.push_str(&String::from_utf8_lossy(&bytes));
-}
-
 async fn finish(setup: &mut ServerSetup, status: ServerSetupStatus, message: &str) -> laravel::Result<()> {
     update!(setup {
         status: status,
@@ -262,6 +305,7 @@ async fn finish(setup: &mut ServerSetup, status: ServerSetupStatus, message: &st
         finished_at: Some(laravel::now()),
     })
     .await?;
+    log_watch::touch(&LogKind::ServerSetup.path(setup.id)).await;
 
     Ok(())
 }

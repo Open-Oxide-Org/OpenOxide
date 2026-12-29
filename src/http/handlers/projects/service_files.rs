@@ -9,17 +9,17 @@ use laravel::validation::invalid;
 use std::future::Future;
 
 use super::services::resolve_terminal_container;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::files::{
     ContainerFileQuery, DirectoryListing, FileChanged, StoreEntry, container_error, container_file_error,
 };
+use crate::http::handlers::file_manager::{self, FileTarget};
 use crate::models::{Server, ServerPolicy, Service, ServiceKind, ServicePolicy, User};
 use crate::services::deploy::compose_service_names;
 use crate::services::deploy::swarm::task_location::{LocationError, runs_tasks, task_location};
 use crate::services::server::container_files::ContainerFs;
 use crate::services::server::executor::ServerExecutor;
-use crate::services::server::file_policy::{EntryName, RemotePath};
 use crate::services::server::files::{self, FileError};
 
 pub async fn index(
@@ -29,11 +29,7 @@ pub async fn index(
 ) -> laravel::Result<Json<DirectoryListing>> {
     let target = target(&user, service, &query).await?;
 
-    let path = RemotePath::parse(query.file_path.as_deref().unwrap_or("/")).map_err(container_file_error)?;
-    let files = target.open().await?;
-    let listing = files::list(&files, &path).await.map_err(container_file_error)?;
-
-    Ok(Json(listing.into()))
+    file_manager::list(target, query.file_path).await
 }
 
 pub async fn store(
@@ -44,15 +40,7 @@ pub async fn store(
 ) -> laravel::Result<Json<FileChanged>> {
     let target = target(&user, service, &query).await?;
 
-    let directory = RemotePath::parse(&form.directory_path).map_err(container_file_error)?;
-    let name = EntryName::parse(&form.file_name).map_err(container_file_error)?;
-    let path = directory.join(&name).as_str().to_owned();
-    change(user, target, "service.file_created", path.clone(), |fs| async move {
-        files::create_file(&fs, &directory, &name).await
-    })
-    .await?;
-
-    Ok(Json(FileChanged { path }))
+    file_manager::create_file(user, target, "service.file_created", form).await
 }
 
 pub async fn destroy(
@@ -62,15 +50,7 @@ pub async fn destroy(
 ) -> laravel::Result<Json<FileChanged>> {
     let target = target(&user, service, &query).await?;
 
-    let doomed = RemotePath::parse(query.file_path.as_deref().unwrap_or_default()).map_err(container_file_error)?;
-    doomed.ensure_removable().map_err(container_file_error)?;
-    let path = doomed.as_str().to_owned();
-    change(user, target, "service.file_deleted", path.clone(), |fs| async move {
-        files::remove(&fs, &doomed).await
-    })
-    .await?;
-
-    Ok(Json(FileChanged { path }))
+    file_manager::destroy(user, target, "service.file_deleted", query.file_path).await
 }
 
 /// The container a request is about, and the server whose Docker runs it.
@@ -78,15 +58,6 @@ pub(super) struct Target {
     service_name: String,
     server: Server,
     container: String,
-}
-
-impl Target {
-    pub(super) async fn open(&self) -> laravel::Result<ContainerFs> {
-        let executor = files::connect(&self.server).await.map_err(container_file_error)?;
-        ContainerFs::open(executor, self.container.clone())
-            .await
-            .map_err(container_error)
-    }
 }
 
 pub(super) async fn target(user: &User, service: Service, query: &ContainerFileQuery) -> laravel::Result<Target> {
@@ -183,37 +154,40 @@ fn unreachable(message: String) -> laravel::Error {
     ApiError::response(StatusCode::BAD_GATEWAY, "server_unreachable", message)
 }
 
-/// Runs one change and records it, whether or not the container carried it out.
-pub(super) async fn change<T, F>(
-    user: User,
-    target: Target,
-    action: &str,
-    detail: String,
-    operation: impl FnOnce(ContainerFs) -> F,
-) -> laravel::Result<T>
-where
-    T: Send + 'static,
-    F: Future<Output = Result<T, FileError>> + Send + 'static,
-{
-    let fs = target.open().await?;
-    // Spawned so leaving the page does not abandon a change halfway.
-    let outcome = task::spawn(operation(fs)).await?;
+impl FileTarget for Target {
+    type Fs = ContainerFs;
 
-    let detail = format!("{}:{detail}", target.container);
-    let detail = match &outcome {
-        Ok(_) => detail,
-        Err(error) => format!("{detail} (failed: {error})"),
-    };
-    let detail: String = detail.chars().take(500).collect();
-    AuditRecorded::emit(
-        &user,
-        action,
-        "deployments",
-        "service",
-        Some(&target.service_name),
-        Some(&detail),
-    )
-    .await;
+    async fn open(&self) -> laravel::Result<ContainerFs> {
+        let executor = files::connect(&self.server).await.map_err(container_file_error)?;
+        ContainerFs::open(executor, self.container.clone())
+            .await
+            .map_err(container_error)
+    }
 
-    outcome.map_err(container_file_error)
+    fn error(error: FileError) -> laravel::Error {
+        container_file_error(error)
+    }
+
+    async fn change<T, F>(
+        self,
+        user: User,
+        action: &'static str,
+        detail: String,
+        operation: impl FnOnce(ContainerFs) -> F + Send,
+    ) -> laravel::Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, FileError>> + Send + 'static,
+    {
+        let fs = self.open().await?;
+        // Spawned so leaving the page does not abandon a change halfway.
+        let outcome = task::spawn(operation(fs)).await?;
+
+        let subject = format!("{}:{detail}", self.container);
+        AuditRecorded::on(&user, action, (AuditResource::Service, &self.service_name))
+            .outcome(subject, outcome.as_ref().err())
+            .await;
+
+        outcome.map_err(container_file_error)
+    }
 }

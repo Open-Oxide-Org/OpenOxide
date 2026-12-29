@@ -4,6 +4,7 @@ use laravel::prelude::*;
 
 use super::lookup;
 use crate::actions;
+use crate::actions::services::DeleteMode;
 use crate::http::dto::api::projects::{CreatedProjectResource, DeleteProjectQuery, PatchProject, ProjectResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::pagination::{PageQuery, ResultList};
@@ -89,18 +90,24 @@ pub async fn update(
     Ok(Json(resource(project).await?))
 }
 
+/// 204, or 200 with what a forced delete left on unreachable servers.
 pub async fn destroy(
     Authenticated(user): Authenticated<User>,
     Params(id): Params<u64>,
     Query(q): Query<DeleteProjectQuery>,
-) -> laravel::Result<StatusCode> {
+) -> laravel::Result<Response> {
     let (_, project) = lookup::project(&user, id).await?;
     user.authorize(ProjectPolicy::delete, &project).await?;
-    if let Err(reason) = actions::projects::delete(&user, project, q.cascade.unwrap_or(false)).await? {
-        return Err(ApiError::response(StatusCode::CONFLICT, "delete_failed", reason));
+    let mode = DeleteMode::from_force(q.force.unwrap_or(false));
+    match actions::projects::delete(&user, project, q.cascade.unwrap_or(false), mode).await? {
+        Ok(deleted) if deleted.warnings.is_empty() => Ok(StatusCode::NO_CONTENT.into_response()),
+        Ok(deleted) => Ok(Json(serde_json::json!({ "warnings": deleted.warnings })).into_response()),
+        Err(refusal) => Err(ApiError::response(
+            StatusCode::CONFLICT,
+            refusal.reason.code(),
+            refusal.to_string(),
+        )),
     }
-
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn resource(project: Project) -> laravel::Result<ProjectResource> {

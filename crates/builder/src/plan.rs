@@ -4,9 +4,9 @@
 //! and tested without a host, then run through any `CommandExecutor`. Fetching the source and
 //! running the image belong to the caller.
 
-use crate::lines::LineSplitter;
 use os::docker::BuildProgress;
 use os::exec::{ArgBuilder, CommandExecutor, ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent};
+use os::lines::LineSplitter;
 use platform::utils::setup::{HostTool, RAILPACK_VERSION};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -279,7 +279,7 @@ impl Plan {
     }
 
     async fn prepare(&self, executor: &CommandExecutor, cancel: &CancellationToken) -> ExecResult<()> {
-        // The gRPC host has no shell here; the panel installs a tool the host reports missing.
+        // The agent host has no shell here; the panel installs a tool the host reports missing.
         if let Some(tool) = self.tool.filter(|_| !matches!(executor, CommandExecutor::Agent(_))) {
             tokio_util::future::FutureExt::with_cancellation_token(tool.host().ensure(executor), cancel)
                 .await

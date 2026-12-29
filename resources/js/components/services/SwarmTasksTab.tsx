@@ -1,33 +1,18 @@
 import { router } from '@inertiajs/react';
 import {
-    Ban,
-    CircleCheck,
-    CircleDashed,
-    CircleDot,
-    CirclePlay,
-    CirclePlus,
-    CircleX,
     Clock,
     Container,
-    Download,
     Layers,
     Loader2,
-    type LucideIcon,
-    MapPin,
-    Power,
     RefreshCw,
-    Rocket,
     ScrollText,
     Search,
     Server,
     Terminal,
-    ThumbsUp,
-    Trash2,
     TriangleAlert,
     Undo2,
-    Unlink,
 } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { toast } from '../../lib/toast';
 import { cn } from '../../lib/utils';
 import { ClearFilters, ConfirmDialog, FilterMenu, SectionHeader, Toolbar, ToolbarSearch } from '../ListKit';
@@ -35,52 +20,41 @@ import { ServerTerminalModal } from '../lazy';
 import { ServerOptionIcon } from '../OsLogo';
 import { DotLabel, type DotTone } from '../ui/dot-label';
 import { terminalTarget } from '../shared/compose';
+import { StatusDot } from '../shared/OptionIcons';
 import { Button } from '../ui/button';
 import { DataTable, PaginationFooter, TableEmpty, Td, Th, Tr, usePagination } from '../ui/table';
 import { loadSwarmTasks, rollbackSwarm, type SwarmTask, taskSlot } from './swarm/api';
 import { isStack, type ServerItem, type ServiceDetail } from './types';
+import { SwarmTaskFeed } from '../shared/swarmTaskFeed';
 
 const POLL_MS = 5000;
 
 /** Docker's task states in lifecycle order, which is also the filter's order. */
-const TASK_STATES: Record<string, { icon: LucideIcon; tone: DotTone }> = {
-    new: { icon: CirclePlus, tone: 'muted' },
-    pending: { icon: Clock, tone: 'warning' },
-    assigned: { icon: MapPin, tone: 'warning' },
-    accepted: { icon: ThumbsUp, tone: 'warning' },
-    preparing: { icon: Download, tone: 'warning' },
-    ready: { icon: CircleDot, tone: 'warning' },
-    starting: { icon: Rocket, tone: 'warning' },
-    running: { icon: CirclePlay, tone: 'success' },
-    complete: { icon: CircleCheck, tone: 'success' },
-    shutdown: { icon: Power, tone: 'muted' },
-    failed: { icon: CircleX, tone: 'danger' },
-    rejected: { icon: Ban, tone: 'danger' },
-    orphaned: { icon: Unlink, tone: 'danger' },
-    remove: { icon: Trash2, tone: 'muted' },
+const TASK_STATES: Record<string, DotTone> = {
+    new: 'muted',
+    pending: 'warning',
+    assigned: 'warning',
+    accepted: 'warning',
+    preparing: 'warning',
+    ready: 'warning',
+    starting: 'warning',
+    running: 'success',
+    complete: 'success',
+    shutdown: 'muted',
+    failed: 'danger',
+    rejected: 'danger',
+    orphaned: 'danger',
+    remove: 'muted',
 };
 
 const STATE_ORDER = Object.keys(TASK_STATES);
-
-const ICON_TONE: Record<DotTone, string> = {
-    success: 'text-emerald-500',
-    warning: 'text-amber-500',
-    danger: 'text-rose-500',
-    info: 'text-sky-500',
-    muted: 'text-muted-foreground',
-};
 
 const taskState = (task: SwarmTask) => task.current_state.trim().split(/\s+/)[0].toLowerCase();
 
 function taskTone(task: SwarmTask): DotTone {
     const state = taskState(task);
     if (task.error && state !== 'running') return 'danger';
-    return TASK_STATES[state]?.tone ?? 'muted';
-}
-
-function StateIcon({ state }: { state: string }) {
-    const { icon: Icon, tone } = TASK_STATES[state] ?? { icon: CircleDashed, tone: 'muted' };
-    return <Icon className={cn('size-3.5', ICON_TONE[tone])} />;
+    return TASK_STATES[state] ?? 'muted';
 }
 
 /** The node's OS logo when it is a panel server with a known OS, else a plain server. */
@@ -154,12 +128,6 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
         }
     }, [service.id]);
 
-    useEffect(() => {
-        void refresh();
-        const timer = setInterval(() => void refresh(), POLL_MS);
-        return () => clearInterval(timer);
-    }, [refresh]);
-
     const reload = async () => {
         setRefreshing(true);
         await refresh();
@@ -194,7 +162,7 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
             countedOption(
                 state,
                 state.charAt(0).toUpperCase() + state.slice(1),
-                <StateIcon state={state} />,
+                <StatusDot tone={TASK_STATES[state] ?? 'muted'} />,
                 onNode.filter((task) => taskState(task) === state).length,
             ),
         ),
@@ -248,216 +216,231 @@ export function SwarmTasksTab({ service, servers }: SwarmTasksTabProps) {
     };
 
     return (
-        <div className="flex min-h-0 w-full flex-1 flex-col gap-4" data-testid="swarm-tasks">
-            <SectionHeader
-                title="Swarm tasks"
-                description="Where each replica of this service runs."
-                action={
-                    // Docker rolls back one Swarm service at a time, and a stack is several.
-                    !stack && (
-                        <Button
-                            type="button"
-                            size="icon"
-                            variant="outline"
-                            className="size-8"
-                            aria-label="Roll back to the previous Swarm version"
-                            title="Roll back to the previous Swarm version"
-                            disabled={rollingBack}
-                            onClick={() => setConfirming(true)}
-                        >
-                            {rollingBack ? (
-                                <Loader2 className="size-3.5 animate-spin" />
-                            ) : (
-                                <Undo2 className="size-3.5" />
-                            )}
-                        </Button>
-                    )
-                }
+        <>
+            <SwarmTaskFeed
+                serviceId={service.id}
+                serverIds={[service.server_id, ...(tasks ?? []).map((task) => task.server_id)]}
+                pollMs={POLL_MS}
+                read={() => void refresh()}
             />
-            <Toolbar>
-                <ToolbarSearch
-                    value={search}
-                    onChange={(value) => {
-                        setSearch(value);
-                        pagination.setPage(1);
-                    }}
-                    placeholder="Search tasks…"
+            <div className="flex min-h-0 w-full flex-1 flex-col gap-4" data-testid="swarm-tasks">
+                <SectionHeader
+                    title="Swarm tasks"
+                    description="Where each replica of this service runs."
+                    action={
+                        // Docker rolls back one Swarm service at a time, and a stack is several.
+                        !stack && (
+                            <Button
+                                type="button"
+                                size="icon"
+                                variant="outline"
+                                className="size-8"
+                                aria-label="Roll back to the previous Swarm version"
+                                title="Roll back to the previous Swarm version"
+                                disabled={rollingBack}
+                                onClick={() => setConfirming(true)}
+                            >
+                                {rollingBack ? (
+                                    <Loader2 className="size-3.5 animate-spin" />
+                                ) : (
+                                    <Undo2 className="size-3.5" />
+                                )}
+                            </Button>
+                        )
+                    }
                 />
-                <FilterMenu
-                    title="State"
-                    value={stateFilter}
-                    options={stateOptions}
-                    onChange={(value) => {
-                        setStateFilter(value);
-                        pagination.setPage(1);
-                    }}
-                />
-                <FilterMenu
-                    title="Node"
-                    value={activeNode}
-                    options={nodeOptions}
-                    onChange={(value) => {
-                        setNode(value);
-                        pagination.setPage(1);
-                    }}
-                />
-                {filtered && (
-                    <ClearFilters
-                        onClick={() => {
-                            setSearch('');
-                            setStateFilter('all');
-                            setNode('all');
+                <Toolbar>
+                    <ToolbarSearch
+                        value={search}
+                        onChange={(value) => {
+                            setSearch(value);
+                            pagination.setPage(1);
+                        }}
+                        placeholder="Search tasks…"
+                    />
+                    <FilterMenu
+                        title="State"
+                        value={stateFilter}
+                        options={stateOptions}
+                        onChange={(value) => {
+                            setStateFilter(value);
                             pagination.setPage(1);
                         }}
                     />
-                )}
-                <Button
-                    type="button"
-                    size="icon"
-                    variant="outline"
-                    className="size-8"
-                    aria-label="Refresh tasks"
-                    title="Refresh"
-                    disabled={refreshing}
-                    onClick={() => void reload()}
-                >
-                    <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
-                </Button>
-            </Toolbar>
-            {error ? (
-                <TableEmpty
-                    icon={<TriangleAlert className="size-8" strokeWidth={1.5} />}
-                    title="Tasks unavailable"
-                    hint={error}
-                />
-            ) : tasks === null ? (
-                <TableEmpty
-                    icon={<Loader2 className="size-8 animate-spin" strokeWidth={1.5} />}
-                    title="Reading tasks…"
-                />
-            ) : visible.length === 0 ? (
-                <TableEmpty
-                    icon={
-                        tasks.length === 0 ? (
-                            <Layers className="size-8" strokeWidth={1.5} />
-                        ) : (
-                            <Search className="size-8" strokeWidth={1.5} />
-                        )
-                    }
-                    title={tasks.length === 0 ? 'No task is scheduled' : 'No tasks match'}
-                    hint={tasks.length === 0 ? 'Deploy the service to start one.' : 'Try a different search or filter.'}
-                />
-            ) : (
-                <DataTable
-                    storageKey="service-swarm-task-columns"
-                    className="min-h-64"
-                    minWidth={980}
-                    head={
-                        <>
-                            <Th first width={150} icon={<Layers className="size-3.5" />}>
-                                Task
-                            </Th>
-                            <Th width={170} icon={<Server className="size-3.5" />}>
-                                Node
-                            </Th>
-                            <Th width={130}>State</Th>
-                            <Th width={120} icon={<Clock className="size-3.5" />}>
-                                Since
-                            </Th>
-                            <Th icon={<Container className="size-3.5" />}>Image</Th>
-                            <Th>Error</Th>
-                            <Th width={110} align="right">
-                                Actions
-                            </Th>
-                        </>
-                    }
-                    footer={<PaginationFooter pagination={pagination} noun="task" />}
-                >
-                    {pagination.paged.map((task) => {
-                        const { state, since } = splitState(task.current_state);
-                        return (
-                            <Tr key={task.id}>
-                                <Td first mono>
-                                    <span className="truncate" title={task.name}>
-                                        {taskLabel(task)}
-                                    </span>
-                                </Td>
-                                <Td mono>
-                                    <span className="truncate" title={task.node || undefined}>
-                                        {task.node || '—'}
-                                    </span>
-                                </Td>
-                                <Td>
-                                    <DotLabel tone={taskTone(task)}>{state}</DotLabel>
-                                </Td>
-                                <Td muted>
-                                    <span className="truncate" title={task.current_state}>
-                                        {since}
-                                    </span>
-                                </Td>
-                                <Td mono muted>
-                                    <span className="truncate" title={task.image}>
-                                        {task.image.split('@')[0]}
-                                    </span>
-                                </Td>
-                                <Td muted>
-                                    {task.error ? (
-                                        <span className="truncate text-destructive" title={task.error}>
-                                            {task.error}
+                    <FilterMenu
+                        title="Node"
+                        value={activeNode}
+                        options={nodeOptions}
+                        onChange={(value) => {
+                            setNode(value);
+                            pagination.setPage(1);
+                        }}
+                    />
+                    {filtered && (
+                        <ClearFilters
+                            onClick={() => {
+                                setSearch('');
+                                setStateFilter('all');
+                                setNode('all');
+                                pagination.setPage(1);
+                            }}
+                        />
+                    )}
+                    <Button
+                        type="button"
+                        size="icon"
+                        variant="outline"
+                        className="size-8"
+                        aria-label="Refresh tasks"
+                        title="Refresh"
+                        disabled={refreshing}
+                        onClick={() => void reload()}
+                    >
+                        <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
+                    </Button>
+                </Toolbar>
+                {error ? (
+                    <TableEmpty
+                        icon={<TriangleAlert className="size-8" strokeWidth={1.5} />}
+                        title="Tasks unavailable"
+                        hint={error}
+                    />
+                ) : tasks === null ? (
+                    <TableEmpty
+                        icon={<Loader2 className="size-8 animate-spin" strokeWidth={1.5} />}
+                        title="Reading tasks…"
+                    />
+                ) : visible.length === 0 ? (
+                    <TableEmpty
+                        icon={
+                            tasks.length === 0 ? (
+                                <Layers className="size-8" strokeWidth={1.5} />
+                            ) : (
+                                <Search className="size-8" strokeWidth={1.5} />
+                            )
+                        }
+                        title={tasks.length === 0 ? 'No task is scheduled' : 'No tasks match'}
+                        hint={
+                            tasks.length === 0
+                                ? 'Deploy the service to start one.'
+                                : 'Try a different search or filter.'
+                        }
+                    />
+                ) : (
+                    <DataTable
+                        storageKey="service-swarm-task-columns"
+                        className="min-h-64"
+                        minWidth={980}
+                        head={
+                            <>
+                                <Th first width={150} icon={<Layers className="size-3.5" />}>
+                                    Task
+                                </Th>
+                                <Th width={170} icon={<Server className="size-3.5" />}>
+                                    Node
+                                </Th>
+                                <Th width={130}>State</Th>
+                                <Th width={120} icon={<Clock className="size-3.5" />}>
+                                    Since
+                                </Th>
+                                <Th icon={<Container className="size-3.5" />}>Image</Th>
+                                <Th>Error</Th>
+                                <Th width={110} align="right">
+                                    Actions
+                                </Th>
+                            </>
+                        }
+                        footer={<PaginationFooter pagination={pagination} noun="task" />}
+                    >
+                        {pagination.paged.map((task) => {
+                            const { state, since } = splitState(task.current_state);
+                            return (
+                                <Tr key={task.id}>
+                                    <Td first mono>
+                                        <span className="truncate" title={task.name}>
+                                            {taskLabel(task)}
                                         </span>
-                                    ) : (
-                                        '—'
-                                    )}
-                                </Td>
-                                <Td align="right">
-                                    <div className="flex justify-end gap-1">
-                                        <Button
-                                            type="button"
-                                            size="icon"
-                                            variant="ghost"
-                                            className="size-7"
-                                            aria-label={`Open a shell in ${task.name}`}
-                                            title={
-                                                task.server_id
-                                                    ? 'Open shell'
-                                                    : `Add node ${task.node} as a server to open a shell`
-                                            }
-                                            disabled={!task.server_id || taskState(task) !== 'running'}
-                                            onClick={() => setShellTask(task)}
-                                        >
-                                            <Terminal className="size-3.5" />
-                                        </Button>
-                                        <Button
-                                            type="button"
-                                            size="icon"
-                                            variant="ghost"
-                                            className="size-7"
-                                            aria-label={`Logs of ${task.name}`}
-                                            title="Logs"
-                                            onClick={() => openLogs(task)}
-                                        >
-                                            <ScrollText className="size-3.5" />
-                                        </Button>
-                                    </div>
-                                </Td>
-                            </Tr>
-                        );
-                    })}
-                </DataTable>
-            )}
-            <ServerTerminalModal
-                server={shellTask ? server : null}
-                container={shellTask ? shellTarget() : undefined}
-                onClose={() => setShellTask(null)}
-            />
-            <ConfirmDialog
-                open={confirming}
-                onClose={() => setConfirming(false)}
-                onConfirm={() => void rollback()}
-                title="Roll back to the previous Swarm spec?"
-                description="Docker restores the version of this service from before its last update, one step back. Use a deployment rollback to go further."
-                confirmLabel="Roll back"
-            />
-        </div>
+                                    </Td>
+                                    <Td mono>
+                                        {task.node && (
+                                            <NodeIcon server={servers.find((s) => s.id === task.server_id)} />
+                                        )}
+                                        <span className="truncate" title={task.node || undefined}>
+                                            {task.node || '—'}
+                                        </span>
+                                    </Td>
+                                    <Td>
+                                        <DotLabel tone={taskTone(task)}>{state}</DotLabel>
+                                    </Td>
+                                    <Td muted>
+                                        <span className="truncate" title={task.current_state}>
+                                            {since}
+                                        </span>
+                                    </Td>
+                                    <Td mono muted>
+                                        <span className="truncate" title={task.image}>
+                                            {task.image.split('@')[0]}
+                                        </span>
+                                    </Td>
+                                    <Td muted>
+                                        {task.error ? (
+                                            <span className="truncate text-destructive" title={task.error}>
+                                                {task.error}
+                                            </span>
+                                        ) : (
+                                            '—'
+                                        )}
+                                    </Td>
+                                    <Td align="right">
+                                        <div className="flex justify-end gap-1">
+                                            <Button
+                                                type="button"
+                                                size="icon"
+                                                variant="ghost"
+                                                className="size-7"
+                                                aria-label={`Open a shell in ${task.name}`}
+                                                title={
+                                                    task.server_id
+                                                        ? 'Open shell'
+                                                        : `Add node ${task.node} as a server to open a shell`
+                                                }
+                                                disabled={!task.server_id || taskState(task) !== 'running'}
+                                                onClick={() => setShellTask(task)}
+                                            >
+                                                <Terminal className="size-3.5" />
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                size="icon"
+                                                variant="ghost"
+                                                className="size-7"
+                                                aria-label={`Logs of ${task.name}`}
+                                                title="Logs"
+                                                onClick={() => openLogs(task)}
+                                            >
+                                                <ScrollText className="size-3.5" />
+                                            </Button>
+                                        </div>
+                                    </Td>
+                                </Tr>
+                            );
+                        })}
+                    </DataTable>
+                )}
+                <ServerTerminalModal
+                    server={shellTask ? server : null}
+                    container={shellTask ? shellTarget() : undefined}
+                    onClose={() => setShellTask(null)}
+                />
+                <ConfirmDialog
+                    open={confirming}
+                    onClose={() => setConfirming(false)}
+                    onConfirm={() => void rollback()}
+                    title="Roll back to the previous Swarm spec?"
+                    description="Docker restores the version of this service from before its last update, one step back. Use a deployment rollback to go further."
+                    confirmLabel="Roll back"
+                />
+            </div>
+        </>
     );
 }

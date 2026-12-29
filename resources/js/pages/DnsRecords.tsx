@@ -402,13 +402,18 @@ export default function DnsRecords({
                                                     }}
                                                     className="flex cursor-pointer items-center gap-1.5 hover:text-foreground"
                                                 >
-                                                    <span
-                                                        className={`size-1.5 rounded-full ${record.proxied ? 'bg-orange-500' : 'bg-muted-foreground/50'}`}
-                                                    />
+                                                    {record.proxied ? (
+                                                        <Cloud aria-hidden className="size-3.5 shrink-0" />
+                                                    ) : (
+                                                        <Globe aria-hidden className="size-3.5 shrink-0" />
+                                                    )}
                                                     {record.proxied ? 'Proxied' : 'DNS only'}
                                                 </button>
                                             ) : (
-                                                'DNS only'
+                                                <>
+                                                    <Globe aria-hidden className="size-3.5 shrink-0" />
+                                                    DNS only
+                                                </>
                                             )}
                                         </Td>
                                     )}

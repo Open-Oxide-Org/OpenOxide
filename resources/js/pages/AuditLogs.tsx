@@ -85,6 +85,19 @@ function ResourceType({ type }: { type: string }) {
     );
 }
 
+const CATEGORIES = [
+    ['all', 'All', Layers],
+    ['access', 'Access', ShieldCheck],
+    ['deployments', 'Deployments', Rocket],
+    ['infrastructure', 'Infrastructure', Server],
+    ['settings', 'Settings', ClipboardList],
+] as const;
+
+function CategoryIcon({ category }: { category: string }) {
+    const Icon = CATEGORIES.find(([value]) => value === category)?.[2];
+    return Icon ? <Icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" /> : null;
+}
+
 type PeriodKey = 'all' | '24h' | '7d' | '30d';
 
 const PERIOD_LABELS: Record<PeriodKey, string> = {
@@ -223,6 +236,8 @@ const ACTION_LABELS: Record<string, string> = {
     'server.docker_network_disconnected': 'Disconnected container from network',
     'server.docker_networks_pruned': 'Removed unused networks',
     'server.cleanup_run': 'Ran Docker cleanup',
+    'server.process_signalled': 'Signalled a process',
+    'server.unit_changed': 'Changed a systemd unit',
     'server.reboot_requested': 'Requested server reboot',
     'server.reboot_cancelled': 'Cancelled server reboot',
     'dns.record_created': 'Added DNS record',
@@ -672,15 +687,7 @@ export default function AuditLogs({
                         title="Category"
                         value={category}
                         onChange={setCategory}
-                        options={(
-                            [
-                                ['all', 'All', Layers],
-                                ['access', 'Access', ShieldCheck],
-                                ['deployments', 'Deployments', Rocket],
-                                ['infrastructure', 'Infrastructure', Server],
-                                ['settings', 'Settings', ClipboardList],
-                            ] as const
-                        ).map(([value, label, CIcon]) => ({
+                        options={CATEGORIES.map(([value, label, CIcon]) => ({
                             value: value as string,
                             label: `${label} (${categoryCounts[value] ?? 0})`,
                             icon: <CIcon className="size-4 shrink-0 text-muted-foreground" />,
@@ -785,6 +792,7 @@ export default function AuditLogs({
                                             </span>
                                         </Td>
                                         <Td className="max-sm:hidden">
+                                            <CategoryIcon category={ev.category} />
                                             <span className="truncate text-muted-foreground capitalize">
                                                 {ev.category}
                                             </span>

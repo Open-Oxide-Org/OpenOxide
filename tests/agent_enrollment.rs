@@ -5,7 +5,7 @@ mod support;
 use std::path::Path;
 
 use app::models::{AgentJoinToken, Server, User};
-use app::services::agent::{self, releases};
+use app::services::agent::{self, identity, releases};
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use laravel::time::{Dates, Timestamp, ToSpan};
@@ -13,13 +13,10 @@ use serde_json::json;
 use support::serve_panel;
 
 fn enrolling_app() -> laravel::testing::prelude::Application {
-    static CA_DIR: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| tempfile::tempdir().unwrap().keep().to_string_lossy().into_owned());
     app::testing::configure()
         .with_envs([
-            ("OPENOXIDE_TUNNEL_LISTEN", "0.0.0.0:7443"),
-            ("OPENOXIDE_TUNNEL_PUBLIC", "panel.example.com:7443"),
-            ("OPENOXIDE_AGENT_CA_DIR", CA_DIR.as_str()),
+            ("OPENOXIDE_IROH_BIND", "0.0.0.0:7443"),
+            ("OPENOXIDE_IROH_PUBLIC", "panel.example.com:7443"),
         ])
         .create()
 }
@@ -50,8 +47,13 @@ async fn issue(app: &Application, user: &User, server: &Server) -> String {
     response.json()["token"].as_str().unwrap().to_string()
 }
 
+/// The public key a host sends; the private half stays with it.
+fn host_id() -> String {
+    support::host_key(1).public().to_string()
+}
+
 fn request(token: &str) -> serde_json::Value {
-    json!({ "token": token, "arch": "x86_64" })
+    json!({ "token": token, "arch": "x86_64", "endpoint_id": host_id() })
 }
 
 fn field(bundle: &str, name: &str) -> String {
@@ -89,9 +91,12 @@ async fn a_join_token_is_exchanged_once_for_a_server_identity(app: Application) 
     };
     let env = decode("ENV");
     assert!(env.contains(&format!("OPENOXIDE_TOKEN={agent_token}\n")));
-    assert!(env.contains("OPENOXIDE_TUNNEL_URL=panel.example.com:7443\n"));
-    assert!(decode("CERT").contains("BEGIN CERTIFICATE"));
-    assert!(decode("KEY").contains("PRIVATE KEY"));
+    assert!(env.contains("OPENOXIDE_PANEL_ADDRS=panel.example.com:7443\n"));
+    let panel_id = identity::endpoint_id().unwrap().to_string();
+    assert!(env.contains(&format!("OPENOXIDE_PANEL_ID={panel_id}\n")));
+    assert!(!bundle.contains("PRIVATE KEY"));
+    let paired = Server::query().find_or_fail(server.id).await?.agent_endpoint_id;
+    assert_eq!(paired, Some(host_id()));
 
     app.post("/api/v1/agent/enroll")
         .json(request(&token))
@@ -170,6 +175,9 @@ async fn install_sh_enrolls_without_ssh(app: Application) -> laravel::Result<()>
         return Ok(());
     }
     let (user, server) = setup("installer@example.com").await?;
+    // Stands in for the host binary, which the installer asks for its identity.
+    let host = format!("#!/bin/sh\necho {}\n", host_id());
+    releases::publish_release("9.9.6", "x86_64", host.into_bytes()).await?;
     let token = issue(&app, &user, &server).await;
     let panel = format!("http://{}", serve_panel(&app).await);
     let root = tempfile::tempdir()?;
@@ -189,7 +197,9 @@ async fn install_sh_enrolls_without_ssh(app: Application) -> laravel::Result<()>
     );
     let env = std::fs::read_to_string(root.path().join("etc/openoxide/agent.env"))?;
     assert!(env.contains(&format!("OPENOXIDE_TOKEN={}.", server.id)));
-    assert!(root.path().join("etc/openoxide/certs/agent.key").is_file());
+    assert!(!root.path().join("etc/openoxide/certs").exists());
+    let paired = Server::query().find_or_fail(server.id).await?.agent_endpoint_id;
+    assert_eq!(paired, Some(host_id()));
     assert!(root.path().join("etc/systemd/system/openoxide-host.service").is_file());
     let binary = std::fs::read(root.path().join("usr/local/bin/openoxide-host"))?;
     let latest = releases::latest_for("x86_64").await?.unwrap();

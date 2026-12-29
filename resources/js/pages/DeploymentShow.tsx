@@ -19,6 +19,7 @@ interface Deployment {
     service_id: number;
     status: DeploymentStatus;
     logs?: string | null;
+    logs_start?: number;
     started_at?: string | null;
     finished_at?: string | null;
     service?: (ServiceIconSource & { id: number; project_id: number; name: string }) | null;
@@ -37,7 +38,9 @@ export default function DeploymentShow({ deployment, done }: { deployment: Deplo
         </span>
     );
     const connected = useContext(DashboardRealtimeConnected);
-    const logs = useDeploymentLogs(deployment, !done, () => router.reload({ only: ['deployment', 'done'] }));
+    const { text: logs, older } = useDeploymentLogs(deployment, !done, () =>
+        router.reload({ only: ['deployment', 'done'] }),
+    );
 
     useEffect(() => {
         setPageContext({ breadcrumbs: [{ label: 'Deployments', href: '/deployments' }, { label: deploymentTitle }] });
@@ -81,6 +84,7 @@ export default function DeploymentShow({ deployment, done }: { deployment: Deplo
                 <LogViewer
                     key={deployment.id}
                     logs={logs}
+                    older={older}
                     live={!done}
                     emptyText={done ? 'No output captured.' : 'Waiting for queue worker to start SSH deployment...'}
                     className="flex-1"

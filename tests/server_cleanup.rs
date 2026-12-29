@@ -123,7 +123,7 @@ async fn manual_runs_are_audited_even_when_they_fail(app: Application) -> larave
     assert_eq!(audits[0].category, "infrastructure");
     assert_eq!(audits[0].resource_type, "server");
     let detail = audits[0].metadata.as_deref().unwrap_or_default();
-    assert!(detail.contains("images (failed: "), "{detail}");
+    assert!(detail.ends_with("images (failed)"), "{detail}");
 
     Ok(())
 }

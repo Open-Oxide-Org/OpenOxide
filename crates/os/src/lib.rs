@@ -151,6 +151,13 @@ impl<'a> OsCli<'a> {
         }
     }
 
+    pub fn journal(&self) -> journal::JournalBuilder<'a> {
+        journal::JournalBuilder::new(self.executor)
+    }
+    pub fn journal_units(&self) -> journal::JournalUnitsBuilder<'a> {
+        journal::JournalUnitsBuilder::new(self.executor)
+    }
+
     // Direct methods for zero-boilerplate usage
     pub fn file(&self, path: impl IntoCommand) -> file::FileBuilder<'a> {
         file::FileBuilder::new(self.executor, path)
@@ -411,6 +418,8 @@ pub mod git;
 pub mod gpu;
 pub mod http;
 pub mod install;
+pub mod journal;
+pub mod lines;
 pub mod lock;
 pub mod mount;
 pub mod network;

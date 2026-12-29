@@ -61,7 +61,7 @@ function DeployPreview() {
 
 const STATS = [
     { value: '5.8 MB', label: 'static Rust agent' },
-    { value: 'mTLS', label: 'gRPC transport' },
+    { value: 'QUIC', label: 'iroh transport' },
     { value: 'Traefik', label: 'managed proxy' },
     { value: '100%', label: 'self-hosted' },
 ];

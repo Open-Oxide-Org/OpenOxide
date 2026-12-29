@@ -3,7 +3,7 @@ use laravel::db;
 use laravel::prelude::*;
 use laravel::validation::invalid;
 
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::auth::RegisterForm;
 use crate::http::dto::errors::ApiError;
 use crate::http::handlers::{invitation_accepts, overview};
@@ -30,7 +30,7 @@ pub async fn store(
     .await?;
     auth.login(&user).await?;
 
-    AuditRecorded::emit(&user, "auth.registered", "access", "user", Some(&user.email), None).await;
+    AuditRecorded::on(&user, "auth.registered", (AuditResource::User, &user.email)).await;
     invitation_accepts::record_accepted(&user, &workspace).await;
 
     Ok(redirect!(overview::show).with("status", "You joined the workspace."))

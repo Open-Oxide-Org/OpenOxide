@@ -1,7 +1,7 @@
 use app::jobs::{PruneServerMetrics, RollUpMetrics};
 use app::models::{AgentStatus, ContainerMetric, Resolution, Server, ServerMetric, User};
-use app::services::agent::grpc::parse_stats_line;
 use app::services::agent::history::ContainerRecorder;
+use app::services::agent::link::parse_stats_line;
 use app::services::agent::session::store_metrics;
 use app::services::agent::types::{ContainerStat, Metrics};
 use laravel::model::{create, update};

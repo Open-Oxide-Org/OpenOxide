@@ -301,9 +301,16 @@ const circle = (links: Links, sizes: Sizes): Placed => {
     const ids = components(links).flatMap((group) => {
         // Depth first keeps each branch in one arc, which crosses far fewer lines than breadth first.
         const inside = new Set(group.map((member) => member.id));
+        const children = new Map<string, string[]>();
+        for (const { id, via } of group) {
+            if (via === null) continue;
+            const found = children.get(via);
+            if (found) found.push(id);
+            else children.set(via, [id]);
+        }
         const walk = (id: string): string[] => {
             if (!inside.delete(id)) return [];
-            return [id, ...group.filter((member) => member.via === id).flatMap((member) => walk(member.id))];
+            return [id, ...(children.get(id) ?? []).flatMap(walk)];
         };
         return walk(group[0].id);
     });
@@ -522,7 +529,8 @@ export function draftRoute(parent: Rect, child: Rect, rows: Route['rows'], relat
     const stub = ({ x, side }: Port) => x + (side === 'left' ? -STUB : STUB);
     const [a, b] = [stub(from), stub(to)];
     const turn = fromSide !== toSide ? (a + b) / 2 : fromSide === 'right' ? Math.max(a, b) : Math.min(a, b);
-    return draw([from, { x: turn, y: from.y }, { x: turn, y: to.y }, to], from, to, relation);
+    const points = [from, { x: turn, y: from.y }, { x: turn, y: to.y }, to];
+    return { points, ...draw(points, from, to, relation) };
 }
 
 /**
@@ -580,16 +588,40 @@ export function relationRoutes(graph: SchemaGraph, rects: Map<string, Rect>, pre
     );
 }
 
+/** How far down its card each end of a relation's line leaves, before the lines are routed. */
+export function draftRows(graph: SchemaGraph, rects: Map<string, Rect>, prefs: DiagramPrefs) {
+    const tables = new Map(graph.tables.map((table) => [table.id, table]));
+    const row = (id: string, column: string) => {
+        const rect = rects.get(id);
+        return rect ? columnCentre(tables.get(id)!, rect, column, prefs) - rect.y : 0;
+    };
+    return new Map<string, Route['rows']>(
+        graph.relations.map((relation) => [
+            relation.id,
+            [row(relation.parent, relation.parentColumns[0]), row(relation.child, relation.columns[0])],
+        ]),
+    );
+}
+
 /** How much of each line, from its parent's end, a line drawn after it covers: the later one carries the light there. */
 export function trunks(routes: Map<string, Route>) {
-    const drawn = [...routes];
-    return new Map(
-        drawn.map(([id, route], index) => {
-            const later = drawn.slice(index + 1).filter(([, other]) => other.bundle === route.bundle);
-            const shared = Math.max(0, ...later.map(([, other]) => sharedLength(route.points, other.points)));
-            return [id, Math.max(0, shared - RADIUS)];
-        }),
-    );
+    const bundles = new Map<string, [string, Route][]>();
+    for (const entry of routes) {
+        const members = bundles.get(entry[1].bundle);
+        if (members) members.push(entry);
+        else bundles.set(entry[1].bundle, [entry]);
+    }
+    const covered = new Map<string, number>();
+    for (const members of bundles.values()) {
+        members.forEach(([id, route], index) => {
+            let shared = 0;
+            for (let later = index + 1; later < members.length; later++) {
+                shared = Math.max(shared, sharedLength(route.points, members[later][1].points));
+            }
+            covered.set(id, Math.max(0, shared - RADIUS));
+        });
+    }
+    return covered;
 }
 
 export const relationTitle = (relation: DiagramRelation, names: Map<string, string>) =>

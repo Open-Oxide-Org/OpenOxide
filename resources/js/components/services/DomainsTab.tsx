@@ -98,8 +98,22 @@ function SslStatus({
     certificate?: DomainCertificate;
     loading: boolean;
 }) {
-    if (!domain.https) return <DotLabel tone="muted">HTTP</DotLabel>;
-    if (!certificate) return <DotLabel tone="muted">{loading ? 'Checking SSL…' : 'HTTPS'}</DotLabel>;
+    if (!domain.https) {
+        return (
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+                <LockOpen aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                HTTP
+            </span>
+        );
+    }
+    if (!certificate) {
+        return (
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+                <LockIcon aria-hidden className="size-3.5 shrink-0 text-emerald-600" />
+                <span className="truncate">{loading ? 'Checking SSL…' : 'HTTPS'}</span>
+            </span>
+        );
+    }
     const { tone, label } = SSL_STATUS[certificate.state];
     return (
         <span role="status" className="inline-flex min-w-0">

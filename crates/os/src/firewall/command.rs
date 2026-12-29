@@ -18,6 +18,11 @@ impl<'a> FirewallCommandBuilder<'a> {
         }
     }
 
+    pub(crate) fn trailing<const N: usize>(mut self, args: [&str; N]) -> Self {
+        self.args.extend(args.map(str::to_string));
+        self
+    }
+
     pub(crate) fn leading(mut self, arg: &str) -> Self {
         self.args.insert(0, arg.to_string());
         self

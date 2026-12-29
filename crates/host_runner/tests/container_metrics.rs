@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent_grpc::v1::StreamStatsRequest;
+use agent_proto::rpc::StreamStatsRequest;
 use common::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -53,7 +53,7 @@ async fn stats_lines_carry_state_and_an_inspection_made_at_most_once_a_minute() 
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("docker.sock");
     let inspections = docker(&socket);
-    let mut host = start_host_with(false, |policy| {
+    let host = start_host_with(false, |policy| {
         policy.unix_sockets = vec![socket.clone()];
         policy.bin_dirs.clear();
     })
@@ -64,8 +64,7 @@ async fn stats_lines_carry_state_and_an_inspection_made_at_most_once_a_minute() 
             .client
             .stream_container_stats(StreamStatsRequest::default())
             .await
-            .unwrap()
-            .into_inner();
+            .unwrap();
         let line = frames.message().await.unwrap().unwrap().json_line;
         let line: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(line["NetIO"], "10B / 20B");

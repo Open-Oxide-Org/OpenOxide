@@ -32,16 +32,10 @@ pub async fn update(
     let whose = User::find(member.user_id)
         .await?
         .map(|member| json!({ "member": member.email }).to_string());
-    AuditRecorded::emit_changed(
-        &user,
-        "workspace.member_role_changed",
-        "access",
-        "workspace",
-        Some(&active.workspace.name),
-        whose.as_deref(),
-        AuditChange::between(&before, &member).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "workspace.member_role_changed", &active.workspace)
+        .maybe_detail(whose.as_deref())
+        .changes(AuditChange::between(&before, &member).await)
+        .await;
 
     Ok(Redirect::back().with("status", "Role updated."))
 }
@@ -69,15 +63,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(id): Param
         workspaces::expel(&active.workspace, removed).await?;
     }
 
-    AuditRecorded::emit(
-        &user,
-        "workspace.member_removed",
-        "access",
-        "workspace",
-        Some(&active.workspace.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "workspace.member_removed", &active.workspace).await;
 
     if leaving {
         return Ok(redirect!(overview::show).with("status", "You left the workspace."));

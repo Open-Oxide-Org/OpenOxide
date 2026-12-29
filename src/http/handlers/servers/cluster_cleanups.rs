@@ -63,7 +63,7 @@ pub async fn store(
         reclaimed_bytes: nodes
             .iter()
             .filter_map(|node| node.run.as_ref())
-            .map(|run| run.reclaimed_bytes)
+            .map(|record| record.run.reclaimed_bytes)
             .sum(),
         nodes,
     }))

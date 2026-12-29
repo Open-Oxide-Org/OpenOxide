@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use laravel::validation::invalid;
 
 use crate::actions::servers::{Conflict, ensure_usable, find_usable};
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::connection_test::ConnectionTest;
 use crate::http::dto::registries::{StoreRegistry, TestRegistryInput, UpdateRegistry};
 use crate::models::{AuditChange, Registry, RegistryPolicy, Service, User, Workspace};
@@ -28,15 +28,7 @@ pub async fn create(user: &User, form: &StoreRegistry) -> laravel::Result<Regist
     })
     .await?;
 
-    AuditRecorded::emit(
-        user,
-        "registry.created",
-        "infrastructure",
-        "registry",
-        Some(&form.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "registry.created", (AuditResource::Registry, &form.name)).await;
 
     Ok(registry)
 }
@@ -84,16 +76,9 @@ pub async fn update(user: &User, mut registry: Registry, form: &UpdateRegistry) 
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        user,
-        "registry.updated",
-        "infrastructure",
-        "registry",
-        Some(&registry.name),
-        None,
-        AuditChange::between(&before, &registry).await,
-    )
-    .await;
+    AuditRecorded::on(user, "registry.updated", (AuditResource::Registry, &registry.name))
+        .changes(AuditChange::between(&before, &registry).await)
+        .await;
 
     Ok(registry)
 }
@@ -111,15 +96,7 @@ pub async fn delete(user: &User, registry: Registry) -> laravel::Result<Result<(
     let name = registry.name.clone();
     registry.delete().await?;
 
-    AuditRecorded::emit(
-        user,
-        "registry.deleted",
-        "infrastructure",
-        "registry",
-        Some(&name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(user, "registry.deleted", (AuditResource::Registry, &name)).await;
 
     Ok(Ok(()))
 }

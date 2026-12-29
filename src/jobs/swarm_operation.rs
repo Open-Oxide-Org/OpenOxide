@@ -474,7 +474,7 @@ impl RunSwarmOperation {
 
     async fn audit(&self, server: &Server, action: &str) {
         if let Ok(Some(user)) = User::find(self.user_id).await {
-            AuditRecorded::emit(&user, action, "infrastructure", "server", Some(&server.name), None).await;
+            AuditRecorded::on(&user, action, server).await;
         }
     }
 }

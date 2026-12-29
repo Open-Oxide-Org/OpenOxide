@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actions::system_update::database_path;
 use crate::models::{Destination, InAppNotification, NotificationLevel, PanelBackup, ScheduleStatus};
+use crate::services::log_files::{self, LogKind};
 use crate::services::notifications::{self, NotificationEvent};
 use crate::services::panel_backup::{self, Source};
 
@@ -73,16 +74,24 @@ impl RunPanelBackup {
             Err(error) => (ScheduleStatus::Failed, error, backup.last_object_key.clone()),
         };
         let output: String = output.chars().take(MAX_OUTPUT_CHARS).collect();
-        let recorded = update!(PanelBackup::query().filter(
-            PanelBackup::id.eq(self.backup_id)
-                & PanelBackup::run_id.eq(self.run_id.as_str())
-                & PanelBackup::last_status.is_in(ScheduleStatus::ACTIVE)
-        ) {
-            last_status: Some(status),
-            last_output: Some(output.as_str()),
-            last_object_key: object_key.as_deref(),
-            last_run_at: Some(laravel::now()),
-            updated_at: laravel::now(),
+        let path = LogKind::PanelBackup.path(self.backup_id);
+        let recorded = db::transaction(async |_| {
+            let recorded = update!(PanelBackup::query().filter(
+                PanelBackup::id.eq(self.backup_id)
+                    & PanelBackup::run_id.eq(self.run_id.as_str())
+                    & PanelBackup::last_status.is_in(ScheduleStatus::ACTIVE)
+            ) {
+                last_status: Some(status),
+                log_path: Some(path.as_str()),
+                last_object_key: object_key.as_deref(),
+                last_run_at: Some(laravel::now()),
+                updated_at: laravel::now(),
+            })
+            .await?;
+            if recorded > 0 {
+                log_files::write(&path, &output).await?;
+            }
+            Ok(recorded)
         })
         .await?;
         if recorded == 0 {

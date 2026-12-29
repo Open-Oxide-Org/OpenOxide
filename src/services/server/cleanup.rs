@@ -3,22 +3,22 @@
 use std::fmt;
 
 use futures_util::future::join_all;
+use host_tasks::{CleanupServer, PruneTarget, TargetStatus, disk_usage};
 use laravel::cache;
 use laravel::prelude::*;
-use os::docker::DockerCli;
-use os::exec::{CommandExecutor, ExecError};
-use os::{DockerDiskUsage, OsCli, parse_reclaimed_bytes};
+use os::exec::CommandExecutor;
+use os::{DockerDiskUsage, OsCli};
 use serde::Serialize;
 
 use crate::events::AuditRecorded;
 use crate::models::server_cleanup::{
-    CleanupStatus, CleanupTarget, CleanupTrigger, ServerCleanupRun, create_run, finish_run,
+    CleanupRecord, CleanupStatus, CleanupTarget, CleanupTrigger, create_run, finish_run,
 };
 use crate::models::{Server, ServerStatus, User};
 use crate::services::agent::types::TRAEFIK_CONTAINER;
 use crate::services::server::executor::ServerExecutor;
 use crate::services::server::inspection::Inspected;
-use crate::services::server::snapshot;
+use crate::services::server::{snapshot, tasks};
 use crate::services::swarm;
 
 /// Containers go first so the images they held become unused in the same run.
@@ -54,7 +54,7 @@ impl From<laravel::Error> for CleanupError {
 }
 
 pub struct CleanupOutcome {
-    pub run: ServerCleanupRun,
+    pub run: CleanupRecord,
     /// Read after pruning; `None` when the server could not be asked.
     pub disk_usage: Option<DockerDiskUsage>,
 }
@@ -65,24 +65,32 @@ pub struct NodeCleanup {
     pub server_id: u64,
     pub name: String,
     /// `None` when nothing was attempted on the node.
-    pub run: Option<ServerCleanupRun>,
+    pub run: Option<CleanupRecord>,
     pub warning: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TargetStatus {
-    Succeeded,
-    Failed,
-    Skipped,
+impl From<CleanupTarget> for PruneTarget {
+    fn from(target: CleanupTarget) -> Self {
+        match target {
+            CleanupTarget::Images => Self::Images,
+            CleanupTarget::Containers => Self::Containers,
+            CleanupTarget::Volumes => Self::Volumes,
+            CleanupTarget::BuildCache => Self::BuildCache,
+            CleanupTarget::Networks => Self::Networks,
+        }
+    }
 }
 
-#[derive(Debug, Serialize)]
-struct TargetReport {
-    target: CleanupTarget,
-    status: TargetStatus,
-    reclaimed_bytes: i64,
-    detail: Option<String>,
+impl From<PruneTarget> for CleanupTarget {
+    fn from(target: PruneTarget) -> Self {
+        match target {
+            PruneTarget::Images => Self::Images,
+            PruneTarget::Containers => Self::Containers,
+            PruneTarget::Volumes => Self::Volumes,
+            PruneTarget::BuildCache => Self::BuildCache,
+            PruneTarget::Networks => Self::Networks,
+        }
+    }
 }
 
 async fn executor(server: &Server) -> Result<CommandExecutor, String> {
@@ -98,10 +106,6 @@ pub async fn inspect_disk_usage(server: &Server) -> Inspected<DockerDiskUsage> {
         Ok(report) => Inspected::Ready { report },
         Err(reason) => Inspected::Unavailable { reason },
     }
-}
-
-async fn disk_usage(docker: &DockerCli) -> Result<DockerDiskUsage, String> {
-    docker.system().df().run().await.map_err(|error| failure(&error))
 }
 
 /// Prunes each target in turn, carrying on past failures, and records the run.
@@ -129,29 +133,24 @@ pub async fn run_cleanup(
 }
 
 /// Records who ran a cleanup by hand, whether it ran, failed or could not start.
-pub async fn audit_manual_run(user: &User, server: &Server, run: Result<&ServerCleanupRun, impl fmt::Display>) {
+pub async fn audit_manual_run(user: &User, server: &Server, run: Result<&CleanupRecord, impl fmt::Display>) {
     let detail = match run {
-        Ok(run) => {
+        Ok(CleanupRecord { run, log }) => {
             let targets: Vec<String> = run.targets.iter().map(ToString::to_string).collect();
             let targets = targets.join(", ");
-            match &run.error {
-                None => format!("{targets} (succeeded)"),
-                Some(error) if run.status == CleanupStatus::Failed => format!("{targets} (failed: {error})"),
-                Some(error) => format!("{targets} (succeeded: {error})"),
+            // Docker's messages stay in the run's log file; the audit row keeps only the outcome.
+            match run.status {
+                CleanupStatus::Failed => format!("{targets} (failed)"),
+                _ if log.error.is_some() => format!("{targets} (succeeded with warnings)"),
+                _ => format!("{targets} (succeeded)"),
             }
         }
         Err(error) => format!("failed: {error}"),
     };
     let detail: String = detail.chars().take(500).collect();
-    AuditRecorded::emit(
-        user,
-        "server.cleanup_run",
-        "infrastructure",
-        "server",
-        Some(&server.name),
-        Some(&detail),
-    )
-    .await;
+    AuditRecorded::on(user, "server.cleanup_run", server)
+        .detail(&detail)
+        .await;
 }
 
 /// The servers of this one's Swarm that share access with it; only itself outside a Swarm.
@@ -187,7 +186,7 @@ async fn clean_node(server: &Server, targets: &[CleanupTarget], trigger: Cleanup
     } else {
         match run_cleanup(server, targets, trigger).await {
             Ok(outcome) => {
-                let warning = outcome.run.error.clone();
+                let warning = outcome.run.log.error.clone();
                 (Some(outcome.run), warning)
             }
             Err(error) => (None, Some(error.to_string())),
@@ -208,24 +207,28 @@ async fn prune(
 ) -> laravel::Result<CleanupOutcome> {
     let mut run = create_run(server.id, trigger, targets.clone()).await?;
 
-    let executor = match executor(server).await {
-        Ok(executor) => executor,
+    let task = CleanupServer {
+        targets: targets.into_iter().map(PruneTarget::from).collect(),
+        proxy_container: TRAEFIK_CONTAINER.to_string(),
+    };
+    let server_id = server.id;
+    let report = tasks::run(server, task, |event| {
+        tracing::debug!(server = server_id, ?event, "server cleanup");
+    })
+    .await;
+    let report = match report {
+        Ok(report) => report,
         Err(reason) => {
             finish_run(&mut run, CleanupStatus::Failed, 0, None, Some(reason)).await?;
-            return Ok(CleanupOutcome { run, disk_usage: None });
+            return Ok(CleanupOutcome {
+                run: run.into_record().await,
+                disk_usage: None,
+            });
         }
     };
-    let docker = OsCli::new(&executor).docker();
+    let reports = report.targets;
 
-    let mut reports = Vec::with_capacity(targets.len());
-    for target in targets {
-        reports.push(prune_target(&docker, target).await);
-    }
-
-    let status = if reports
-        .iter()
-        .any(|report| matches!(report.status, TargetStatus::Failed))
-    {
+    let status = if reports.iter().any(|report| report.status == TargetStatus::Failed) {
         CleanupStatus::Failed
     } else {
         CleanupStatus::Succeeded
@@ -233,8 +236,11 @@ async fn prune(
     let reclaimed = reports.iter().map(|report| report.reclaimed_bytes).sum();
     let notes: Vec<String> = reports
         .iter()
-        .filter(|report| !matches!(report.status, TargetStatus::Succeeded))
-        .filter_map(|report| Some(format!("{}: {}", report.target, report.detail.as_deref()?)))
+        .filter(|report| report.status != TargetStatus::Succeeded)
+        .filter_map(|report| {
+            let target = CleanupTarget::from(report.target);
+            Some(format!("{target}: {}", report.detail.as_deref()?))
+        })
         .collect();
     finish_run(
         &mut run,
@@ -246,70 +252,7 @@ async fn prune(
     .await?;
 
     Ok(CleanupOutcome {
-        run,
-        disk_usage: disk_usage(&docker).await.ok(),
+        run: run.into_record().await,
+        disk_usage: report.disk_usage,
     })
-}
-
-async fn prune_target(docker: &DockerCli, target: CleanupTarget) -> TargetReport {
-    if target == CleanupTarget::Containers
-        && let Some(reason) = proxy_at_risk(docker).await
-    {
-        return TargetReport {
-            target,
-            status: TargetStatus::Skipped,
-            reclaimed_bytes: 0,
-            detail: Some(reason),
-        };
-    }
-
-    let output = match target {
-        CleanupTarget::Images => docker.images().prune().all(true).run().await,
-        CleanupTarget::Containers => docker.containers().prune().run().await,
-        CleanupTarget::Volumes => docker.volumes().prune().all(false).run().await,
-        CleanupTarget::BuildCache => docker.system().build_cache_prune().all(true).run().await,
-        CleanupTarget::Networks => docker.networks().prune().run().await,
-    };
-    match output {
-        Ok(output) => TargetReport {
-            target,
-            status: TargetStatus::Succeeded,
-            reclaimed_bytes: i64::try_from(parse_reclaimed_bytes(&output.stdout)).unwrap_or(i64::MAX),
-            detail: None,
-        },
-        Err(error) => TargetReport {
-            target,
-            status: TargetStatus::Failed,
-            reclaimed_bytes: 0,
-            detail: Some(failure(&error)),
-        },
-    }
-}
-
-/// A stopped proxy would be deleted by a container prune, taking every route with it.
-async fn proxy_at_risk(docker: &DockerCli) -> Option<String> {
-    let state = docker
-        .containers()
-        .inspect_cmd(TRAEFIK_CONTAINER)
-        .format("{{.State.Status}}")
-        .run()
-        .await;
-    match state {
-        Ok(output) if output.stdout.trim() == "running" => None,
-        Ok(_) => Some(format!(
-            "Skipped because the {TRAEFIK_CONTAINER} proxy is not running and would be deleted. Start it first."
-        )),
-        Err(error) if failure(&error).to_ascii_lowercase().contains("no such") => None,
-        Err(error) => Some(format!(
-            "Skipped because the proxy container could not be checked: {}",
-            failure(&error)
-        )),
-    }
-}
-
-fn failure(error: &ExecError) -> String {
-    match error {
-        ExecError::CommandFailed { stderr, .. } if !stderr.trim().is_empty() => stderr.trim().to_string(),
-        other => other.to_string(),
-    }
 }

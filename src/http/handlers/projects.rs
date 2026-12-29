@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use laravel::auth::Authenticated;
+use laravel::http::Query;
 use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
 use serde::Serialize;
@@ -41,6 +42,9 @@ pub mod service_swarm_tasks;
 pub mod services;
 
 use crate::actions;
+use crate::actions::services::{DeleteMode, DeleteRefusal};
+use crate::http::dto::api::projects::DeleteProjectQuery;
+use crate::http::dto::deletion::{DeleteTarget, UNREACHABLE_DELETE, UnreachableDelete};
 use crate::http::dto::environments::EnvironmentView;
 use crate::http::dto::projects::{ProjectCardView, SaveProject, ServiceSummary};
 use crate::http::dto::services::ServiceView;
@@ -221,12 +225,33 @@ pub async fn update(
     Ok(redirect!(index).with("status", "Project updated."))
 }
 
-pub async fn destroy(Authenticated(user): Authenticated<User>, project: Project) -> laravel::Result<Redirect> {
+pub async fn destroy(
+    Authenticated(user): Authenticated<User>,
+    project: Project,
+    Query(query): Query<DeleteProjectQuery>,
+) -> laravel::Result<Redirect> {
     user.authorize(ProjectPolicy::delete, &project).await?;
+    let project_id = project.id;
+    let mode = DeleteMode::from_force(query.force.unwrap_or(false));
     // The web page confirms that the services go with the project.
-    if let Err(reason) = actions::projects::delete(&user, project, true).await? {
-        return Ok(Redirect::back().with("status", reason));
-    }
+    let deleted = match actions::projects::delete(&user, project, true, mode).await? {
+        Ok(deleted) => deleted,
+        Err(refusal) => {
+            let back = Redirect::back().with("status", refusal.to_string());
+            return Ok(match refusal.reason {
+                DeleteRefusal::HostUnreachable { .. } => back.with(
+                    UNREACHABLE_DELETE,
+                    UnreachableDelete::now(DeleteTarget::Project, project_id),
+                ),
+                _ => back,
+            });
+        }
+    };
 
-    Ok(redirect!(index).with("status", "Project deleted."))
+    let status = if deleted.warnings.is_empty() {
+        "Project deleted.".to_string()
+    } else {
+        format!("Project deleted from the panel only. {}", deleted.warnings.join(" "))
+    };
+    Ok(redirect!(index).with("status", status))
 }

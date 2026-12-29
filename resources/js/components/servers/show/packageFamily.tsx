@@ -10,6 +10,7 @@ import {
     Settings2,
     Wrench,
 } from 'lucide-react';
+import { cn } from '../../../lib/utils';
 import { type Brand, BrandIcon } from '../../shared/BrandIcon';
 
 export const CATEGORY_LABEL = {
@@ -59,7 +60,8 @@ const FAMILIES: Family[] = [
     { prefixes: 'mariadb', category: 'database', icon: { slug: 'mariadb' } },
     { prefixes: 'redis', category: 'database', icon: { slug: 'redis' } },
     { prefixes: 'mongodb|mongo', category: 'database', icon: { slug: 'mongodb', dark: true } },
-    { prefixes: 'sqlite', category: 'database', icon: { slug: 'sqlite' } },
+    // Its logo is a wordmark, unreadable at icon size.
+    { prefixes: 'sqlite', category: 'database' },
     { prefixes: 'python', category: 'language', icon: { slug: 'python' } },
     { prefixes: 'nodejs|node|npm', category: 'language', icon: { slug: 'nodejs' } },
     { prefixes: 'golang|go', category: 'language', icon: { slug: 'go', dark: true } },
@@ -70,6 +72,12 @@ const FAMILIES: Family[] = [
     { prefixes: 'git', category: 'tools', icon: { slug: 'git' } },
     { prefixes: 'curl', category: 'tools', icon: { slug: 'curl' } },
     { prefixes: 'vim', category: 'tools', icon: { slug: 'vim' } },
+    { prefixes: 'neovim', category: 'tools', icon: { slug: 'neovim' } },
+    { prefixes: 'tmux', category: 'tools', icon: { slug: 'tmux' } },
+    { prefixes: 'htop', category: 'tools', icon: { slug: 'htop' } },
+    { prefixes: 'wireshark|tshark', category: 'tools', icon: { slug: 'wireshark' } },
+    // Both are GNU's; thesvg's "nano" is an unrelated brand.
+    { prefixes: 'nano|wget', category: 'tools', icon: { slug: 'gnu' } },
     { prefixes: 'bash', category: 'system', icon: { slug: 'bash', dark: true } },
     { prefixes: 'glibc|gnutls|gcc|coreutils', category: 'system', icon: { slug: 'gnu' } },
     { prefixes: 'ubuntu', category: 'system', icon: { slug: 'ubuntu' } },
@@ -88,12 +96,12 @@ export const familyOf = (name: string) => MATCHERS.find((family) => family.patte
 // Marks drawn in a dark ink that would sink into a dark surface.
 const DARK_INK = new Set(['openssl', 'curl', 'mariadb']);
 
-export function PackageIcon({ family }: { family?: Family }) {
+export function PackageIcon({ family, className = 'size-4' }: { family?: Family; className?: string }) {
     return (
-        <span className="flex size-4 shrink-0 items-center justify-center">
+        <span className={cn('flex shrink-0 items-center justify-center', className)}>
             <BrandIcon
                 brand={{ ...family?.icon, fallback: Package }}
-                className={DARK_INK.has(family?.icon?.slug ?? '') ? 'dark:brightness-200' : undefined}
+                className={cn(className, DARK_INK.has(family?.icon?.slug ?? '') && 'dark:brightness-200')}
             />
         </span>
     );

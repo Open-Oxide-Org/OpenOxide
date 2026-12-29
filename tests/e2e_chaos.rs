@@ -1,6 +1,6 @@
 //! End-to-end and chaos tests against a throwaway Linux machine: a privileged `docker:dind` container
 //! with its own Docker daemon, running the real static `openoxide-host` agent that dials the in-process
-//! panel's tunnel listener over mTLS.
+//! panel's `iroh` listener.
 //!
 //! Everything here is `#[ignore]`d; run it with
 //! `cargo test --test e2e_chaos -- --ignored --nocapture --test-threads=1` or `scripts/e2e-chaos.sh`.
@@ -15,23 +15,22 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use agent_grpc::tls::TunnelAcceptor;
+use agent_proto::transport::{Network, PanelListener, RelayChoice};
 use app::jobs::DeployService;
 use app::models::{
     AgentStatus, Deployment, DeploymentStatus, Project, Server, ServerTransport, Service, ServiceDomain, ServiceKind,
     ServiceStatus, User,
 };
-use app::services::agent::grpc;
+use app::services::agent::{self, link};
 use app::services::{proxy, routing};
 use laravel::context::Context;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
-use platform::utils::mtls::{generate_ca, sign_agent_leaf, sign_panel_identity};
 use testcontainers::core::{ExecCommand, Host, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 const TOKEN_SECRET: &str = "e2e-secret";
 const SERVER_NAME: &str = "host.docker.internal";
@@ -61,8 +60,6 @@ fn agent_binary() -> PathBuf {
             "build",
             "-p",
             "host_runner",
-            "--features",
-            "tls",
             "--target",
             "x86_64-unknown-linux-musl",
             "--message-format=json",
@@ -215,14 +212,20 @@ struct Panel {
     service: Service,
 }
 
-/// Opens the panel's mTLS tunnel listener on every interface, which the sandbox reaches through the
-/// host gateway.
-async fn serve_tunnels(acceptor: TunnelAcceptor) -> u16 {
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+/// Opens the panel's listener on every interface, which the sandbox reaches through the host gateway.
+async fn serve_panel_link() -> (String, u16) {
+    let network = Network {
+        relay: RelayChoice::Disabled,
+        bind: Some("0.0.0.0:0".parse().unwrap()),
+    };
+    let listener = PanelListener::bind(agent_proto::SecretKey::generate(), &network)
+        .await
+        .unwrap();
+    let id = listener.endpoint().id().to_string();
+    let port = listener.endpoint().bound_sockets()[0].port();
     let context = Context::current().expect("tests run inside the application");
-    tokio::spawn(context.scope(grpc::serve_tunnels_with(listener, Some(acceptor))));
-    port
+    tokio::spawn(context.scope(link::serve(listener)));
+    (id, port)
 }
 
 /// A fresh sandbox whose agent is connected, with Traefik running and one `whoami` service ready to deploy.
@@ -247,14 +250,10 @@ async fn boot(tag: &str) -> laravel::Result<Panel> {
     })
     .await?;
 
-    let ca = generate_ca().unwrap();
-    let panel_identity = sign_panel_identity(&ca.cert_pem, &ca.key_pem, &[SERVER_NAME.to_string()]).unwrap();
-    let leaf = sign_agent_leaf(&ca.cert_pem, &ca.key_pem, server.id as i64, &[]).unwrap();
-    let acceptor = TunnelAcceptor::new(&ca.cert_pem, &panel_identity.cert, &panel_identity.key).unwrap();
-    let port = serve_tunnels(acceptor).await;
+    let (panel_id, port) = serve_panel_link().await;
 
     let script = format!(
-        "#!/bin/sh\nwhile true; do\n  env OPENOXIDE_TOKEN={id}.{TOKEN_SECRET} OPENOXIDE_INSTANCE_ID=e2e-{tag} \\\n    OPENOXIDE_TUNNEL_URL={SERVER_NAME}:{port} OPENOXIDE_TUNNEL_TLS=1 OPENOXIDE_GRPC_LISTEN=off \\\n    OPENOXIDE_TUNNEL_CA=/certs/ca.crt OPENOXIDE_TUNNEL_CLIENT_CERT=/certs/agent.crt \\\n    OPENOXIDE_TUNNEL_CLIENT_KEY=/certs/agent.key OPENOXIDE_TUNNEL_SERVER_NAME={SERVER_NAME} \\\n    /usr/local/bin/openoxide-host\n  sleep 1\ndone\n",
+        "#!/bin/sh\nwhile true; do\n  env OPENOXIDE_TOKEN={id}.{TOKEN_SECRET} OPENOXIDE_INSTANCE_ID=e2e-{tag} \\\n    OPENOXIDE_PANEL_ID={panel_id} OPENOXIDE_PANEL_ADDRS={SERVER_NAME}:{port} OPENOXIDE_IROH_RELAY=disabled \\\n    /usr/local/bin/openoxide-host\n  sleep 1\ndone\n",
         id = server.id,
     );
     let run_id = format!("{tag}-{}", uuid::Uuid::new_v4().simple());
@@ -268,17 +267,14 @@ async fn boot(tag: &str) -> laravel::Result<Panel> {
         .with_host(SERVER_NAME, Host::HostGateway)
         .with_startup_timeout(Duration::from_secs(120))
         .with_copy_to("/usr/local/bin/openoxide-host", agent_binary())
-        .with_copy_to("/usr/local/bin/run-agent.sh", script.into_bytes())
-        .with_copy_to("/certs/ca.crt", ca.cert_pem.into_bytes())
-        .with_copy_to("/certs/agent.crt", leaf.cert.into_bytes())
-        .with_copy_to("/certs/agent.key", leaf.key.into_bytes());
+        .with_copy_to("/usr/local/bin/run-agent.sh", script.into_bytes());
     let container = image.start().await.expect("dind sandbox starts");
     let id = container.id().to_string();
     let machine = Machine {
         container,
         id: id.clone(),
     };
-    say(format!("sandbox {} up, tunnel listener on :{port}", &id[..12]));
+    say(format!("sandbox {} up, panel listener on :{port}/udp", &id[..12]));
 
     machine.sh("chmod +x /usr/local/bin/openoxide-host").await;
     eventually_some("the sandbox Docker daemon", 60, || async {
@@ -298,9 +294,12 @@ async fn boot(tag: &str) -> laravel::Result<Panel> {
         assert_eq!(code, 0, "{out}");
     }
 
+    let (code, endpoint_id) = machine.sh("/usr/local/bin/openoxide-host identity").await;
+    assert_eq!(code, 0, "{endpoint_id}");
+    agent::pair(&mut server, &endpoint_id).await?;
     machine.start_agent().await;
     let server = wait_live(server.id).await;
-    say("agent connected over mTLS");
+    say("agent connected");
 
     proxy::ensure(&server).await.expect("traefik starts in the sandbox");
     say("traefik running in the sandbox");
@@ -342,7 +341,7 @@ async fn boot(tag: &str) -> laravel::Result<Panel> {
 
 async fn wait_live(server_id: u64) -> Server {
     eventually_some("the agent to be live", 60, || async {
-        Server::find(server_id).await.unwrap().filter(grpc::is_grpc_live)
+        Server::find(server_id).await.unwrap().filter(link::is_linked)
     })
     .await
 }

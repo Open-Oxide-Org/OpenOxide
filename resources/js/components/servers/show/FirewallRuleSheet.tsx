@@ -26,13 +26,11 @@ export function FirewallRuleSheet({
     open,
     onClose,
     kind,
-    sshPort,
     changes,
 }: {
     open: boolean;
     onClose: () => void;
     kind: 'ufw' | 'firewalld';
-    sshPort: number;
     changes: ReturnType<typeof useFirewallChanges>;
 }) {
     const [draft, setDraft] = useState<Draft>(EMPTY);
@@ -46,11 +44,6 @@ export function FirewallRuleSheet({
     }, [open]);
 
     const set = (patch: Partial<Draft>) => setDraft((current) => ({ ...current, ...patch }));
-    const presets = [
-        { label: 'SSH', port: sshPort },
-        { label: 'HTTP', port: 80 },
-        { label: 'HTTPS', port: 443 },
-    ];
     const ports = draft.portEnd ? `${draft.port}-${draft.portEnd}` : draft.port;
     const preview = draft.port
         ? `${draft.action} ${ports}${draft.protocol === 'any' ? '' : `/${draft.protocol}`} from ${draft.source.trim() || 'anywhere'}`
@@ -88,42 +81,6 @@ export function FirewallRuleSheet({
                 </SheetHeader>
                 <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
                     <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-6">
-                        <div className="grid grid-cols-3 gap-2" role="group" aria-label="Presets">
-                            {presets.map((preset) => {
-                                const chosen =
-                                    draft.action === 'allow' &&
-                                    draft.protocol === 'tcp' &&
-                                    draft.port === String(preset.port) &&
-                                    draft.portEnd === '';
-
-                                return (
-                                    <button
-                                        key={preset.label}
-                                        type="button"
-                                        aria-pressed={chosen}
-                                        onClick={() =>
-                                            set({
-                                                action: 'allow',
-                                                port: String(preset.port),
-                                                portEnd: '',
-                                                protocol: 'tcp',
-                                            })
-                                        }
-                                        className={cn(
-                                            'flex h-9 min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md border px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                                            chosen
-                                                ? 'border-foreground/40 bg-muted text-foreground'
-                                                : 'border-border bg-card text-foreground hover:bg-accent',
-                                        )}
-                                    >
-                                        {preset.label}{' '}
-                                        <span className="font-mono font-normal text-muted-foreground tabular-nums">
-                                            {preset.port}
-                                        </span>
-                                    </button>
-                                );
-                            })}
-                        </div>
                         <div className="grid grid-cols-2 gap-x-4 gap-y-5">
                             <SheetField label="Port" htmlFor="rule-port" error={errors.port}>
                                 <input

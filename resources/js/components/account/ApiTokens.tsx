@@ -354,6 +354,11 @@ export function ApiTokens({
                                     <span title={fullDate(token.created_at)}>{formatDate(token.created_at)}</span>
                                 </Td>
                                 <Td muted height={48}>
+                                    {token.last_used_at ? (
+                                        <CheckCircle2 aria-hidden className="size-3.5 shrink-0" />
+                                    ) : (
+                                        <CircleDashed aria-hidden className="size-3.5 shrink-0" />
+                                    )}
                                     <span title={fullDate(token.last_used_at)}>
                                         {token.last_used_at ? formatWhen(token.last_used_at) : 'Never'}
                                     </span>

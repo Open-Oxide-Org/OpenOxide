@@ -100,15 +100,7 @@ pub(super) async fn record_accepted(user: &User, workspace: &Workspace) {
     let mut user = user.clone();
     user.active_workspace_id = Some(workspace.id);
 
-    AuditRecorded::emit(
-        &user,
-        "workspace.invitation_accepted",
-        "access",
-        "workspace",
-        Some(&workspace.name),
-        None,
-    )
-    .await;
+    AuditRecorded::on(&user, "workspace.invitation_accepted", workspace).await;
 }
 
 fn closed(reason: ClosedReason) -> Response {

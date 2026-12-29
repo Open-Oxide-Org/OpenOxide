@@ -7,7 +7,7 @@ use crate::exec::CommandExecutor;
 pub const FIREWALLD_NOT_RUNNING: i32 = 252;
 
 /// A rich rule in firewalld's own syntax, built from a spec or echoed back from a listing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RichRule(String);
 
 impl RichRule {
@@ -92,6 +92,13 @@ impl<'a> FirewalldCli<'a> {
         self.offline(vec![
             format!("--zone={zone}"),
             format!("--add-port={}", port_arg(port, protocol)),
+        ])
+    }
+
+    pub fn offline_add_rich(&self, zone: &str, rule: &RichRule) -> FirewallCommandBuilder<'a> {
+        self.offline(vec![
+            format!("--zone={zone}"),
+            format!("--add-rich-rule={}", rule.as_str()),
         ])
     }
 

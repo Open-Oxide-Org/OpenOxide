@@ -1,7 +1,6 @@
 pub mod container_info;
 pub(crate) mod docker;
 pub mod exec;
-pub mod http;
 pub mod procfs;
 pub mod stats_stream;
 mod swarm;

@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
+import { useWorkflowRunLog } from '../../hooks/useWorkflowRunLog';
 import { formatDuration, formatWhen, fullDate } from '../../lib/deployment-format';
 import { DotLabel } from '../servers/swarmShared';
 import { LogViewer } from '../services/LogViewer';
@@ -33,31 +34,17 @@ export function nodeLog(output: string, nodeId: string): { port: Port | null; te
     return { port: port ?? null, text: body.join('\n') };
 }
 
-function useRunOutput(run: WorkflowRun | undefined) {
-    const [output, setOutput] = useState('');
-    const id = run?.id;
-    const signature = run ? `${run.status}:${run.steps.map((step) => step.status).join()}` : '';
-
-    useEffect(() => {
-        if (id === undefined) return;
-        let current = true;
-        fetch(`/workflow-runs/${id}/log`, { headers: { Accept: 'application/json' }, cache: 'no-store' })
-            .then((response) => (response.ok ? response.json() : null))
-            .then((body: { output?: string } | null) => current && body && setOutput(body.output ?? ''))
-            .catch(() => undefined);
-        return () => {
-            current = false;
-        };
-    }, [id, signature]);
-
-    useEffect(() => setOutput(''), [id]);
-    return output;
-}
-
 /** What this node did the last time the workflow ran: status, timing, branch taken and its output. */
 export function NodeLastRun({ nodeId, run }: { nodeId: string; run: WorkflowRun | undefined }) {
-    const output = useRunOutput(run);
+    const { text: output, older } = useWorkflowRunLog(run);
     const step = run?.steps.find((candidate) => candidate.node_id === nodeId);
+    const found = nodeLog(output, nodeId).port !== null;
+    const printed = !!step && step.status !== 'skipped' && step.status !== 'pending';
+
+    // Only the end of the run's log is read at first; this node's part may be further up.
+    useEffect(() => {
+        if (printed && !found && output && older.has && !older.loading) older.load();
+    }, [printed, found, output, older.has, older.loading]);
 
     if (!run) return <Empty>This workflow has not run yet. Press Run now to see what this step does.</Empty>;
     if (!step) return <Empty>This step was not part of the last run (run #{run.id}). It was added after it.</Empty>;

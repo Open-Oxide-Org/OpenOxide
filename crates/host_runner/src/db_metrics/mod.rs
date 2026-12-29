@@ -9,7 +9,7 @@ pub mod stats;
 pub use discovery::{Database, owner_id};
 pub use poll::Poller;
 
-use agent_grpc::v1::{DbMetricsStatus, DbStudioEngine};
+use agent_proto::rpc::{DbMetricsStatus, DbStudioEngine};
 
 use crate::db_studio::{self, DbEngine, DbTarget, StudioError, StudioQueryRequest, StudioQueryResult};
 

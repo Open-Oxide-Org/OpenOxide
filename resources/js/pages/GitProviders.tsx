@@ -803,6 +803,7 @@ export default function GitProviders({
                                         />
                                     </Td>
                                     <Td className="max-md:hidden">
+                                        <GitProviderIcon kind={p.provider_type} className="size-3.5" />
                                         <Chip>{GIT_PROVIDER_LABELS[p.provider_type] || p.provider_type}</Chip>
                                     </Td>
                                     <Td>

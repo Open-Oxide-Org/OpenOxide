@@ -6,11 +6,12 @@ use laravel::model::update;
 use laravel::prelude::*;
 
 use crate::actions;
-use crate::events::AuditRecorded;
+use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::schedules::{SaveSchedule, ScheduleRun, ScheduleServerOption, SetEnabled, UpdateSchedule};
 use crate::http::guards::ApiAccess;
 use crate::models::{AuditChange, Schedule, SchedulePolicy, ScheduleScope, Server, TokenScope, User, Workspace};
+use crate::services::log_files;
 
 /// Script schedules of the panel host and of the user's servers; service schedules live on their
 /// service.
@@ -44,7 +45,10 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
 
     Ok(inertia::render(
         "Schedules",
-        props! { schedules => schedules, servers => servers },
+        props! {
+            schedules => log_files::embed_each(&schedules, "last_output", |s| s.log_path.as_deref()).await,
+            servers => servers,
+        },
     ))
 }
 
@@ -60,7 +64,10 @@ pub async fn show(Authenticated(user): Authenticated<User>, schedule: Schedule) 
 
     Ok(inertia::render(
         "ScheduleShow",
-        props! { schedule => schedule, target => target },
+        props! {
+            schedule => log_files::embed(&schedule, "last_output", schedule.log_path.as_deref()).await,
+            target => target,
+        },
     ))
 }
 
@@ -121,16 +128,9 @@ pub async fn update(
     })
     .await?;
 
-    AuditRecorded::emit_changed(
-        &user,
-        "schedule.updated",
-        "deployments",
-        "schedule",
-        Some(&schedule.name),
-        None,
-        AuditChange::between(&before, &schedule).await,
-    )
-    .await;
+    AuditRecorded::on(&user, "schedule.updated", &schedule)
+        .changes(AuditChange::between(&before, &schedule).await)
+        .await;
 
     Ok(landing(&schedule).with("status", "Schedule updated."))
 }
@@ -190,7 +190,7 @@ pub async fn api_get(
     Extension(access): Extension<ApiAccess>,
     Params(id): Params<u64>,
 ) -> laravel::Result<Json<ScheduleRun>> {
-    Ok(Json(visible(find_owned(&user, id).await?, &access)))
+    Ok(Json(visible(find_owned(&user, id).await?, &access).await))
 }
 
 pub async fn api_run(
@@ -204,15 +204,15 @@ pub async fn api_run(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(visible(find_owned(&user, id).await?, &access)),
+        Json(visible(find_owned(&user, id).await?, &access).await),
     ))
 }
 
 /// The run as this token may see it: the output is a log.
-fn visible(schedule: Schedule, access: &ApiAccess) -> ScheduleRun {
-    let mut run = ScheduleRun::from(schedule);
-    if !access.allows(TokenScope::Logs) {
-        run.output = None;
+async fn visible(schedule: Schedule, access: &ApiAccess) -> ScheduleRun {
+    let mut run = ScheduleRun::from(&schedule);
+    if access.allows(TokenScope::Logs) {
+        run.output = Some(schedule.last_output().await).filter(|output| !output.is_empty());
     }
     run
 }
@@ -225,7 +225,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, schedule: Schedul
     schedule.delete().await?;
     actions::log_cleanup::remove(logs).await;
 
-    AuditRecorded::emit(&user, "schedule.deleted", "deployments", "schedule", Some(&name), None).await;
+    AuditRecorded::on(&user, "schedule.deleted", (AuditResource::Schedule, &name)).await;
 
     Ok(redirect.with("status", "Schedule deleted."))
 }
