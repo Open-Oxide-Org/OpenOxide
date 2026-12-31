@@ -30,7 +30,7 @@ strum = { version = "0.28", features = ["derive"] }
 tempfile = "3.27.0"
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
-getrandom = "0.3"
+getrandom = "0.4"
 curve25519-dalek = "4.1"
 zeroize = "1.9.0"
 base64 = "0.22"
