@@ -26,7 +26,12 @@ export function StatusDot({
 }
 
 /** A dropdown option led by a status dot. */
-export const dotOption = (value: string, label: string, tone: DotTone, pulse = false): SearchSelectOption => ({
+export const dotOption = <T extends string = string>(
+    value: T,
+    label: string,
+    tone: DotTone,
+    pulse = false,
+): SearchSelectOption & { value: T } => ({
     value,
     label,
     icon: <StatusDot tone={tone} pulse={pulse} />,

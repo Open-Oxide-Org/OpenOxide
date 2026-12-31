@@ -1,6 +1,7 @@
 //! Compose files for the Swarm stacks the panel itself owns: its Traefik and the panel, which
 //! keeps its SQLite database on a volume. Everything goes through the YAML serializer, so no value is ever spliced into text.
 
+pub use host_tasks::assert_host_ports;
 use platform::utils::traefik::{builder::TraefikBuilder, entrypoint::Entrypoint, rule::Rule, tls::CertResolver};
 use serde_json::{Map, Value, json};
 
@@ -57,26 +58,6 @@ pub fn render_traefik_stack(edge_labelled: bool) -> String {
         } },
         "networks": { SWARM_NETWORK: external(SWARM_NETWORK) },
     }))
-}
-
-/// Fails unless the published ports are exactly the ones Traefik needs, each in `host` mode. Swarm
-/// has accepted the service while binding nothing on hosts where the ports were taken.
-pub fn assert_host_ports(ports: &[Value]) -> Result<(), String> {
-    for (protocol, port) in [("tcp", 80), ("tcp", 443), ("udp", 443)] {
-        let published = ports.iter().find(|entry| {
-            entry["Protocol"] == protocol && entry["PublishedPort"] == port && entry["TargetPort"] == port
-        });
-        match published.map(|entry| entry["PublishMode"].as_str().unwrap_or_default()) {
-            Some("host") => {}
-            Some(mode) => {
-                return Err(format!(
-                    "Traefik publishes {port}/{protocol} in `{mode}` mode, not `host`."
-                ));
-            }
-            None => return Err(format!("Traefik does not publish {port}/{protocol}.")),
-        }
-    }
-    Ok(())
 }
 
 pub struct PanelStack<'a> {

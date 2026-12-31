@@ -17,7 +17,7 @@ pub async fn update(
     Valid(input): Valid<UpdateSwarmNode>,
 ) -> laravel::Result<Accepted> {
     let server = Server::query().find_or_fail(server_id).await?;
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
     let node_id = node_id_or_invalid(node_id)?;
 
     let change = NodeChange {
@@ -73,7 +73,7 @@ pub async fn destroy(
     Path((server_id, node_id)): Path<(u64, String)>,
 ) -> laravel::Result<Accepted> {
     let server = Server::query().find_or_fail(server_id).await?;
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
     let node_id = node_id_or_invalid(node_id)?;
     let panel_node = Server::query()
         .filter(Server::is_local.eq(Some(true)) & Server::swarm_node_id.eq(Some(node_id.clone())))

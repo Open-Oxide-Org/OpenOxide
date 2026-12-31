@@ -33,7 +33,7 @@ pub enum DeployPlan {
         drop: Option<DropSource>,
         /// Where the build starts; its manifest files say which language the service is written in.
         source_dir: String,
-        build: builder::Plan,
+        build: builder::Build,
         builder: &'static str,
         /// Settings the chosen builder cannot apply, reported in the deploy log.
         notes: Vec<String>,

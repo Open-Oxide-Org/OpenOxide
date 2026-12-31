@@ -2,14 +2,11 @@
 //! digest the registry assigned, and deploy by digest. Without a registry only one node has the
 //! image, so the service is either pinned to it or refused.
 
-use os::docker::DockerCli;
 pub use os::docker::core::types::digest_for;
 
 use super::settings::{ModeKind, SwarmSettings};
-use crate::jobs::deploy_log::DeployLog;
 use crate::services::deploy::plan::DeployPlan;
 use crate::services::deploy::registry::RegistryLogin;
-use host_tasks::{DeployError, retry};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Distribution {
@@ -70,25 +67,4 @@ pub fn attach_registry(plan: &mut DeployPlan, registry: &RegistryLogin) {
     if let Some(swarm) = plan.swarm_mut() {
         swarm.push_to = Some(registry.qualify(&local));
     }
-}
-
-/// Tags the local image for the registry, pushes it and returns the digest the registry assigned.
-pub async fn push(docker: &DockerCli, local: &str, target: &str, log: &mut DeployLog) -> Result<String, String> {
-    log.step(format!("Pushing {target} so every node can pull it")).await;
-    docker
-        .images()
-        .tag(local, target)
-        .run()
-        .await
-        .map_err(|e| format!("docker tag failed: {e}"))?;
-    let images = docker.images();
-    let out = retry::transient(|| images.push(target).run())
-        .await
-        .map_err(DeployError::Push)?;
-    log.output(&out.stdout);
-    let inspect = retry::transient(|| async { docker.images().inspect(target).await })
-        .await
-        .map_err(DeployError::ImageInspect)?;
-    digest_for(&inspect.repo_digests, target)
-        .ok_or_else(|| format!("The registry did not report a digest for {target}."))
 }

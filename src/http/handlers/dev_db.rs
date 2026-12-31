@@ -19,6 +19,14 @@ use crate::models::User;
 use crate::services::studio;
 use crate::services::studio::objects::{ObjectKind, ObjectRef, StudioObject};
 
+/// These pages read every row and secret of the installation, so they are its owner's alone.
+pub(super) async fn ensure_panel_admin(user: &User) -> laravel::Result<()> {
+    if !user.is_panel_admin().await? {
+        return Err(laravel::abort(403));
+    }
+    Ok(())
+}
+
 const MAX_PER_PAGE: u64 = 500;
 const MAX_QUERY_ROWS: usize = 1000;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -201,7 +209,8 @@ async fn foreign_keys(name: &str) -> laravel::Result<Vec<ForeignKey>> {
         .collect()
 }
 
-pub async fn index(Authenticated(_user): Authenticated<User>) -> laravel::Result<Page> {
+pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
+    ensure_panel_admin(&user).await?;
     let connection = db::default_connection()?;
     let entries = connection
         .query(
@@ -245,10 +254,11 @@ pub async fn index(Authenticated(_user): Authenticated<User>) -> laravel::Result
 }
 
 pub async fn show(
-    Authenticated(_user): Authenticated<User>,
+    Authenticated(user): Authenticated<User>,
     Path(name): Path<String>,
     Query(query): Query<TableQuery>,
 ) -> laravel::Result<Json<Value>> {
+    ensure_panel_admin(&user).await?;
     if !table_exists(&name).await? {
         return Err(laravel::abort(404));
     }
@@ -332,9 +342,10 @@ pub async fn show(
 }
 
 pub async fn query(
-    Authenticated(_user): Authenticated<User>,
+    Authenticated(user): Authenticated<User>,
     Valid(body): Valid<RunQuery>,
 ) -> laravel::Result<Json<Value>> {
+    ensure_panel_admin(&user).await?;
     let sql = body.sql.trim().trim_end_matches(';').to_owned();
     let keyword = sql.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
     let returns_rows = matches!(keyword.as_str(), "select" | "with" | "pragma" | "explain" | "values")
@@ -366,9 +377,10 @@ pub async fn query(
 
 /// Decrypts a stored cell with the app key. A value that is not a valid payload is a normal outcome, not a server error.
 pub async fn decrypt(
-    Authenticated(_user): Authenticated<User>,
+    Authenticated(user): Authenticated<User>,
     Valid(body): Valid<DecryptValue>,
 ) -> laravel::Result<Json<Value>> {
+    ensure_panel_admin(&user).await?;
     Ok(Json(match laravel::crypt::decrypt_string(body.value.trim()) {
         Ok(plaintext) => json!({ "ok": true, "plaintext": plaintext }),
         Err(_) => {
@@ -380,9 +392,10 @@ pub async fn decrypt(
 const ENGINE: DbEngine = DbEngine::LibSql;
 
 pub async fn objects(
-    Authenticated(_user): Authenticated<User>,
+    Authenticated(user): Authenticated<User>,
     Query(query): Query<StudioObjectsQuery>,
 ) -> laravel::Result<Json<StudioObjects>> {
+    ensure_panel_admin(&user).await?;
     let table = query.table.as_deref().map(|table| (table, None));
     let kinds = match table {
         Some(_) => &[ObjectKind::Column][..],
@@ -410,9 +423,10 @@ async fn lookup(wanted: Option<ObjectRef>) -> laravel::Result<StudioObject> {
 }
 
 pub async fn definition(
-    Authenticated(_user): Authenticated<User>,
+    Authenticated(user): Authenticated<User>,
     Query(query): Query<StudioDefinitionQuery>,
 ) -> laravel::Result<Json<StudioDefinition>> {
+    ensure_panel_admin(&user).await?;
     let object = lookup(query.object()).await?;
     let lookup = studio::objects::definition(ENGINE, &object).ok_or_else(|| laravel::abort(422))?;
     let definition = run(lookup.statement)
@@ -426,17 +440,19 @@ pub async fn definition(
 }
 
 pub async fn destroy(
-    Authenticated(_user): Authenticated<User>,
+    Authenticated(user): Authenticated<User>,
     Valid(form): Valid<StudioObjectForm>,
 ) -> laravel::Result<Json<Value>> {
+    ensure_panel_admin(&user).await?;
     let object = lookup(form.object()).await?;
     act(studio::objects::drop_statement(ENGINE, &object)).await
 }
 
 pub async fn truncate(
-    Authenticated(_user): Authenticated<User>,
+    Authenticated(user): Authenticated<User>,
     Valid(form): Valid<StudioObjectForm>,
 ) -> laravel::Result<Json<Value>> {
+    ensure_panel_admin(&user).await?;
     let object = lookup(form.object()).await?;
     act(studio::objects::truncate_statement(ENGINE, &object)).await
 }

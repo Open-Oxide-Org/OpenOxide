@@ -1,4 +1,5 @@
-import { Pencil } from 'lucide-react';
+import { Link } from '@inertiajs/react';
+import { ChevronRight, Pencil } from 'lucide-react';
 import { useId, useState } from 'react';
 import { cn } from '../../lib/utils';
 import { UserAvatar } from '../shared/UserAvatar';
@@ -32,13 +33,13 @@ export function AccountSheet({
                 side="right"
                 className="p-0 data-[side=right]:max-w-[calc(100%-1.5rem)] sm:data-[side=right]:w-[480px] sm:data-[side=right]:max-w-[calc(100vw-1.5rem)]"
             >
-                <AccountPanel user={user} />
+                <AccountPanel user={user} onClose={() => onOpenChange(false)} />
             </SheetContent>
         </Sheet>
     );
 }
 
-function AccountPanel({ user }: { user: AccountUser }) {
+function AccountPanel({ user, onClose }: { user: AccountUser; onClose: () => void }) {
     const { form, submit, discard } = useProfileForm(user);
     const [passwordOpen, setPasswordOpen] = useState(false);
     const password = usePasswordForm(() => setPasswordOpen(false));
@@ -132,6 +133,31 @@ function AccountPanel({ user }: { user: AccountUser }) {
                 <div className="mt-2 border-t border-border/60 pt-4">
                     <PasswordRow password={password} open={passwordOpen} onOpenChange={setPasswordOpen} />
                 </div>
+
+                <Link
+                    href="/settings/two-factor"
+                    onClick={onClose}
+                    className="group flex items-center gap-4 border-t border-border/60 pt-4"
+                >
+                    <span className="min-w-0 flex-1">
+                        <span className="block text-[13px] leading-5 font-medium text-foreground">
+                            Two-factor authentication
+                        </span>
+                        <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <span
+                                aria-hidden
+                                className={cn(
+                                    'size-1.5 rounded-full',
+                                    user.two_factor_enabled ? 'bg-success-solid' : 'bg-muted-foreground/50',
+                                )}
+                            />
+                            {user.two_factor_enabled ? 'Enabled' : 'Disabled'}
+                        </span>
+                    </span>
+                    <span className="flex size-8 items-center justify-center text-muted-foreground group-hover:text-foreground">
+                        <ChevronRight className="size-3.5" />
+                    </span>
+                </Link>
             </div>
 
             {form.isDirty && (

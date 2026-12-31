@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { chunkUrl, fetchChunk, type OlderLog } from '../lib/logChunks';
+import { coalesced, followLogStream } from '../lib/logStream';
 import { useOlderLog } from './useOlderLog';
 
-const POLL_MS = 1000;
-
 /**
- * A run's log, read from its end and followed while `active`: only what was appended is fetched.
- * `signal` changing asks for it at once. Once the run is over its tail is read afresh.
+ * A run's log, read from its end and followed while `active`: the server says when its file grows
+ * and only what was appended is fetched. `signal` changing asks for it at once. Once the run is
+ * over its tail is read afresh.
  */
 export function useTailLog(
     url: string | null,
@@ -18,6 +18,7 @@ export function useTailLog(
     const held = log?.url === url ? log : null;
     // Outlives a `signal`, so that only what is new is asked for.
     const read = useRef<{ url: string | null; offset: number | null }>({ url: null, offset: null });
+    const reread = useRef<() => void>(undefined);
 
     useEffect(() => {
         read.current = { url, offset: null };
@@ -26,12 +27,10 @@ export function useTailLog(
     useEffect(() => {
         if (url === null) return;
         let current = true;
-        let busy = false;
-        const load = () => {
-            if (busy) return;
-            busy = true;
+        const load = coalesced(async () => {
+            if (!current) return;
             const from = active ? read.current.offset : null;
-            fetchChunk(chunkUrl(url, from === null ? {} : { from }))
+            await fetchChunk(chunkUrl(url, from === null ? {} : { from }))
                 .then((chunk) => {
                     if (!current) return;
                     // The file was rewritten shorter: its tail is read next time.
@@ -44,18 +43,18 @@ export function useTailLog(
                             : { url, ...chunk },
                     );
                 })
-                .catch(() => undefined)
-                .finally(() => {
-                    busy = false;
-                });
-        };
+                .catch(() => undefined);
+        });
+        reread.current = load;
         load();
-        const timer = active ? window.setInterval(load, POLL_MS) : undefined;
+        const stop = active ? followLogStream(`${url}/stream`, load) : undefined;
         return () => {
             current = false;
-            window.clearInterval(timer);
+            stop?.();
         };
-    }, [url, active, signal]);
+    }, [url, active]);
+
+    useEffect(() => reread.current?.(), [signal]);
 
     const shown = held ?? fallback;
     const { head, older } = useOlderLog(url, shown.start);

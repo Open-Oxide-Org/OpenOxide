@@ -228,3 +228,27 @@ fn a_host_that_predates_paging_back_is_recognised() {
 
     assert!(!old.paged_back);
 }
+
+#[test]
+fn a_follow_keeps_the_filters_and_leaves_the_paging_to_reads() {
+    let executor = CommandExecutor::Local(LocalExecutor::new());
+    let argv = JournalQuery {
+        source: JournalSource::Unit("nginx.service".into()),
+        priority: Some(JournalPriority::Error),
+        after: Some("s=1;i=2".into()),
+        since: Some(JournalSince::Hours(1)),
+        lines: Some(500),
+        ..Default::default()
+    }
+    .builder(&executor)
+    .unwrap()
+    .follow_argv();
+
+    assert_eq!(argv[0], "--follow");
+    assert!(argv.contains(&"--lines=1".to_owned()));
+    assert!(argv.contains(&"--unit=nginx.service".to_owned()));
+    assert!(argv.contains(&"--priority=err".to_owned()));
+    for paging in ["--since", "--after-cursor", "--reverse"] {
+        assert!(!argv.iter().any(|option| option.starts_with(paging)), "{argv:?}");
+    }
+}

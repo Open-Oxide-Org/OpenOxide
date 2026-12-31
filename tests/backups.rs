@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use app::actions::backups::logical_dump;
 use app::actions::deployments::operation_lock;
 use app::console::queue_due_backups;
-use app::jobs::service_backup::{back_up, dump_database, lock_owner_key, restart_stopped, restore_database, transfer};
+use app::jobs::service_backup::{
+    back_up, dump_database, is_workload_of, lock_owner_key, restart_stopped, restore_database, transfer,
+};
 use app::jobs::{BackupOperation, RunServiceBackup};
 use app::models::{
     Destination, Project, ScheduleStatus, Server, ServerTransport, Service, ServiceBackup, ServiceBackupRun,
@@ -1313,4 +1315,48 @@ async fn a_dead_backup_releases_the_service_lock_it_held(_app: Application) -> l
     assert_eq!(backup.last_status, Some(ScheduleStatus::Failed));
 
     Ok(())
+}
+
+/// A data host names the Swarm services to scale, and the manager does the scaling.
+#[laravel::test]
+async fn a_swarm_service_of_someone_else_is_not_scaled(_app: Application) -> laravel::Result<()> {
+    let stack = Arc::new(Stack::default());
+    let executor = CommandExecutor::Agent(AgentExecutor::new(stack.clone()));
+
+    // The host answers with `7_web`, whatever the service being backed up is.
+    let error = transfer(
+        &executor,
+        BackupOperation::Backup,
+        9,
+        "web_data",
+        &destination(),
+        "p/one.tar",
+        true,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(error.contains("does not belong"), "{error}");
+    let commands = stack.commands.lock().unwrap().clone();
+    assert!(
+        !commands.iter().any(|line| line.contains("service scale")),
+        "{commands:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_services_own_swarm_names_are_its_workloads() {
+    for own in ["7_web", "openoxide-svc-7", "openoxide-svc-7_app"] {
+        assert!(is_workload_of(7, own), "{own}");
+    }
+    for other in [
+        "70_web",
+        "openoxide-svc-70",
+        "openoxide-svc-70_app",
+        "openoxide-traefik",
+        "panel",
+    ] {
+        assert!(!is_workload_of(7, other), "{other}");
+    }
 }

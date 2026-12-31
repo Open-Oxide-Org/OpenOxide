@@ -135,9 +135,9 @@ pub(super) fn plan(service: &Service, env_text: &str, deployment_id: u64) -> Res
         image: image.clone(),
         strategy,
         variables,
-    }
-    .plan()
-    .map_err(|error| error.to_string())?;
+    };
+    // Planned again where it is built; this refuses a bad path before anything is touched.
+    build.plan().map_err(|error| error.to_string())?;
 
     Ok(DeployPlan::App {
         patches: PatchSet::default(),

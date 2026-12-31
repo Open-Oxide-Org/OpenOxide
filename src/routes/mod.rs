@@ -39,6 +39,11 @@ fn mcp_limit() -> Throttle {
     Throttle::per_minute(120).bucket("mcp")
 }
 
+// Per user: each attempt checks a password.
+fn password_confirmation_limit() -> Throttle {
+    Throttle::per_minute(5).bucket("password-confirmation")
+}
+
 // Per address: deliveries are unauthenticated until their signature is checked.
 fn webhook_limit() -> Throttle {
     Throttle::per_minute(120).bucket("webhook")

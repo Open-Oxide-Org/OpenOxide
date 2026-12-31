@@ -1,15 +1,13 @@
 //! Patchfiles: full-file changes written over a service's checkout after Git and before the build.
 
-mod write;
-
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
+use host_tasks::{PatchFile, PatchKind, Secret, SeenBlobs};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-pub(super) use self::write::{apply, clear, reapply};
 use super::secrets::inline_secrets;
 use crate::models::{PatchOperation, ServicePatch};
 
@@ -69,14 +67,6 @@ impl PatchPath {
                 .is_some_and(|rest| rest.starts_with('/'))
         };
         inside(self, other) || inside(other, self)
-    }
-
-    /// Every folder above the file, then the file itself.
-    pub(super) fn prefixes(&self) -> impl Iterator<Item = &str> {
-        self.0
-            .match_indices('/')
-            .map(|(end, _)| &self.0[..end])
-            .chain([self.0.as_str()])
     }
 }
 
@@ -167,6 +157,24 @@ impl PlannedPatch {
             .collect()
     }
 
+    /// This patch as a host writes it.
+    pub(super) fn to_file(&self) -> PatchFile {
+        PatchFile {
+            id: self.id,
+            path: self.path.as_str().to_string(),
+            operation: match self.operation {
+                PatchOperation::Create => PatchKind::Create,
+                PatchOperation::Update => PatchKind::Update,
+                PatchOperation::Delete => PatchKind::Delete,
+            },
+            content: self
+                .content
+                .as_ref()
+                .map(|content| Secret::new(content.expose_secret())),
+            base_blob: self.base_blob.clone(),
+        }
+    }
+
     /// Sensitive `KEY=value` lines, so build output that echoes them is masked.
     pub(crate) fn secrets(&self) -> Vec<String> {
         self.content
@@ -209,6 +217,10 @@ impl PatchSet {
         let mut paths = self.writes();
         paths.extend(self.written_before.iter().cloned());
         paths
+    }
+
+    pub(super) fn keep_seen(&self, blobs: SeenBlobs) {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).extend(blobs);
     }
 
     pub fn seen_blobs(&self) -> Vec<(u64, String)> {

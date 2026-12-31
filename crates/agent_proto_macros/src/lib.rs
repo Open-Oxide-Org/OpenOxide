@@ -1,15 +1,15 @@
 //! `#[agent_rpc]`: one trait declares every call between the panel and a host.
-//! `#[host_task]`: one function declares a task a host runs.
-//! Both expansions name `crate::` paths, so each is only usable inside its own crate:
-//! `agent_proto` and `host_tasks`.
+//! `#[host_service]`: one `impl` block declares a domain's host tasks.
+//! The expansions name `crate::` paths, so they are only usable inside `agent_proto` and
+//! `host_tasks` respectively.
 
-mod host_task;
+mod host_service;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
 use quote::{format_ident, quote};
 use syn::{
-    Attribute, Error, Expr, FnArg, GenericArgument, Ident, ItemFn, ItemTrait, LitStr, Pat, PathArguments, Result,
+    Attribute, Error, Expr, FnArg, GenericArgument, Ident, ItemImpl, ItemTrait, LitStr, Pat, PathArguments, Result,
     ReturnType, TraitItem, TraitItemFn, Type, parse::Nothing, parse_macro_input,
 };
 
@@ -34,13 +34,14 @@ pub fn agent_rpc(args: TokenStream, item: TokenStream) -> TokenStream {
     expand(item).unwrap_or_else(Error::into_compile_error).into()
 }
 
-/// Turns an `async fn name(args..) -> Result<Report, String>` into a task: beside it, a `Name`
-/// request struct with the arguments as fields, tied to `Report`.
+/// Each `#[task(Name)] async fn` of the block becomes the request struct `Name` (its parameters are
+/// the fields), that struct's `Handler` (the body), and the method of the same name on the
+/// domain's client.
 #[proc_macro_attribute]
-pub fn host_task(args: TokenStream, item: TokenStream) -> TokenStream {
+pub fn host_service(args: TokenStream, item: TokenStream) -> TokenStream {
     parse_macro_input!(args as Nothing);
-    let function = parse_macro_input!(item as ItemFn);
-    host_task::expand(function)
+    let item = parse_macro_input!(item as ItemImpl);
+    host_service::expand(item)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }

@@ -1,8 +1,8 @@
 import { useHttp } from '@inertiajs/react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import { errorMessage } from '../../../../lib/errorMessage';
+import { followLogStream } from '../../../../lib/logStream';
 
-const FOLLOW_MS = 4_000;
 /** What following keeps; older lines fall off the top. */
 const KEPT = 2_000;
 
@@ -25,9 +25,15 @@ interface HostLogs {
 
 /**
  * The entries matching `params` (no read while `null`). While `follow` and the document is visible,
- * what was written since the last one is asked for; nothing runs on the host between two reads.
+ * the host's journal is followed and what was written since the last entry is read when it says so.
  */
-export function useHostLogs(serverId: number, params: string | null, follow: boolean) {
+export function useHostLogs(
+    serverId: number,
+    params: string | null,
+    follow: boolean,
+    /** The host ended the follow, or could not start one. */
+    onStopped?: () => void,
+) {
     const http = useHttp<Record<string, never>, HostLogs>({});
     const request = useRef(http);
     request.current = http;
@@ -42,12 +48,18 @@ export function useHostLogs(serverId: number, params: string | null, follow: boo
     const [loading, setLoading] = useState(false);
     const cursor = useRef<string | null>(null);
     const busy = useRef(false);
+    // News that arrived during a read, which may not have included it.
+    const stale = useRef(false);
     // Answers for filters that are no longer shown are dropped.
     const generation = useRef(0);
 
     const load = useCallback(
-        (after: string | null) => {
-            if (params === null || busy.current) return;
+        function read(after: string | null) {
+            if (params === null) return;
+            if (busy.current) {
+                stale.current = true;
+                return;
+            }
             busy.current = true;
             const asked = generation.current;
             const current = () => asked === generation.current;
@@ -86,6 +98,9 @@ export function useHostLogs(serverId: number, params: string | null, follow: boo
                     if (!current()) return;
                     busy.current = false;
                     setLoading(false);
+                    if (!stale.current) return;
+                    stale.current = false;
+                    read(cursor.current);
                 });
         },
         [serverId, params],
@@ -138,6 +153,7 @@ export function useHostLogs(serverId: number, params: string | null, follow: boo
         return () => {
             generation.current += 1;
             busy.current = false;
+            stale.current = false;
             olderBusy.current = false;
             setLoading(false);
             setLoadingOlder(false);
@@ -146,22 +162,17 @@ export function useHostLogs(serverId: number, params: string | null, follow: boo
         };
     }, [load]);
 
+    const ended = useEffectEvent(() => onStopped?.());
     useEffect(() => {
-        if (!follow) return;
-        let timer: number | undefined;
-        const start = () => {
-            window.clearInterval(timer);
-            if (document.visibilityState !== 'visible') return;
-            load(cursor.current);
-            timer = window.setInterval(() => load(cursor.current), FOLLOW_MS);
-        };
-        start();
-        document.addEventListener('visibilitychange', start);
-        return () => {
-            window.clearInterval(timer);
-            document.removeEventListener('visibilitychange', start);
-        };
-    }, [follow, load]);
+        if (!follow || params === null) return;
+        return followLogStream(
+            `/servers/${serverId}/logs/stream?${params}`,
+            () => load(cursor.current),
+            undefined,
+            undefined,
+            () => ended(),
+        );
+    }, [follow, serverId, params, load]);
 
     const older = { has: logs?.has_older ?? false, loading: loadingOlder, load: loadOlder };
 

@@ -94,6 +94,10 @@ pub trait HostApi: Send + Sync {
     #[rpc(stream)]
     async fn tail_unit_log(&self, request: TailUnitLogRequest) -> Result<UnitLogChunk, Status>;
 
+    /// Writes a piece of a panel log to the host that keeps it. `Unimplemented` from a host that
+    /// predates it, which leaves the log on the panel.
+    async fn write_unit_log(&self, request: WriteUnitLogRequest) -> Result<(), Status>;
+
     /// Terminal input is taken until it closes or the returned stream is dropped.
     #[rpc(bidi)]
     async fn shell(&self, open: ShellOpen) -> Result<ShellMessage, Status>;

@@ -1,4 +1,4 @@
-use laravel::foundation::ApplicationBuilder;
+use laravel::foundation::{ApplicationBuilder, Host};
 use laravel::head::Head;
 use laravel::http::middleware::TrimStrings;
 use laravel::prelude::*;
@@ -22,7 +22,7 @@ use crate::services::update::{self, release};
 laravel::db::migrations!(fn migrations = "database/migrations");
 
 pub fn configure() -> ApplicationBuilder {
-    Application::configure()
+    let app = Application::configure()
         .with_migrations(migrations())
         .with_schema(laravel::db::schema!("database/schema"))
         .with_config(crate::config::broadcasting::use_internal_reverb)
@@ -36,30 +36,30 @@ pub fn configure() -> ApplicationBuilder {
                 .every(30.seconds(), agent::record_panel_start)
                 .name("agent-panel-started")
                 .immediately()
-                .when(|host| host.is_server());
+                .when(in_panel_process);
             ticks
                 .every(1.minutes(), recover_stale_work)
                 .name("stale-work-recovery")
                 .immediately()
-                .when(|host| host.is_server());
+                .when(in_panel_process);
             ticks
                 .every(15.seconds(), maintain_agent_links)
                 .name("agent-links")
                 .immediately()
-                .when(|host| host.is_server());
+                .when(in_panel_process);
             ticks
                 .every(1.seconds(), server::containers::publish_over_ssh)
                 .name("container-usage-ssh")
-                .when(|host| host.is_server());
+                .when(in_panel_process);
             ticks
                 .every(1.hour(), check_for_updates)
                 .name("update-check")
                 .immediately()
-                .when(|host| host.is_server());
+                .when(in_panel_process);
             ticks
                 .every(10.seconds(), system_update::finish_agents)
                 .name("update-agents")
-                .when(|host| host.is_server());
+                .when(in_panel_process);
         })
         .with_errors(|errors, _| ApiError::register(errors))
         .with_head(|head, _| {
@@ -101,7 +101,20 @@ pub fn configure() -> ApplicationBuilder {
                 web.append(EncryptHistoryOnHttps);
                 web.append(StrictTransportSecurity);
             });
-        })
+        });
+    #[cfg(feature = "devtools")]
+    let app = crate::services::devtools::install(app);
+    app
+}
+
+/// `serve:all` runs the server, workers and scheduler as one application, which starts its ticks once
+/// for whichever of them gets there first, so the host alone does not identify the panel.
+pub fn runs_panel_ticks(host: &Host, command: Option<&str>) -> bool {
+    host.is_server() || command == Some("serve:all")
+}
+
+fn in_panel_process(host: &Host) -> bool {
+    runs_panel_ticks(host, std::env::args().nth(1).as_deref())
 }
 
 /// Hosts write to the database once connected, so their links wait out an unproven update.

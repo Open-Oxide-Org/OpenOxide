@@ -8,9 +8,8 @@
 #   --uninstall [--dry-run] [--yes] [--agent-only] [--purge-data]
 #              Removes OpenOxide from this machine through uninstall.sh; apps and databases are left alone.
 #   --agent <panel-url>
-#              Installs only `openoxide-host` on this machine and enrolls it with a one-time join token from the panel
-#              (OPENOXIDE_JOIN_TOKEN). The panel needs no SSH access. Plain http:// is refused except on loopback,
-#              because the reply carries this server's private key; OPENOXIDE_ALLOW_INSECURE_ENROLL=1 overrides.
+#              Installs only `openoxide-host` and enrolls it with a join token (OPENOXIDE_JOIN_TOKEN), through
+#              agent-install.sh, which documents it and can be run on its own.
 # Modes:
 #   (default)  Docker Swarm, same as --swarm. Installs Docker if missing (get.docker.com), initializes Swarm when this
 #              host is not in one, creates the `openoxide-swarm` and `openoxide-internal` overlay networks and the
@@ -44,35 +43,39 @@ repo="Open-Oxide-Org/openoxide"
 raw="https://raw.githubusercontent.com/${repo}/master"
 mode="${OPENOXIDE_INSTALL_MODE:-}"
 migrate_compose=0
-panel_url=""
 
-# Everything but the flag itself belongs to uninstall.sh: the one next to this script, else the published one.
-for arg in "$@"; do
-    [ "$arg" = --uninstall ] || continue
-    rest=()
-    for other in "$@"; do [ "$other" = --uninstall ] || rest+=("$other"); done
+# --uninstall and --agent hand over to their own script, which gets every other argument: the one next to this script,
+# else the published one.
+hand_over() {
+    local script="$1" flag="$2" beside fetched other rest=()
+    shift 2
+    for other in "$@"; do [ "$other" = "$flag" ] || rest+=("$other"); done
     if [ -f "${BASH_SOURCE[0]:-}" ]; then
-        beside="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/uninstall.sh"
+        beside="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$script"
         [ ! -f "$beside" ] || exec bash "$beside" ${rest[@]+"${rest[@]}"}
     fi
     fetched="$(mktemp)"
-    trap 'rm -f "$fetched"' EXIT
-    curl -fsSL "$raw/uninstall.sh" -o "$fetched" || { echo "could not download uninstall.sh" >&2; exit 1; }
+    # shellcheck disable=SC2064  # the path is fixed now
+    trap "rm -f '$fetched'" EXIT
+    curl -fsSL "$raw/$script" -o "$fetched" || { echo "could not download $script" >&2; exit 1; }
     bash "$fetched" ${rest[@]+"${rest[@]}"}
     exit
-done
+}
+case " $* " in
+    *" --uninstall "*) hand_over uninstall.sh --uninstall "$@" ;;
+    *" --agent "*) hand_over agent-install.sh --agent "$@" ;;
+esac
 
 while [ $# -gt 0 ]; do
     arg="$1"
     shift
     case "$arg" in
-        --agent) mode=agent; panel_url="${1:-}"; [ $# -eq 0 ] || shift ;;
         --docker) mode=docker ;;
         --binary) mode=binary ;;
         --swarm) mode=swarm ;;
         --sqlite) ;;
         --migrate-from-compose) migrate_compose=1 ;;
-        -h|--help) sed -n '2,39p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true; exit 0 ;;
+        -h|--help) sed -n '2,38p' "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true; exit 0 ;;
         *) echo "unknown argument: $arg (use --swarm, --docker or --binary)" >&2; exit 2 ;;
     esac
 done
@@ -365,187 +368,6 @@ ensure_docker() {
             && note "Added ${USER:-$(id -un)} to the docker group (takes effect on next login)." || true
     fi
 }
-
-# Keep in step with `HostTool` in crates/platform/src/utils/setup/tools.rs.
-nixpacks_version=1.41.0
-railpack_version=0.15.4
-pack_version=0.39.1
-
-# Unpacks the one binary "$2" of the release archive "$1" into /usr/local/bin.
-download_tool() {
-    command -v "$2" >/dev/null 2>&1 && return 0
-    local archive="$tmp_dir/$2.tgz"
-    curl -fsSL "$1" -o "$archive" && $sudo tar -xzf "$archive" -C /usr/local/bin --no-same-owner "$2" \
-        || warn "could not install $2; the panel installs it when a command needs it"
-}
-
-# The first package manager this machine has.
-package_manager() {
-    local pm
-    for pm in apt-get dnf yum apk zypper pacman; do
-        ! command -v "$pm" >/dev/null 2>&1 || { printf '%s\n' "$pm"; return 0; }
-    done
-    return 1
-}
-
-# The package that provides program "$2" under package manager "$1".
-package_of() {
-    case "$2:$1" in
-        ssh:apt-get|ssh:apk) echo openssh-client ;;
-        ssh:pacman) echo openssh ;;
-        ssh:*) echo openssh-clients ;;
-        ss:dnf|ss:yum) echo iproute ;;
-        ss:*) echo iproute2 ;;
-        *) echo "$2" ;;
-    esac
-}
-
-pm_install() {
-    case "$1" in
-        apt-get) $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$2" ;;
-        apk) $sudo apk add --no-cache "$2" ;;
-        zypper) $sudo zypper --non-interactive install "$2" ;;
-        pacman) $sudo pacman -S --noconfirm --needed "$2" ;;
-        *) $sudo "$1" install -y "$2" ;;
-    esac
-}
-
-# Installs whatever the host agent runs that this machine lacks. A failure here does not stop enrollment.
-install_host_tools() {
-    local tool package pm missing=()
-    for tool in curl git ssh openssl tar gzip unzip ss rclone; do
-        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-    done
-    if [ "${#missing[@]}" -gt 0 ]; then
-        pm="$(package_manager)" || pm=""
-        [ "$pm" != apt-get ] || $sudo apt-get update || true
-        for tool in "${missing[@]}"; do
-            if [ -z "$pm" ]; then warn "no supported package manager; install $tool yourself"; continue; fi
-            package="$(package_of "$pm" "$tool")"
-            [ "$tool" != curl ] || pm_install "$pm" ca-certificates || true
-            # RHEL and its rebuilds only carry rclone in EPEL.
-            pm_install "$pm" "$package" \
-                || { [ "$tool" = rclone ] && pm_install "$pm" epel-release && pm_install "$pm" rclone; } \
-                || warn "could not install $package"
-        done
-    fi
-    local musl="$arch-unknown-linux-musl" rail="$arch" suffix=""
-    if [ "$arch" = aarch64 ]; then rail=arm64; suffix=-arm64; fi
-    local github=https://github.com
-    download_tool "$github/railwayapp/nixpacks/releases/download/v$nixpacks_version/nixpacks-v$nixpacks_version-$musl.tar.gz" nixpacks
-    download_tool "$github/railwayapp/railpack/releases/download/v$railpack_version/railpack-v$railpack_version-$rail-unknown-linux-musl.tar.gz" railpack
-    download_tool "$github/buildpacks/pack/releases/download/v$pack_version/pack-v$pack_version-linux$suffix.tgz" pack
-}
-
-# Deployments need Docker Engine with the Compose plugin. Run apart, so a failure does not stop enrollment.
-install_agent_docker() {
-    local docker_cmd=()
-    (ensure_docker) || warn "Docker could not be set up; install Docker Engine with the Compose plugin: https://docs.docker.com/engine/install/"
-}
-
-# Enrolls this machine as a server of an existing panel. DESTDIR stages the files under another root
-# and leaves systemd alone, for packaging and tests.
-install_agent() {
-    local dest="${DESTDIR:-}" sudo="" arch
-    step_total=7
-    [ -z "$dest" ] || step_total=4
-    step "Checking system requirements"
-    [ "$(uname -s)" = Linux ] || die "the host agent supports Linux only"
-    need curl "install curl"; need base64 "install coreutils"; need sha256sum "install coreutils"
-    [ -n "${OPENOXIDE_JOIN_TOKEN:-}" ] || die "set OPENOXIDE_JOIN_TOKEN to a join token from the panel"
-    case "$OPENOXIDE_JOIN_TOKEN" in *[!A-Za-z0-9_]*) die "the join token has unexpected characters" ;; esac
-    panel_url="${panel_url%/}"
-    case "$panel_url" in
-        https://*|http://127.0.0.1:*|http://localhost:*) ;;
-        http://*) [ "${OPENOXIDE_ALLOW_INSECURE_ENROLL:-0}" = 1 ] \
-            || die "refusing to enroll over plain http (the join token and the panel identity could be swapped in transit); use https or set OPENOXIDE_ALLOW_INSECURE_ENROLL=1" ;;
-        *) die "usage: install.sh --agent https://panel.example.com" ;;
-    esac
-    case "$(uname -m)" in
-        x86_64|amd64) arch=x86_64 ;;
-        aarch64|arm64) arch=aarch64 ;;
-        *) die "unsupported architecture: $(uname -m)" ;;
-    esac
-    if [ -z "$dest" ]; then
-        command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "the host agent needs systemd"
-        if [ "$(id -u)" -ne 0 ]; then need sudo "run as root or install sudo"; sudo="sudo"; fi
-    fi
-    step_done "$(system_summary)"
-    [ -z "$sudo" ] || prime_sudo
-
-    step "Downloading openoxide-host"
-    local tmp; tmp="$(mktemp -d)"
-    tmp_dir="$tmp"
-    umask 077
-    # The token travels on stdin so it never shows in the process list.
-    printf 'header = "Authorization: Bearer %s"\n' "$OPENOXIDE_JOIN_TOKEN" \
-        | curl -fsS -K - "$panel_url/api/v1/agent/binary?arch=$arch" -o "$tmp/openoxide-host" \
-        || die "could not download openoxide-host: the join token may be expired or already used; create a new one in the panel"
-    $sudo mkdir -p "$dest/usr/local/bin" "$dest/etc/openoxide" "$dest/etc/systemd/system" \
-        "$dest/var/lib/openoxide" "$dest/opt/openoxide"
-    # Staged beside the old binary, which keeps running until enrollment succeeds; /tmp may be noexec.
-    $sudo install -m 755 "$tmp/openoxide-host" "$dest/usr/local/bin/openoxide-host.new"
-    step_done
-
-    step "Enrolling with the panel"
-    echo "Enrolling with $panel_url"
-    # The private key stays on this machine; only its public id is sent.
-    local endpoint_id
-    endpoint_id="$($sudo env OPENOXIDE_DATA_DIR="$dest/var/lib/openoxide" "$dest/usr/local/bin/openoxide-host.new" identity)" \
-        || die "openoxide-host could not create its identity"
-    case "$endpoint_id" in ""|*[!A-Za-z0-9]*) die "openoxide-host printed an unexpected identity" ;; esac
-    printf '{"token":"%s","arch":"%s","endpoint_id":"%s"}' "$OPENOXIDE_JOIN_TOKEN" "$arch" "$endpoint_id" \
-        | curl -fsS -H 'Content-Type: application/json' -H 'Accept: application/json' --data-binary @- \
-            "$panel_url/api/v1/agent/enroll" -o "$tmp/bundle" \
-        || die "enrollment failed: the token may be expired or already used; create a new one in the panel"
-    bundle_value() { sed -n "s/^$1=//p" "$tmp/bundle"; }
-    local part
-    for part in ENV UNIT; do bundle_value "$part" | base64 -d > "$tmp/$part"; done
-    [ -s "$tmp/ENV" ] && [ -s "$tmp/UNIT" ] || die "the panel sent an incomplete reply"
-    verified() { echo "$(bundle_value SHA256)  $tmp/openoxide-host" | sha256sum -c - >/dev/null 2>&1; }
-    if ! verified; then
-        # Enrolling can publish a newer build than the one downloaded before it.
-        printf 'header = "Authorization: Bearer %s"\n' "$(bundle_value AGENT_TOKEN)" \
-            | curl -fsS -K - "$panel_url/api/v1/agent/binary?arch=$arch" -o "$tmp/openoxide-host" \
-            || die "could not download openoxide-host; create a new join token and retry"
-        verified || die "sha256 verification failed"
-        $sudo install -m 755 "$tmp/openoxide-host" "$dest/usr/local/bin/openoxide-host.new"
-    fi
-    step_done "$panel_url, sha256 verified"
-
-    if [ -z "$dest" ]; then
-        step "Installing Docker"
-        install_agent_docker
-        step_done
-        step "Installing host tools"
-        install_host_tools
-        step_done
-    fi
-
-    step "Installing openoxide-host"
-    $sudo install -m 600 "$tmp/ENV" "$dest/etc/openoxide/agent.env"
-    # Certificates from installs that used mTLS.
-    $sudo rm -rf "$dest/etc/openoxide/certs"
-    $sudo install -m 644 "$tmp/UNIT" "$dest/etc/systemd/system/openoxide-host.service"
-    $sudo mv -f "$dest/usr/local/bin/openoxide-host.new" "$dest/usr/local/bin/openoxide-host"
-    step_done "${dest:+staged under $dest}"
-    if [ -z "$dest" ]; then
-        step "Starting openoxide-host"
-        $sudo systemctl daemon-reload
-        $sudo systemctl enable openoxide-host
-        $sudo systemctl restart openoxide-host 3>&- 4>&-
-        step_done "started"
-    fi
-    installed_banner openoxide-host
-    printf '\n    It shows as connected in the panel shortly.\n'
-    summary_footer
-}
-
-if [ "$mode" = agent ]; then
-    banner
-    install_agent
-    exit 0
-fi
 
 # A checkout means this script sits next to compose.yml (never true when piped into bash).
 src_dir=""

@@ -1,5 +1,6 @@
 import { Boxes, Download, Loader2, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
+import { followLogStream } from '../../lib/logStream';
 import { parseComposeServiceNames, pastedCompose } from '../shared/compose';
 import type { LiveContainer } from '../shared/liveContainers';
 import { ServiceIcon } from '../shared/ServiceIcon';
@@ -62,7 +63,7 @@ function containerOptions(service: LoggedService, containers: LiveContainer[]): 
         .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
 }
 
-/** A service's polled container output, narrowable to one container of a compose stack. */
+/** A service's container output, re-read when the host says there is more, narrowable to one container of a compose stack. */
 export function ServiceLogViewer({
     service,
     containers,
@@ -103,57 +104,79 @@ export function ServiceLogViewer({
 
     // One request at a time, so a slow response can never overwrite a newer one.
     const inFlight = useRef<AbortController | null>(null);
+    // News that arrived during a request, which may not have included it.
+    const stale = useRef(false);
+    const [reloads, setReloads] = useState(0);
 
-    const fetchLogs = useCallback(async () => {
-        if (inFlight.current) return;
-        const request = new AbortController();
-        inFlight.current = request;
-        try {
-            const params = new URLSearchParams({ tail: String(tail) });
-            if (container !== ALL) params.set('container', container);
-            if (swarm && replica) params.set('replica', replica);
-            const res = await fetch(`/services/${service.id}/logs?${params}`, {
-                headers: { Accept: 'application/json' },
-                signal: request.signal,
-            });
-            if (res.ok) {
-                const data = (await res.json()) as { logs?: string };
-                if (!request.signal.aborted) {
-                    setLogs(data.logs || '');
-                    setLoadedTail(tail);
-                    setMissing(false);
-                    setError(null);
+    const fetchLogs = useCallback(
+        async function load() {
+            if (inFlight.current) {
+                stale.current = true;
+                return;
+            }
+            const request = new AbortController();
+            inFlight.current = request;
+            try {
+                const params = new URLSearchParams({ tail: String(tail) });
+                if (container !== ALL) params.set('container', container);
+                if (swarm && replica) params.set('replica', replica);
+                const res = await fetch(`/services/${service.id}/logs?${params}`, {
+                    headers: { Accept: 'application/json' },
+                    signal: request.signal,
+                });
+                if (res.ok) {
+                    const data = (await res.json()) as { logs?: string };
+                    if (!request.signal.aborted) {
+                        setLogs(data.logs || '');
+                        setLoadedTail(tail);
+                        setMissing(false);
+                        setError(null);
+                    }
+                } else if (res.status === 404 && !request.signal.aborted) {
+                    setLogs('');
+                    setMissing(true);
+                } else {
+                    const data = (await res.json()) as { message?: string };
+                    if (!request.signal.aborted) setError(data.message ?? 'Failed to fetch logs.');
                 }
-            } else if (res.status === 404 && !request.signal.aborted) {
-                setLogs('');
-                setMissing(true);
-            } else {
-                const data = (await res.json()) as { message?: string };
-                if (!request.signal.aborted) setError(data.message ?? 'Failed to fetch logs.');
+            } catch {
+                // Output already shown stays through a transient failure.
+                if (!request.signal.aborted) setError('Failed to fetch logs.');
+            } finally {
+                if (inFlight.current === request) {
+                    inFlight.current = null;
+                    setLoading(false);
+                    if (stale.current) {
+                        stale.current = false;
+                        void load();
+                    }
+                }
             }
-        } catch {
-            // Output already shown stays through a transient failure.
-            if (!request.signal.aborted) setError('Failed to fetch logs.');
-        } finally {
-            if (inFlight.current === request) {
-                inFlight.current = null;
-                setLoading(false);
-            }
-        }
-    }, [service.id, container, swarm, replica, tail]);
+        },
+        [service.id, container, swarm, replica, tail],
+    );
 
     useEffect(() => {
         void fetchLogs();
         return () => {
+            stale.current = false;
             inFlight.current?.abort();
             inFlight.current = null;
         };
     }, [fetchLogs]);
 
-    useEffect(() => {
-        const timer = setInterval(() => void fetchLogs(), 5000);
-        return () => clearInterval(timer);
-    }, [fetchLogs]);
+    const followed = new URLSearchParams();
+    if (container !== ALL) followed.set('container', container);
+    if (swarm && replica) followed.set('replica', replica);
+    const streamUrl = `/services/${service.id}/logs/stream?${followed}`;
+    // A follow ends with its container, so a change in what runs starts a new one.
+    const running = (containers ?? [])
+        .map((c) => `${c.name}:${c.state}`)
+        .sort()
+        .join();
+    const grown = useEffectEvent(() => void fetchLogs());
+
+    useEffect(() => followLogStream(streamUrl, () => grown()), [streamUrl, running, reloads]);
 
     const selectContainer = (value: string) => {
         const next = [ALL_OPTION, ...options].find((o) => o.value === value);
@@ -249,7 +272,10 @@ export function ServiceLogViewer({
                     <>
                         <button
                             type="button"
-                            onClick={() => void fetchLogs()}
+                            onClick={() => {
+                                setReloads((count) => count + 1);
+                                void fetchLogs();
+                            }}
                             aria-label="Reload logs"
                             className={ICON_BTN}
                         >

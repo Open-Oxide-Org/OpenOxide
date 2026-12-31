@@ -33,3 +33,18 @@ pub struct RegisterForm {
     #[validate(required, password, confirmed)]
     pub password: Password,
 }
+
+/// An authenticator or recovery code. `Password` keeps it out of logs and old input.
+#[laravel::input]
+#[validate(anyone)]
+pub struct TwoFactorCodeForm {
+    #[validate(required)]
+    pub code: Password,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct PasswordConfirmationForm {
+    #[validate(required)]
+    pub password: Password,
+}

@@ -16,10 +16,9 @@ import { DOT_CLASS } from '../ui/dot-label';
 import { SearchSelect } from '../ui/search-select';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet';
 import { useOlderLog } from '../../hooks/useOlderLog';
-import { useInvalidation, useLiveUpdates } from '../../hooks/useLiveUpdates';
+import { useInvalidation } from '../../hooks/useLiveUpdates';
 
 const MAX_RECONNECTS = 10;
-const HISTORY_POLL_MS = 3000;
 
 interface SetupServer {
     id: number;
@@ -173,18 +172,23 @@ function SetupRuns({ server, autoStart }: { server: SetupServer; autoStart: bool
         void (autoStart ? start() : loadRuns());
     }, [autoStart, start, loadRuns]);
 
-    const live = useLiveUpdates();
     useInvalidation('servers', (event) => {
         if (event.id === server.id) void loadRuns();
     });
-    // Also reads once when the connection drops or returns, which catches up on anything missed.
+
+    // The selected run's stream announces its own changes; a run in progress behind it needs one too.
+    const behind = runs?.find((r) => isSettingUp(r) && r.id !== selected)?.id;
     useEffect(() => {
-        if (!running) return;
-        void loadRuns();
-        if (live) return;
-        const timer = window.setInterval(() => void loadRuns(), HISTORY_POLL_MS);
-        return () => window.clearInterval(timer);
-    }, [running, live, loadRuns]);
+        if (behind === undefined) return;
+        const source = new EventSource(`/servers/${server.id}/setup/stream?setup=${behind}`);
+        source.addEventListener('status', () => void loadRuns());
+        source.addEventListener('done', () => {
+            source.close();
+            void loadRuns();
+            reloadServers();
+        });
+        return () => source.close();
+    }, [server.id, behind, loadRuns]);
 
     useEffect(() => {
         setLogs('');
@@ -203,6 +207,7 @@ function SetupRuns({ server, autoStart }: { server: SetupServer; autoStart: bool
                 setLogStart(0);
                 setProblem(null);
             };
+            source.addEventListener('status', () => void loadRuns());
             source.addEventListener('log', (event) => {
                 attempts = 0;
                 const { text, start } = JSON.parse((event as MessageEvent).data) as { text?: string; start?: number };

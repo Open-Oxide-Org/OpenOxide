@@ -3,6 +3,22 @@ use std::{ffi::OsStr, process::ExitStatus};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// The most of one output stream held in memory for a caller. A host that prints without end must
+/// not take this process down with it; anything larger is streamed instead.
+pub const MAX_CAPTURED_BYTES: usize = 64 << 20;
+
+/// Appends to a captured stream, refusing rather than truncating: part of an output must not pass
+/// for all of it.
+pub fn capture(buffer: &mut Vec<u8>, chunk: &[u8]) -> ExecResult<()> {
+    if chunk.len() > MAX_CAPTURED_BYTES.saturating_sub(buffer.len()) {
+        return Err(ExecError::OutputTooLarge {
+            limit: MAX_CAPTURED_BYTES,
+        });
+    }
+    buffer.extend_from_slice(chunk);
+    Ok(())
+}
+
 crate::string_enum! {
     #[derive(
         Clone,
@@ -224,9 +240,13 @@ impl CommandExecutor {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         while let Some(event) = receiver.recv().await {
-            match event {
-                ExecStreamEvent::Stdout(bytes) => stdout.extend(bytes),
-                ExecStreamEvent::Stderr(bytes) => stderr.extend(bytes),
+            let kept = match event {
+                ExecStreamEvent::Stdout(bytes) => capture(&mut stdout, &bytes),
+                ExecStreamEvent::Stderr(bytes) => capture(&mut stderr, &bytes),
+            };
+            if let Err(error) = kept {
+                task.abort();
+                return Err(error);
             }
         }
         let status = task.await.map_err(|error| ExecError::Ssh(error.to_string()))??;

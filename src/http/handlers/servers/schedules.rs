@@ -10,7 +10,7 @@ pub async fn store(
     server: Server,
     Valid(form): Valid<SaveSchedule>,
 ) -> laravel::Result<Redirect> {
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
     actions::schedules::create_script(&user, ScheduleScope::Server, &server, &form).await?;
 
     Ok(Redirect::back().with("status", "Schedule created."))

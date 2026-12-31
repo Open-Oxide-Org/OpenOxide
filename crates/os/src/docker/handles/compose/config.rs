@@ -33,6 +33,7 @@ docker_cmd! {
     impl ComposeConfigBuilder {
         text hash = "--hash";
         flag no_interpolate = "--no-interpolate";
+        flag no_env_resolution = "--no-env-resolution";
         flag quiet = "--quiet";
         flag services = "--services";
         flag volumes = "--volumes";

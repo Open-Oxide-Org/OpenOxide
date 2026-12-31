@@ -3,10 +3,11 @@ pub use agent::{AgentCommandRequest, AgentExecutor, AgentTransport};
 pub use arg_builder::ArgBuilder;
 pub use error::{ExecError, ExecResult};
 pub use exec_local::LocalExecutor;
-pub use exec_remote::{RemoteExecutor, RemoteTerminal};
+pub use exec_remote::{CommandEnd, CommandFinished, CommandObserver, RemoteExecutor, RemoteTerminal};
 pub use script::{Condition, IfBuilder, IfThenBuilder, IntoCommand, ScriptPipeline};
 pub use types::{
-    CommandExecutor, ExecBytesOutput, ExecExitStatus, ExecOutput, ExecStreamEvent, ExecutionKind, SshAuth, SshHostKey,
+    CommandExecutor, ExecBytesOutput, ExecExitStatus, ExecOutput, ExecStreamEvent, ExecutionKind, MAX_CAPTURED_BYTES,
+    SshAuth, SshHostKey, capture,
 };
 
 pub mod pipeline {

@@ -69,6 +69,8 @@ async fn a_stream_opened_mid_run_replays_from_the_first_line_without_repeating_a
     assert_eq!(chunks.len(), 2, "{body}");
     assert!(chunks[0].contains(r#""text":"line 0\nline 1\n""#), "{body}");
     assert!(chunks[1].contains(r#""text":"line 2\n""#), "{body}");
+    // Each change of status is announced, so the page's run list is read when it matters.
+    assert_eq!(body.matches("event: status").count(), 2, "{body}");
 
     Ok(())
 }

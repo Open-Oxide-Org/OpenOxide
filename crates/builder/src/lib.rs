@@ -4,6 +4,7 @@
 //! through the traits in [`utils::builder::repository`]. [`Build`] is the smaller
 //! image-only planner.
 
+#[cfg(feature = "full")]
 pub mod utils;
 
 mod plan;
@@ -11,4 +12,5 @@ mod plan;
 pub use os::lines::LineSplitter;
 
 pub use plan::{Build, BuildStrategy, Command, Plan, PlanError, Tool};
+#[cfg(feature = "full")]
 pub use utils::builder::application::adapter;

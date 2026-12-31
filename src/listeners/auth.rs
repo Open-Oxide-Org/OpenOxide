@@ -1,7 +1,10 @@
 //! Sign-ins, sign-outs and emailed password resets, recorded from the framework's authentication
-//! events. None of them carries a password or a reset token.
+//! events. None of them carries a password, a reset token or a two-factor code.
 
-use laravel::auth::events::{LoggedIn, LoggedOut, LoginFailed, PasswordReset, PasswordResetLinkSent};
+use laravel::auth::events::{
+    LoggedIn, LoggedOut, LoginFailed, PasswordReset, PasswordResetLinkSent, RecoveryCodeUsed, RecoveryCodesGenerated,
+    TwoFactorDisabled, TwoFactorEnabled, TwoFactorFailed,
+};
 use laravel::event::{Event, listener};
 
 use crate::events::{AuditRecorded, AuditResource};
@@ -44,4 +47,30 @@ pub async fn record_password_reset(event: Event<PasswordReset<User>>) {
         Some("Reset from an emailed link"),
     )
     .await;
+}
+
+#[listener]
+pub async fn record_two_factor_enabled(event: Event<TwoFactorEnabled<User>>) {
+    record(&event.user, "account.two_factor_enabled", None).await;
+}
+
+#[listener]
+pub async fn record_two_factor_disabled(event: Event<TwoFactorDisabled<User>>) {
+    record(&event.user, "account.two_factor_disabled", None).await;
+}
+
+#[listener]
+pub async fn record_recovery_codes_generated(event: Event<RecoveryCodesGenerated<User>>) {
+    record(&event.user, "account.recovery_codes_generated", None).await;
+}
+
+#[listener]
+pub async fn record_recovery_code_used(event: Event<RecoveryCodeUsed<User>>) {
+    let remaining = format!("{} recovery codes left", event.remaining);
+    record(&event.user, "auth.recovery_code_used", Some(&remaining)).await;
+}
+
+#[listener]
+pub async fn record_two_factor_failed(event: Event<TwoFactorFailed<User>>) {
+    record(&event.user, "auth.two_factor_failed", None).await;
 }

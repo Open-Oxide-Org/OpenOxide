@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use std::{ffi::OsStr, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 #[derive(Clone, Debug)]
 pub struct AgentCommandRequest {
@@ -144,7 +145,9 @@ impl AgentExecutor {
         let (sender, mut receiver) = mpsc::channel(128);
         let transport = self.transport.clone();
         // Dropping this future must stop the transport too, not leave it running detached.
-        let mut task = AbortOnDrop(tokio::spawn(async move { transport.execute(request, sender).await }));
+        // The caller's span, so what the transport does is traced as part of the caller's work.
+        let execute = async move { transport.execute(request, sender).await }.in_current_span();
+        let mut task = AbortOnDrop(tokio::spawn(execute));
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         loop {
@@ -153,8 +156,8 @@ impl AgentExecutor {
                     return Err(ExecError::StreamCancelled);
                 }
                 event = receiver.recv() => match event {
-                    Some(ExecStreamEvent::Stdout(data)) => stdout.extend(data),
-                    Some(ExecStreamEvent::Stderr(data)) => stderr.extend(data),
+                    Some(ExecStreamEvent::Stdout(data)) => super::capture(&mut stdout, &data)?,
+                    Some(ExecStreamEvent::Stderr(data)) => super::capture(&mut stderr, &data)?,
                     None => break,
                 }
             }

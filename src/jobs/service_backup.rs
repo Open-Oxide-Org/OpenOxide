@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use host_tasks::{
-    BackupStore, DiscardBackup, DownloadVolume, ListBackups, LoadDatabaseDump, LogicalDump, PrepareVolumeTransfer,
-    PruneBackups, UploadDatabaseDump, UploadVolume,
+    BackupStore, DatabaseDumpReport, DumpDatabase, HostTask, LogicalDump, StoppedWorkload, TaskEvent,
+    TransferDirection, TransferVolume, VolumeTransferReport, VolumeUsers, scale_to_zero, start_again, swarm_replicas,
+    swarm_service,
 };
 use laravel::cache;
 use laravel::db;
@@ -18,6 +19,7 @@ use platform::utils::backup::database::{DatabaseDumper, ENCRYPTED_SUFFIX, S3Dest
 use platform::utils::backup::retention::StoredObject;
 use platform::utils::backup::volume::VolumeSource;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::actions::backups::{logical_dump, target, volume_source};
 use crate::actions::deployments::operation_lock;
@@ -30,31 +32,19 @@ use crate::models::{
 use crate::services::deploy::DatabaseDump;
 use crate::services::deploy::swarm::distribute::spreads_across_nodes;
 use crate::services::deploy::swarm::task_location::{Cluster, is_running, service_tasks, stack_of};
+use crate::services::host_store;
 use crate::services::log_files::{self, LogKind};
 use crate::services::notifications::{self, NotificationEvent};
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::host::Host;
 use crate::services::server::tasks;
 use crate::services::swarm;
 
 const MAX_OUTPUT_CHARS: usize = 4000;
-const SWARM_SERVICE_LABEL: &str = "com.docker.swarm.service.name";
-const TASK_STOP_CHECKS: u32 = 60;
-const TASK_STOP_INTERVAL: Duration = Duration::from_secs(1);
 const NODE_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a crashed transfer's record stays around for `failed` to read.
 const JOURNAL_TTL: Duration = Duration::from_secs(2 * 24 * 60 * 60);
-
-/// What a transfer stopped and has to bring back.
-#[derive(Clone, Serialize, Deserialize)]
-enum Stopped {
-    Container(String),
-    /// Swarm replaces a stopped task, so its service is scaled to zero instead.
-    Service {
-        name: String,
-        replicas: u32,
-    },
-}
 
 /// The two hosts of a transfer: Swarm services are scaled through `control`, a manager, while
 /// volumes and containers are only reachable on `data`. One executor serves as both off a cluster.
@@ -97,7 +87,7 @@ const KEPT_RUNS: usize = 100;
 /// Written before anything is stopped, so a worker that dies mid-transfer leaves a way back.
 struct Journal {
     key: String,
-    stopped: Vec<Stopped>,
+    stopped: Vec<StoppedWorkload>,
 }
 
 impl Journal {
@@ -108,7 +98,7 @@ impl Journal {
         }
     }
 
-    async fn record(&mut self, item: Stopped) -> Result<(), String> {
+    async fn record(&mut self, item: StoppedWorkload) -> Result<(), String> {
         self.stopped.push(item);
         cache::put(&self.key, &self.stopped, JOURNAL_TTL)
             .await
@@ -272,11 +262,9 @@ impl RunServiceBackup {
             // Sizes and what retention removed are only history, so a failed listing is not an error.
             let stored = match object_key.rsplit_once('/') {
                 Some((directory, _)) if self.operation == BackupOperation::Backup => {
-                    let list = ListBackups {
-                        store: BackupStore(s3.clone()),
-                        directory: directory.to_string(),
-                    };
-                    tasks::run_over(Some(&server), &executor, list)
+                    Host::over(Some(&server), &executor)
+                        .backups()
+                        .list(BackupStore(s3.clone()), directory.to_string())
                         .await
                         .unwrap_or_default()
                 }
@@ -336,7 +324,7 @@ impl RunServiceBackup {
             _ => backup.volume_name.clone(),
         };
         let journal = Journal::new(backup.service_id, &volume);
-        let stopped = cache::get::<Vec<Stopped>>(&journal.key)
+        let stopped = cache::get::<Vec<StoppedWorkload>>(&journal.key)
             .await
             .map_err(|e| e.to_string())?;
         let result = match stopped {
@@ -350,7 +338,7 @@ impl RunServiceBackup {
         result
     }
 
-    async fn restart(&self, backup: &ServiceBackup, volume: &str, stopped: &[Stopped]) -> Result<(), String> {
+    async fn restart(&self, backup: &ServiceBackup, volume: &str, stopped: &[StoppedWorkload]) -> Result<(), String> {
         let service = Service::query()
             .find_or_fail(backup.service_id)
             .await
@@ -358,7 +346,10 @@ impl RunServiceBackup {
         let (server, _) = target(backup, None).await.map_err(|e| e.to_string())??;
         // With its services scaled to zero no task says where the data is, and none is needed to
         // scale them back.
-        let nodes = if stopped.iter().all(|item| matches!(item, Stopped::Service { .. })) {
+        let nodes = if stopped
+            .iter()
+            .all(|item| matches!(item, StoppedWorkload::Service { .. }))
+        {
             BackupNodes::single(match service.runs_on_cluster() {
                 true => swarm::resolve(&server).await?.control,
                 false => server,
@@ -407,7 +398,7 @@ impl RunServiceBackup {
         // History goes first, so the page that reloads on the rule's change already sees it.
         self.record_history(status, &output, used_key.as_deref(), &stored)
             .await?;
-        let path = LogKind::ServiceBackup.path(self.backup_id);
+        let server = backup_server(backup.service_id).await?;
         let recorded = db::transaction(async |_| {
             let recorded = update!(ServiceBackup::query().filter(
                 ServiceBackup::id.eq(self.backup_id)
@@ -415,14 +406,30 @@ impl RunServiceBackup {
                     & ServiceBackup::last_status.is_in(ScheduleStatus::ACTIVE)
             ) {
                 last_status: Some(status),
-                log_path: Some(path.as_str()),
                 last_object_key: last_object_key.as_deref(),
                 last_run_at: Some(laravel::now()),
                 updated_at: laravel::now(),
             })
             .await?;
             if recorded > 0 {
-                log_files::write(&path, &output).await?;
+                let kept = ServiceBackup::query().find_or_fail(self.backup_id).await?.log_path;
+                // Only a log on a host is written again; a panel file may move to the host now.
+                let current = kept.as_deref().filter(|path| host_store::parse(path).is_some());
+                let path = log_files::save(
+                    server.as_ref(),
+                    LogKind::ServiceBackup,
+                    self.backup_id,
+                    current,
+                    &output,
+                )
+                .await?;
+                if kept.as_deref() != Some(path.as_str()) {
+                    update!(ServiceBackup::query().filter(ServiceBackup::id.eq(self.backup_id)) {
+                        log_path: Some(path.as_str()),
+                    })
+                    .await?;
+                    log_files::delete(kept.as_deref()).await;
+                }
             }
             Ok(recorded)
         })
@@ -454,8 +461,12 @@ impl RunServiceBackup {
             .find(|object| Some(object.key.as_str()) == object_key)
             .map(|object| i64::try_from(object.size).unwrap_or(i64::MAX));
         let object_key = object_key.map(str::to_string).or_else(|| run.object_key.clone());
-        let log_path = LogKind::BackupRun.path(run.id);
-        log_files::write(&log_path, output).await?;
+        let server = match ServiceBackup::find(self.backup_id).await? {
+            Some(backup) => backup_server(backup.service_id).await?,
+            None => None,
+        };
+        let current = run.log_path.as_deref();
+        let log_path = log_files::save(server.as_ref(), LogKind::BackupRun, run.id, current, output).await?;
         update!(run {
             status: status,
             log_path: Some(log_path.as_str()),
@@ -564,29 +575,48 @@ pub async fn back_up<'a>(
 ) -> Result<Option<String>, String> {
     let operation = BackupOperation::Backup;
     let hosts = hosts.into();
-    let copied = transfer(hosts, operation, service_id, volume, destination, object_key, turn_off);
-    if let Err(error) = copied.await {
+    let request = Transfer {
+        operation,
+        service_id,
+        volume,
+        destination,
+        object_key,
+        turn_off,
+        keep_latest: Some(keep_latest),
+    };
+    // A linked host that holds everything does the whole thing, retention included.
+    let copied = match request.in_one_task(hosts).await {
+        Some(done) => done,
+        None => {
+            let copied = transfer_step_by_step(hosts, &request).await;
+            match copied {
+                Ok(()) => Ok(prune(hosts, destination, object_key, keep_latest).await),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    if let Err(error) = copied {
         // A broken stream can still upload a truncated object, which retention would count as a backup...
-        let discard = DiscardBackup {
-            store: BackupStore(destination.clone()),
-            object_key: object_key.to_string(),
-        };
-        let _ = tasks::run_over(hosts.link, hosts.data, discard).await;
+        let _ = Host::over(hosts.link, hosts.data)
+            .backups()
+            .discard(BackupStore(destination.clone()), object_key.to_string())
+            .await;
         return Err(error);
     }
-    Ok(prune(hosts, destination, object_key, keep_latest).await)
+    copied
 }
 
 /// A pruning failure is a warning, as the new backup is already stored.
 async fn prune(hosts: Hosts<'_>, destination: &S3Destination, object_key: &str, keep_latest: usize) -> Option<String> {
     let (directory, _) = object_key.rsplit_once('/')?;
-    let task = PruneBackups {
-        store: BackupStore(destination.clone()),
-        directory: directory.to_string(),
-        current: object_key.to_string(),
-        keep_latest,
-    };
-    tasks::run_over(hosts.link, hosts.data, task)
+    Host::over(hosts.link, hosts.data)
+        .backups()
+        .prune(
+            BackupStore(destination.clone()),
+            directory.to_string(),
+            object_key.to_string(),
+            keep_latest,
+        )
         .await
         .err()
         .map(|error| format!("Old backups were not pruned: {error}"))
@@ -609,13 +639,52 @@ pub async fn dump_database<'a>(
     keep_latest: usize,
 ) -> Result<Option<String>, String> {
     let hosts = hosts.into();
-    let task = UploadDatabaseDump {
-        dump: logical(hosts.data, dump).await,
+    if let Some(done) = dump_in_one_task(hosts, dump, destination, object_key, keep_latest).await {
+        return done;
+    }
+    Host::over(hosts.link, hosts.data)
+        .backups()
+        .upload_dump(
+            logical(hosts.data, dump).await,
+            BackupStore(destination.clone()),
+            object_key.to_string(),
+        )
+        .await?;
+    Ok(prune(hosts, destination, object_key, keep_latest).await)
+}
+
+/// Scratch lookup, dump and retention as one task. `None` when the host takes no such task.
+async fn dump_in_one_task(
+    hosts: Hosts<'_>,
+    dump: &DatabaseDump,
+    destination: &S3Destination,
+    object_key: &str,
+    keep_latest: usize,
+) -> Option<Result<Option<String>, String>> {
+    let link = hosts.link?;
+    if !tasks::takes_tasks(link).await {
+        return None;
+    }
+    let task: HostTask = DumpDatabase {
+        dump: LogicalDump {
+            dumper: dump.dumper.clone(),
+            scratch: dump.scratch.clone(),
+            compose: dump.compose.clone(),
+        },
         store: BackupStore(destination.clone()),
         object_key: object_key.to_string(),
-    };
-    tasks::run_over(hosts.link, hosts.data, task).await?;
-    Ok(prune(hosts, destination, object_key, keep_latest).await)
+        keep_latest,
+    }
+    .into();
+    match tasks::on_link(link, &task, laravel::str::random(32), &mut |_| {}).await {
+        Ok(Some(report)) => Some(
+            serde_json::from_value::<DatabaseDumpReport>(report)
+                .map(|report| report.warning)
+                .map_err(|error| format!("Unreadable task report: {error}")),
+        ),
+        Ok(None) => None,
+        Err(error) => Some(Err(error.to_string())),
+    }
 }
 
 pub async fn restore_database<'a>(
@@ -625,12 +694,15 @@ pub async fn restore_database<'a>(
     object_key: &str,
 ) -> Result<(), String> {
     let hosts = hosts.into();
-    let task = LoadDatabaseDump {
-        dump: logical(hosts.data, dump).await,
-        store: BackupStore(destination.clone()),
-        object_key: object_key.to_string(),
-    };
-    tasks::run_over(hosts.link, hosts.data, task).await
+    Host::over(hosts.link, hosts.data)
+        .backups()
+        .load_dump(
+            logical(hosts.data, dump).await,
+            BackupStore(destination.clone()),
+            object_key.to_string(),
+        )
+        .await
+        .map_err(String::from)
 }
 
 fn is_redis(dump: &DatabaseDump) -> bool {
@@ -677,6 +749,110 @@ async fn without_deployments<T>(
     Ok(result?.unwrap_or_else(busy))
 }
 
+/// What one transfer is asked to do.
+struct Transfer<'r> {
+    operation: BackupOperation,
+    service_id: u64,
+    volume: &'r str,
+    destination: &'r S3Destination,
+    object_key: &'r str,
+    turn_off: bool,
+    /// Retention, after a backup.
+    keep_latest: Option<usize>,
+}
+
+impl Transfer<'_> {
+    /// Which containers have to be stopped while the files are copied.
+    fn users(&self, source: &VolumeSource) -> Option<VolumeUsers> {
+        match source {
+            VolumeSource::Volume(_) if self.operation == BackupOperation::Backup && !self.turn_off => None,
+            VolumeSource::Volume(name) => Some(VolumeUsers::Volume(name.clone())),
+            // Docker's volume filter does not match bind sources.
+            VolumeSource::Directory(_) => Some(VolumeUsers::Label(
+                "openoxide.service_id".into(),
+                self.service_id.to_string(),
+            )),
+        }
+    }
+
+    /// The whole transfer as one task, for a host that holds both the data and the services.
+    /// `None` when it cannot take it, with nothing changed.
+    async fn in_one_task(&self, hosts: Hosts<'_>) -> Option<Result<Option<String>, String>> {
+        let link = hosts.link?;
+        if !std::ptr::eq(hosts.control, hosts.data) || !tasks::takes_tasks(link).await {
+            return None;
+        }
+        let source = match volume_source(self.service_id, self.volume) {
+            Ok(source) => source,
+            Err(error) => return Some(Err(error)),
+        };
+        let task: HostTask = TransferVolume {
+            users: self.users(&source),
+            source,
+            direction: match self.operation {
+                BackupOperation::Backup => TransferDirection::Upload,
+                BackupOperation::Restore => TransferDirection::Download,
+            },
+            store: BackupStore(self.destination.clone()),
+            object_key: self.object_key.to_string(),
+            keep_latest: self.keep_latest,
+        }
+        .into();
+
+        let mut journal = Journal::new(self.service_id, self.volume);
+        let (stopping, mut stopped) = mpsc::unbounded_channel();
+        let ran = async {
+            let mut on_event = move |event: &TaskEvent| {
+                if let TaskEvent::Stopping { workload } = event
+                    && may_restart(self.service_id, workload)
+                {
+                    let _ = stopping.send(workload.clone());
+                }
+            };
+            tasks::on_link(link, &task, laravel::str::random(32), &mut on_event).await
+        };
+        // Recorded as they are reported, so a worker that dies mid-transfer leaves a way back.
+        let record = async {
+            while let Some(workload) = stopped.recv().await {
+                if let Err(error) = journal.record(workload).await {
+                    tracing::warn!(%error, "a stopped workload was not recorded");
+                }
+            }
+        };
+        let (ran, ()) = tokio::join!(ran, record);
+
+        let report = match ran {
+            Ok(Some(report)) => serde_json::from_value::<VolumeTransferReport>(report)
+                .map_err(|error| format!("Unreadable task report: {error}")),
+            Ok(None) => return None,
+            Err(error) => Err(error.to_string()),
+        };
+        Some(match report {
+            Ok(report) => {
+                if !report.left_stopped {
+                    let _ = cache::forget(&journal.key).await;
+                }
+                match report.error {
+                    Some(error) => Err(error),
+                    None => Ok(report.warning),
+                }
+            }
+            // The task ended without saying how: what it stopped is started from here.
+            Err(error) => {
+                let managers = OsCli::new(hosts.control).docker();
+                let data = OsCli::new(hosts.data).docker();
+                match start_again(&managers, &data, std::mem::take(&mut journal.stopped)).await {
+                    Ok(()) => {
+                        let _ = cache::forget(&journal.key).await;
+                        Err(error)
+                    }
+                    Err(restart) => Err(format!("{error}\n{restart}")),
+                }
+            }
+        })
+    }
+}
+
 /// Streams a named volume or database directory to or from S3 on the data host.
 /// A database directory is only consistent while its container is stopped, so it is stopped for
 /// backups too; a named volume's containers are stopped to restore, and to back up with `turn_off`.
@@ -689,26 +865,49 @@ pub async fn transfer<'a>(
     object_key: &str,
     turn_off: bool,
 ) -> Result<(), String> {
+    let hosts = hosts.into();
+    let request = Transfer {
+        operation,
+        service_id,
+        volume,
+        destination,
+        object_key,
+        turn_off,
+        keep_latest: None,
+    };
+    match request.in_one_task(hosts).await {
+        Some(done) => done.map(drop),
+        None => transfer_step_by_step(hosts, &request).await,
+    }
+}
+
+/// [`transfer`] for a host that takes no tasks, or a cluster whose manager and data are apart.
+async fn transfer_step_by_step(hosts: Hosts<'_>, request: &Transfer<'_>) -> Result<(), String> {
     let Hosts {
         control,
         data: executor,
         link,
-    } = hosts.into();
+    } = hosts;
+    let &Transfer {
+        operation,
+        service_id,
+        volume,
+        destination,
+        object_key,
+        ..
+    } = request;
     let source = volume_source(service_id, volume)?;
     let cli = OsCli::new(executor);
     let docker = cli.docker();
-    let prepare = PrepareVolumeTransfer { source: source.clone() };
-    tasks::run_over(link, executor, prepare).await?;
+    Host::over(link, executor)
+        .backups()
+        .prepare_volume(source.clone())
+        .await?;
 
-    let users = match &source {
-        VolumeSource::Volume(_) if operation == BackupOperation::Backup && !turn_off => None,
-        VolumeSource::Volume(name) => Some(ContainerFilter::volume(name.as_str())),
-        // Docker's volume filter does not match bind sources.
-        VolumeSource::Directory(_) => Some(ContainerFilter::Label(
-            "openoxide.service_id".into(),
-            service_id.to_string(),
-        )),
-    };
+    let users = request.users(&source).map(|users| match users {
+        VolumeUsers::Volume(name) => ContainerFilter::volume(name),
+        VolumeUsers::Label(name, value) => ContainerFilter::Label(name, value),
+    });
     let users = match users {
         Some(filter) => docker
             .containers()
@@ -727,8 +926,12 @@ pub async fn transfer<'a>(
     let mut result = Ok(());
     for container in users {
         result = match swarm_service(&container.labels) {
-            Some(service) => scale_to_zero(&managers, &docker, service, &mut stopped).await,
-            None => match stopped.record(Stopped::Container(container.id.clone())).await {
+            Some(service) if is_workload_of(service_id, service) => {
+                scale_once(&managers, &docker, service, &mut stopped).await
+            }
+            // The data host names it, and the manager would scale whatever is named.
+            Some(service) => Err(format!("{service} is a Swarm service that does not belong to this one")),
+            None => match stopped.record(StoppedWorkload::Container(container.id.clone())).await {
                 Ok(()) => docker
                     .container(&container.id)
                     .stop()
@@ -748,22 +951,16 @@ pub async fn transfer<'a>(
         let store = BackupStore(destination.clone());
         let object_key = object_key.to_string();
         result = match operation {
-            BackupOperation::Backup => {
-                let upload = UploadVolume {
-                    source,
-                    store,
-                    object_key,
-                };
-                tasks::run_over(link, executor, upload).await
-            }
-            BackupOperation::Restore => {
-                let download = DownloadVolume {
-                    source,
-                    store,
-                    object_key,
-                };
-                tasks::run_over(link, executor, download).await
-            }
+            BackupOperation::Backup => Host::over(link, executor)
+                .backups()
+                .upload_volume(source, store, object_key)
+                .await
+                .map_err(String::from),
+            BackupOperation::Restore => Host::over(link, executor)
+                .backups()
+                .download_volume(source, store, object_key)
+                .await
+                .map_err(String::from),
         };
     }
     if let Err(e) = start_again(&managers, &docker, std::mem::take(&mut stopped.stopped)).await {
@@ -778,36 +975,42 @@ pub async fn transfer<'a>(
 pub async fn restart_stopped<'a>(hosts: impl Into<Hosts<'a>>, service_id: u64, volume: &str) -> Result<(), String> {
     let hosts = hosts.into();
     let journal = Journal::new(service_id, volume);
-    let Some(stopped) = cache::get::<Vec<Stopped>>(&journal.key)
+    let Some(stopped) = cache::get::<Vec<StoppedWorkload>>(&journal.key)
         .await
         .map_err(|e| e.to_string())?
     else {
         return Ok(());
     };
     let control = OsCli::new(hosts.control).docker();
+    let stopped = stopped
+        .into_iter()
+        .filter(|workload| may_restart(service_id, workload))
+        .collect();
     start_again(&control, &OsCli::new(hosts.data).docker(), stopped).await?;
     cache::forget(&journal.key).await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// Brings back everything a transfer stopped; the last failure is returned after trying them all.
-async fn start_again(control: &DockerCli, data: &DockerCli, stopped: Vec<Stopped>) -> Result<(), String> {
-    let mut result = Ok(());
-    for item in stopped {
-        match item {
-            Stopped::Container(id) => {
-                if let Err(e) = data.container(&id).start().run().await {
-                    result = Err(format!("Could not restart container {id}: {e}"));
-                }
+/// Whether a Swarm service name a host reported is one a deployment of `service_id` creates.
+pub fn is_workload_of(service_id: u64, name: &str) -> bool {
+    let app = format!("openoxide-svc-{service_id}");
+    let stack = format!("{service_id}_");
+    name == app || name.strip_prefix(&app).is_some_and(|rest| rest.starts_with(['_', '-'])) || name.starts_with(&stack)
+}
+
+/// Containers are started on the host that reported them; a service is scaled by the manager, so
+/// it has to be this one's.
+fn may_restart(service_id: u64, workload: &StoppedWorkload) -> bool {
+    match workload {
+        StoppedWorkload::Container(_) => true,
+        StoppedWorkload::Service { name, .. } => {
+            let owned = is_workload_of(service_id, name);
+            if !owned {
+                tracing::warn!(service_id, workload = %name, "ignored a Swarm service the host should not have named");
             }
-            Stopped::Service { name, replicas } => {
-                if let Err(e) = control.services().scale().detach().service(&name, replicas).run().await {
-                    result = Err(format!("Could not scale service {name} back to {replicas}: {e}"));
-                }
-            }
+            owned
         }
     }
-    result
 }
 
 fn unreachable_node(server: &Server, error: impl std::fmt::Display) -> String {
@@ -977,65 +1180,32 @@ fn several_nodes(nodes: &[Server]) -> String {
     )
 }
 
-/// The Swarm service a container is a task of, from `docker ps`'s `key=value,…` label list.
-fn swarm_service(labels: &str) -> Option<&str> {
-    labels
-        .split(',')
-        .find_map(|label| label.strip_prefix(SWARM_SERVICE_LABEL)?.strip_prefix('='))
-}
-
-/// Scales `service` to zero once, noting its replica count first, and waits for its tasks on the data
-/// host to exit.
-async fn scale_to_zero(
-    control: &DockerCli,
-    data: &DockerCli,
-    service: &str,
-    stopped: &mut Journal,
-) -> Result<(), String> {
-    if stopped
+/// Scales `service` to zero once, recording its replica count first.
+async fn scale_once(control: &DockerCli, data: &DockerCli, service: &str, journal: &mut Journal) -> Result<(), String> {
+    if journal
         .stopped
         .iter()
-        .any(|item| matches!(item, Stopped::Service { name, .. } if name == service))
+        .any(|item| matches!(item, StoppedWorkload::Service { name, .. } if name == service))
     {
         return Ok(());
     }
-    let inspected = control.services().inspect(service).await.map_err(|e| e.to_string())?;
-    let replicas = inspected
-        .spec
-        .mode
-        .get("Replicated")
-        .and_then(|mode| mode["Replicas"].as_u64())
-        .and_then(|replicas| u32::try_from(replicas).ok())
-        .ok_or_else(|| format!("Swarm service {service} is not replicated, so it cannot be scaled to zero."))?;
+    let replicas = swarm_replicas(control, service).await?;
     // Recorded before scaling, so a partly applied scale is undone too.
-    stopped
-        .record(Stopped::Service {
+    journal
+        .record(StoppedWorkload::Service {
             name: service.to_string(),
             replicas,
         })
         .await?;
-    control
-        .services()
-        .scale()
-        .detach()
-        .service(service, 0)
-        .run()
-        .await
-        .map_err(|e| e.to_string())?;
+    scale_to_zero(control, data, service).await
+}
 
-    for _ in 0..TASK_STOP_CHECKS {
-        let running = data
-            .containers()
-            .ps()
-            .filter(ContainerFilter::Status(ContainerStatus::Running))
-            .filter(ContainerFilter::Label(SWARM_SERVICE_LABEL.into(), service.into()))
-            .list()
-            .await
-            .map_err(|e| e.to_string())?;
-        if running.is_empty() {
-            return Ok(());
-        }
-        tokio::time::sleep(TASK_STOP_INTERVAL).await;
-    }
-    Err(format!("Swarm service {service} did not stop in time."))
+/// The server a backup's output is about.
+async fn backup_server(service_id: u64) -> laravel::Result<Option<Server>> {
+    Ok(
+        match Service::find(service_id).await?.and_then(|service| service.server_id) {
+            Some(id) => Server::find(id).await?,
+            None => None,
+        },
+    )
 }

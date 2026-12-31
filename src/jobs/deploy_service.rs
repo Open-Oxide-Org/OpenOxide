@@ -18,15 +18,17 @@ use crate::models::{
 use crate::services::deploy::swarm::distribute::attach_registry;
 use crate::services::deploy::swarm::execute::{Host, SwarmDeploy, dropped_out};
 use crate::services::deploy::{
-    Access, PatchPath, PatchSet, PlannedPatch, RepositoryAuth, Swap, abandon_compose, abandon_rollout, abandon_swarm,
-    apply_options, execute, execute_swarm, generate_password, is_serving, needs_password, registry_sign_in, released,
-    resolve_auth, secret_values, signs_in_on_rollout,
+    Access, ApplicationDeploy, PatchPath, PatchSet, PlannedPatch, RepositoryAuth, Swap, abandon_compose,
+    abandon_rollout, abandon_swarm, apply_options, deploy_application, deploy_compose, execute, execute_swarm,
+    generate_password, is_serving, needs_password, registry_sign_in, released, resolve_auth, secret_values,
+    signs_in_on_rollout, stop_orphaned_task,
 };
 pub use crate::services::deploy::{
     ComposePlan, ComposeSource, ContainerPlan, DeployPlan, Publish, Readiness, RegistryLogin, Released, compose_plan,
     compose_service_names, container_name, merge_env, plan_deploy, readiness,
 };
 use crate::services::server::executor::{Route, ServerExecutor};
+use crate::services::server::host_trace::{self, Op, Outcome as Transported, Trace};
 use crate::services::swarm::{ClusterRoute, PlacementTarget};
 use crate::services::{log_files, routing, swarm, vault};
 
@@ -129,6 +131,13 @@ async fn publish_routes(service: &Service, server: &Server, control: &Host) -> R
     Ok(notes)
 }
 
+/// The checkout is not touched by an image rollback, so its commit is carried over.
+fn carry_commit(kept: &mut Released, plan: &DeployPlan, source: Option<&Deployment>) {
+    if let (DeployPlan::Release { .. }, Some(source)) = (plan, source) {
+        kept.commit_sha = source.commit_sha.clone();
+    }
+}
+
 /// Deploys through the service's server (the live agent host, otherwise SSH); `None` once cancelled.
 /// There is deliberately no local fallback: a service without a server is never run on the panel.
 async fn deploy(
@@ -148,6 +157,7 @@ async fn deploy(
         return Ok(Some(refused(NO_SERVER.to_string())));
     };
     let server = Server::query().find_or_fail(server_id).await?;
+    let (calls_before, began) = (host_trace::counts().await, std::time::Instant::now());
     // Cluster commands run on a manager, never on the worker the service happens to name.
     let route = if service.runs_on_cluster() {
         match cluster_route(service, &server).await {
@@ -255,10 +265,34 @@ async fn deploy(
         )
         .await?;
     }
-    let swap = Swap::default();
+    let swap = Swap::for_service(service.id);
     // Dropping the deploy future stops further steps and kills the local command or SSH client...
     let result = tokio::select! {
         result = async {
+            if stop_orphaned_task(server_executor, service.id).await? {
+                log.step("Stopped the task an interrupted deployment left on the host").await;
+            }
+            // A live host takes a standalone application as one task, routing included.
+            if plan.swarm().is_none() && !service.runs_on_cluster() {
+                let work = ApplicationDeploy {
+                    service,
+                    server: &server,
+                    plan: &plan,
+                    link: server_executor,
+                    executor,
+                    auth: auth.as_ref(),
+                    registry: registry.as_ref(),
+                    swap: &swap,
+                };
+                if let Some(mut kept) = Box::pin(deploy_application(&work, &mut log)).await? {
+                    carry_commit(&mut kept, &plan, source.as_ref());
+                    return Ok(kept);
+                }
+                // As does a compose project that is not a stack.
+                if let Some(kept) = Box::pin(deploy_compose(&work, &mut log)).await? {
+                    return Ok(kept);
+                }
+            }
             let swarm_release = match plan.swarm() {
                 Some(_) => {
                     let work = SwarmDeploy {
@@ -275,7 +309,7 @@ async fn deploy(
                 }
                 None => {
                     if let Some(registry) = registry.as_ref().filter(|_| !signs_in_on_rollout(&plan)) {
-                        registry_sign_in(registry, executor, &mut log).await?;
+                        registry_sign_in(registry, server_executor, executor, &swap, &mut log).await?;
                     }
                     let done = execute(
                         &plan,
@@ -312,10 +346,7 @@ async fn deploy(
                 Some(kept) => kept,
                 None => released(&plan, executor, server_executor).await,
             };
-            // The checkout is not touched by an image rollback, so its commit is carried over.
-            if let (DeployPlan::Release { .. }, Some(source)) = (&plan, &rollback) {
-                kept.commit_sha = source.commit_sha.clone();
-            }
+            carry_commit(&mut kept, &plan, source.as_ref());
             Ok::<Released, String>(kept)
         } => Ok(result),
         () = cancelled(deployment_id) => Err(Stopped::Cancelled),
@@ -326,16 +357,23 @@ async fn deploy(
         Ok(result) => Some(result),
         Err(stopped) => {
             if let Some(swarm) = plan.swarm() {
-                match abandon_swarm(&OsCli::new(executor).docker(), swarm, &swap).await {
-                    Ok(Some(done)) => log.step(done).await,
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(deployment_id, %error, "could not undo the Swarm rollout");
-                        log.step(format!(
-                            "Could not undo the Swarm rollout, check {}: {error}",
-                            swarm.service
-                        ))
+                // Nothing is undone under a task that may still be changing the cluster.
+                if let Err(error) = swap.stop_host_task().await {
+                    tracing::warn!(deployment_id, %error, "could not stop the deployment task on the host");
+                    log.step(format!("Could not stop the deployment task on the host: {error}"))
                         .await;
+                } else {
+                    match abandon_swarm(&OsCli::new(executor).docker(), swarm, &swap).await {
+                        Ok(Some(done)) => log.step(done).await,
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(deployment_id, %error, "could not undo the Swarm rollout");
+                            log.step(format!(
+                                "Could not undo the Swarm rollout, check {}: {error}",
+                                swarm.service
+                            ))
+                            .await;
+                        }
                     }
                 }
             } else if let DeployPlan::Compose(compose) = &plan {
@@ -395,6 +433,20 @@ async fn deploy(
     for failure in swap.remove_keys().await {
         tracing::warn!(deployment_id, %failure, "a deploy key was not removed");
         log.step(format!("Warning: {failure}")).await;
+    }
+
+    if result.is_some() {
+        let link = server_executor;
+        let mut trace = Trace::measured(Op::Deploy, Some(link.host_ref()))
+            .await
+            .counting_from(calls_before, began);
+        trace.set_path(link.link_path().await);
+        trace.set_reason(link.why_not_task().await);
+        log.step(trace.summary()).await;
+        trace.finish(match &result {
+            Some(Ok(_)) => Transported::Ok,
+            _ => Transported::Err,
+        });
     }
 
     Ok(result.map(|result| {
@@ -503,17 +555,25 @@ async fn remember_paths(service_id: u64, paths: Vec<String>) -> laravel::Result<
     Ok(())
 }
 
-async fn keep_patches(service_id: u64, deployment_id: u64, patched: Patched) -> laravel::Result<()> {
-    if let Some(written) = patched.written {
-        remember_paths(service_id, written).await?;
-    }
-    for (id, blob) in patched.seen {
+/// Records the repository blob first seen under a patch. The ids come back from the host's report,
+/// which must not reach another service's patches.
+pub async fn remember_blobs(service_id: u64, seen: Vec<(u64, String)>) -> laravel::Result<()> {
+    for (id, blob) in seen {
         if let Some(mut patch) = ServicePatch::find(id).await?
+            && patch.service_id == service_id
             && patch.base_blob.is_none()
         {
             update!(patch { base_blob: Some(blob) }).await?;
         }
     }
+    Ok(())
+}
+
+async fn keep_patches(service_id: u64, deployment_id: u64, patched: Patched) -> laravel::Result<()> {
+    if let Some(written) = patched.written {
+        remember_paths(service_id, written).await?;
+    }
+    remember_blobs(service_id, patched.seen).await?;
     if let Some(mut deployment) = Deployment::find(deployment_id).await? {
         update!(deployment {
             patches_snapshot: patched.snapshot.as_deref(),
@@ -562,6 +622,7 @@ impl DeployService {
 
     async fn run(&self, queued: Deployment) -> laravel::Result<()> {
         let deployment_id = self.deployment_id;
+        laravel::context::add("deployment_id", deployment_id);
         let deadline = Instant::now() + laravel::config().section::<Timeouts>().deploy();
         let mut service = Service::query().find_or_fail(queued.service_id).await?;
         let env_text = deployment_env(&service).await?;

@@ -24,6 +24,7 @@ services:
             APP_NAME: OpenOxide
             APP_ENV: local
             APP_DEBUG: 'true'
+            LOG_LEVEL: 'info,host_op=debug'
             APP_URL: 'http://${OPENOXIDE_DEV_PUBLIC_HOST:-127.0.0.1}:${OPENOXIDE_DEV_WEB_PORT:-18000}'
             SERVER_HOST: '0.0.0.0'
             SERVER_PORT: '8000'

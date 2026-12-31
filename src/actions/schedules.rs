@@ -230,8 +230,8 @@ pub async fn finish_runs(
     output: &str,
 ) -> laravel::Result<()> {
     for run in runs {
-        let path = LogKind::ScheduleRun.path(run.id);
-        log_files::write(&path, output).await?;
+        let current = run.log_path.as_deref();
+        let path = log_files::save(None, LogKind::ScheduleRun, run.id, current, output).await?;
         update!(ScheduleRunRecord::query().filter(
             ScheduleRunRecord::id.eq(run.id) & ScheduleRunRecord::status.is_in(ScheduleStatus::ACTIVE)
         ) {

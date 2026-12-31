@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::services::notifications;
 use crate::services::notifications::{Alert, NotificationChannelConfig};
-use crate::services::urls;
+use crate::services::{outbound, urls};
 
 pub const KINDS: [&str; 12] = [
     "slack",
@@ -52,7 +52,10 @@ impl OutgoingRequest {
     }
 
     pub async fn send(self, provider: &str) -> Result<(), String> {
-        let mut request = client::post(&self.url).timeout(Duration::from_secs(10));
+        let destination = outbound::destination(&self.url)
+            .await
+            .map_err(|reason| format!("{provider} request refused: {reason}"))?;
+        let mut request = destination.apply(client::post(&self.url).timeout(Duration::from_secs(10)));
         for (name, value) in self.headers {
             request = request.header(&name, value);
         }
@@ -63,19 +66,16 @@ impl OutgoingRequest {
         .map_err(|e| format!("{provider} request failed: {e}"))?;
 
         let status = response.status();
+        // The body is never passed on: whoever typed the URL may not be allowed to read what is there.
         if !status.is_success() {
-            return Err(format!(
-                "{provider} returned HTTP {status}: {}",
-                truncate(&response.text(), 300)
-            ));
+            return Err(format!("{provider} returned HTTP {status}"));
         }
         if provider == "Lark"
             && let Ok(reply) = serde_json::from_str::<Value>(&response.text())
             && let Some(code) = reply.get("code").and_then(Value::as_i64)
             && code != 0
         {
-            let message = reply.get("msg").and_then(Value::as_str).unwrap_or("unknown error");
-            return Err(format!("Lark rejected the message ({code}): {message}"));
+            return Err(format!("Lark rejected the message ({code})."));
         }
 
         Ok(())

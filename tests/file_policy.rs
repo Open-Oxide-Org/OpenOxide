@@ -73,3 +73,13 @@ fn a_new_name_cannot_climb_or_nest() {
     }
     assert!(EntryName::parse(" spaced .env ").is_ok());
 }
+
+#[test]
+fn another_spelling_of_a_critical_path_is_the_same_path() {
+    for spelled in ["//usr", "/usr/", "///", "//etc//passwd/", "/var//lib/docker/"] {
+        assert!(path(spelled).ensure_removable().is_err(), "{spelled}");
+    }
+    for climbing in ["/./usr", "/etc/../usr", "/usr/.", "usr", ""] {
+        assert!(RemotePath::parse(climbing).is_err(), "{climbing}");
+    }
+}

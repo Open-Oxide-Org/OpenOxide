@@ -8,6 +8,7 @@ import { Button } from '../../ui/button';
 import { Segments } from './FirewallControls';
 import { journalRows } from './logs/journalRows';
 import { useHostLogs } from './logs/useHostLogs';
+import { toast } from '../../../lib/toast';
 import { useLogUnits } from './logs/useLogUnits';
 
 type Source = 'system' | 'kernel' | 'auth' | 'unit';
@@ -69,7 +70,10 @@ export function HostLogsSection({ serverId }: { serverId: number }) {
         return query.toString();
     }, [source, unit, priority, range, searched, oom]);
 
-    const { logs, error, loading, reload, older } = useHostLogs(serverId, params, follow);
+    const { logs, error, loading, reload, older } = useHostLogs(serverId, params, follow, () => {
+        setFollow(false);
+        toast.error('Live updates stopped. Following the journal needs a host that allows shells.');
+    });
 
     const { text, rows } = useMemo(() => journalRows(logs?.entries ?? []), [logs]);
 

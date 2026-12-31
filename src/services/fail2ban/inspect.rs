@@ -3,13 +3,13 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use os::OsCli;
-use os::exec::{CommandExecutor, ExecError};
+pub use host_tasks::ServiceState;
+use host_tasks::fail2ban_unreadable;
+use os::exec::CommandExecutor;
 use os::fail2ban::{
-    FAIL2BAN_CLIENT, JailName, JailProperty, JailSnapshot, LogSource, parse_actions, parse_ignore_list,
-    parse_jail_list, parse_jail_snapshots, parse_jail_status, parse_version,
+    JailName, JailSnapshot, LogSource, parse_actions, parse_ignore_list, parse_jail_snapshots, parse_jail_status,
+    parse_version,
 };
-use os::package::{PackageManager, detect_manager};
 use serde::{Deserialize, Serialize};
 
 use crate::config::agent::Agent;
@@ -17,18 +17,11 @@ use crate::config::servers::Servers;
 use crate::models::Server;
 use crate::services::fail2ban::guard;
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::host::Host;
 use crate::services::server::inspection::{self, Inspected};
 use crate::services::urls::host_of;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceState {
-    Missing,
-    Stopped,
-    Running,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,92 +147,52 @@ pub async fn look(server: &Server) -> Inspected<Look> {
 }
 
 pub async fn report(server: &Server) -> Inspected<HostReport> {
-    let executor = match executor(server).await {
-        Ok(executor) => executor,
-        Err(reason) => return Inspected::Unavailable { reason },
+    let found = async {
+        let link = ServerExecutor::new(server)?;
+        let executor = link.script_executor().await?;
+        read(&link, &executor).await
     };
-    match read(&executor).await {
+    match found.await {
         Ok(report) => Inspected::Ready { report },
-        Err(error) => Inspected::Unavailable {
-            reason: inspection::failure(&error),
-        },
+        Err(reason) => Inspected::Unavailable { reason },
     }
 }
 
-pub async fn service_state(executor: &CommandExecutor) -> Result<ServiceState, ExecError> {
-    let cli = OsCli::new(executor);
-    if cli.has_command(FAIL2BAN_CLIENT).run().await.is_err() {
-        return Ok(ServiceState::Missing);
+/// The host's side of [`look`]: one task on a linked host, the same commands from here otherwise.
+async fn read(link: &ServerExecutor, executor: &CommandExecutor) -> Result<HostReport, String> {
+    let found = Host::over(Some(link), executor).fail2ban().inspect().await?;
+    let jails: Vec<Jail> = parse_jail_snapshots(&found.snapshot)
+        .into_iter()
+        .map(Jail::from)
+        .collect();
+    if jails.len() != found.jails {
+        return Err(inspection::failure(&fail2ban_unreadable("status <jail>")));
     }
-    match cli.fail2ban().ping().run().await {
-        Ok(_) => Ok(ServiceState::Running),
-        // A socket that cannot be opened for lack of rights says nothing about the service.
-        Err(ExecError::CommandFailed { stderr, .. }) if !stderr.contains("Permission denied") => {
-            Ok(ServiceState::Stopped)
-        }
-        Err(error) => Err(error),
-    }
+    Ok(HostReport {
+        service: found.service,
+        version: found.version.as_deref().and_then(parse_version),
+        installable: found.installable,
+        jails,
+    })
 }
 
-/// The live jails; only meaningful while the service runs.
-pub async fn jail_names(executor: &CommandExecutor) -> Result<Vec<JailName>, ExecError> {
-    let output = OsCli::new(executor).fail2ban().status().run().await?.stdout;
-    parse_jail_list(&output).ok_or_else(|| unreadable("status"))
-}
-
-pub fn unreadable(command: &str) -> ExecError {
-    ExecError::CommandFailed {
-        code: None,
-        stderr: format!("The panel could not read `{FAIL2BAN_CLIENT} {command}` on this host."),
-    }
-}
-
-async fn read(executor: &CommandExecutor) -> Result<HostReport, ExecError> {
-    let fail2ban = OsCli::new(executor).fail2ban();
-    // Asked together; the answers only count once the service state says they can.
-    let (service, version, names) =
-        tokio::join!(service_state(executor), fail2ban.version().run(), jail_names(executor),);
-    let service = service?;
-    let mut report = HostReport {
-        service,
-        version: None,
-        installable: false,
-        jails: Vec::new(),
-    };
-    if service == ServiceState::Missing {
-        report.installable = matches!(
-            detect_manager(executor).await,
-            PackageManager::Apt | PackageManager::Dnf
-        );
-        return Ok(report);
-    }
-
-    report.version = parse_version(&version?.stdout);
-    if service == ServiceState::Running {
-        let names = names?;
-        if !names.is_empty() {
-            let output = fail2ban.snapshot_of(&names).execute(executor).await?.stdout;
-            report.jails = parse_jail_snapshots(&output).into_iter().map(Jail::from).collect();
-            if report.jails.len() != names.len() {
-                return Err(unreadable("status <jail>"));
-            }
-        }
-    }
-    Ok(report)
-}
-
-pub async fn jail_detail(executor: &CommandExecutor, name: JailName) -> Result<JailDetail, ExecError> {
-    let jail = OsCli::new(executor).fail2ban().jail(name.clone());
-    let status = jail.status().run().await?.stdout;
-    let status = parse_jail_status(&status).ok_or_else(|| unreadable("status <jail>"))?;
-    let number = |output: String| output.trim().parse::<i64>().ok();
+pub async fn jail_detail(server: &Server, name: JailName) -> Result<JailDetail, String> {
+    let link = ServerExecutor::new(server)?;
+    let executor = link.script_executor().await?;
+    let found = Host::over(Some(&link), &executor)
+        .fail2ban()
+        .inspect_jail(name.to_string())
+        .await?;
+    let status =
+        parse_jail_status(&found.status).ok_or_else(|| inspection::failure(&fail2ban_unreadable("status <jail>")))?;
+    let number = |output: &str| output.trim().parse::<i64>().ok();
     Ok(JailDetail {
         name: name.to_string(),
-        bantime: number(jail.get(JailProperty::BanTime).run().await?.stdout),
-        findtime: number(jail.get(JailProperty::FindTime).run().await?.stdout),
-        maxretry: number(jail.get(JailProperty::MaxRetry).run().await?.stdout),
-        ignored: parse_ignore_list(&jail.get(JailProperty::IgnoreIp).run().await?.stdout),
-        actions: parse_actions(&jail.get(JailProperty::Actions).run().await?.stdout),
+        bantime: number(&found.bantime),
+        findtime: number(&found.findtime),
+        maxretry: number(&found.maxretry),
+        ignored: parse_ignore_list(&found.ignored),
+        actions: parse_actions(&found.actions),
         source: status.source.into(),
     })
 }

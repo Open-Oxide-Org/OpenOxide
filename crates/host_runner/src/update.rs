@@ -68,8 +68,10 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn staged(&self) -> PathBuf {
-        suffixed(&self.binary, ".update")
+    /// Named after the build, so another upload cannot truncate one that is waiting to be swapped in.
+    pub fn staged(&self, sha256: &str) -> PathBuf {
+        let build = sha256.get(..16).unwrap_or(sha256);
+        suffixed(&self.binary, &format!(".update-{build}"))
     }
 
     pub fn previous(&self) -> PathBuf {
@@ -110,7 +112,7 @@ impl Layout {
     ) -> Result<Swap, String> {
         tokio::time::sleep(delay).await;
         let _ = std::fs::remove_file(&self.marker);
-        std::fs::rename(self.staged(), &self.binary).map_err(|e| format!("activate the new build: {e}"))?;
+        std::fs::rename(self.staged(sha256), &self.binary).map_err(|e| format!("activate the new build: {e}"))?;
         let restarted = supervisor.restart().await;
         if restarted.is_ok() {
             let deadline = Instant::now() + dial_back;

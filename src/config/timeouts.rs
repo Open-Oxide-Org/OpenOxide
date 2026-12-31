@@ -19,12 +19,18 @@ pub struct Timeouts {
     #[env("SSH_SETUP_TIMEOUT_SECS", default = 240)]
     pub ssh_setup_secs: u32,
 
-    #[env("AGENT_INSTALL_TIMEOUT_SECS", default = 300)]
+    /// Also bounds a panel-driven agent update, so it outlasts the link upload, the SSH fallback,
+    /// the restart and the reconnect (405s in the worst case).
+    #[env("AGENT_INSTALL_TIMEOUT_SECS", default = 600)]
     pub agent_install_secs: u32,
 
     /// How long a panel update waits, for all hosts together, for them to dial the new panel.
     #[env("AGENT_RECONNECT_TIMEOUT_SECS", default = 90)]
     pub agent_reconnect_secs: u32,
+
+    /// How long a command waits for a host that lost its link before it is given up on.
+    #[env("AGENT_REATTACH_TIMEOUT_SECS", default = 600)]
+    pub agent_reattach_secs: u32,
 }
 
 impl Timeouts {
@@ -42,6 +48,10 @@ impl Timeouts {
 
     pub fn agent_reconnect(&self) -> Duration {
         seconds(self.agent_reconnect_secs)
+    }
+
+    pub fn agent_reattach(&self) -> Duration {
+        seconds(self.agent_reattach_secs)
     }
 
     pub fn agent_install(&self) -> Duration {

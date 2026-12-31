@@ -16,6 +16,7 @@ use tokio::time::Instant;
 use crate::config::agent::Agent;
 use crate::models::{AgentRelease, Server, SshKey};
 use crate::services::agent::{self, identity, releases};
+use crate::services::server::host_tools::TOOLBOX_CONTAINER;
 use crate::services::ssh::{build_auth, connect_error, shell_command, trusted_host_key};
 
 const SERVICE: &str = "openoxide-host";
@@ -317,6 +318,66 @@ async fn stage(
     })
 }
 
+/// Replaces only the binary of an installed host and restarts it: the token, identity and unit stay
+/// as they are. A build that does not dial back is rolled back and held.
+pub async fn swap_binary(
+    session: &RusshSession,
+    server: &Server,
+    release: &AgentRelease,
+    binary: &[u8],
+) -> Result<(), String> {
+    let before = Server::query()
+        .find_or_fail(server.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (uploaded, _) = run_as_root(
+        session,
+        server,
+        &upload_binary_script(&release.sha256),
+        binary,
+        None,
+        Duration::from_secs(180),
+    )
+    .await?;
+    let replaced = String::from_utf8_lossy(&uploaded).contains(REPLACED_MARKER);
+
+    let activated = async {
+        run_as_root(
+            session,
+            server,
+            &restart_verified_script(),
+            b"",
+            None,
+            Duration::from_secs(60),
+        )
+        .await?;
+        let wait = *laravel::config().section::<Agent>().recovery_wait;
+        if !agent::wait_for_release(server.id, before.agent_connected_at, release, wait).await {
+            return Err(format!(
+                "openoxide-host {} did not reconnect within {}s",
+                release.version,
+                wait.as_secs()
+            ));
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(reason) = activated {
+        if !replaced {
+            return Err(reason);
+        }
+        let restored = rollback(session, server, None).await;
+        hold(server, Some(release.version.clone())).await?;
+        return Err(match restored {
+            Ok(()) => format!("{reason}. Rolled back to the previous openoxide-host."),
+            Err(error) => format!("{reason}. Rollback failed: {error}"),
+        });
+    }
+
+    hold(server, None).await
+}
+
 /// Restores the binary and unit the last upgrade replaced, then restarts the service.
 pub async fn rollback(
     session: &RusshSession,
@@ -459,6 +520,18 @@ fn upload_binary_script(sha256: &str) -> String {
     .build_str()
 }
 
+fn restart_verified_script() -> String {
+    let executor = CommandExecutor::Local(LocalExecutor::new());
+    let cli = OsCli::new(&executor);
+    let verify_running = verify_running_steps();
+
+    sh! {
+        ir!(cli.service(SERVICE).restart());
+        ir!(verify_running);
+    }
+    .build_str()
+}
+
 fn write_unit_script() -> String {
     let executor = CommandExecutor::Local(LocalExecutor::new());
     let cli = OsCli::new(&executor);
@@ -493,6 +566,14 @@ fn cutover_script() -> String {
             {
                 echo("==> Removing the legacy host container...");
                 ir!(cli.docker().containers().rm(LEGACY_CONTAINER).force());
+            }
+            if raw!(cli.docker().containers().inspect_cmd(TOOLBOX_CONTAINER))
+                .stdout(OutputTarget::Null)
+                .stderr(OutputTarget::Null)
+            {
+                if raw!(cli.docker().containers().rm(TOOLBOX_CONTAINER).force()) {
+                    echo("==> Removed the unused toolbox container.");
+                }
             }
         }
 

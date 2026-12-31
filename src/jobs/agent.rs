@@ -21,17 +21,18 @@ const UNLEASED_COMMAND_TTL: u64 = 600;
 const UPDATING_GRACE: u64 = 180;
 const PRUNE_CHUNK: u64 = 1000;
 
-/// Upgrades `openoxide-host` over its link when the host can replace itself, else reinstalls it over
-/// SSH. Either way a build that does not dial back is rolled back.
+/// Upgrades `openoxide-host` through its link when the host can replace itself, else reinstalls it
+/// over SSH. Either way a build that does not dial back is rolled back.
 #[derive(Queueable)]
 pub struct UpdateAgent {
     pub server_id: u64,
 }
 
-#[job(retry_for = 30.minutes(), max_errors = 2, backoff = 30.seconds(), timeout = 5.minutes())]
+// Outlasts a link upload that times out and is sent again over SSH.
+#[job(retry_for = 30.minutes(), max_errors = 2, backoff = 30.seconds(), timeout = 10.minutes())]
 impl UpdateAgent {
     async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
-        match server_leases::holding(self.server_id, 330, self.update()).await? {
+        match server_leases::holding(self.server_id, 630, self.update()).await? {
             Some(result) => result,
             None => {
                 attempt.release(1.minutes());

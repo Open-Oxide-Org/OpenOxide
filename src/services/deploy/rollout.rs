@@ -1,218 +1,28 @@
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
-
 use os::OsCli;
 use os::docker::DockerCli;
 use os::docker::query::filter::ContainerFilter;
-use os::exec::{CommandExecutor, ExecError};
-use os::git::types::GitAuth;
-use tokio_util::sync::CancellationToken;
+use os::exec::CommandExecutor;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::compose_restore::ComposeUndo;
-use super::patches::{self, PatchPath};
 use super::rollout_task;
-use super::stream::follow_until_idle;
+use super::swarm::rollout::Previous;
 use crate::config::timeouts::Timeouts;
-use crate::jobs::deploy_log::DeployLog;
 use crate::services::server::executor::ServerExecutor;
-use host_tasks::{DeployError, RolloutStage, is_transient, restore_previous, retry, start_previous, trial_name};
-
-/// A server that stops sending mid-clone fails the deployment after this long, not at its 30 minute deadline.
-const FETCH_IDLE_LIMIT: Duration = Duration::from_secs(180);
-
-/// Brings `dir` to the tip of `branch`. `keep_replaced` moves a directory that is not yet a
-/// checkout aside instead of deleting it, as a compose stack may keep data under it.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn sync_repository(
-    cli: &OsCli<'_>,
-    dir: &str,
-    repo_url: &str,
-    branch: &str,
-    submodules: bool,
-    auth: Option<&GitAuth>,
-    keep_replaced: bool,
-    written_before: &[PatchPath],
-    log: &mut DeployLog,
-) -> Result<(), String> {
-    let git = cli.git();
-    let cancel = CancellationToken::new();
-    let has_clone = directory_exists(cli, &format!("{dir}/.git")).await?;
-
-    if !has_clone {
-        // Cloned beside the directory, which may hold an uploaded archive or half a clone.
-        let staging = format!("{dir}.clone");
-        delete_directory(cli, &staging).await?;
-        let mut clone = git.clone(repo_url).branch(branch).destination(&staging).progress();
-        if let Some(auth) = auth {
-            clone = clone.auth(auth.clone());
-        }
-        let cloned = Box::pin(follow_until_idle(log, FETCH_IDLE_LIMIT, |sender| {
-            clone.stream_cancelled(sender, &cancel)
-        }))
-        .await;
-        if let Err(error) = cloned {
-            // The clone's own error is the one worth reporting.
-            let _ = delete_directory(cli, &staging).await;
-            return Err(format!("git clone failed: {error}"));
-        }
-        move_into_place(cli, &staging, dir, keep_replaced, log).await?;
-        return update_submodules(&git, dir, submodules, auth, log).await;
-    }
-
-    // Fetching by URL follows a changed remote, and a forced checkout follows a force-push.
-    let repository = Clone::clone(&git).with_repository(dir);
-    let mut delays = retry::delays();
-    loop {
-        let mut fetch = repository
-            .fetch()
-            .end_of_options()
-            .remote(repo_url)
-            .refspec(branch)
-            .progress();
-        if let Some(auth) = auth {
-            fetch = fetch.auth(auth.clone());
-        }
-        let fetched = Box::pin(follow_until_idle(log, FETCH_IDLE_LIMIT, |sender| {
-            fetch.stream_cancelled(sender, &cancel)
-        }))
-        .await;
-        match fetched {
-            Ok(()) => break,
-            Err(error) => match delays.next().filter(|_| is_transient(&error)) {
-                Some(delay) => {
-                    log.step("Fetch was interrupted; trying again").await;
-                    tokio::time::sleep(delay).await;
-                }
-                None => return Err(DeployError::Fetch(error).into()),
-            },
-        }
-    }
-    // Only now that the fetch worked, so a failed one leaves the patched files alone.
-    patches::clear(cli, dir, written_before, log).await?;
-    let out = repository
-        .checkout()
-        .force()
-        .create_or_reset(branch)
-        .start_point("FETCH_HEAD")
-        .run()
-        .await
-        .map_err(|e| format!("git checkout failed: {e}"))?;
-
-    log.output(&out.stdout);
-    log.output(&out.stderr);
-    update_submodules(&git, dir, submodules, auth, log).await
-}
-
-async fn directory_exists(cli: &OsCli<'_>, dir: &str) -> Result<bool, String> {
-    match cli.dir_api().dir(dir).exists().run().await {
-        Ok(_) => Ok(true),
-        Err(ExecError::CommandFailed { code: Some(1), .. }) => Ok(false),
-        Err(error) => Err(format!("Could not inspect {dir}: {error}")),
-    }
-}
-
-async fn delete_directory(cli: &OsCli<'_>, dir: &str) -> Result<(), String> {
-    cli.dir_api()
-        .dir(dir)
-        .delete()
-        .run()
-        .await
-        .map(drop)
-        .map_err(|e| format!("Clearing {dir} failed: {e}"))
-}
-
-async fn move_into_place(
-    cli: &OsCli<'_>,
-    staging: &str,
-    dir: &str,
-    keep_replaced: bool,
-    log: &mut DeployLog,
-) -> Result<(), String> {
-    let moved = |from: String, to: String| async move {
-        cli.file_api()
-            .file(from.as_str())
-            .move_to(to.as_str())
-            .force()
-            .execute()
-            .await
-            .map(drop)
-            .map_err(|e| format!("Moving {from} to {to} failed: {e}"))
-    };
-    if directory_exists(cli, dir).await? {
-        if keep_replaced {
-            // Succeeds, leaving nothing to move aside, only when the directory is empty.
-            let _ = cli.dir_api().dir(dir).remove_if_empty().run().await;
-            if directory_exists(cli, dir).await? {
-                let aside = format!("{dir}.replaced-{}", uuid::Uuid::new_v4().simple());
-                log.step(format!("{dir} was not a Git checkout; it was moved to {aside}"))
-                    .await;
-                moved(dir.to_string(), aside).await?;
-            }
-        } else {
-            delete_directory(cli, dir).await?;
-        }
-    }
-    moved(staging.to_string(), dir.to_string()).await
-}
-
-/// Checks `commit` out as `branch`, with the submodules that commit records.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn checkout_commit(
-    cli: &OsCli<'_>,
-    dir: &str,
-    branch: &str,
-    commit: &str,
-    submodules: bool,
-    auth: Option<&GitAuth>,
-    log: &mut DeployLog,
-) -> Result<(), String> {
-    let git = cli.git();
-    Clone::clone(&git)
-        .with_repository(dir)
-        .checkout()
-        .force()
-        .create_or_reset(branch)
-        .start_point(commit)
-        .run()
-        .await
-        .map_err(|e| format!("git checkout failed: {e}"))?;
-    update_submodules(&git, dir, submodules, auth, log).await
-}
-
-/// A checkout leaves submodule directories empty (or at an old commit) until they are updated.
-async fn update_submodules(
-    git: &os::git::GitCli,
-    dir: &str,
-    enabled: bool,
-    auth: Option<&GitAuth>,
-    log: &mut DeployLog,
-) -> Result<(), String> {
-    if !enabled {
-        return Ok(());
-    }
-    let repository = Clone::clone(git).with_repository(dir);
-    let mut update = repository.submodule().update().init().recursive();
-    if let Some(auth) = auth {
-        update = update.auth(auth.clone());
-    }
-    let out = update
-        .run()
-        .await
-        .map_err(|e| format!("git submodule update failed: {e}"))?;
-    log.output(&out.stdout);
-    log.output(&out.stderr);
-    Ok(())
-}
+use host_tasks::{RolloutStage, restore_previous, start_previous, trial_name};
 
 /// What a rollout in progress has changed on the host, so an abandoned one can be undone.
 #[derive(Default)]
 pub(crate) struct Swap {
+    /// Set for a deployment, whose host tasks a later one may have to stop.
+    service_id: Option<u64>,
     stage: AtomicU8,
     host_task: Mutex<Option<(ServerExecutor, String)>>,
     /// Deploy keys written to hosts, with the executor that wrote each.
     keys: Mutex<Vec<(CommandExecutor, String)>>,
     compose: Mutex<Option<Arc<ComposeUndo>>>,
+    swarm_before: Mutex<Option<Previous>>,
 }
 
 impl Swap {
@@ -226,13 +36,41 @@ impl Swap {
     /// A trial container is running next to the live one, which is untouched.
     const TRIAL: u8 = 5;
 
+    pub(crate) fn for_service(service_id: u64) -> Self {
+        Self {
+            service_id: Some(service_id),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn service_id(&self) -> Option<u64> {
+        self.service_id
+    }
+
     pub(super) fn mark_rollout(&self, stage: RolloutStage) {
         self.set(match stage {
             RolloutStage::Idle => Self::IDLE,
             RolloutStage::Trial => Self::TRIAL,
             RolloutStage::Replacing => Self::REPLACING,
             RolloutStage::First => Self::FIRST,
+            RolloutStage::SwarmFirst => {
+                self.set_swarm_before(Previous::default());
+                Self::SWARM_FIRST
+            }
+            RolloutStage::SwarmUpdating { version, force_update } => {
+                self.set_swarm_before(Previous { version, force_update });
+                Self::SWARM_UPDATING
+            }
         });
+    }
+
+    fn set_swarm_before(&self, before: Previous) {
+        *self.swarm_before.lock().unwrap_or_else(PoisonError::into_inner) = Some(before);
+    }
+
+    /// The Swarm service as it was before a host's release task touched it, if one got that far.
+    pub(crate) fn swarm_before(&self) -> Option<Previous> {
+        *self.swarm_before.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Recorded before a task is handed to a host, which would outlive this deployment.
@@ -248,7 +86,11 @@ impl Swap {
         let Some((link, command_id)) = task else {
             return Ok(());
         };
-        bounded(rollout_task::stop(&link, &command_id, self)).await
+        bounded(rollout_task::stop(&link, &command_id, self)).await?;
+        if let Some(service) = self.service_id {
+            rollout_task::forget_host_task(service, &link).await;
+        }
+        Ok(())
     }
 
     fn set(&self, stage: u8) {
@@ -275,6 +117,11 @@ impl Swap {
     pub(super) fn keep_key(&self, executor: &CommandExecutor, path: &str) {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         keys.push((executor.clone(), path.to_string()));
+    }
+
+    /// For keys the host has already removed itself.
+    pub(super) fn forget_keys(&self) {
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Deletes this deployment's keys from their hosts, and says which could not be.

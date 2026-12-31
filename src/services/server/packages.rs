@@ -1,5 +1,6 @@
 //! What a package operation may do on a host, decided against what the host says right now.
 
+use agent_proto::message::StreamKind;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -57,7 +58,12 @@ pub async fn matches(server: &Server, query: PackageQuery) -> Result<Vec<Package
         let request = SearchPackagesRequest {
             query: query.as_str().to_string(),
         };
-        match host.typed(async |client| client.search_packages(request).await).await {
+        match host
+            .typed(StreamKind::SearchPackages, async |client| {
+                client.search_packages(request).await
+            })
+            .await
+        {
             Some(reply) => reply
                 .map(|list| list.packages)
                 .map_err(|status| status.message().to_string()),

@@ -1,10 +1,12 @@
+use laravel::auth::RequirePassword;
 use laravel::prelude::*;
 
 use crate::http::handlers::{
     account_avatars, account_sessions, active_workspaces, api_tokens, invitation_accepts, invitation_renewals,
     invitation_sessions, notification_reads, notifications, pairing_approvals, pairing_denials, pairing_statuses,
     pairing_tokens, panel_backup_runs, panel_backups, panel_swarm, settings, system_update_checks, system_updates,
-    workspace_accounts, workspace_invitations, workspace_members, workspace_photos, workspace_stars, workspaces,
+    two_factor, two_factor_confirmations, two_factor_recovery_codes, workspace_accounts, workspace_invitations,
+    workspace_members, workspace_photos, workspace_stars, workspaces,
 };
 use crate::routes::{backup_limit, new_member_limit, pairing_limit};
 
@@ -20,6 +22,13 @@ pub fn routes(route: &mut Router) {
     route.get("/audit-logs", settings::audit_logs);
     route.patch("/settings/profile", settings::update_profile);
     route.patch("/settings/password", settings::update_password);
+    route.middleware(RequirePassword::default()).group(|route| {
+        route.get("/settings/two-factor", two_factor::show);
+        route.post("/settings/two-factor", two_factor::store);
+        route.delete("/settings/two-factor", two_factor::destroy);
+        route.post("/settings/two-factor/confirm", two_factor_confirmations::store);
+        route.post("/settings/two-factor/recovery-codes", two_factor_recovery_codes::store);
+    });
     route.get("/settings/active-sessions", account_sessions::index);
     route.delete("/settings/active-sessions/{key}", account_sessions::destroy);
     route.delete("/settings/active-sessions", account_sessions::destroy_others);

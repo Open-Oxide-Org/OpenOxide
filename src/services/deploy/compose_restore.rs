@@ -2,15 +2,19 @@
 
 use std::sync::Arc;
 
-use host_tasks::{ComposeState, compose_state, ensure_dir};
+use host_tasks::{
+    ComposeDown, ComposePrevious, ComposeRevert, ComposeStage, ComposeState, RestoreInput, RevertCompose, Secret,
+    SnapshotSource, compose_state,
+};
 use os::OsCli;
 use os::docker::DockerCli;
 use os::exec::CommandExecutor;
 
-use super::execute::{compose_up, git_auth, read_remote_file, write_env_file, write_remote_file};
-use super::patches;
+use super::execute::{compose_files, compose_up, read_remote_file, repository_key};
+use super::patches::PlannedPatch;
 use super::plan::{ComposePlan, ComposeSource};
-use super::rollout::{Swap, bounded, checkout_commit};
+use super::rollout::{Swap, bounded};
+use super::rollout_task;
 use super::source::RepositoryAuth;
 use crate::jobs::deploy_log::DeployLog;
 use crate::services::server::executor::ServerExecutor;
@@ -42,6 +46,46 @@ pub(super) struct ComposeUndo {
     pub previous: Arc<Previous>,
     /// Whether containers may have been changed, and not only files.
     pub started: bool,
+}
+
+/// Records how far a one-task release got, so that one cut off is undone like any other.
+pub(super) fn track(swap: &Swap, stage: ComposeStage) {
+    let undo = match stage {
+        ComposeStage::Previous { previous } => Some(ComposeUndo {
+            previous: Arc::new(previous.into()),
+            started: false,
+        }),
+        ComposeStage::Starting => swap.compose().map(|undo| ComposeUndo {
+            previous: undo.previous.clone(),
+            started: true,
+        }),
+        ComposeStage::Settled => None,
+    };
+    swap.set_compose(undo);
+}
+
+impl From<ComposePrevious> for Previous {
+    fn from(previous: ComposePrevious) -> Self {
+        let snapshot = match previous {
+            ComposePrevious::Healthy { snapshot } => snapshot,
+            ComposePrevious::Nothing => return Self::Nothing,
+            ComposePrevious::Unknown => return Self::Unknown,
+        };
+        Self::Healthy(Snapshot {
+            env: snapshot.env.expose().to_string(),
+            // Among the files already.
+            adjacent_env: None,
+            files: snapshot
+                .files
+                .into_iter()
+                .map(|(path, content)| (path, content.expose().to_string()))
+                .collect(),
+            source: match snapshot.source {
+                SnapshotSource::Yaml { yaml } => Source::Yaml(yaml.expose().to_string()),
+                SnapshotSource::Commit { commit } => Source::Commit(commit),
+            },
+        })
+    }
 }
 
 /// What putting a checkout back needs.
@@ -81,7 +125,7 @@ pub(super) async fn snapshot(
         ComposeSource::Raw { .. } => read_remote_file(server, cli, &compose.dir, &compose.file)
             .await?
             .map(Source::Yaml),
-        ComposeSource::Git { checkout, .. } => super::execute::head_commit(cli, checkout).await.map(Source::Commit),
+        ComposeSource::Git { checkout, .. } => host_tasks::head_commit(cli, checkout).await.map(Source::Commit),
     };
     let Some(source) = source else {
         return Ok(Previous::Unknown);
@@ -114,15 +158,14 @@ pub(super) async fn snapshot(
 impl Snapshot {
     pub(super) async fn write_back(
         &self,
-        cli: &OsCli<'_>,
         compose: &ComposePlan,
         access: &Access<'_>,
         log: &mut DeployLog,
     ) -> Result<(), String> {
-        ensure_dir(cli, &compose.dir).await?;
-        write_env_file(cli, &compose.env_path, &self.env).await?;
-        match (&self.source, &compose.source) {
-            (Source::Yaml(yaml), _) => write_remote_file(cli, &compose.file, yaml).await?,
+        let input = match (&self.source, &compose.source) {
+            (Source::Yaml(yaml), _) => RestoreInput::Yaml {
+                yaml: Secret::new(yaml),
+            },
             (
                 Source::Commit(commit),
                 ComposeSource::Git {
@@ -131,28 +174,46 @@ impl Snapshot {
                     submodules,
                     ..
                 },
-            ) => {
-                let auth = match submodules {
-                    true => git_auth(cli, access.executor, access.auth, access.swap).await?,
-                    false => None,
-                };
-                patches::clear(cli, checkout, &compose.patches.owned(), log).await?;
-                checkout_commit(cli, checkout, branch, commit, *submodules, auth.as_ref(), log).await?;
-                patches::reapply(cli, checkout, &compose.previous_patches, log).await?;
-            }
-            (Source::Commit(_), ComposeSource::Raw { .. }) => {}
-        }
-        for (path, content) in self.adjacent_env.iter().chain(&self.files) {
-            write_remote_file(cli, path, content).await?;
-        }
-        Ok(())
+            ) => RestoreInput::Commit {
+                checkout: checkout.clone(),
+                branch: branch.clone(),
+                commit: commit.clone(),
+                submodules: *submodules,
+                auth: submodules
+                    .then(|| repository_key(access.executor, access.auth, access.swap))
+                    .flatten(),
+                clear: compose
+                    .patches
+                    .owned()
+                    .iter()
+                    .map(|path| path.as_str().to_string())
+                    .collect(),
+                reapply: compose.previous_patches.iter().map(PlannedPatch::to_file).collect(),
+            },
+            (Source::Commit(_), ComposeSource::Raw { .. }) => RestoreInput::Untouched,
+        };
+        let task = RevertCompose {
+            revert: ComposeRevert {
+                dir: compose.dir.clone(),
+                env_path: compose.env_path.clone(),
+                env: Secret::new(&self.env),
+                file: compose.file.clone(),
+                input,
+                files: self
+                    .adjacent_env
+                    .iter()
+                    .chain(&self.files)
+                    .map(|(path, content)| (path.clone(), Secret::new(content)))
+                    .collect(),
+            },
+        };
+        rollout_task::step(access.link, access.executor, task, access.swap, log).await
     }
 }
 
 /// Brings the previous version back after `error`, and returns the message the deployment fails with.
 pub(super) async fn restore(
     previous: &Previous,
-    cli: &OsCli<'_>,
     compose: &ComposePlan,
     access: &Access<'_>,
     error: String,
@@ -167,7 +228,7 @@ pub(super) async fn restore(
     };
     log.step("Restoring the previous compose version").await;
     let restored = async {
-        previous.write_back(cli, compose, access, log).await?;
+        previous.write_back(compose, access, log).await?;
         // Pulling again could bring back the very image that just failed.
         compose_up(access, compose, false, log).await
     }
@@ -188,32 +249,24 @@ pub(crate) async fn abandon_compose(
     let Some(undo) = access.swap.compose() else {
         return Ok(None);
     };
-    let cli = OsCli::new(access.executor);
-    let docker = cli.docker();
     bounded(async {
         match (&*undo.previous, undo.started) {
             (Previous::Healthy(previous), false) => {
-                previous.write_back(&cli, compose, access, log).await?;
+                previous.write_back(compose, access, log).await?;
                 Ok(Some(
                     "Restored the previous compose files; the containers were not touched",
                 ))
             }
             (Previous::Healthy(previous), true) => {
-                previous.write_back(&cli, compose, access, log).await?;
+                previous.write_back(compose, access, log).await?;
                 compose_up(access, compose, false, log).await?;
                 Ok(Some("Restored the previous compose version"))
             }
             (Previous::Nothing, true) => {
-                docker
-                    .compose()
-                    .down()
-                    .project(&compose.project)
-                    .file(&compose.file)
-                    .env_file(&compose.env_path)
-                    .remove_orphans()
-                    .run()
-                    .await
-                    .map_err(|e| format!("docker compose down failed: {e}"))?;
+                let down = ComposeDown {
+                    files: compose_files(compose),
+                };
+                rollout_task::step(access.link, access.executor, down, access.swap, log).await?;
                 Ok(Some("Removed the partly started containers; volumes are kept"))
             }
             (Previous::Unknown, true) => Ok(Some(

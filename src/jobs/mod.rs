@@ -8,6 +8,8 @@ pub mod agent;
 pub mod analytics;
 pub mod deploy_log;
 pub mod deploy_service;
+#[cfg(feature = "devtools")]
+pub mod dev_probe;
 pub mod install_certificate;
 pub mod panel_backup;
 pub mod probe_server_health;

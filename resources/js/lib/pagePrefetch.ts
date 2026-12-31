@@ -1,8 +1,6 @@
 import { router } from '@inertiajs/react';
 import { useEffect, useRef } from 'react';
-
-// The same chunks Inertia resolves pages from, so a warmed page is not downloaded twice.
-const pages = import.meta.glob('../pages/**/*.tsx');
+import { pageLoader } from './pages';
 
 function componentOf(data: unknown): string | undefined {
     const page = (typeof data === 'string' ? JSON.parse(data) : data) as { component?: string } | null;
@@ -18,7 +16,7 @@ export function installPageChunkPrefetch() {
         try {
             const component = componentOf(event.detail.response.data);
             // A failed load is left to the visit itself to report.
-            if (component) void pages[`../pages/${component}.tsx`]?.().catch(() => {});
+            if (component) void pageLoader(component)?.().catch(() => {});
         } catch {
             // Not a page response.
         }

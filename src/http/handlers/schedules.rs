@@ -10,7 +10,9 @@ use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::errors::ApiError;
 use crate::http::dto::schedules::{SaveSchedule, ScheduleRun, ScheduleServerOption, SetEnabled, UpdateSchedule};
 use crate::http::guards::ApiAccess;
-use crate::models::{AuditChange, Schedule, SchedulePolicy, ScheduleScope, Server, TokenScope, User, Workspace};
+use crate::models::{
+    AuditChange, Schedule, SchedulePolicy, ScheduleScope, Server, ServerPolicy, TokenScope, User, Workspace,
+};
 use crate::services::log_files;
 
 /// Script schedules of the panel host and of the user's servers; service schedules live on their
@@ -76,6 +78,7 @@ pub async fn store(
     Valid(form): Valid<SaveSchedule>,
 ) -> laravel::Result<Redirect> {
     let (scope, server) = actions::schedules::script_target(&user, form.server_id).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
     actions::schedules::create_script(&user, scope, &server, &form).await?;
 
     Ok(redirect!(index).with("status", "Schedule created."))
@@ -110,6 +113,7 @@ pub async fn update(
     let (scope, server_id) = match form.server_id.present() {
         Some(requested) => {
             let (scope, server) = actions::schedules::script_target(&user, *requested).await?;
+            user.authorize(ServerPolicy::administer, &server).await?;
             (scope, Some(server.id))
         }
         None => (schedule.scope, schedule.server_id),
@@ -199,6 +203,7 @@ pub async fn api_run(
     Params(id): Params<u64>,
 ) -> laravel::Result<(StatusCode, Json<ScheduleRun>)> {
     let schedule = find_owned(&user, id).await?;
+    user.authorize(SchedulePolicy::update, &schedule).await?;
 
     actions::schedules::queue_run(schedule.id).await?;
 

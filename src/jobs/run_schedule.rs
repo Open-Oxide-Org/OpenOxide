@@ -19,6 +19,7 @@ use crate::models::{
     ServiceKind, User,
 };
 use crate::services::deploy::swarm::task_location::{Cluster, is_running, runs_tasks, service_tasks, stack_of};
+use crate::services::host_store;
 use crate::services::live_log::LiveLog;
 use crate::services::log_files::{self, LogKind};
 use crate::services::notifications::{self, NotificationEvent};
@@ -225,9 +226,14 @@ async fn live_log(schedule: &Schedule, run_id: &str) -> laravel::Result<LiveLog>
         .filter(ScheduleRunRecord::run_id.eq(run_id) & ScheduleRunRecord::status.eq(ScheduleStatus::Running))
         .get()
         .await?;
+    let server = target_server(schedule).await?;
     let mut paths = Vec::with_capacity(records.len());
     for record in records {
-        let path = LogKind::ScheduleRun.path(record.id);
+        let claimed = match &server {
+            Some(server) => host_store::claim(server, LogKind::ScheduleRun, record.id).await,
+            None => None,
+        };
+        let path = claimed.unwrap_or_else(|| LogKind::ScheduleRun.path(record.id));
         update!(ScheduleRunRecord::query().filter(ScheduleRunRecord::id.eq(record.id)) {
             log_path: Some(path.as_str()),
         })
@@ -473,7 +479,10 @@ async fn follow_containers(
 /// Records the outcome unless the run was cancelled or a newer one has taken over the schedule.
 async fn record(job: &RunSchedule, finished: &Finished) -> laravel::Result<bool> {
     let output: String = finished.output.chars().take(MAX_OUTPUT_CHARS).collect();
-    let path = LogKind::Schedule.path(job.schedule_id);
+    let server = match Schedule::find(job.schedule_id).await? {
+        Some(schedule) => target_server(&schedule).await?,
+        None => None,
+    };
     let recorded = db::transaction(async |_| {
         let recorded = update!(Schedule::query().filter(
             Schedule::id.eq(job.schedule_id)
@@ -481,13 +490,22 @@ async fn record(job: &RunSchedule, finished: &Finished) -> laravel::Result<bool>
                 & Schedule::last_status.is_in(ScheduleStatus::ACTIVE)
         ) {
             last_status: Some(finished.status),
-            log_path: Some(path.as_str()),
             last_run_at: Some(laravel::now()),
             updated_at: laravel::now(),
         })
         .await?;
         if recorded > 0 {
-            log_files::write(&path, &output).await?;
+            let kept = Schedule::query().find_or_fail(job.schedule_id).await?.log_path;
+            // Only a log on a host is written again; a panel file may move to the host now.
+            let current = kept.as_deref().filter(|path| host_store::parse(path).is_some());
+            let path = log_files::save(server.as_ref(), LogKind::Schedule, job.schedule_id, current, &output).await?;
+            if kept.as_deref() != Some(path.as_str()) {
+                update!(Schedule::query().filter(Schedule::id.eq(job.schedule_id)) {
+                    log_path: Some(path.as_str()),
+                })
+                .await?;
+                log_files::delete(kept.as_deref()).await;
+            }
         }
         Ok(recorded)
     })

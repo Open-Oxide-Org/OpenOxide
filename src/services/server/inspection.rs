@@ -1,23 +1,21 @@
 //! Read-only looks at a server's host firewall, listening ports and pending package updates.
 //! They run typed `os` builders as shell scripts, over the agent or SSH.
 
+use agent_proto::message::StreamKind;
 use std::time::Duration;
 
+use host_tasks::RuleSet;
 use laravel::prelude::*;
 use os::OsCli;
 use os::exec::{CommandExecutor, ExecError};
-use os::firewall::{FirewallProbe, FirewalldProbe, probe};
+use os::firewall::{FirewallProbe, probe};
 use os::network::listening::{ListeningSocket, SocketProtocol, parse_sockets};
 use os::package::{PackageManager, detect_manager, is_security_suite, parse_security};
 use serde::{Deserialize, Serialize};
 
-use os::system::sshd;
-
 use crate::models::Server;
 use crate::services::firewall::guard::RequiredPort;
-use crate::services::firewall::model::{
-    Entry, FirewallModel, IncomingPolicy, Removal, RuleKind, Zone, parse_ufw_added, parse_ufw_default, parse_zone,
-};
+use crate::services::firewall::model::{FirewallModel, IncomingPolicy, Removal, RuleKind};
 use crate::services::server::executor::{Route, ServerExecutor};
 use crate::services::{firewall, server};
 
@@ -198,7 +196,7 @@ pub async fn firewall(server: &Server) -> Inspected<FirewallReport> {
 /// One call where the host can gather it all, else scripts.
 async fn inspect_firewall(server: &Server) -> Result<FirewallReport, String> {
     let transport = ServerExecutor::new(server)?;
-    let call = transport.typed(async |client| client.read_firewall().await);
+    let call = transport.typed(StreamKind::ReadFirewall, async |client| client.read_firewall().await);
     // Asked for beside the firewall rather than after it, to share the round trip.
     let (reading, holders) = tokio::join!(tokio::time::timeout(PROBE_TIMEOUT, call), async {
         match transport.route() {
@@ -368,97 +366,44 @@ async fn read_firewall_with(
 impl Snapshot {
     /// What the host's answers mean; `listening` is filled by the caller.
     fn from_probe(probe: FirewallProbe) -> Self {
-        let ufw_active = probe
-            .ufw_status
-            .as_deref()
-            .is_some_and(|status| status.contains("Status: active"));
-        let mut snapshot = Self {
-            model: FirewallModel {
-                kind: FirewallKind::None,
-                active: false,
-                zones: Vec::new(),
-            },
-            default_zone: String::new(),
-            sshd_ports: probe.sshd_config.as_deref().map_or_else(Vec::new, sshd::parse_ports),
-            rules: Vec::new(),
-            lines: Vec::new(),
-            removable: Vec::new(),
+        let RuleSet {
+            model,
+            default_zone,
+            sshd_ports,
+            both_active,
+            default_incoming,
+            ufw,
+            lines,
+            removable,
+        } = RuleSet::from_probe(probe);
+        let rules = ufw
+            .into_iter()
+            .map(|rule| {
+                let from = match &rule.comment {
+                    Some(comment) => format!("{} # {comment}", rule.from),
+                    None => rule.from,
+                };
+                FirewallRule {
+                    to: rule.to,
+                    action: rule.action.as_str().to_uppercase(),
+                    from,
+                    fingerprint: rule.spec.map(|spec| Removal::Ufw(spec).fingerprint()),
+                    protected: false,
+                }
+            })
+            .collect();
+        Self {
+            model,
+            default_zone,
+            sshd_ports,
+            rules,
+            lines,
+            removable,
             listening: Vec::new(),
-            both_active: ufw_active && probe.firewalld_active,
-            default_incoming: None,
-        };
-        if let (Some(status), Some(added)) = (&probe.ufw_status, &probe.ufw_added) {
-            read_ufw(status, added, &mut snapshot);
-        } else if let Some(firewalld) = probe.firewalld {
-            read_firewalld(firewalld, probe.firewalld_active, &mut snapshot);
-        } else if let Some(listing) = probe.iptables {
-            snapshot.model.kind = FirewallKind::Iptables;
-            snapshot.model.active = true;
-            snapshot.lines = non_empty_lines(&listing);
+            both_active,
+            default_incoming,
         }
-        snapshot
     }
-}
-
-fn read_ufw(status: &str, added: &str, snapshot: &mut Snapshot) {
-    let default = parse_ufw_default(status);
-    let mut entries = Vec::new();
-    for rule in parse_ufw_added(added) {
-        let removal = rule.spec.map(Removal::Ufw);
-        let from = match &rule.comment {
-            Some(comment) => format!("{} # {comment}", rule.from),
-            None => rule.from,
-        };
-        snapshot.rules.push(FirewallRule {
-            to: rule.to,
-            action: rule.action.as_str().to_uppercase(),
-            from,
-            fingerprint: removal.as_ref().map(Removal::fingerprint),
-            protected: false,
-        });
-        if let Some(removal) = removal {
-            snapshot
-                .removable
-                .push((String::new(), RuleKind::Port, String::new(), removal));
-        }
-        entries.push(rule.entry);
-    }
-    snapshot.model = FirewallModel {
-        kind: FirewallKind::Ufw,
-        active: status.contains("Status: active"),
-        zones: vec![Zone {
-            name: String::new(),
-            // Unknown while inactive: assume the strictest.
-            default: default.unwrap_or(IncomingPolicy::Deny),
-            entries: entries.into_iter().collect::<Vec<Entry>>(),
-            source_only: false,
-        }],
-    };
-    snapshot.default_incoming = default;
-}
-
-fn read_firewalld(probe: FirewalldProbe, running: bool, snapshot: &mut Snapshot) {
-    let default_zone = probe.default_zone;
-    let mut zones = Vec::new();
-    for (name, listing) in probe.zones {
-        let parsed = parse_zone(&name, &listing, name == default_zone);
-        snapshot.lines.extend(non_empty_lines(&listing));
-        snapshot.removable.extend(
-            parsed
-                .removable
-                .into_iter()
-                .map(|(kind, value, removal)| (name.clone(), kind, value, removal)),
-        );
-        zones.push(parsed.zone);
-    }
-
-    snapshot.default_incoming = zones.first().map(|zone: &Zone| zone.default);
-    snapshot.model = FirewallModel {
-        kind: FirewallKind::Firewalld,
-        active: running,
-        zones,
-    };
-    snapshot.default_zone = default_zone;
 }
 
 async fn inspect_updates(executor: &CommandExecutor) -> Result<UpdatesReport, ExecError> {
@@ -513,14 +458,6 @@ async fn list_upgradable(cli: &OsCli<'_>, manager: PackageManager) -> Result<Str
         }
         Err(error) => Err(error),
     }
-}
-
-fn non_empty_lines(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim_end)
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// Sockets in `ss -H -ltnu[p]` output.

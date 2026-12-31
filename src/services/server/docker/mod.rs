@@ -10,6 +10,7 @@ pub mod swarm;
 pub mod usage;
 pub mod volumes;
 
+use agent_proto::message::StreamKind;
 use std::fmt;
 use std::time::Duration;
 
@@ -126,7 +127,7 @@ pub(super) async fn read_inventory(
 ) -> Result<Inventory, DockerFailure> {
     let executor = ServerExecutor::new(server).map_err(DockerFailure::Unreachable)?;
     let request = ReadDockerRequest { kind };
-    let call = executor.typed(async |client| client.read_docker(request).await);
+    let call = executor.typed(StreamKind::ReadDocker, async |client| client.read_docker(request).await);
     match tokio::time::timeout(LIST_TIMEOUT, call)
         .await
         .map_err(|_| DockerFailure::Unreachable("The server did not answer in time.".into()))?

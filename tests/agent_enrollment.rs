@@ -170,7 +170,7 @@ async fn only_the_owner_issues_join_tokens(app: Application) -> laravel::Result<
 
 /// The real script against the real endpoints, staged under `DESTDIR` so systemd is left alone.
 #[laravel::test(app = enrolling_app)]
-async fn install_sh_enrolls_without_ssh(app: Application) -> laravel::Result<()> {
+async fn agent_install_sh_enrolls_without_ssh(app: Application) -> laravel::Result<()> {
     if std::env::consts::ARCH != "x86_64" {
         return Ok(());
     }
@@ -183,8 +183,8 @@ async fn install_sh_enrolls_without_ssh(app: Application) -> laravel::Result<()>
     let root = tempfile::tempdir()?;
 
     let installed = tokio::process::Command::new("bash")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
-        .args(["--agent", &panel])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("agent-install.sh"))
+        .arg(&panel)
         .env("OPENOXIDE_JOIN_TOKEN", &token)
         .env("DESTDIR", root.path())
         .output()

@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod capabilities;
 pub mod db_metrics;
 pub mod db_studio;
@@ -10,6 +11,7 @@ pub mod link;
 pub mod metrics;
 pub mod metrics_recorder;
 pub mod metrics_store;
+mod op_log;
 pub mod pty;
 pub mod runtime;
 pub mod server;

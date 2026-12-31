@@ -2,6 +2,7 @@
 //! panel log holds only the panel's own notes; the positions given to a page count those first
 //! and the host's file after them.
 
+use agent_proto::message::StreamKind;
 use std::time::Duration;
 
 use agent_proto::Streaming;
@@ -31,7 +32,9 @@ async fn open(link: &ServerExecutor, unit: &str, from: u64) -> Option<Streaming<
         unit: unit.to_string(),
         from,
     };
-    let call = link.typed(|client| async move { client.tail_unit_log(request).await });
+    let call = link.typed(StreamKind::TailUnitLog, |client| async move {
+        client.tail_unit_log(request).await
+    });
     tokio::time::timeout(READ_TIMEOUT, call).await.ok()??.ok()
 }
 
@@ -70,6 +73,16 @@ impl HostLog {
             server: server.clone(),
             unit: run.unit.clone(),
             notes: run.log_path.clone(),
+            shell: None,
+        }
+    }
+
+    /// A log that is all on the host, with no notes of the panel's before it.
+    pub fn whole(server: &Server, unit: &str) -> Self {
+        Self {
+            server: server.clone(),
+            unit: unit.to_string(),
+            notes: None,
             shell: None,
         }
     }
@@ -150,7 +163,7 @@ impl HostLog {
         };
         match at {
             ChunkAt::Before { before, .. } if before <= noted => {
-                Some(log_files::chunk(self.notes.as_deref(), at).await)
+                Some(log_files::panel_chunk(self.notes.as_deref(), at).await)
             }
             ChunkAt::Before { before, after } => {
                 let at = ChunkAt::Before {
@@ -165,7 +178,7 @@ impl HostLog {
                 if host.start > 0 {
                     return Some(shift(host));
                 }
-                let notes = log_files::chunk(self.notes.as_deref(), ChunkAt::Tail).await;
+                let notes = log_files::panel_chunk(self.notes.as_deref(), ChunkAt::Tail).await;
                 Some(LogChunk {
                     text: notes.text + &host.text,
                     start: notes.start,

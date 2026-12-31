@@ -3,5 +3,6 @@
 pub mod ctx;
 pub mod emit;
 pub(crate) mod error;
+pub(crate) mod handler;
 pub mod retry;
 pub(crate) mod stream;

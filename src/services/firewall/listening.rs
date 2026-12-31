@@ -1,6 +1,7 @@
 //! Who holds each listening port: the user of its process, and for a port Docker publishes, the
 //! container or Swarm service behind it. Every lookup is best effort; the ports show without it.
 
+use agent_proto::message::StreamKind;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -76,7 +77,9 @@ pub async fn resolve_owners(
 /// The listening sockets as the host reads them itself, users included.
 pub async fn typed_sockets(server: &Server) -> Option<Vec<ListeningPort>> {
     let executor = ServerExecutor::new(server).ok()?;
-    let call = executor.typed(async |client| client.list_listening_sockets().await);
+    let call = executor.typed(StreamKind::ListListeningSockets, async |client| {
+        client.list_listening_sockets().await
+    });
     let reply = tokio::time::timeout(SOCKETS_TIMEOUT, call).await.ok()??;
     match reply {
         Ok(list) => Some(list.sockets.into_iter().map(ListeningPort::from).collect()),

@@ -43,14 +43,17 @@ export function TabBar<T extends string>({
     return (
         <div
             role="tablist"
-            className={cn('relative flex w-fit gap-1 rounded-lg bg-muted', size === 'sm' ? 'p-0.5' : 'p-1')}
+            className={cn(
+                'relative flex w-fit gap-1 rounded-lg border border-border bg-card',
+                size === 'sm' ? 'p-px' : 'p-[3px]',
+            )}
         >
             {pill && (
                 <span
                     aria-hidden
                     className={cn(
-                        'pointer-events-none absolute left-0 h-7 rounded-md bg-background shadow-sm ring-1 ring-foreground/5 will-change-transform motion-reduce:transition-none',
-                        size === 'sm' ? 'top-0.5' : 'top-1',
+                        'pointer-events-none absolute left-0 h-7 rounded-md bg-muted will-change-transform motion-reduce:transition-none',
+                        size === 'sm' ? 'top-px' : 'top-[3px]',
                         animate && 'transition-[transform,width] duration-250 ease-[cubic-bezier(0.32,0.72,0,1)]',
                     )}
                     style={{ width: pill.w, transform: `translate3d(${pill.x}px,0,0)` }}
@@ -68,7 +71,7 @@ export function TabBar<T extends string>({
                     aria-selected={current === id}
                     onClick={() => onSelect(id)}
                     className={cn(
-                        'relative z-10 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors duration-200 outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+                        'relative z-10 flex h-7 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-3 text-[13px] font-medium transition-colors duration-200 outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
                         size === 'sm' && 'max-sm:px-2',
                         current === id ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
                     )}

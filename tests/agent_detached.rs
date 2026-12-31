@@ -4,13 +4,14 @@
 mod support;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use app::models::{AgentCommand, AgentCommandStatus, Server, User};
 use app::services::agent::AgentRegistry;
 use app::services::agent::commands::CommandKind;
 use app::services::server::executor::ServerExecutor;
-use host_runner::service::HostConfig;
+use host_runner::service::{HostConfig, HostService};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use support::{eventually, panel_listener, spawn_host, wait_until_live};
@@ -136,5 +137,55 @@ async fn abandoning_a_detached_command_kills_it_on_the_host(_app: Application) -
     let process = &process;
     eventually("process killed", || async move { !process.exists() }).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    Ok(())
+}
+
+fn short_reattach() -> Application {
+    app::testing::configure()
+        .with_env("AGENT_REATTACH_TIMEOUT_SECS", "1")
+        .create()
+}
+
+/// The panel gives up on a partitioned host, which is still running the command.
+#[laravel::test(app = short_reattach)]
+async fn a_command_given_up_on_is_cancelled_once_the_host_is_back(_app: Application) -> laravel::Result<()> {
+    let user = create!(User {
+        name: "Partition Owner",
+        email: "partition@example.com",
+        password: "password123",
+    })
+    .await?;
+    let server = create!(Server {
+        user_id: user.id,
+        name: "edge",
+        host: "192.0.2.11",
+        agent_token: Some("s3cret"),
+    })
+    .await?;
+    let address = panel_listener().await;
+    let service = Arc::new(HostService::new(Default::default(), shell_host()));
+    let key = support::pair(server.id).await;
+    let power = support::run_host(address.clone(), key.clone(), service.clone());
+    let server = wait_until_live(server.id).await;
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("pid");
+    let executor = ServerExecutor::new(&server).unwrap().script_executor().await.unwrap();
+    let command = format!("echo $$ > {}; sleep 30", pid_file.display());
+    let running = tokio::spawn(async move { executor.run("sh", ["-c", command.as_str()]).await });
+    let pid_file = &pid_file;
+    eventually("command started", || async move {
+        std::fs::read_to_string(pid_file).is_ok_and(|pid| pid.ends_with('\n'))
+    })
+    .await;
+    let process = Path::new("/proc").join(std::fs::read_to_string(pid_file)?.trim());
+
+    power.power_off();
+    assert!(running.await.unwrap().is_err(), "the panel gives up on the link");
+    assert!(process.exists(), "nothing could reach the host yet");
+
+    let _power = support::run_host(address, key, service);
+    let process = &process;
+    eventually("process killed", || async move { !process.exists() }).await;
     Ok(())
 }

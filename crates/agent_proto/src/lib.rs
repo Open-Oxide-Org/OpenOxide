@@ -8,6 +8,7 @@ pub mod identity;
 pub mod message;
 pub mod rpc;
 pub mod status;
+pub mod trace;
 pub mod transport;
 pub mod wire;
 

@@ -420,6 +420,10 @@ remove_agent() {
         if [ "${#docker_cmd[@]}" -gt 0 ] && "${docker_cmd[@]}" container inspect openoxide-agent >/dev/null 2>&1; then
             run "${docker_cmd[@]}" rm -f openoxide-agent || fail "could not remove the openoxide-agent container"
         fi
+        # The helper container older panels ran host tools in.
+        if [ "${#docker_cmd[@]}" -gt 0 ] && "${docker_cmd[@]}" container inspect openoxide-toolbox >/dev/null 2>&1; then
+            run "${docker_cmd[@]}" rm -f openoxide-toolbox || fail "could not remove the openoxide-toolbox container"
+        fi
     fi
     [ "$purge" = 0 ] || remove_files "${agent_data[@]}"
     remove_if_empty "$root/etc/openoxide/certs"

@@ -11,8 +11,10 @@ use agent_proto::{AgentClient, EndpointAddr, SecretKey};
 use app::models::{AgentCommand, AgentCommandStatus, AgentStatus, Server, ServerTransport, User};
 use app::services::agent::AgentRegistry;
 use app::services::agent::commands::CommandKind;
+use app::services::agent::link::is_relay_probe;
 use app::services::server::executor::{Route, ServerExecutor, route};
 use host_runner::service::{HostConfig, HostService};
+use iroh::endpoint::IncomingAddr;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use support::{Host, eventually, loopback, panel_listener, spawn_host, wait_until_live};
@@ -344,4 +346,13 @@ async fn a_token_rotated_by_another_process_cuts_the_live_link(_app: Application
     let client = &client;
     eventually("old link closed", || async move { is_closed(client).await }).await;
     Ok(())
+}
+
+#[test]
+fn only_a_relay_probe_reply_is_kept_out_of_the_warnings() {
+    let from = |address: &str| IncomingAddr::Ip(address.parse().unwrap());
+
+    assert!(is_relay_probe(&from("5.223.65.62:7842")));
+    assert!(!is_relay_probe(&from("5.223.65.62:17443")));
+    assert!(!is_relay_probe(&from("127.0.0.1:38926")));
 }

@@ -8,6 +8,7 @@ use os::docker::BuildProgress;
 use os::exec::{ArgBuilder, CommandExecutor, ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent};
 use os::lines::LineSplitter;
 use platform::utils::setup::{HostTool, RAILPACK_VERSION};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -15,7 +16,8 @@ const HEROKU_VERSION: &str = "22";
 const PAKETO_BUILDER: &str = "paketobuildpacks/builder-jammy-full";
 const SPA_NGINX: &str = include_str!("utils/builder/application/assets/spa.nginx.conf");
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BuildStrategy {
     /// Paths are relative to the source directory; empty means `Dockerfile` and `.`.
     Dockerfile {
@@ -38,7 +40,7 @@ pub enum BuildStrategy {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Build {
     pub source_dir: String,
     pub image: String,

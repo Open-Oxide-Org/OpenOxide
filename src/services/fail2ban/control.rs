@@ -4,12 +4,10 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use host_tasks::{BanAddress, SetFail2banRunning, UnbanAddress, WhitelistAddresses, WhitelistOutcome};
+use host_tasks::{BanOutcome, WhitelistOutcome, fail2ban_jail_names, fail2ban_state};
 use ipnet::IpNet;
-use os::OsCli;
 use os::exec::{CommandExecutor, ExecError};
 use os::fail2ban::JailName;
-use os::system::sshd;
 
 pub use host_tasks::parse_ban_target as parse_target;
 
@@ -18,9 +16,13 @@ use crate::models::Server;
 use crate::services::fail2ban::guard::{self, Protected, Refusal, Warning};
 use crate::services::fail2ban::inspect::{self, ServiceState};
 use crate::services::server::executor::ServerExecutor;
-use crate::services::server::{inspection, snapshot, tasks};
+use crate::services::server::host::Host;
+use crate::services::server::tasks::HostCallError;
+use crate::services::server::{inspection, snapshot};
 
 const LEASE_SECONDS: i64 = 180;
+const NOT_INSTALLED: &str = "Fail2Ban is not installed on this server.";
+
 #[derive(Clone, Debug)]
 pub enum Operation {
     Ban {
@@ -118,93 +120,96 @@ fn unavailable(error: ExecError) -> Refused {
 async fn run(server: &Server, operation: Operation) -> Result<Applied, Refused> {
     let link = ServerExecutor::new(server).map_err(Refused::Unavailable)?;
     let executor = inspect::executor(server).await.map_err(Refused::Unavailable)?;
-    let state = inspect::service_state(&executor).await.map_err(unavailable)?;
-    if state == ServiceState::Missing {
-        return Err(Refused::Unavailable("Fail2Ban is not installed on this server.".into()));
-    }
-
-    if let Operation::SetRunning(running) = operation {
-        let detail = format!("fail2ban {}", if running { "started" } else { "stopped" });
-        let task = SetFail2banRunning { running };
-        return Ok(Applied::new(
-            detail,
-            tasks::run_over(Some(&link), &executor, task).await,
-        ));
-    }
-    if state != ServiceState::Running {
-        return Err(Refused::NotRunning);
-    }
-    let jails = inspect::jail_names(&executor).await.map_err(unavailable)?;
-    let known = |jail: &JailName| match jails.contains(jail) {
-        true => Ok(()),
-        false => Err(Refused::UnknownJail(jail.clone())),
-    };
-
-    match operation {
+    // A ban or unban takes its checks with it, so that a linked host answers once.
+    let operation = match operation {
         Operation::Ban {
             jail,
             ip,
             admin,
             acknowledged,
         } => {
-            known(&jail)?;
-            let protected = protected(server, &executor, admin).await.map_err(unavailable)?;
-            match guard::check(ip, &protected) {
-                Err(refusal) => return Err(Refused::Guard(ip, refusal)),
-                Ok(Some(warning)) if !acknowledged => return Err(Refused::Unconfirmed(ip, warning)),
-                Ok(_) => {}
-            }
+            let protected = protected(server, admin).await.map_err(unavailable)?;
             let detail = format!("{ip} in {jail}");
-            let task = BanAddress {
-                jail: jail.to_string(),
-                ip,
-            };
-            Ok(Applied::new(
-                detail,
-                tasks::run_over(Some(&link), &executor, task).await,
-            ))
+            let outcome = Host::over(Some(&link), &executor)
+                .fail2ban()
+                .guarded_ban(
+                    jail.to_string(),
+                    ip,
+                    protected,
+                    u16::try_from(server.port).ok(),
+                    acknowledged,
+                )
+                .await;
+            return settle(jail, ip, detail, outcome);
         }
         Operation::Unban { jail, target } => {
-            known(&jail)?;
             // A single address reads as one, not as a `/32`.
             let text = match target.prefix_len() == target.max_prefix_len() {
                 true => target.addr().to_string(),
                 false => target.to_string(),
             };
             let detail = format!("{text} in {jail}");
-            let task = UnbanAddress {
-                jail: jail.to_string(),
-                target,
-            };
-            Ok(Applied::new(
-                detail,
-                tasks::run_over(Some(&link), &executor, task).await,
-            ))
+            let outcome = Host::over(Some(&link), &executor)
+                .fail2ban()
+                .guarded_unban(jail.to_string(), target)
+                .await;
+            return settle(jail, target.addr(), detail, outcome);
         }
-        Operation::WhitelistPanel => whitelist(&link, &executor, jails).await,
-        Operation::SetRunning(_) => unreachable!("handled before the jails are read"),
+        operation => operation,
+    };
+
+    let state = fail2ban_state(&executor).await.map_err(unavailable)?;
+    if state == ServiceState::Missing {
+        return Err(Refused::Unavailable(NOT_INSTALLED.into()));
+    }
+    if let Operation::SetRunning(running) = operation {
+        let detail = format!("fail2ban {}", if running { "started" } else { "stopped" });
+        return Ok(Applied::new(
+            detail,
+            Host::over(Some(&link), &executor)
+                .fail2ban()
+                .set_running(running)
+                .await
+                .map_err(String::from),
+        ));
+    }
+    if state != ServiceState::Running {
+        return Err(Refused::NotRunning);
+    }
+    let jails = fail2ban_jail_names(&executor).await.map_err(unavailable)?;
+    whitelist(&link, &executor, jails).await
+}
+
+/// What a checked change came back as, for the address it was about.
+fn settle(
+    jail: JailName,
+    ip: IpAddr,
+    detail: String,
+    outcome: Result<BanOutcome, HostCallError>,
+) -> Result<Applied, Refused> {
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        // The task failing is its checks failing: the change itself is reported in the outcome.
+        Err(HostCallError::Failed(reason) | HostCallError::Unreachable(reason)) => {
+            return Err(Refused::Unavailable(reason));
+        }
+        // The host may have been told, so it is recorded.
+        Err(error) => return Ok(Applied::new(detail, Err(error.to_string()))),
+    };
+    match outcome {
+        BanOutcome::Missing => Err(Refused::Unavailable(NOT_INSTALLED.into())),
+        BanOutcome::NotRunning => Err(Refused::NotRunning),
+        BanOutcome::UnknownJail => Err(Refused::UnknownJail(jail)),
+        BanOutcome::Refused { refusal } => Err(Refused::Guard(ip, refusal)),
+        BanOutcome::Unconfirmed { warning } => Err(Refused::Unconfirmed(ip, warning)),
+        BanOutcome::Applied { message, error } => Ok(Applied::new(detail, error.map_or(Ok(message), Err))),
     }
 }
 
-async fn protected(server: &Server, executor: &CommandExecutor, admin: Option<IpAddr>) -> Result<Protected, ExecError> {
-    let cli = OsCli::new(executor);
-    let mut own = guard::parse_interface_addresses(&cli.network().addresses().run().await?.stdout);
-    own.extend(inspect::resolve(&server.host).await);
+/// What the panel knows must not be banned; the host adds its own addresses and SSH sessions.
+async fn protected(server: &Server, admin: Option<IpAddr>) -> Result<Protected, ExecError> {
+    let mut own = inspect::resolve(&server.host).await;
     own.extend(server.public_ip.as_deref().and_then(guard::parse_ip));
-
-    let mut ssh_ports = match cli.system().sshd_config().run().await {
-        Ok(output) => sshd::parse_ports(&output.stdout),
-        Err(_) => Vec::new(),
-    };
-    ssh_ports.extend(u16::try_from(server.port).ok());
-    ssh_ports.sort_unstable();
-    ssh_ports.dedup();
-    let mut ssh_clients = Vec::new();
-    for port in ssh_ports {
-        ssh_clients.extend(guard::parse_peers(
-            &cli.network().established_tcp(port).run().await?.stdout,
-        ));
-    }
 
     let peers = server
         .accessible_peers()
@@ -226,7 +231,7 @@ async fn protected(server: &Server, executor: &CommandExecutor, admin: Option<Ip
         server: own,
         admin,
         known_servers,
-        ssh_clients,
+        ssh_clients: Vec::new(),
     })
 }
 
@@ -245,11 +250,12 @@ async fn whitelist(
     }
     let addresses = panel.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     let detail = format!("panel {addresses}");
-    let task = WhitelistAddresses {
-        jails: jails.iter().map(ToString::to_string).collect(),
-        addresses: panel,
-    };
-    let error = match tasks::run_over(Some(link), executor, task).await {
+    let error = match Host::over(Some(link), executor)
+        .fail2ban()
+        .whitelist(jails.iter().map(ToString::to_string).collect(), panel)
+        .await
+        .map_err(String::from)
+    {
         Ok(WhitelistOutcome::BadConfig { reason }) => return Err(Refused::BadConfig(reason)),
         Ok(WhitelistOutcome::Unavailable { reason }) => return Err(Refused::Unavailable(reason)),
         Ok(WhitelistOutcome::Applied { error }) => error,

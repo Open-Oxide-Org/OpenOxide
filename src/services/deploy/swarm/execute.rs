@@ -6,30 +6,34 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use os::OsCli;
-use os::docker::core::types::{NodeAvailability, ResolveImage};
-use os::docker::error::is_already_exists;
-use os::exec::{CommandExecutor, ExecError};
-use os::file::FileMode;
-use serde_json::Value;
+use os::docker::DockerCli;
+use os::docker::core::types::NodeAvailability;
+use os::exec::CommandExecutor;
 use sha2::{Digest, Sha256};
 
-use super::super::query_insights::enable_swarm_statements;
+use super::converge::update_timeout_ms;
 use super::distribute::{self, Distribution};
 use super::render::{Mount, RenderInput, RenderOverrides, SecretRef, render_with};
-use super::rollout;
+use super::rollout::{self, Previous};
 use super::settings::{Constraint, ConstraintKey, Context, ModeKind, SwarmSettings, TargetNode};
 use crate::jobs::deploy_log::DeployLog;
 use crate::models::{Server, Service};
+use crate::services::agent::types::{SWARM_INTERNAL_NETWORK, SWARM_NETWORK};
 use crate::services::deploy::engine::with_postgres_data;
-use crate::services::deploy::execute::{detect_runtime_in, docker_login, fetch_and_build, head_commit, pull_image};
+use crate::services::deploy::execute::{detect_runtime_in, docker_login, fetch_and_build, pull_image};
 use crate::services::deploy::plan::{ContainerPlan, DeployPlan, Released, SwarmPlan, SwarmRecord, container_name};
 use crate::services::deploy::registry::RegistryLogin;
-use crate::services::deploy::remove_stack_objects;
 use crate::services::deploy::rollout::Swap;
+use crate::services::deploy::rollout_task;
 use crate::services::deploy::source::RepositoryAuth;
 use crate::services::server::executor::ServerExecutor;
 use crate::services::swarm::{self, NodeState, PlacementTarget, SwarmNode, SwarmStatus};
-use host_tasks::{DeployError, ensure_dir, retry};
+use host_tasks::head_commit;
+use host_tasks::{
+    DeployError, DeploySwarmService, EnableSwarmStatements, EnsureOverlays, Overlay, PrepareBinds, PrepareDirectories,
+    PruneStackObjects, PushImage, ReleaseSwarmService, Secret, StackSecret, SwarmStack, SwarmWait, require_member,
+    retry, running_image,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -96,24 +100,14 @@ impl Ready {
     }
 }
 
-/// Refuses a server whose Docker is in no cluster. Creating one here would start a second, one-node
-/// cluster beside the one the panel recorded.
+/// Whether the panel has the server in a cluster.
+pub(crate) fn in_cluster(server: &Server) -> bool {
+    server.swarm_role.is_some() || server.swarm_cluster_id.is_some() || server.swarm_node_id.is_some()
+}
+
+/// [`require_member`] for a server the panel knows.
 pub(crate) fn ensure_member(server: &Server, status: &SwarmStatus) -> Result<(), String> {
-    if status.active {
-        return Ok(());
-    }
-    let name = &server.name;
-    let recorded = server.swarm_role.is_some() || server.swarm_cluster_id.is_some() || server.swarm_node_id.is_some();
-    Err(if recorded {
-        format!(
-            "{name} dropped out of its cluster: Docker reports Swarm as {}. Nothing was changed. Join it to the cluster again from the Swarm page, then redeploy.",
-            status.state
-        )
-    } else {
-        format!(
-            "{name} is not in a Swarm. Create or join a cluster from the Swarm page, or run this service standalone."
-        )
-    })
+    require_member(&server.name, in_cluster(server), status.active, &status.state)
 }
 
 /// Why `server` itself no longer answers as a manager, when it left its cluster.
@@ -432,36 +426,40 @@ fn secrets_of<'a>(stack: &str, env: &'a BTreeMap<String, String>) -> Vec<(Secret
 
 /// `stack deploy` reads the credentials on the manager and hands them to every node, while a build
 /// is pushed from the target, so both sign in.
-async fn sign_in(registry: &RegistryLogin, hosts: [Option<&Host>; 2], log: &mut DeployLog) -> Result<(), String> {
+async fn sign_in(
+    registry: &RegistryLogin,
+    hosts: [Option<&Host>; 2],
+    swap: &Swap,
+    log: &mut DeployLog,
+) -> Result<(), String> {
     for host in hosts.into_iter().flatten() {
         let name = &host.server.name;
         log.step(format!("Signing in to registry {} on {name}", registry.host))
             .await;
-        docker_login(registry, &host.commands)
+        docker_login(registry, &host.link, &host.commands, swap, log)
             .await
             .map_err(|error| format!("{name}: {error}"))?;
     }
     Ok(())
 }
 
-/// Swarm refuses a bind mount whose source is missing, where `docker run` would create it.
-async fn prepare_binds(cli: &OsCli<'_>, plan: &SwarmPlan, name: &str, log: &mut DeployLog) {
-    for mount in &plan.mounts {
-        let Mount::Bind { source, .. } = mount else {
-            continue;
-        };
-        match cli.file_api().file(source.as_str()).exists().run().await {
-            Ok(out) if !out.status.success() => {}
-            Err(ExecError::CommandFailed { .. }) => {}
-            _ => continue,
-        }
-        log.step(format!("Creating the missing bind source {source} on {name}"))
-            .await;
-        if let Err(error) = ensure_dir(cli, source).await {
-            log.step(format!("Warning: {source} could not be created on {name}: {error}"))
-                .await;
-        }
+async fn prepare_binds(host: &Host, plan: &SwarmPlan, swap: &Swap, log: &mut DeployLog) -> Result<(), String> {
+    let sources: Vec<String> = plan
+        .mounts
+        .iter()
+        .filter_map(|mount| match mount {
+            Mount::Bind { source, .. } => Some(source.clone()),
+            _ => None,
+        })
+        .collect();
+    if sources.is_empty() {
+        return Ok(());
     }
+    let task = PrepareBinds {
+        sources,
+        server: host.server.name.clone(),
+    };
+    rollout_task::step(&host.link, &host.commands, task, swap, log).await
 }
 
 fn container_of(plan: &DeployPlan) -> Result<(&ContainerPlan, &SwarmPlan), String> {
@@ -475,76 +473,40 @@ fn errors(errors: Vec<super::settings::SettingsError>) -> String {
     format!("The Swarm settings are not valid: {}", lines.join("; "))
 }
 
-async fn write_stack_file(cli: &OsCli<'_>, path: &str, yaml: &str) -> Result<(), String> {
-    if let Some((dir, _)) = path.rsplit_once('/') {
-        ensure_dir(cli, dir).await?;
-    }
-    cli.file_api()
-        .file(path)
-        .write_stdin()
-        .mode(FileMode::OwnerReadWrite)
-        .execute(yaml.to_owned())
-        .await
-        .map_err(|e| format!("writing the stack file failed: {e}"))?;
-    Ok(())
-}
-
-async fn create_configs(docker: &os::docker::DockerCli, swarm: &SwarmPlan, log: &mut DeployLog) -> Result<(), String> {
-    for (name, content) in &swarm.configs {
-        match docker
-            .configs()
-            .create(name)
-            .label("openoxide.service_id", swarm.stack.trim_start_matches("openoxide-svc-"))
-            .from_string(content)
-            .run()
-            .await
-        {
-            Ok(_) => log.step(format!("Created Docker config {name}")).await,
-            // Names carry a hash of the content, so an existing one already holds these bytes.
-            Err(error) if is_already_exists(&error) => {}
-            Err(error) => return Err(format!("docker config create failed: {error}")),
-        }
-    }
-    Ok(())
-}
-
-async fn create_secrets(
-    docker: &os::docker::DockerCli,
-    swarm: &SwarmPlan,
+/// The rendered stack with what it refers to, as the manager is told to deploy it.
+fn swarm_stack(
+    plan: &SwarmPlan,
     env: &BTreeMap<String, String>,
-    log: &mut DeployLog,
-) -> Result<(), String> {
-    for (secret, value) in secrets_of(&swarm.stack, env) {
-        match docker
-            .secrets()
-            .create(&secret.docker_name)
-            .label("openoxide.service_id", swarm.stack.trim_start_matches("openoxide-svc-"))
-            .from_string(value)
-            .run()
-            .await
-        {
-            Ok(_) => {
-                log.step(format!(
-                    "Created Docker secret {} for {}",
-                    secret.docker_name, secret.name
-                ))
-                .await;
-            }
-            Err(error) if is_already_exists(&error) => {}
-            Err(error) => return Err(format!("docker secret create for {} failed: {error}", secret.name)),
-        }
+    yaml: String,
+    local_image: bool,
+    manager: &Server,
+) -> SwarmStack {
+    SwarmStack {
+        stack: plan.stack.clone(),
+        file: plan.stack_file.clone(),
+        yaml: Secret::new(yaml),
+        service_id: plan.stack.trim_start_matches("openoxide-svc-").to_string(),
+        configs: plan
+            .configs
+            .iter()
+            .map(|(name, content)| (name.clone(), Secret::new(content)))
+            .collect(),
+        secrets: secrets_of(&plan.stack, env)
+            .into_iter()
+            .map(|(secret, value)| StackSecret {
+                docker_name: secret.docker_name,
+                variable: secret.name,
+                value: Secret::new(value),
+            })
+            .collect(),
+        local_image,
+        manager: manager.name.clone(),
     }
-    Ok(())
 }
 
-/// Only once the new tasks run, as the old ones use the previous files and secrets until then.
-async fn remove_stale_objects(
-    docker: &os::docker::DockerCli,
-    swarm: &SwarmPlan,
-    env: &BTreeMap<String, String>,
-    log: &mut DeployLog,
-) {
-    let keep: Vec<String> = swarm
+/// The configs and secrets the release names.
+fn kept_objects(swarm: &SwarmPlan, env: &BTreeMap<String, String>) -> Vec<String> {
+    swarm
         .configs
         .iter()
         .map(|(name, _)| name.clone())
@@ -553,19 +515,26 @@ async fn remove_stale_objects(
                 .into_iter()
                 .map(|(secret, _)| secret.docker_name),
         )
-        .collect();
-    if let Err(error) = remove_stack_objects(docker, &swarm.stack, &keep).await {
+        .collect()
+}
+
+/// Only once the new tasks run, as the old ones use the previous files and secrets until then.
+async fn remove_stale_objects(
+    host: &Host,
+    swarm: &SwarmPlan,
+    env: &BTreeMap<String, String>,
+    swap: &Swap,
+    log: &mut DeployLog,
+) {
+    let keep = kept_objects(swarm, env);
+    let task = PruneStackObjects {
+        stack: swarm.stack.clone(),
+        keep,
+    };
+    if let Err(error) = rollout_task::step(&host.link, &host.commands, task, swap, log).await {
         log.step(format!("Warning: old configs or secrets were left behind: {error}"))
             .await;
     }
-}
-
-/// The image the tasks run: `repo:tag@sha256:...` as the manager resolved it.
-fn running_image(inspect: &Value) -> Option<String> {
-    inspect
-        .pointer("/Spec/TaskTemplate/ContainerSpec/Image")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
 }
 
 fn digest_of(image: &str) -> Option<String> {
@@ -585,6 +554,188 @@ fn redacted(input: &RenderInput, settings: &SwarmSettings, overrides: &RenderOve
         .map(|rendered| rendered.yaml)
 }
 
+/// What the cluster runs once a release has converged.
+struct Live {
+    previous_version: u64,
+    state: String,
+    /// The image the tasks run.
+    image: Option<String>,
+}
+
+/// Everything releasing a rendered stack on the manager works with.
+struct Release<'a> {
+    control: &'a Host,
+    /// Where the database's task may run, when query statistics are to be enabled.
+    statistics_host: Option<&'a Host>,
+    swarm: &'a SwarmPlan,
+    env: &'a BTreeMap<String, String>,
+    settings: &'a SwarmSettings,
+    swap: &'a Swap,
+}
+
+impl Release<'_> {
+    fn keep(&self) -> Vec<String> {
+        kept_objects(self.swarm, self.env)
+    }
+
+    fn statistics_env(&self) -> BTreeMap<String, Secret> {
+        self.env
+            .iter()
+            .map(|(key, value)| (key.clone(), Secret::new(value)))
+            .collect()
+    }
+
+    /// The whole release in one call to the manager. `None` when its host cannot take it, with
+    /// nothing started.
+    async fn in_one_task(&self, stack: &SwarmStack, log: &mut DeployLog) -> Result<Option<Live>, String> {
+        let Release {
+            control,
+            statistics_host,
+            swarm,
+            settings,
+            swap,
+            ..
+        } = *self;
+        let kind = settings.mode_kind();
+        let here = statistics_host.filter(|host| host.server.id == control.server.id);
+        let task = ReleaseSwarmService {
+            stack: stack.clone(),
+            service: swarm.service.clone(),
+            wait: SwarmWait {
+                timeout_ms: update_timeout_ms(
+                    settings.update_config.as_ref(),
+                    settings.rollback_config.as_ref(),
+                    swarm.replicas,
+                ),
+                replicas: swarm.replicas,
+                job: kind.is_job(),
+                completions: (kind == ModeKind::ReplicatedJob).then(|| settings.job_completions()),
+            },
+            keep: self.keep(),
+            statistics: here.map(|_| self.statistics_env()),
+        };
+        let report = rollout_task::on_linked_host(&control.link, task, swap, log).await;
+        let Some(report) = report? else {
+            return Ok(None);
+        };
+        swap.mark(0);
+        if here.is_none() {
+            self.enable_statements(log).await?;
+        }
+        Ok(Some(Live {
+            previous_version: report.previous_version,
+            state: report.state,
+            image: report.image,
+        }))
+    }
+
+    /// The same release, a step at a time.
+    async fn by_steps(&self, stack: SwarmStack, log: &mut DeployLog) -> Result<Live, String> {
+        let mut docker = OsCli::new(&self.control.commands).docker();
+        let before = rollout::previous(&docker, &self.swarm.service).await?;
+        self.swap.mark(if before.is_new() {
+            Swap::SWARM_FIRST
+        } else {
+            Swap::SWARM_UPDATING
+        });
+        rollout_task::step(
+            &self.control.link,
+            &self.control.commands,
+            DeploySwarmService { stack },
+            self.swap,
+            log,
+        )
+        .await?;
+        self.settle(&mut docker, before, log).await
+    }
+
+    /// A release task that failed because its manager is gone says nothing about the rollout, which
+    /// the cluster carries on with: another manager is asked how it went. Nothing is deployed again.
+    async fn watch_elsewhere(&self, error: String, log: &mut DeployLog) -> Result<Live, String> {
+        // `None` when the task never reached the deploy, so there is nothing to watch.
+        let before = self.swap.swarm_before();
+        let elsewhere = match before {
+            Some(_) => swarm::control(&self.control.server)
+                .await
+                .ok()
+                .filter(|(next, _)| next.id != self.control.server.id),
+            None => None,
+        };
+        if let Err(stop) = self.swap.stop_host_task().await {
+            log.step(format!("Could not stop the task on the host: {stop}")).await;
+        }
+        let (Some(before), Some((next, mut docker))) = (before, elsewhere) else {
+            return Err(error);
+        };
+        log.step(format!("{error}\nWatching the rollout through {}", next.name))
+            .await;
+        self.settle(&mut docker, before, log).await
+    }
+
+    /// Waits for the deployed stack, then clears what the old one used and reads what runs.
+    async fn settle(&self, docker: &mut DockerCli, before: Previous, log: &mut DeployLog) -> Result<Live, String> {
+        let Release {
+            control,
+            swarm,
+            env,
+            settings,
+            swap,
+            ..
+        } = *self;
+        let converged = rollout::wait(
+            &control.server,
+            docker,
+            &swarm.service,
+            settings,
+            swarm.replicas,
+            before,
+            log,
+        )
+        .await?;
+        swap.mark(0);
+        remove_stale_objects(control, swarm, env, swap, log).await;
+        log.step(format!(
+            "Swarm service {} converged ({})",
+            swarm.service, converged.state
+        ))
+        .await;
+        if let Ok(tasks) = rollout::tasks(docker, &swarm.service).await {
+            let nodes: BTreeSet<String> = tasks
+                .into_iter()
+                .filter(|task| task.desired_state.eq_ignore_ascii_case("running") && !task.node.is_empty())
+                .map(|task| task.node)
+                .collect();
+            if !nodes.is_empty() {
+                log.step(format!(
+                    "Running on {}",
+                    nodes.into_iter().collect::<Vec<_>>().join(", ")
+                ))
+                .await;
+            }
+        }
+        self.enable_statements(log).await?;
+        let inspect = retry::transient(|| async { docker.services().inspect_raw(&swarm.service).await })
+            .await
+            .map_err(DeployError::ServiceInspect)?;
+        Ok(Live {
+            previous_version: before.version,
+            state: converged.state,
+            image: running_image(&inspect),
+        })
+    }
+
+    async fn enable_statements(&self, log: &mut DeployLog) -> Result<(), String> {
+        let Some(host) = self.statistics_host else {
+            return Ok(());
+        };
+        let task = EnableSwarmStatements {
+            service: self.swarm.service.clone(),
+            env: self.statistics_env(),
+        };
+        rollout_task::step(&host.link, &host.commands, task, self.swap, log).await
+    }
+}
+
 /// Deploys the plan as a stack of one Swarm service and returns what was released.
 pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Result<Released, String> {
     let (plan, swap) = (deploy.plan, deploy.swap);
@@ -595,15 +746,25 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
     let control = deploy.control;
     let target = ready.target.as_ref().unwrap_or(control);
     let target_name = &target.server.name;
-    let cli = OsCli::new(&control.commands);
-    let mut docker = cli.docker();
     let target_cli = OsCli::new(&target.commands);
     let target_docker = target_cli.docker();
 
     if let Some(registry) = deploy.registry {
-        sign_in(registry, [ready.target.as_ref(), Some(control)], log).await?;
+        sign_in(registry, [ready.target.as_ref(), Some(control)], swap, log).await?;
     }
-    swarm::ensure_overlay_networks(&docker).await?;
+    let overlays = EnsureOverlays {
+        overlays: vec![
+            Overlay {
+                name: SWARM_NETWORK.to_string(),
+                attachable: true,
+            },
+            Overlay {
+                name: SWARM_INTERNAL_NETWORK.to_string(),
+                attachable: false,
+            },
+        ],
+    };
+    rollout_task::step(&control.link, &control.commands, overlays, swap, log).await?;
 
     let mut image = container.image.clone();
     let mut digest = None;
@@ -614,42 +775,41 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
     match plan {
         DeployPlan::App { .. } => {
             log.step(format!("Building on {target_name}")).await;
-            fetch_and_build(
-                plan,
-                &target_cli,
-                &target.commands,
-                deploy.auth,
-                &target.link,
-                swap,
-                log,
-            )
-            .await?;
+            fetch_and_build(plan, &target.link, &target.commands, deploy.auth, swap, log).await?;
         }
         DeployPlan::Image { .. } => {
             // Pulled here too so a bad reference shows in the log before the stack is touched.
-            pull_image(&target.commands, &image, log).await?;
+            pull_image(&target.link, &target.commands, &image, swap, log).await?;
         }
         DeployPlan::Database { data_dir, .. } if data_is_here => {
             log.step(format!("Preparing data directory {data_dir} on {target_name}"))
                 .await;
-            ensure_dir(&target_cli, data_dir).await?;
+            let task = PrepareDirectories {
+                dirs: vec![data_dir.clone()],
+            };
+            rollout_task::step(&target.link, &target.commands, task, swap, log).await?;
         }
         _ => {}
     }
     let located;
     let (container, swarm_plan) = if let DeployPlan::Database { postgres: true, .. } = plan {
         // Pulled to read where this image keeps its data; every node gets the same image.
-        pull_image(&target.commands, &image, log).await?;
+        pull_image(&target.link, &target.commands, &image, swap, log).await?;
         located = with_postgres_data(&target_docker, container).await?;
         (&located, located.swarm.as_ref().unwrap_or(swarm_plan))
     } else {
         (container, swarm_plan)
     };
     if data_is_here {
-        prepare_binds(&target_cli, swarm_plan, target_name, log).await;
+        prepare_binds(target, swarm_plan, swap, log).await?;
     }
     if let Distribution::Push { target } = &ready.distribution {
-        digest = Some(distribute::push(&target_docker, &image, target, log).await?);
+        let task = PushImage {
+            local: image.clone(),
+            target: target.clone(),
+        };
+        let host = ready.target.as_ref().unwrap_or(control);
+        digest = Some(rollout_task::step(&host.link, &host.commands, task, swap, log).await?);
         image.clone_from(target);
     }
 
@@ -679,91 +839,37 @@ pub(crate) async fn deploy(deploy: &SwarmDeploy<'_>, log: &mut DeployLog) -> Res
         log.step(format!("Warning: {warning}")).await;
     }
 
-    log.step(format!(
-        "Writing the stack file {} on {}",
-        swarm_plan.stack_file, control.server.name
-    ))
-    .await;
-    write_stack_file(&cli, &swarm_plan.stack_file, &rendered.yaml).await?;
-    create_configs(&docker, swarm_plan, log).await?;
-    create_secrets(&docker, swarm_plan, &container.env, log).await?;
-
-    let before = rollout::previous(&docker, &swarm_plan.service).await?;
-    swap.mark(if before.is_new() {
-        Swap::SWARM_FIRST
-    } else {
-        Swap::SWARM_UPDATING
-    });
-    log.step(format!(
-        "Running docker stack deploy {} on {}",
-        swarm_plan.stack, control.server.name
-    ))
-    .await;
-    let mut stack = docker
-        .stacks()
-        .deploy(&swarm_plan.stack)
-        .compose_file(&swarm_plan.stack_file)
-        .prune()
-        .with_registry_auth();
-    if ready.distribution == Distribution::PinToBuildNode {
-        // No registry knows this image, so asking one for its digest can only fail or mislead.
-        stack = stack.resolve_image(ResolveImage::Never);
-    }
-    let out = stack
-        .run()
-        .await
-        .map_err(|e| format!("docker stack deploy failed: {e}"))?;
-    log.output(&out.stdout);
-    log.output(&out.stderr);
-
-    let converged = rollout::wait(
+    let stack = swarm_stack(
+        swarm_plan,
+        &container.env,
+        rendered.yaml,
+        // No registry knows this image.
+        ready.distribution == Distribution::PinToBuildNode,
         &control.server,
-        &mut docker,
-        &swarm_plan.service,
+    );
+    let release = Release {
+        control,
+        statistics_host: matches!(plan, DeployPlan::Database { postgres: true, .. })
+            .then(|| ready.target.as_ref().unwrap_or(control)),
+        swarm: swarm_plan,
+        env: &container.env,
         settings,
-        swarm_plan.replicas,
-        before,
-        log,
-    )
-    .await?;
-    swap.mark(0);
-    remove_stale_objects(&docker, swarm_plan, &container.env, log).await;
-    log.step(format!(
-        "Swarm service {} converged ({})",
-        swarm_plan.service, converged.state
-    ))
-    .await;
-    if let Ok(tasks) = rollout::tasks(&docker, &swarm_plan.service).await {
-        let nodes: BTreeSet<String> = tasks
-            .into_iter()
-            .filter(|task| task.desired_state.eq_ignore_ascii_case("running") && !task.node.is_empty())
-            .map(|task| task.node)
-            .collect();
-        if !nodes.is_empty() {
-            log.step(format!(
-                "Running on {}",
-                nodes.into_iter().collect::<Vec<_>>().join(", ")
-            ))
-            .await;
-        }
-    }
-
-    if let DeployPlan::Database { postgres: true, .. } = plan {
-        enable_swarm_statements(&target_docker, &swarm_plan.service, &container.env, log).await;
-    }
-
-    let inspect = retry::transient(|| async { docker.services().inspect_raw(&swarm_plan.service).await })
-        .await
-        .map_err(DeployError::ServiceInspect)?;
-    let running = running_image(&inspect);
+        swap,
+    };
+    let live = match release.in_one_task(&stack, log).await {
+        Ok(Some(live)) => live,
+        Ok(None) => release.by_steps(stack, log).await?,
+        Err(error) => release.watch_elsewhere(error, log).await?,
+    };
+    let running = live.image;
     let image_digest = digest.clone().or_else(|| running.as_deref().and_then(digest_of));
 
     let mut released = Released {
         image_ref: Some(running.clone().unwrap_or_else(|| image.clone())),
         compose_snapshot: redacted(&input, &placed, &overrides),
         swarm: Some(SwarmRecord {
-            service_version: before.version,
-            update_state: converged.state,
+            service_version: live.previous_version,
+            update_state: live.state,
             image_digest,
             pinned_node: data_node.as_ref().map(|(hostname, ..)| hostname.clone()),
             pinned_node_id: data_node.as_ref().map(|(_, id, _)| id.clone()),

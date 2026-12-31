@@ -1,8 +1,8 @@
-//! Installs the [`HostTool`]s a managed host lacks, for hosts that were set up when a toolbox
-//! container supplied them.
+//! Installs the [`HostTool`]s a managed host lacks and removes what older releases left on it.
 
 use std::time::Duration;
 
+use os::OsCli;
 use os::exec::CommandExecutor;
 use platform::utils::setup::HostTool;
 
@@ -11,6 +11,8 @@ use crate::models::Server;
 use crate::services::server::executor::ServerExecutor;
 
 const PER_TOOL: Duration = Duration::from_secs(120);
+/// The helper container panels before 0.2 ran host tools in.
+pub const TOOLBOX_CONTAINER: &str = "openoxide-toolbox";
 
 /// Installs each missing tool on its own, so one failure costs only that tool. Returns the tools
 /// that are still missing.
@@ -25,6 +27,14 @@ pub async fn install_missing(executor: &CommandExecutor) -> Vec<&'static str> {
     failed
 }
 
+/// Best effort: most hosts have no such container, and one without Docker has nothing to remove.
+pub async fn remove_toolbox(executor: &CommandExecutor) {
+    let docker = OsCli::new(executor).docker();
+    let containers = docker.containers();
+    let removal = containers.rm(TOOLBOX_CONTAINER).force().run();
+    let _ = tokio::time::timeout(PER_TOOL, removal).await;
+}
+
 /// What to tell the operator about `server`, or `None` when it has every tool. Never fails the
 /// caller's work: a server that cannot be reached is a warning too.
 pub async fn ensure(server_id: u64) -> laravel::Result<Option<String>> {
@@ -36,7 +46,10 @@ pub async fn ensure(server_id: u64) -> laravel::Result<Option<String>> {
         Err(error) => Err(error),
     };
     let warning = match executor {
-        Ok(executor) => missing_warning(&install_missing(&executor).await),
+        Ok(executor) => {
+            remove_toolbox(&executor).await;
+            missing_warning(&install_missing(&executor).await)
+        }
         Err(error) => Some(format!("Host tools were not checked: {error}")),
     };
     if let Some(warning) = &warning {

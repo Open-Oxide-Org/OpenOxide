@@ -1,12 +1,7 @@
-use std::net::IpAddr;
-
 use laravel::auth::Auth;
-use laravel::hash::Password;
 use laravel::http::StatusCode;
 use laravel::inertia::{self, Inertia, props};
 use laravel::prelude::*;
-use laravel::rate_limit::{self, Limit};
-use laravel::validation::ValidRequest;
 
 use crate::events::{AuditRecorded, AuditResource};
 use crate::http::dto::auth::{LoginForm, RegisterForm};
@@ -23,32 +18,12 @@ pub async fn show_login() -> laravel::Result<Response> {
     Ok(inertia::render("auth/Login", props! {}).into_response())
 }
 
-pub async fn login(auth: Auth<User>, form: ValidRequest<LoginForm>) -> laravel::Result<Redirect> {
-    let ip = form.request().ip();
-    attempt(&auth, &form.email, &form.password, form.remember, ip).await?;
+pub async fn login(auth: Auth<User>, Valid(form): Valid<LoginForm>) -> laravel::Result<Redirect> {
+    auth.attempt(&form.email, &form.password)
+        .remember(form.remember)
+        .await?;
 
     Ok(Redirect::intended(overview::show, ()))
-}
-
-/// Every password sign-in goes through here, so they share one limit on failed attempts.
-pub(super) async fn attempt(
-    auth: &Auth<User>,
-    email: &str,
-    password: &Password,
-    remember: bool,
-    ip: IpAddr,
-) -> laravel::Result<()> {
-    let limit = Limit::per_minute(5);
-    let key = format!("login:{}|{ip}", email.to_lowercase());
-
-    rate_limit::check(&key, limit).await??;
-
-    if let Err(error) = auth.attempt(email, password).remember(remember).await {
-        rate_limit::hit(&key, limit).await?;
-        return Err(error);
-    }
-
-    rate_limit::clear(&key).await
 }
 
 /// Public registration only bootstraps the first account.

@@ -20,6 +20,7 @@ pub mod file_uploads;
 pub mod files;
 pub mod firewall_rules;
 pub mod firewalls;
+pub mod host_log_streams;
 pub mod host_log_units;
 pub mod host_logs;
 pub mod networks;

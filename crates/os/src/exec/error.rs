@@ -23,6 +23,8 @@ pub enum ExecError {
     /// The Engine API answered with a failure status.
     #[error("docker error: {message}")]
     DockerApi { status: u16, message: String },
+    #[error("command output exceeded {limit} bytes")]
+    OutputTooLarge { limit: usize },
     #[error("agent execution failed: {0}")]
     Agent(String),
     #[error("command stream consumer disconnected")]

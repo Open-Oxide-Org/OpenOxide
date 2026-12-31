@@ -10,6 +10,8 @@
 //! Needs Docker, the local images `docker:dind`, `traefik:v3` and `traefik/whoami` (pulled when missing),
 //! and a musl `openoxide-host` (`OPENOXIDE_HOST_BIN`, otherwise built with clang as `scripts/build-host.sh` does).
 
+#![recursion_limit = "256"]
+
 use app::models::CertificateType;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

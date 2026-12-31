@@ -17,9 +17,9 @@ use crate::http::handlers::servers::{
 use crate::http::handlers::servers::{networks as server_networks, swarm_addresses};
 use crate::http::handlers::servers::{systemd_actions, systemd_logs, systemd_timers, systemd_units};
 use crate::http::handlers::{
-    certificate_installations, certificate_regenerations, certificates, infra, proxy_modes, schedule_cancellations,
-    schedule_runs, schedules, servers, ssh_keys, swarm_overview, swarm_syncs, tags, workflow_exports, workflow_imports,
-    workflow_runs, workflow_templates, workflow_webhook_rotations, workflows,
+    certificate_installations, certificate_regenerations, certificates, infra, proxy_modes, run_log_streams,
+    schedule_cancellations, schedule_runs, schedules, servers, ssh_keys, swarm_overview, swarm_syncs, tags,
+    workflow_exports, workflow_imports, workflow_runs, workflow_templates, workflow_webhook_rotations, workflows,
 };
 use crate::http::handlers::{network_peer_configs, network_peers, network_preflights, network_syncs, networks};
 use crate::http::middleware::terminal_proxy;
@@ -162,6 +162,10 @@ pub fn routes(route: &mut Router) {
     route.post("/schedules/{schedule}/run", schedules::run_now);
     route.get("/schedules/{schedule}/runs", schedule_runs::index);
     route.get("/schedules/{schedule}/runs/{run}/log", schedule_runs::show);
+    route.get(
+        "/schedules/{schedule}/runs/{run}/log/stream",
+        run_log_streams::schedule_run,
+    );
     route.post("/schedules/{schedule}/cancellations", schedule_cancellations::store);
 
     resource!(workflows);
@@ -174,6 +178,10 @@ pub fn routes(route: &mut Router) {
     );
     route.post("/workflows/{workflow}/run", workflow_runs::store);
     route.get("/workflow-runs/{workflow_run}/log", workflow_runs::show);
+    route.get(
+        "/workflow-runs/{workflow_run}/log/stream",
+        run_log_streams::workflow_run,
+    );
     route.post("/workflow-runs/{workflow_run}/cancel", workflow_runs::cancel);
 
     route.get("/infra", infra::index);

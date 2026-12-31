@@ -7,6 +7,7 @@ import { RecoveringPusher } from './lib/echoRecovery';
 import { installDeleteGuard } from './lib/deleteGuard';
 import { errorMessage } from './lib/errorMessage';
 import { installPageChunkPrefetch } from './lib/pagePrefetch';
+import { pageLoader } from './lib/pages';
 import { reverbKey } from './lib/reverb';
 import { toast } from './lib/toast';
 
@@ -36,6 +37,11 @@ const STANDALONE_PAGES = new Set(['Welcome', 'Error', 'AcceptInvitation', 'Invit
 
 void createInertiaApp({
     serverHead: true,
+    resolve: async (name) => {
+        const load = pageLoader(name);
+        if (!load) throw new Error(`Page not found: ${name}`);
+        return (await load()).default as never;
+    },
     progress: {
         color: '#F53003',
     },

@@ -37,7 +37,7 @@ fi
 umask 077
 key_file=storage/dev-app-key
 if [ ! -s "$key_file" ]; then
-    cargo run --locked -- key:generate --show > "$key_file.tmp"
+    cargo run --locked --features devtools -- key:generate --show > "$key_file.tmp"
     mv "$key_file.tmp" "$key_file"
 fi
 APP_KEY=$(cat "$key_file")
@@ -45,12 +45,10 @@ export APP_KEY
 umask 022
 
 touch storage/database.sqlite
-cargo run --locked -- migrate --force
+cargo run --locked --features devtools -- migrate --force
 
-exec node_modules/.bin/concurrently --kill-others --names server,queue,workflows,scheduler,vite,reverb \
-    "npm run dev:server -- --watch crates --watch build.rs --watch deploy --watch proto --watch wit --ext rs,sql,toml,lock,env,service,proto,wit" \
-    "npm run dev:queue -- --watch crates --watch build.rs --watch deploy --watch proto --watch wit --ext rs,sql,toml,lock,env,service,proto,wit" \
-    "npm run dev:workflows -- --watch crates --watch build.rs --watch deploy --watch proto --watch wit --ext rs,sql,toml,lock,env,service,proto,wit" \
-    "npm run dev:scheduler -- --watch crates --watch build.rs --watch deploy --watch proto --watch wit --ext rs,sql,toml,lock,env,service,proto,wit" \
-    "npm run dev:vite -- --config docker/dev/vite.config.ts" \
-    "./target/debug/openoxide-laravel reverb:start"
+# `serve:all` is what production runs: the panel holds the host links in the same process as the queue
+# workers, so jobs reach hosts over them. It starts Reverb itself; only Vite runs beside it.
+exec node_modules/.bin/concurrently --kill-others --names app,vite \
+    "npm run dev:app" \
+    "npm run dev:vite -- --config docker/dev/vite.config.ts"

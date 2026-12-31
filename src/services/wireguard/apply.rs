@@ -3,6 +3,10 @@
 
 use std::time::Duration;
 
+use host_tasks::{
+    ApplyWireguard, HostTask, PreflightCheck, Secret, WireguardApplied, WireguardSetup, arm_wireguard_rollback,
+    keep_wireguard, roll_back_wireguard, start_or_reload_wireguard, verify_wireguard_interface,
+};
 use ipnet::Ipv4Net;
 use os::OsCli;
 use os::exec::{CommandExecutor, ExecError};
@@ -13,13 +17,13 @@ use os::wireguard::WireGuardConfig;
 use crate::models::Server;
 use crate::services::firewall::control::{self, PortOpened};
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::host::Host;
+use crate::services::server::tasks::{self, HostCallError};
 use crate::services::server::{inspection, packages};
 use crate::services::wireguard::plan::INTERFACE;
 use crate::services::wireguard::preflight::{self, MARKER};
 
 const UNIT: &str = "wg-quick@oxwg0";
-const ROLLBACK_UNIT: &str = "openoxide-wg-rollback";
-const ROLLBACK_TIMER: &str = "openoxide-wg-rollback.timer";
 const ROLLBACK_AFTER: Duration = Duration::from_secs(60);
 const PACKAGE: &str = "wireguard-tools";
 
@@ -68,6 +72,10 @@ fn failure(error: &ExecError) -> String {
 
 pub async fn apply(server: &Server, plan: HostPlan) -> Result<Applied, ApplyError> {
     let executor = executor(server).await.map_err(ApplyError::Unreachable)?;
+    let link = ServerExecutor::new(server).map_err(ApplyError::Unreachable)?;
+    if let Some(applied) = in_one_task(server, &link, &executor, &plan).await {
+        return applied;
+    }
     let secret = plan.secret.expose().to_string();
     let scrub = |error: String| ApplyError::Failed(redact(&error, &secret));
     let os = OsCli::new(&executor);
@@ -140,118 +148,114 @@ async fn activate(server: &Server, executor: &CommandExecutor, plan: &HostPlan) 
 
     let started = async {
         if plan.first_join {
-            arm_rollback(executor).await?;
+            arm_wireguard_rollback(executor, ROLLBACK_AFTER).await?;
         }
-        start_or_reload(executor).await?;
-        verify(server, executor, plan).await?;
-        if plan.first_join {
-            os.service_api()
-                .service(ROLLBACK_TIMER)
-                .stop()
-                .run()
-                .await
-                .map_err(|error| format!("Could not stop the rollback timer: {}", failure(&error)))?;
-        }
-        os.service_api()
-            .service(UNIT)
-            .enable()
-            .run()
-            .await
-            .map_err(|error| failure(&error))?;
-        Ok::<_, String>(())
+        start_or_reload_wireguard(executor).await?;
+        verify_wireguard_interface(executor, &plan.public_key, plan.address).await?;
+        verify_new_connection(server).await?;
+        keep_wireguard(executor, plan.first_join).await
     }
     .await;
 
-    match started {
-        Ok(()) => {
-            let _ = interface.delete_backup().await;
-            Ok(())
-        }
-        Err(reason) => {
-            roll_back(executor, had_config && !plan.first_join).await;
-            Err(reason)
-        }
+    if started.is_err()
+        && let Err(error) = roll_back_wireguard(executor, had_config && !plan.first_join).await
+    {
+        tracing::warn!(%error, "Could not roll the mesh configuration back");
     }
+    started
 }
 
-/// The link goes away by itself unless the panel gets back in and stops the timer.
-async fn arm_rollback(executor: &CommandExecutor) -> Result<(), String> {
-    let os = OsCli::new(executor);
-    // A timer left by an earlier attempt would keep the new one from being created.
-    let _ = os.service_api().service(ROLLBACK_TIMER).stop().run().await;
-    let delete = os.network().link(INTERFACE).delete();
-    let (program, args) = delete.command();
-    os.service_api()
-        .transient(ROLLBACK_UNIT, program)
-        .args(args.iter().cloned())
-        .on_active(ROLLBACK_AFTER)
-        .collect()
-        .run()
-        .await
-        .map(drop)
-        .map_err(|error| {
-            format!(
-                "Nothing was started: no rollback timer could be set ({})",
-                failure(&error)
-            )
-        })
-}
-
-/// A running tunnel is reloaded in place, so its other peers never drop.
-async fn start_or_reload(executor: &CommandExecutor) -> Result<(), String> {
-    let os = OsCli::new(executor);
-    let running = os.service_api().service(UNIT).running().run().await.is_ok();
-    let unit = os.service_api().service(UNIT);
-    let action = if running { unit.reload() } else { unit.start() };
-    action.run().await.map(drop).map_err(|error| failure(&error))
-}
-
-async fn verify(server: &Server, executor: &CommandExecutor, plan: &HostPlan) -> Result<(), String> {
-    let os = OsCli::new(executor);
-    let public_key = os
-        .wireguard()
-        .interface(INTERFACE)
-        .public_key()
-        .await
-        .map_err(|error| failure(&error))?;
-    if public_key != plan.public_key {
-        return Err("The tunnel is not running with the expected key.".into());
-    }
-    let addresses = os
-        .network()
-        .ip(INTERFACE)
-        .run()
-        .await
-        .map_err(|error| failure(&error))?;
-    if !addresses.stdout.contains(&format!("inet {}/", plan.address)) {
-        return Err("The tunnel does not have its mesh address.".into());
-    }
+async fn verify_new_connection(server: &Server) -> Result<(), String> {
     control::verify(server)
         .await
         .map_err(|reason| format!("A new connection did not get through: {reason}"))
 }
 
-/// Puts back what was there, or removes everything when this was the first join.
-async fn roll_back(executor: &CommandExecutor, restore: bool) {
-    let os = OsCli::new(executor);
-    let interface = os.wireguard().interface(INTERFACE);
-    let outcome = if restore {
-        match interface.restore_backup().await {
-            Ok(()) => start_or_reload(executor).await,
-            Err(error) => Err(failure(&error)),
-        }
-    } else {
-        let _ = os.service_api().service(UNIT).disable().now().run().await;
-        let _ = os.network().link(INTERFACE).delete().run().await;
-        let _ = interface.delete_backup().await;
-        let removed = interface.delete_config().await.map_err(|error| failure(&error));
-        let _ = os.file(MARKER).delete().run().await;
-        let _ = os.service_api().service(ROLLBACK_TIMER).stop().run().await;
-        removed
-    };
-    if let Err(error) = outcome {
-        tracing::warn!(%error, "Could not roll the mesh configuration back");
+/// The whole tunnel armed by the host in one call, then confirmed once a new connection gets in.
+/// `None` when the host cannot take the task, with nothing changed.
+async fn in_one_task(
+    server: &Server,
+    link: &ServerExecutor,
+    executor: &CommandExecutor,
+    plan: &HostPlan,
+) -> Option<Result<Applied, ApplyError>> {
+    if !tasks::takes_tasks(link).await {
+        return None;
     }
+    let secret = plan.secret.expose().to_string();
+    let failed = |error: String| ApplyError::Failed(redact(&error, &secret));
+    if let Err(error) = plan.config.validate() {
+        return Some(Err(failed(error.to_string())));
+    }
+    let task: HostTask = ApplyWireguard {
+        setup: WireguardSetup {
+            preflight: plan.first_join.then_some(PreflightCheck {
+                cidr: plan.cidr,
+                port: plan.port,
+            }),
+            config: Secret::new(plan.config.render()),
+            public_key: plan.public_key.clone(),
+            address: plan.address,
+            first_join: plan.first_join,
+            rollback_secs: ROLLBACK_AFTER.as_secs(),
+        },
+    }
+    .into();
+    let armed = match tasks::on_link(link, &task, laravel::str::random(32), &mut |_| {}).await {
+        Ok(None) => return None,
+        Ok(Some(report)) => report,
+        Err(HostCallError::Failed(reason)) => return Some(Err(failed(reason))),
+        // The host may or may not have run it; applying again is safe.
+        Err(error) => return Some(Err(ApplyError::Unreachable(redact(&error.to_string(), &secret)))),
+    };
+    Some(confirm(server, link, executor, plan, armed).await.map_err(failed))
+}
+
+async fn confirm(
+    server: &Server,
+    link: &ServerExecutor,
+    executor: &CommandExecutor,
+    plan: &HostPlan,
+    armed: serde_json::Value,
+) -> Result<Applied, String> {
+    let WireguardApplied { had_config } =
+        serde_json::from_value(armed).map_err(|error| format!("Unreadable task report: {error}"))?;
+    let restore = had_config && !plan.first_join;
+    let revert = async || {
+        let reverted = Host::over(Some(link), executor).wireguard().revert(restore).await;
+        if let Err(error) = reverted {
+            tracing::warn!(%error, "Could not roll the mesh configuration back");
+        }
+    };
+
+    // Peers retry their handshake, so the port may be opened once the tunnel is up, which leaves
+    // the firewall alone on a host the checks refused.
+    let opened = match control::open_port(server, executor, plan.port, NetworkProtocol::Udp).await {
+        Ok(opened) => opened == PortOpened::Added,
+        Err(error) => {
+            revert().await;
+            return Err(error);
+        }
+    };
+    let close = async || {
+        if opened && plan.first_join {
+            let _ = control::close_port(server, executor, plan.port, NetworkProtocol::Udp).await;
+        }
+    };
+    if let Err(reason) = verify_new_connection(server).await {
+        revert().await;
+        close().await;
+        return Err(reason);
+    }
+    let kept = Host::over(Some(link), executor)
+        .wireguard()
+        .confirm(plan.first_join, had_config)
+        .await;
+    if let Err(error) = kept {
+        close().await;
+        return Err(error.to_string());
+    }
+    Ok(Applied { opened_port: opened })
 }
 
 /// Takes the host out of the mesh. A host without the panel's marker is left alone.

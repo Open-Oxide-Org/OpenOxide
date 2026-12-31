@@ -7,7 +7,8 @@
 #   --publish   run `host:publish` against the panel database after staging.
 #
 # Needs `rustup target add <arch>-unknown-linux-musl`.
-# Ring and SQLite need a C compiler with musl headers: musl-gcc, or zig when that is missing (or `cargo zigbuild`).
+# Ring and SQLite need a C compiler with musl headers: musl-gcc for this machine's own architecture,
+# `<arch>-linux-musl-gcc`, or zig when those are missing (or `cargo zigbuild`).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -26,13 +27,22 @@ done
 
 target="${arch}-unknown-linux-musl"
 cc_var="CC_${arch}_unknown_linux_musl"
-if [ -z "${!cc_var:-}" ] && ! command -v "${arch}-linux-musl-gcc" >/dev/null 2>&1 \
-    && ! { [ "$arch" = "$(uname -m)" ] && command -v musl-gcc >/dev/null 2>&1; }; then
-    if ! command -v zig >/dev/null 2>&1; then
+if [ -z "${!cc_var:-}" ] && ! command -v "${arch}-linux-musl-gcc" >/dev/null 2>&1; then
+    if [ "$arch" = "$(uname -m)" ] && command -v musl-gcc >/dev/null 2>&1; then
+        # The `cc` crate only falls back to musl-gcc by itself for x86_64.
+        export "${cc_var}=musl-gcc"
+    elif command -v zig >/dev/null 2>&1; then
+        export "${cc_var}=$PWD/scripts/musl-cc.sh"
+    else
         echo "no C compiler for ${target}: install musl-gcc (musl-tools) or zig" >&2
         exit 1
     fi
-    export "${cc_var}=$PWD/scripts/musl-cc.sh"
+fi
+
+# The host's own `cc` cannot link another architecture; Rust's bundled lld can.
+linker_var="CARGO_TARGET_${arch^^}_UNKNOWN_LINUX_MUSL_LINKER"
+if [ "$arch" != "$(uname -m)" ] && [ -z "${!linker_var:-}" ] && ! command -v cargo-zigbuild >/dev/null 2>&1; then
+    export "${linker_var}=rust-lld"
 fi
 
 if command -v cargo-zigbuild >/dev/null 2>&1; then build=(cargo zigbuild); else build=(cargo build); fi

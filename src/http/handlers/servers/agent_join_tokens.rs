@@ -18,8 +18,8 @@ pub async fn store(Authenticated(user): Authenticated<User>, server: Server) -> 
         "token": issued.token,
         "expires_at": issued.expires_at,
         "command": format!(
-            "curl -fsSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/install.sh \
-             | OPENOXIDE_JOIN_TOKEN={} bash -s -- --agent {}",
+            "curl -fsSL https://raw.githubusercontent.com/Open-Oxide-Org/openoxide/master/agent-install.sh \
+             | OPENOXIDE_JOIN_TOKEN={} bash -s -- {}",
             issued.token,
             releases::public_url(),
         ),

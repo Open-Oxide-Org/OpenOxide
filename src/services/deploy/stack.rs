@@ -1,9 +1,7 @@
 //! Compose services of type `STACK`, which run as Swarm services rather than containers.
 
-use std::time::Duration;
-
+pub use host_tasks::restart_stack;
 use os::docker::DockerCli;
-use os::docker::core::types::NodeAvailability;
 use os::docker::query::filter::ContainerFilter;
 use os::exec::{CommandExecutor, ExecError};
 use serde_yaml_ng::{Mapping, Value as Yaml};
@@ -12,53 +10,38 @@ use super::plan::ComposePlan;
 use super::rollout::Swap;
 use super::rollout_task;
 use super::secrets::parse_env_pairs;
-use super::swarm::execute::ensure_member;
+use super::swarm::execute::in_cluster;
 use crate::jobs::deploy_log::DeployLog;
 use crate::services::server::executor::ServerExecutor;
-use crate::services::swarm::{self, ClusterRoute, NodeState, PlacementTarget};
+use crate::services::swarm::{ClusterRoute, PlacementTarget};
 pub use host_tasks::stack_services;
-use host_tasks::{DeployStack, Secret};
+use host_tasks::{ControlServer, DeployStack, PreflightStack, Secret, StackTarget};
 
 /// Refuses, before anything is written, a control server that cannot deploy stacks and a target
 /// node that would leave every task pending.
-pub(super) async fn preflight(docker: &DockerCli, cluster: &ClusterRoute, log: &mut DeployLog) -> Result<(), String> {
+pub(super) async fn preflight(
+    link: &ServerExecutor,
+    commands: &CommandExecutor,
+    cluster: &ClusterRoute,
+    swap: &Swap,
+    log: &mut DeployLog,
+) -> Result<(), String> {
     let control = &cluster.control;
-    let status = swarm::status(docker).await?;
-    ensure_member(control, &status)?;
-    if !status.manager {
-        return Err(format!(
-            "{} is not a Swarm manager, so it cannot deploy to the cluster.",
-            control.name
-        ));
-    }
-    log.step(format!("Control: {} (manager) runs the stack commands", control.name))
-        .await;
-
-    let PlacementTarget::Node { server, node_id } = &cluster.target else {
-        return Ok(());
+    let target = match &cluster.target {
+        PlacementTarget::Node { server, node_id } => Some(StackTarget {
+            name: server.name.clone(),
+            node_id: node_id.clone(),
+        }),
+        PlacementTarget::Anywhere => None,
     };
-    let nodes = swarm::nodes(docker, status.node_id.as_deref()).await?;
-    let name = &server.name;
-    let node = nodes
-        .iter()
-        .find(|node| node.id == *node_id)
-        .ok_or_else(|| format!("{name} is no longer in this cluster. Sync its cluster or join it again."))?;
-    if !matches!(node.status, NodeState::Ready) {
-        return Err(format!(
-            "{name} is not ready in the cluster. Bring it back online first."
-        ));
-    }
-    if !matches!(node.availability, NodeAvailability::Active) {
-        return Err(format!(
-            "{name} is drained or paused and takes no new tasks. Set it to Active first."
-        ));
-    }
-    log.step(format!(
-        "Target: {name} (node {}) runs the services without their own placement constraints",
-        node.hostname
-    ))
-    .await;
-    Ok(())
+    let task = PreflightStack {
+        control: ControlServer {
+            name: control.name.clone(),
+            recorded: in_cluster(control),
+        },
+        target,
+    };
+    rollout_task::step(link, commands, task, swap, log).await
 }
 
 /// A second compose file that pins every service declaring no placement constraints to `node_id`,
@@ -121,48 +104,10 @@ pub fn stack_env(env_file: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Removes the stack left behind when a service switches to `docker compose`, whose network has the
-/// same name. A host outside a Swarm has none.
-pub(super) async fn remove_previous(docker: &DockerCli, stack: &str, log: &mut DeployLog) -> Result<(), String> {
-    let prefix = format!("{stack}_");
-    let belongs = |names: &[String]| names.iter().any(|name| name.starts_with(&prefix));
-    let services = match stack_services(docker, stack).await {
-        Ok(services) => services,
-        Err(error) if error.to_string().to_lowercase().contains("not a swarm manager") => return Ok(()),
-        Err(error) => return Err(format!("Could not check for the Swarm stack {stack}: {error}")),
-    };
-    if !belongs(&services) {
-        return Ok(());
-    }
-    log.step(format!("Removing the Swarm stack {stack}")).await;
-    docker
-        .stacks()
-        .remove(stack)
-        .run()
-        .await
-        .map_err(|e| format!("docker stack rm failed: {e}"))?;
-    // Swarm tears down tasks and networks after the command returns.
-    let mut left = String::new();
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        match stack_containers(docker, stack, None).await {
-            Ok(names) if !belongs(&names) => return Ok(()),
-            Ok(_) => left = "its tasks are still running".to_string(),
-            Err(error) => left = format!("its tasks could not be listed ({error})"),
-        }
-    }
-    Err(format!("The Swarm stack {stack} was removed, but after 30s {left}."))
-}
-
-/// A locally built image exists on the manager only, so other nodes could not start its tasks.
-pub(super) async fn require_single_node(docker: &DockerCli) -> Result<(), String> {
-    if swarm::nodes(docker, None).await?.len() > 1 {
-        return Err(
-            "This stack builds images and its cluster has more than one node, but the service has no \
-                    registry to share them through. Select a registry for the service, or replace `build:` \
-                    with an image every node can pull."
-                .to_string(),
-        );
+/// Removes the stack left behind when a service switches to `docker compose`.
+pub(super) async fn remove_previous(docker: &DockerCli, stack: &str) -> Result<(), String> {
+    if host_tasks::has_stack(docker, stack).await? {
+        host_tasks::remove_stack(docker, stack).await?;
     }
     Ok(())
 }
@@ -195,15 +140,6 @@ pub(super) async fn deploy(
             .await;
     }
     deployed
-}
-
-/// Restarts every task in place, as `compose restart` does for containers. Swarm rolls the services
-/// on its own; waiting for each would outlast the request.
-pub async fn restart_stack(docker: &DockerCli, stack: &str) -> Result<(), ExecError> {
-    for name in stack_services(docker, stack).await? {
-        docker.services().update(name).force().detach().run().await?;
-    }
-    Ok(())
 }
 
 pub async fn stack_logs(docker: &DockerCli, stack: &str, lines: usize) -> Result<String, ExecError> {

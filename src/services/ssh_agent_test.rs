@@ -167,3 +167,15 @@ fn detects_loopback_hosts() {
     assert!(is_loopback_host("127.0.0.1"));
     assert!(!is_loopback_host("192.168.122.82"));
 }
+
+/// What a relayed or dropped link upload runs: the binary changes and nothing else on the host does.
+#[test]
+fn a_binary_swap_leaves_the_token_identity_and_unit_alone() {
+    let script = format!("{}\n{}", upload_binary_script("abc123"), restart_verified_script());
+
+    assert!(script.contains("mv '/usr/local/bin/openoxide-host.new' '/usr/local/bin/openoxide-host'"));
+    assert!(restart_verified_script().contains("restart"), "{script}");
+    for untouched in [ENV_PATH, IDENTITY_PATH, IDENTITY_KEY_PATH, "daemon-reload"] {
+        assert!(!script.contains(untouched), "{untouched} in {script}");
+    }
+}

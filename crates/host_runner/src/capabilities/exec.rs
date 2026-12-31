@@ -1,4 +1,5 @@
 use super::swarm;
+use crate::host_files;
 use agent_proto::EXEC_ALLOWED_PROGRAMS;
 use serde::Deserialize;
 use std::io::{Read, Write};
@@ -122,6 +123,15 @@ pub struct Policy {
     pub unix_sockets: Vec<PathBuf>,
     /// Where allow-listed programs are looked up.
     pub bin_dirs: Vec<PathBuf>,
+    /// The agent's own state, which no file operation may change or remove.
+    pub protected: Vec<PathBuf>,
+}
+
+/// The files of the agent's data directory that decide who it is and which build it keeps.
+pub fn protected_files(data_dir: &Path) -> Vec<PathBuf> {
+    ["identity.key", "identity.pub", "update.confirmed"]
+        .map(|name| data_dir.join(name))
+        .to_vec()
 }
 
 impl Default for Policy {
@@ -132,6 +142,7 @@ impl Default for Policy {
             fs_roots: roots,
             unix_sockets: vec!["/var/run/docker.sock".into(), "/run/docker.sock".into()],
             bin_dirs: BIN_DIRS.iter().map(PathBuf::from).collect(),
+            protected: protected_files(Path::new("/var/lib/openoxide")),
         }
     }
 }
@@ -189,36 +200,65 @@ impl std::fmt::Display for ExecError {
     }
 }
 
-/// `path` must be absolute, free of `..`, and under a writable prefix; `strictly` also refuses the prefix itself.
+/// `path` must be absolute, free of `..`, and lead to a writable prefix once its symlinks are
+/// followed; `strictly` also refuses the prefix itself.
 fn inside_prefixes(policy: &Policy, program: &str, path: &str, strictly: bool) -> Result<(), ExecError> {
     let p = Path::new(path);
     let clean = p.is_absolute() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
-    let allowed = policy
-        .tee_prefixes
-        .iter()
-        .any(|pre| p.starts_with(pre) && !(strictly && p == pre.as_path()));
-    if clean && allowed {
-        Ok(())
-    } else {
-        Err(ExecError::Denied(format!(
+    let allowed = clean
+        && policy
+            .tee_prefixes
+            .iter()
+            .any(|pre| p.starts_with(pre) && !(strictly && p == pre.as_path()));
+    // `rm` removes a link rather than what it leads to, unless a trailing slash sends it through.
+    let follows = program != "rm" || path.ends_with('/');
+    let real = allowed.then(|| leads_to(p, follows)).flatten();
+    let inside = real.as_deref().is_some_and(|real| {
+        policy
+            .tee_prefixes
+            .iter()
+            .filter_map(|prefix| host_files::resolve(prefix).ok())
+            .any(|prefix| real.starts_with(&prefix) && !(strictly && real == prefix))
+    });
+    // Removing or extracting over a folder reaches what it holds.
+    let whole_folder = matches!(program, "rm" | "tar" | "unzip");
+    if !inside {
+        return Err(ExecError::Denied(format!(
             "{program} path `{path}` is outside the allowed prefixes"
-        )))
+        )));
     }
+    if real.is_some_and(|real| is_protected(policy, &real, whole_folder)) {
+        return Err(ExecError::Denied(format!(
+            "{program} path `{path}` belongs to the agent itself"
+        )));
+    }
+    Ok(())
 }
 
-/// A path beneath the writable prefixes that no symlink leads out of; unlike `tee`, the programs
+/// Where `path` really is; without `follows`, its last name is left as it is. `None` for a link
+/// that cannot be followed.
+fn leads_to(path: &Path, follows: bool) -> Option<PathBuf> {
+    if follows {
+        return host_files::resolve(path).ok();
+    }
+    Some(host_files::resolve(path.parent()?).ok()?.join(path.file_name()?))
+}
+
+/// Whether the resolved `real` is one of the agent's own files or, with `holding`, a folder of them.
+pub(crate) fn is_protected(policy: &Policy, real: &Path, holding: bool) -> bool {
+    policy
+        .protected
+        .iter()
+        .filter_map(|file| host_files::resolve(file).ok())
+        .any(|file| real == file || (holding && file.starts_with(real)))
+}
+
+/// A path beneath the writable prefixes that is not itself a symlink; unlike `tee`, the programs
 /// using it can set a mode or replace a file.
 fn writable_file(policy: &Policy, program: &str, path: &str) -> Result<(), ExecError> {
     inside_prefixes(policy, program, path, true)?;
-    let target = Path::new(path);
-    let symlink = target.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
-    let parent_inside = target
-        .parent()
-        .is_some_and(|parent| is_inside(parent, &policy.tee_prefixes));
-    if symlink || !parent_inside {
-        return Err(ExecError::Denied(format!(
-            "{program} path `{path}` is a symlink or leads outside the allowed prefixes"
-        )));
+    if Path::new(path).symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+        return Err(ExecError::Denied(format!("{program} path `{path}` is a symlink")));
     }
     Ok(())
 }

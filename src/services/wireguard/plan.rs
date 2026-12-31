@@ -2,15 +2,13 @@
 
 use std::net::Ipv4Addr;
 
+pub use host_tasks::{WIREGUARD_INTERFACE as INTERFACE, wireguard_conflict as conflict};
 use ipnet::{IpNet, Ipv4Net};
-use os::network::NetworkRoute;
 use os::wireguard::{
     WireGuardConfig, WireGuardConfigBuilder, WireGuardConfigError, WireGuardPeerBuilder, WireGuardPrivateKey,
     WireGuardRoutingTable,
 };
 
-/// Deliberately not `wg*`, so Docker address detection never picks the mesh on its own.
-pub const INTERFACE: &str = "oxwg0";
 pub const DEFAULT_CIDR: &str = "10.210.0.0/24";
 pub const DEFAULT_PORT: u16 = 51820;
 pub const DEFAULT_MTU: u16 = 1420;
@@ -61,17 +59,6 @@ pub fn parse_cidr(text: &str) -> Result<Ipv4Net, PlanError> {
         return Err(PlanError::NotPrivate);
     }
     Ok(network)
-}
-
-/// The first route or address of a host, other than the mesh's own, that shares addresses with it.
-pub fn conflict(cidr: Ipv4Net, routes: &[NetworkRoute]) -> Option<&NetworkRoute> {
-    routes
-        .iter()
-        .filter(|route| route.interface.as_deref() != Some(INTERFACE))
-        .find(|route| match route.destination {
-            IpNet::V4(used) => used.prefix_len() > 0 && overlaps(cidr, used),
-            IpNet::V6(_) => false,
-        })
 }
 
 /// The first `10.x.0.0/24` from the default upwards that none of `used` overlaps.
