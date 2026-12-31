@@ -125,10 +125,10 @@ async fn grantor(pairing: &PairingCode) -> laravel::Result<Option<(User, Workspa
     if workspace.role_of(user.id).await?.is_none() {
         return Ok(None);
     }
-    if let Some(id) = pairing.api_token_id {
-        if ApiToken::find(id).await?.is_none_or(|issuer| issuer.is_expired()) {
-            return Ok(None);
-        }
+    if let Some(id) = pairing.api_token_id
+        && ApiToken::find(id).await?.is_none_or(|issuer| issuer.is_expired())
+    {
+        return Ok(None);
     }
 
     Ok(Some((user, workspace)))

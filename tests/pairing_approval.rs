@@ -43,7 +43,7 @@ async fn poll(app: &Application, claim: &Value, secret: &str) -> TestResponse {
     );
     app.get(&path)
         .header("accept", "application/json")
-        .header("x-poll-secret", secret.to_string())
+        .header("x-poll-secret", secret)
         .await
 }
 
@@ -52,14 +52,14 @@ fn secret(claim: &Value) -> &str {
 }
 
 async fn status(app: &Application, owner: &app::models::User, code: &Value) -> TestResponse {
-    app.get(&format!("/settings/pairing-tokens/{}/status", code["id"]))
+    app.get(format!("/settings/pairing-tokens/{}/status", code["id"]))
         .acting_as(owner)
         .header("accept", "application/json")
         .await
 }
 
 async fn decide(app: &Application, owner: &app::models::User, code: &Value, action: &str, body: Value) -> TestResponse {
-    app.post(&format!("/settings/pairing-tokens/{}/{action}", code["id"]))
+    app.post(format!("/settings/pairing-tokens/{}/{action}", code["id"]))
         .acting_as(owner)
         .header("accept", "application/json")
         .json(body)

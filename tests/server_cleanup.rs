@@ -49,11 +49,11 @@ async fn teammate(workspace: &Workspace, role: WorkspaceRole) -> laravel::Result
 }
 
 async fn cleanup_audits() -> laravel::Result<Vec<AuditLog>> {
-    Ok(AuditLog::query()
+    AuditLog::query()
         .filter(AuditLog::action.eq("server.cleanup_run"))
         .order_by(AuditLog::id.asc())
         .get()
-        .await?)
+        .await
 }
 
 #[laravel::test]

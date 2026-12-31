@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM node:24-trixie-slim AS node
 
-FROM rust:1.99-trixie
+FROM rust:1.101-trixie
 COPY --from=node /usr/local/ /usr/local/
 RUN groupadd --gid 999 openoxide && \
     useradd --uid 999 --gid 999 --create-home --system openoxide && \

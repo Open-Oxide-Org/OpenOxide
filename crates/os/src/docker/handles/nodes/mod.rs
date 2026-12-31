@@ -62,7 +62,7 @@ impl<'a> NodesHandle<'a> {
         let mut args = vec!["node".to_string(), "inspect".to_string()];
         args.extend(node_ids.iter().cloned());
         let out = self.cli.run(args).await?;
-        Ok(crate::docker::decode(&out.stdout)?)
+        crate::docker::decode(&out.stdout)
     }
 }
 

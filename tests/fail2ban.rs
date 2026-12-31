@@ -417,9 +417,11 @@ async fn whitelisting_writes_the_override_and_updates_the_running_server(app: Ap
         written.contains(&format!("[sshd]nignoreip = 127.0.0.0/8 {PANEL}n")),
         "{written}"
     );
-    let host = host.lock().unwrap();
-    assert_eq!(host.ignored, ["127.0.0.0/8", PANEL]);
-    assert!(host.banned.is_empty());
+    {
+        let host = host.lock().unwrap();
+        assert_eq!(host.ignored, ["127.0.0.0/8", PANEL]);
+        assert!(host.banned.is_empty());
+    }
     assert_eq!(
         audits().await?,
         [(

@@ -222,7 +222,7 @@ async fn record_deleted(user: &User, deleted: usize, skipped: usize, service: Op
         "deployment.deleted",
         (AuditResource::Service, service.map(|service| service.name.as_str())),
     )
-    .detail(&format!("{deleted} deleted, {skipped} active kept"))
+    .detail(format!("{deleted} deleted, {skipped} active kept"))
     .await;
 }
 

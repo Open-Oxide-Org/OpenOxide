@@ -184,7 +184,7 @@ async fn a_service_never_deployed_says_why_there_is_nothing_to_browse(app: Appli
         .assert_ok()
         .assert_json_path("unavailable", "Deploy once to browse repository files.")
         .assert_json_path("files", json!([]));
-    app.get(&format!("{list}/content?file_path=README.md"))
+    app.get(format!("{list}/content?file_path=README.md"))
         .header("Accept", "application/json")
         .acting_as(&user)
         .await
@@ -198,7 +198,7 @@ async fn paths_that_leave_the_checkout_are_refused(app: Application) -> laravel:
     let (user, service) = owner("browse-escape").await?;
 
     for path in ["..%2Fkeys", "%2Fetc%2Fpasswd", ".git%2Fconfig", "a%2F..%2F..%2Fb", ""] {
-        app.get(&format!(
+        app.get(format!(
             "/services/{}/source-files/content?file_path={path}",
             service.id
         ))
@@ -216,12 +216,12 @@ async fn a_patch_records_the_blob_it_was_written_against(app: Application) -> la
     let (user, service) = owner("browse-blob").await?;
     let body = |operation: &str, blob: Value| json!({ "operation": operation, "file_path": "app.yml", "file_text": "a", "base_blob": blob });
 
-    app.post(&format!("/services/{}/patches", service.id))
+    app.post(format!("/services/{}/patches", service.id))
         .acting_as(&user)
         .json(body("update", json!("HEAD")))
         .await
         .assert_invalid(&["file_path"]);
-    app.post(&format!("/services/{}/patches", service.id))
+    app.post(format!("/services/{}/patches", service.id))
         .acting_as(&user)
         .json(body("update", json!(BLOB)))
         .await

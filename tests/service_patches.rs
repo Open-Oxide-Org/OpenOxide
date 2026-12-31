@@ -57,7 +57,7 @@ fn form(operation: &str, path: &str, content: &str) -> Value {
 }
 
 async fn add(app: &Application, user: &User, service: &Service, body: Value) -> TestResponse {
-    app.post(&format!("/services/{}/patches", service.id))
+    app.post(format!("/services/{}/patches", service.id))
         .acting_as(user)
         .json(body)
         .await
@@ -78,7 +78,7 @@ async fn a_patch_is_added_read_edited_toggled_and_removed(app: Application) -> l
 
     add(&app, &user, &service, form("update", "config/app.env", SECRET))
         .await
-        .assert_redirect_to(&format!("/services/{}", service.id));
+        .assert_redirect_to(format!("/services/{}", service.id));
     let patch = patches(&service).await?.remove(0);
     assert_eq!(patch.size, i32::try_from(SECRET.len()).unwrap_or_default());
     assert!(patch.enabled);
@@ -102,7 +102,7 @@ async fn a_patch_is_added_read_edited_toggled_and_removed(app: Application) -> l
     assert_eq!(saved.size, 0);
     assert!(saved.content.is_none());
 
-    app.patch(&format!("{url}/enabled"))
+    app.patch(format!("{url}/enabled"))
         .acting_as(&user)
         .json(json!({ "enabled": false }))
         .await
@@ -140,13 +140,13 @@ async fn content_stays_out_of_the_page_the_audit_log_and_the_column(app: Applica
         .await
         .assert_redirect();
     let patch = patches(&service).await?.remove(0);
-    app.patch(&format!("/service-patches/{}", patch.id))
+    app.patch(format!("/service-patches/{}", patch.id))
         .acting_as(&user)
         .json(form("create", "app.env", "API_TOKEN=patch-other-secret\n"))
         .await
         .assert_redirect();
 
-    app.get(&format!("/services/{}", service.id))
+    app.get(format!("/services/{}", service.id))
         .acting_as(&user)
         .await
         .assert_ok()
@@ -211,7 +211,7 @@ async fn size_and_count_limits_hold(app: Application) -> laravel::Result<()> {
 
     // Re-saving a file does not count its old size against it.
     let first = patches(&service).await?.remove(0);
-    app.patch(&format!("/service-patches/{}", first.id))
+    app.patch(format!("/service-patches/{}", first.id))
         .acting_as(&user)
         .json(form("create", "a", &largest))
         .await
@@ -288,7 +288,7 @@ async fn another_user_cannot_read_or_change_patches(app: Application) -> laravel
         .json(form("update", "a", "x"))
         .await
         .assert_forbidden();
-    app.patch(&format!("{url}/enabled"))
+    app.patch(format!("{url}/enabled"))
         .acting_as(&stranger)
         .json(json!({ "enabled": false }))
         .await

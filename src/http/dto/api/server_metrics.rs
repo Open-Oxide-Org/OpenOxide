@@ -63,7 +63,7 @@ pub struct ServerMetricsPoint {
 
 impl From<ServerSample> for ServerMetricsPoint {
     fn from(sample: ServerSample) -> Self {
-        let percent = |used: i64, total: i64| (total > 0).then(|| used as f64 / total as f64 * 100.0);
+        let percent = |used: i64, total: i64| (total > 0).then_some(used as f64 / total as f64 * 100.0);
         Self {
             timestamp: sample.recorded_at,
             cpu_percent: sample.cpu_percent,

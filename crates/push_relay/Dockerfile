@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build from the repository root (this crate is a workspace member):
 #   docker build -f crates/push_relay/Dockerfile -t openoxide-push-relay .
-FROM rust:1.99-alpine AS build
+FROM rust:1.101-alpine AS build
 RUN apk add --no-cache musl-dev build-base
 WORKDIR /app
 COPY . .

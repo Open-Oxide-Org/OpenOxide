@@ -170,7 +170,7 @@ pub async fn store(
         "notification.channel_created",
         (AuditResource::NotificationChannel, &name),
     )
-    .detail(&format!("Created {kind} notification channel"))
+    .detail(format!("Created {kind} notification channel"))
     .await;
 
     Ok(redirect!(index).with("status", "Notification channel added."))

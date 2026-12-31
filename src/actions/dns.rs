@@ -33,7 +33,7 @@ pub async fn create_record(
         "proxied": record.proxied,
     });
     AuditRecorded::on(user, "dns.record_created", (AuditResource::DnsRecord, &record.name))
-        .detail(&details.to_string())
+        .detail(details.to_string())
         .await;
 
     Ok(())

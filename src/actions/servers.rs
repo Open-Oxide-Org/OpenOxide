@@ -210,7 +210,7 @@ pub async fn update(user: &User, mut server: Server, form: &UpdateServer) -> lar
     }
 
     AuditRecorded::on(user, "server.updated", (AuditResource::Server, &form.name))
-        .detail(&format!("{username}@{}:{}", form.host, form.port))
+        .detail(format!("{username}@{}:{}", form.host, form.port))
         .changes(AuditChange::between(&before, &server).await)
         .await;
 
@@ -372,7 +372,7 @@ pub async fn delete(
         metadata["unassigned_services"] = json!(services);
     }
     AuditRecorded::on(user, "server.deleted", (AuditResource::Server, &name))
-        .detail(&metadata.to_string())
+        .detail(metadata.to_string())
         .await;
 
     Ok(Ok(Deleted {

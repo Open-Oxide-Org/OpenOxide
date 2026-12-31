@@ -157,7 +157,7 @@ fn category(total: &str, active: &str, size: &str, reclaimable: &str) -> DiskUsa
         size_bytes,
         reclaimable_bytes,
         // Docker omits the percentage for build cache and empty categories.
-        reclaimable_percent: percent.unwrap_or_else(|| {
+        reclaimable_percent: percent.unwrap_or({
             if size_bytes == 0 {
                 0.0
             } else {

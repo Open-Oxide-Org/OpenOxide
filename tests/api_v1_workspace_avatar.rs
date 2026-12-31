@@ -14,7 +14,7 @@ use serde_json::Value;
 async fn get(app: &Application, authorization: &str, path: &str) -> TestResponse {
     app.get(path)
         .header("accept", "application/json")
-        .header("authorization", authorization.to_string())
+        .header("authorization", authorization)
         .await
 }
 

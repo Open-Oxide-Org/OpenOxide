@@ -103,7 +103,7 @@ pub async fn update_profile(
     .await?;
 
     AuditRecorded::on(&user, "account.profile_updated", (AuditResource::User, &form.name))
-        .detail(&format!("Updated profile email to {}", form.email))
+        .detail(format!("Updated profile email to {}", form.email))
         .changes(AuditChange::between(&before, &user).await)
         .await;
 

@@ -294,14 +294,14 @@ pub fn suggest(zones: &[ZoneOption], records: &[DnsRecord], addresses: &[IpAddr]
 /// The cached address records of those zones.
 pub async fn records(zones: &[ZoneOption]) -> laravel::Result<Vec<DnsRecord>> {
     let ids: Vec<u64> = zones.iter().map(|zone| zone.id).collect();
-    Ok(DnsRecord::query()
+    DnsRecord::query()
         .filter(
             DnsRecord::dns_zone_id.is_in(&ids)
                 & DnsRecord::record_type.is_in(&["A".to_string(), "AAAA".to_string(), "CNAME".to_string()]),
         )
         .order_by(DnsRecord::id.asc())
         .get()
-        .await?)
+        .await
 }
 
 /// Queues a re-read of every stale provider, at most once per provider per `STALE_MINUTES`, so a

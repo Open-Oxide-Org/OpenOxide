@@ -100,7 +100,7 @@ async fn audit_updated(
         });
     }
     AuditRecorded::on(user, "dns.record_updated", (AuditResource::DnsRecord, &after.name))
-        .detail(&json!({ "zone": zone.name, "type": after.record_type }).to_string())
+        .detail(json!({ "zone": zone.name, "type": after.record_type }).to_string())
         .changes(changes)
         .await;
 }
@@ -108,7 +108,7 @@ async fn audit_updated(
 pub(crate) async fn audit_deleted(user: &User, zone: &DnsZone, record: &DnsRecord) {
     let details = json!({ "zone": zone.name, "type": record.record_type, "content": record.content });
     AuditRecorded::on(user, "dns.record_deleted", (AuditResource::DnsRecord, &record.name))
-        .detail(&details.to_string())
+        .detail(details.to_string())
         .await;
 }
 

@@ -265,7 +265,7 @@ pub async fn cancel(user: &User, service: &Service, deployment_id: u64) -> larav
     .await?;
 
     AuditRecorded::on(user, "deployment.cancelled", service)
-        .detail(&format!("Deployment #{}", deployment.id))
+        .detail(format!("Deployment #{}", deployment.id))
         .await;
 
     Ok(deployment)

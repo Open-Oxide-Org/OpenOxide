@@ -58,14 +58,14 @@ async fn scoped(owner: &User, workspace: &Workspace, scopes: &[TokenScope]) -> l
 async fn get(app: &Application, authorization: &str, path: &str) -> TestResponse {
     app.get(path)
         .header("accept", "application/json")
-        .header("authorization", authorization.to_string())
+        .header("authorization", authorization)
         .await
 }
 
 async fn post(app: &Application, authorization: &str, path: &str, body: Value) -> TestResponse {
     app.post(path)
         .header("accept", "application/json")
-        .header("authorization", authorization.to_string())
+        .header("authorization", authorization)
         .json(body)
         .await
 }
@@ -73,7 +73,7 @@ async fn post(app: &Application, authorization: &str, path: &str, body: Value) -
 async fn delete(app: &Application, authorization: &str, path: &str) -> TestResponse {
     app.delete(path)
         .header("accept", "application/json")
-        .header("authorization", authorization.to_string())
+        .header("authorization", authorization)
         .await
 }
 

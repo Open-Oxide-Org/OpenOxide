@@ -14,7 +14,7 @@ fn database_sessions_app() -> Application {
 async fn sign_in(app: &Application, user: &User) -> TestResponse {
     let login = app
         .post("/login")
-        .json(&json!({ "email": user.email, "password": "password123", "remember": true }))
+        .json(json!({ "email": user.email, "password": "password123", "remember": true }))
         .await;
     login.assert_redirect();
     app.get("/overview").with_cookies_from(&login).await.assert_ok();

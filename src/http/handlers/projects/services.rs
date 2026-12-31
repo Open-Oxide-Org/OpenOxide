@@ -587,7 +587,7 @@ pub async fn clear_deployments(
         .await;
 
     AuditRecorded::on(&user, "service.deployments_cleared", &service)
-        .detail(&format!("{deleted} deleted, {skipped} active kept"))
+        .detail(format!("{deleted} deleted, {skipped} active kept"))
         .await;
 
     let status = match skipped {

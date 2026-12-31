@@ -33,7 +33,7 @@ pub async fn create(user: &User, service: &Service, form: &SaveServicePort) -> l
     .await?;
 
     AuditRecorded::on(user, "service.port_added", service)
-        .detail(&format!("{}:{}", form.published_port, form.target_port))
+        .detail(format!("{}:{}", form.published_port, form.target_port))
         .await;
 
     Ok(port)

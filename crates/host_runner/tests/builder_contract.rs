@@ -375,7 +375,7 @@ async fn git_over_an_ssh_key_is_accepted() {
         .git()
         .clone("git@example.com:app.git")
         .branch("main")
-        .destination(&host.path("repo"))
+        .destination(host.path("repo"))
         .auth(auth)
         .run()
         .await;

@@ -10,12 +10,12 @@ const EMAIL: &str = "owner@example.com";
 const PASSWORD: &str = "password123";
 
 async fn plain_user() -> laravel::Result<User> {
-    Ok(create!(User {
+    create!(User {
         name: "Owner",
         email: EMAIL,
         password: PASSWORD,
     })
-    .await?)
+    .await
 }
 
 async fn enrolled_user() -> laravel::Result<(User, TwoFactorCredentials)> {
