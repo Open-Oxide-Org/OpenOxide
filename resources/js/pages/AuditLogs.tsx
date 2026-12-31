@@ -207,6 +207,7 @@ const ACTION_LABELS: Record<string, string> = {
     'server.terminal_opened': 'Opened host terminal',
     'service.terminal_opened': 'Opened service terminal',
     'panel.update_requested': 'Requested panel update',
+    'panel.update_channel_changed': 'Changed update channel',
     'schedule.created': 'Created schedule',
     'schedule.executed': 'Executed schedule',
     'schedule.deleted': 'Deleted schedule',

@@ -4,9 +4,9 @@ use laravel::prelude::*;
 use crate::http::handlers::{
     account_avatars, account_sessions, active_workspaces, api_tokens, invitation_accepts, invitation_renewals,
     invitation_sessions, notification_reads, notifications, pairing_approvals, pairing_denials, pairing_statuses,
-    pairing_tokens, panel_backup_runs, panel_backups, panel_swarm, settings, system_update_checks, system_updates,
-    two_factor, two_factor_confirmations, two_factor_recovery_codes, workspace_accounts, workspace_invitations,
-    workspace_members, workspace_photos, workspace_stars, workspaces,
+    pairing_tokens, panel_backup_runs, panel_backups, panel_swarm, settings, system_update_channels,
+    system_update_checks, system_updates, two_factor, two_factor_confirmations, two_factor_recovery_codes,
+    workspace_accounts, workspace_invitations, workspace_members, workspace_photos, workspace_stars, workspaces,
 };
 use crate::routes::{backup_limit, new_member_limit, pairing_limit};
 
@@ -51,6 +51,7 @@ pub fn routes(route: &mut Router) {
     route.get("/system/updates", system_updates::index);
     route.post("/system/updates", system_updates::store);
     route.post("/system/update-checks", system_update_checks::store);
+    route.put("/system/update-channel", system_update_channels::update);
     route.post("/workspaces", workspaces::store);
     route.patch("/workspaces/{id}", workspaces::update);
     route.delete("/workspaces/{id}", workspaces::destroy);

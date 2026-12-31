@@ -2,12 +2,9 @@ use laravel::config::Section;
 
 #[derive(Clone, Section)]
 pub struct Update {
-    /// The signed manifest of the newest stable release.
-    #[env(
-        "OPENOXIDE_UPDATE_FEED",
-        default = "https://github.com/Open-Oxide-Org/openoxide/releases/latest/download/openoxide-release.jwt"
-    )]
-    pub feed: String,
+    /// A custom signed-manifest URL; unset follows the channel chosen in the dashboard.
+    #[env("OPENOXIDE_UPDATE_FEED")]
+    pub feed: Option<String>,
 
     /// Ed25519 public key (PEM or its base64 body) releases are signed with; overrides `deploy/release.pub`.
     #[env("OPENOXIDE_UPDATE_PUBLIC_KEY")]

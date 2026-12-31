@@ -56,5 +56,5 @@ Key variables verified from `.env.example`, `compose.yml`, `src/config/agent.rs`
 | `AGENT_INSTALL_TIMEOUT_SECS` | `300` | Timeout for agent install phase |
 | `AGENT_RECONNECT_TIMEOUT_SECS` | `90` | How long a panel update waits, for all hosts together, for agents to reconnect |
 | `OPENOXIDE_UPDATE_MODE` | detected | `docker`, `binary`, or `off` |
-| `OPENOXIDE_UPDATE_FEED` | GitHub latest `openoxide-release.jwt` | Signed manifest URL |
+| `OPENOXIDE_UPDATE_FEED` | unset | Custom signed manifest URL; replaces the Stable/Beta channel chosen in the dashboard |
 | `OPENOXIDE_UPDATE_PUBLIC_KEY` | `deploy/release.pub` | Override Ed25519 signing public key |

@@ -10,7 +10,7 @@ use app::services::update::database;
 use app::services::update::journal::{BeginError, unix_now};
 use app::services::update::release::{self, Manifest};
 use app::services::update::runner::{self, Host};
-use app::services::update::{AgentOutcome, AgentState, Phase, Run, Store};
+use app::services::update::{AgentOutcome, AgentState, Phase, Run, Store, UpdateChannel};
 use laravel::http::client;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -39,7 +39,7 @@ fn update_app() -> Application {
 fn manifest(version: &str) -> Manifest {
     Manifest {
         version: version.into(),
-        channel: "stable".into(),
+        channel: UpdateChannel::Stable,
         published_at: unix_now(),
         notes: "Faster deploys.".into(),
         min_version: None,
@@ -57,7 +57,7 @@ fn key() -> String {
 }
 
 #[test]
-fn only_stable_manifests_signed_with_the_release_key_are_trusted() {
+fn only_manifests_signed_with_the_release_key_are_trusted() {
     let token = signed(&manifest("v9.0.0"));
     assert_eq!(release::verify(&token, &key()).unwrap().version, "v9.0.0");
 
@@ -71,7 +71,7 @@ fn only_stable_manifests_signed_with_the_release_key_are_trusted() {
     assert!(release::verify("eyJhbGciOiJub25lIn0.eyJ2ZXJzaW9uIjoidjkuMC4wIn0.", &key()).is_err());
 
     let mut beta = manifest("v9.0.0");
-    beta.channel = "beta".into();
+    beta.channel = UpdateChannel::Beta;
     assert!(release::verify(&signed(&beta), &key()).is_err());
     assert!(release::verify(&signed(&manifest("v9.0.0-rc.1")), &key()).is_err());
 }
@@ -608,7 +608,7 @@ async fn the_docker_updater_container_gets_the_socket_storage_and_compose_projec
 
     // A key supplied through the environment must reach the sidecar, or it cannot verify anything.
     let environment = system_update::updater_environment(&Update {
-        feed: "https://updates.test/release.jwt".into(),
+        feed: Some("https://updates.test/release.jwt".into()),
         public_key: Some(PUBLIC_KEY.into()),
         dir: "storage/app/updates".into(),
         mode: None,

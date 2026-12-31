@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::actions::system_update;
 use crate::models::User;
 use crate::services::update::release::{self, Latest};
-use crate::services::update::{self, Run, current_version};
+use crate::services::update::{self, Run, UpdateChannel, channel, current_version};
 
 #[derive(Serialize)]
 pub struct State {
@@ -18,6 +18,14 @@ pub struct State {
     pub can_update: bool,
     pub blocked_reason: Option<String>,
     pub run: Option<Run>,
+    pub channel: UpdateChannel,
+    /// Whether the offered release is a pre-release.
+    #[serde(rename = "isPrerelease")]
+    pub is_prerelease: bool,
+    /// `OPENOXIDE_UPDATE_FEED` names its own feed, so the channel cannot be chosen.
+    #[serde(rename = "feedOverridden")]
+    pub feed_overridden: bool,
+    pub can_change_channel: bool,
 }
 
 /// Everyone sees the versions; only the panel admin sees checks, blockers and run details.
@@ -32,7 +40,13 @@ pub async fn state(user: &User, latest: Latest) -> laravel::Result<State> {
             .filter(|_| update_available)
     });
 
+    let feed_overridden = channel::feed_override().is_some();
+
     Ok(State {
+        channel: channel::effective_channel(),
+        is_prerelease: update_available && manifest.is_some_and(|m| m.channel == UpdateChannel::Beta),
+        feed_overridden,
+        can_change_channel: admin && !feed_overridden,
         latest: manifest.map(|m| m.version.clone()),
         update_available,
         notes: manifest.map(|m| m.notes.clone()),

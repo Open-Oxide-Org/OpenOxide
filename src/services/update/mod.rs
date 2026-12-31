@@ -2,6 +2,7 @@
 //! step in files, so progress and rollback never depend on the database being replaced.
 
 pub mod binary;
+pub mod channel;
 pub mod database;
 pub mod docker;
 pub mod journal;
@@ -10,6 +11,7 @@ pub mod release;
 pub mod runner;
 pub mod swarm;
 
+pub use channel::UpdateChannel;
 pub use journal::{AgentOutcome, AgentState, Phase, Run, Store};
 
 use crate::config::update::Update;

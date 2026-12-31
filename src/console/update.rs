@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use laravel::console::{Console, command};
 
 use crate::actions::system_update;
+use crate::services::update::UpdateChannel;
 use crate::services::update::journal::unix_now;
 use crate::services::update::release::{self, Artifact, Manifest, hex_sha256};
 
@@ -44,10 +45,14 @@ pub async fn manifest(
     #[arg(long, default_value = "dist/openoxide-release.jwt")] out: PathBuf,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    if release::parse_version(&version).is_none() {
-        console.error("Only stable vX.Y.Z releases are announced to panels.");
+    let Some(parsed) = release::parse_release(&version) else {
+        console.error("Releases are tagged vX.Y.Z or vX.Y.Z-pre.");
         return Ok(1);
-    }
+    };
+    let channel = match parsed.pre.is_empty() {
+        true => UpdateChannel::Stable,
+        false => UpdateChannel::Beta,
+    };
     let base =
         base_url.unwrap_or_else(|| format!("https://github.com/Open-Oxide-Org/openoxide/releases/download/{version}"));
     let mut artifacts = BTreeMap::new();
@@ -80,7 +85,7 @@ pub async fn manifest(
 
     let manifest = Manifest {
         version,
-        channel: "stable".into(),
+        channel,
         published_at: unix_now(),
         notes,
         min_version,
