@@ -8,12 +8,13 @@ use laravel::http::client;
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 
+use super::channel::{self, MANIFEST_ASSET, RELEASES_API, STABLE_FEED, UpdateChannel};
 use super::journal::unix_now;
 use crate::config::update::Update;
 
-const CACHE_KEY: &str = "update:latest";
 const BUNDLED_KEY: &str = include_str!("../../../deploy/release.pub");
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_LISTING_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {
@@ -25,7 +26,7 @@ pub struct Artifact {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: String,
-    pub channel: String,
+    pub channel: UpdateChannel,
     pub published_at: i64,
     #[serde(default)]
     pub notes: String,
@@ -49,12 +50,12 @@ pub struct Latest {
     pub error: Option<String>,
 }
 
-/// `(major, minor, patch)` of a stable `vX.Y.Z`; pre-releases are never offered.
-pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+/// A `vX.Y.Z` or `vX.Y.Z-pre` tag; build metadata is refused.
+pub fn parse_release(version: &str) -> Option<semver::Version> {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let (core, pre) = version.split_at(version.find('-').unwrap_or(version.len()));
     // Releases have always been read leniently about `+1` and `01`, which SemVer refuses.
-    let bare = version
-        .strip_prefix('v')
-        .unwrap_or(version)
+    let core = core
         .split('.')
         .map(|part| {
             let digits = part.strip_prefix('+').unwrap_or(part);
@@ -65,13 +66,21 @@ pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
         })
         .collect::<Vec<_>>()
         .join(".");
-    let parsed = semver::Version::parse(&bare).ok()?;
-    (parsed.pre.is_empty() && parsed.build.is_empty()).then_some((parsed.major, parsed.minor, parsed.patch))
+    let parsed = semver::Version::parse(&format!("{core}{pre}")).ok()?;
+    parsed.build.is_empty().then_some(parsed)
 }
 
+/// `(major, minor, patch)` of a stable `vX.Y.Z`.
+pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    parse_release(version)
+        .filter(|parsed| parsed.pre.is_empty())
+        .map(|parsed| (parsed.major, parsed.minor, parsed.patch))
+}
+
+/// SemVer precedence, so `v0.2.0` supersedes `v0.2.0-beta.2`, which supersedes `v0.1.24`.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     matches!(
-        (parse_version(candidate), parse_version(current)),
+        (parse_release(candidate), parse_release(current)),
         (Some(candidate), Some(current)) if candidate > current
     )
 }
@@ -82,8 +91,8 @@ pub fn incompatibility(manifest: &Manifest, current: &str) -> Option<String> {
         return Some(format!("{} is not newer than {current}.", manifest.version));
     }
     let minimum = manifest.min_version.as_deref()?;
-    let too_old = parse_version(current)
-        .zip(parse_version(minimum))
+    let too_old = parse_release(current)
+        .zip(parse_release(minimum))
         .is_none_or(|(a, b)| a < b);
     too_old.then(|| format!("{} can only upgrade from {minimum} or newer.", manifest.version))
 }
@@ -117,8 +126,12 @@ pub fn verify(token: &str, public_key: &str) -> Result<Manifest, String> {
     let manifest = jsonwebtoken::decode::<Manifest>(token.trim(), &key, &validation)
         .map_err(|e| format!("The release signature could not be verified: {e}"))?
         .claims;
-    if manifest.channel != "stable" || parse_version(&manifest.version).is_none() {
-        return Err(format!("{} is not a stable release.", manifest.version));
+    let channel = parse_release(&manifest.version).map(|version| match version.pre.is_empty() {
+        true => UpdateChannel::Stable,
+        false => UpdateChannel::Beta,
+    });
+    if channel != Some(manifest.channel) {
+        return Err(format!("{} does not match its release channel.", manifest.version));
     }
     Ok(manifest)
 }
@@ -128,15 +141,32 @@ pub fn sign(manifest: &Manifest, private_key_pem: &[u8]) -> Result<String, Strin
     jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), manifest, &key).map_err(|e| e.to_string())
 }
 
+/// Each channel remembers its own result, so switching never offers the other one's release.
+fn cache_key(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => "update:latest",
+        UpdateChannel::Beta => "update:latest:beta",
+    }
+}
+
 pub async fn cached() -> Latest {
-    laravel::cache::get(CACHE_KEY).await.ok().flatten().unwrap_or_default()
+    cached_for(channel::effective_channel()).await
+}
+
+async fn cached_for(channel: UpdateChannel) -> Latest {
+    laravel::cache::get(cache_key(channel))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Fetches and verifies the feed. A failed check keeps the last verified release and says why.
 pub async fn refresh() -> laravel::Result<Latest> {
-    let mut latest = cached().await;
+    let channel = channel::effective_channel();
+    let mut latest = cached_for(channel).await;
     latest.checked_at = unix_now();
-    match fetch().await {
+    match fetch(channel).await {
         Ok((manifest, token)) => {
             latest.manifest = Some(manifest);
             latest.token = Some(token);
@@ -147,24 +177,82 @@ pub async fn refresh() -> laravel::Result<Latest> {
             latest.error = Some(error);
         }
     }
-    laravel::cache::put(CACHE_KEY, latest.clone(), 30.days()).await?;
+    laravel::cache::put(cache_key(channel), latest.clone(), 30.days()).await?;
     Ok(latest)
 }
 
-async fn fetch() -> Result<(Manifest, String), String> {
+async fn fetch(channel: UpdateChannel) -> Result<(Manifest, String), String> {
     let key = public_key().ok_or("No release signing key is configured, so releases cannot be verified.")?;
-    let feed = laravel::config().section::<Update>().feed.clone();
-    let response = client::get(&feed)
+    match channel {
+        UpdateChannel::Stable => {
+            let feed = channel::feed_override().unwrap_or_else(|| STABLE_FEED.into());
+            let token = download(&feed, MAX_MANIFEST_BYTES).await?;
+            let manifest = verify(&token, &key)?;
+            if manifest.channel != UpdateChannel::Stable {
+                return Err(format!("{} is not a stable release.", manifest.version));
+            }
+            Ok((manifest, token))
+        }
+        UpdateChannel::Beta => newest_signed(&key).await,
+    }
+}
+
+#[derive(Deserialize)]
+struct PublishedRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// The highest version, pre-releases included, whose manifest verifies. Unsigned or forged ones
+/// are passed over; an unreachable one is an error, so an older release is not offered in its place.
+async fn newest_signed(key: &str) -> Result<(Manifest, String), String> {
+    let listing = download(RELEASES_API, MAX_LISTING_BYTES).await?;
+    let releases: Vec<PublishedRelease> =
+        serde_json::from_str(&listing).map_err(|_| "The release list could not be read.".to_string())?;
+    let mut candidates: Vec<_> = releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            let version = parse_release(&release.tag_name)?;
+            let asset = release.assets.into_iter().find(|asset| asset.name == MANIFEST_ASSET)?;
+            Some((version, release.tag_name, asset.browser_download_url))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, tag, url) in candidates {
+        let token = download(&url, MAX_MANIFEST_BYTES).await?;
+        match verify(&token, key) {
+            Ok(manifest) if manifest.version == tag => return Ok((manifest, token)),
+            Ok(manifest) => {
+                tracing::warn!(%tag, version = %manifest.version, "Release carries another version's manifest")
+            }
+            Err(error) => tracing::warn!(%tag, %error, "Skipped a release that does not verify"),
+        }
+    }
+    Err("No signed release was found among the newest releases.".into())
+}
+
+async fn download(url: &str, limit: usize) -> Result<String, String> {
+    let response = client::get(url)
         .await
         .map_err(|e| format!("Could not reach the release feed: {e}"))?;
     if !response.successful() {
         return Err(format!("The release feed answered {}.", response.status()));
     }
-    if response.text().len() > MAX_MANIFEST_BYTES {
-        return Err("The release manifest is implausibly large.".into());
+    if response.text().len() > limit {
+        return Err("The release feed's answer is implausibly large.".into());
     }
-    let token = response.text().trim().to_string();
-    Ok((verify(&token, &key)?, token))
+    Ok(response.text().trim().to_string())
 }
 
 pub fn hex_sha256(bytes: &[u8]) -> String {

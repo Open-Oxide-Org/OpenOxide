@@ -53,4 +53,4 @@ DATABASE_URL=sqlite://storage/database.sqlite
 
 - Updates require a verified Ed25519 public key in `deploy/release.pub` (or `OPENOXIDE_UPDATE_PUBLIC_KEY`).
 - Updates cannot start while a deployment is actively running.
-- Pre-release tags (e.g., `-rc.1`) are never offered by the dashboard updater.
+- Pre-release tags (e.g., `-rc.1`) are offered only on the **Beta** update channel, and only when signed.

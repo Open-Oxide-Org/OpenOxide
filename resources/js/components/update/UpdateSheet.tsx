@@ -12,12 +12,14 @@ import {
 } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { Button } from '../ui/button';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '../ui/sheet';
 import type { AppVersion } from './SidebarVersion';
 import {
     isActive,
     type SystemUpdate,
     tagged,
+    type UpdateChannel,
     type UpdatePhase,
     type UpdateRun,
     type UpdateState,
@@ -101,13 +103,34 @@ function Notice({
     );
 }
 
-function VersionTile({ label, version, highlight }: { label: string; version: string; highlight?: boolean }) {
+const CHANNELS: Record<UpdateChannel, string> = { stable: 'Stable', beta: 'Beta' };
+
+function VersionTile({
+    label,
+    version,
+    highlight,
+    beta,
+}: {
+    label: string;
+    version: string;
+    highlight?: boolean;
+    beta?: boolean;
+}) {
     return (
         <div
             className={`min-w-0 rounded-lg border px-3 py-2.5 ${highlight ? 'border-primary/25 bg-primary/10' : 'bg-background'}`}
         >
-            <p className={`text-[11px] font-medium ${highlight ? 'text-primary' : 'text-muted-foreground'}`}>{label}</p>
-            <p className="mt-0.5 truncate font-mono text-sm font-semibold text-foreground tabular-nums" title={version}>
+            <p
+                className={`flex items-center justify-between gap-1.5 text-[11px] font-medium ${highlight ? 'text-primary' : 'text-muted-foreground'}`}
+            >
+                {label}
+                {beta && (
+                    <span className="rounded border border-warning-border bg-warning-bg px-1 text-[10px] leading-4 text-warning">
+                        Beta
+                    </span>
+                )}
+            </p>
+            <p className="mt-0.5 font-mono text-sm font-semibold text-foreground tabular-nums [overflow-wrap:anywhere]">
                 {tagged(version)}
             </p>
         </div>
@@ -122,6 +145,53 @@ interface Status {
     detail: string;
 }
 
+function ChannelPicker({
+    state,
+    disabled,
+    onChoose,
+}: {
+    state: UpdateState;
+    disabled: boolean;
+    onChoose: (channel: UpdateChannel) => void;
+}) {
+    return (
+        <section aria-label="Update channel" className="shrink-0 rounded-xl border bg-card px-4 py-3">
+            <div className="flex items-center justify-between gap-3">
+                <h3 className="text-xs font-semibold text-foreground">Update channel</h3>
+                <Select
+                    value={state.channel}
+                    disabled={disabled || !state.can_change_channel}
+                    onValueChange={(channel) => channel && channel !== state.channel && onChoose(channel)}
+                >
+                    <SelectTrigger aria-label="Update channel" className="h-8 w-28 shrink-0">
+                        <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                        {Object.entries(CHANNELS).map(([value, label]) => (
+                            <SelectItem key={value} value={value as UpdateChannel}>
+                                {label}
+                            </SelectItem>
+                        ))}
+                    </SelectContent>
+                </Select>
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                {state.feedOverridden ? (
+                    <>
+                        Set by{' '}
+                        <code className="font-mono text-[11px] [overflow-wrap:anywhere]">OPENOXIDE_UPDATE_FEED</code> on
+                        the server. Remove it to choose a channel here.
+                    </>
+                ) : state.channel === 'beta' ? (
+                    'Includes pre-releases, which may be less reliable. Switching back never downgrades.'
+                ) : (
+                    'Only finished releases are offered.'
+                )}
+            </p>
+        </section>
+    );
+}
+
 function describe(state: UpdateState | null, current: string, checking: boolean, stale: boolean): Status {
     if (checking) {
         return {
@@ -129,7 +199,7 @@ function describe(state: UpdateState | null, current: string, checking: boolean,
             tone: 'neutral',
             spin: true,
             title: 'Checking for updates…',
-            detail: 'Looking for the latest stable release.',
+            detail: 'Looking for the latest release.',
         };
     }
     if (!state) {
@@ -155,7 +225,7 @@ function describe(state: UpdateState | null, current: string, checking: boolean,
             tone: 'info',
             title: 'Update available',
             detail: state.can_update
-                ? 'A new stable release is ready to install.'
+                ? `A new ${state.isPrerelease ? 'beta' : 'stable'} release is ready to install.`
                 : state.blocked_reason
                   ? 'This release cannot be installed from here.'
                   : 'Ask a panel admin to install this release.',
@@ -171,7 +241,10 @@ function describe(state: UpdateState | null, current: string, checking: boolean,
         icon: CircleCheck,
         tone: 'success',
         title: 'You’re up to date',
-        detail: 'You are on the latest stable release.',
+        detail:
+            state.channel === 'beta'
+                ? 'No newer beta or stable release is available.'
+                : 'You are on the latest stable release.',
     };
 }
 
@@ -204,7 +277,7 @@ function VersionStatus({
                 <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-4 pb-4">
                     <VersionTile label="Current" version={current} />
                     <ArrowRight aria-label="updates to" className="size-4 text-muted-foreground" />
-                    <VersionTile label="Available" version={latest} highlight />
+                    <VersionTile label="Available" version={latest} highlight beta={state?.isPrerelease} />
                 </div>
             ) : (
                 <dl className="flex items-center justify-between gap-3 border-t px-4 py-2.5 text-xs">
@@ -418,6 +491,17 @@ export function UpdateSheet({ version, update }: { version: AppVersion; update: 
                     {run && <RunProgress run={run} />}
                     {!running && (state || connection === 'ok') && (
                         <VersionStatus state={state} current={current} checking={checking} stale={stale} />
+                    )}
+                    {!running && !stale && state && (state.can_change_channel || state.feedOverridden) && (
+                        <ChannelPicker
+                            state={state}
+                            disabled={busy || connection !== 'ok'}
+                            onChoose={(channel) => {
+                                setConfirming(false);
+                                setChecking(true);
+                                void update.chooseChannel(channel).finally(() => setChecking(false));
+                            }}
+                        />
                     )}
                     {state?.blocked_reason && <Notice tone="warning">{state.blocked_reason}</Notice>}
                     {separateCheckError && <Notice tone="warning">{state.check_error}</Notice>}

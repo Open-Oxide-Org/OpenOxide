@@ -63,6 +63,7 @@ pub mod settings;
 pub mod ssh_keys;
 pub mod swarm_overview;
 pub mod swarm_syncs;
+pub mod system_update_channels;
 pub mod system_update_checks;
 pub mod system_updates;
 pub mod tags;

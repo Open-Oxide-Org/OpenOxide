@@ -1,5 +1,6 @@
 //! The update journal: `current.json` (progress), `hold.json` (the panel stays read-only while a new
-//! version is unproven) and `running.json` (which version actually booted).
+//! version is unproven), `running.json` (which version actually booted) and `channel.json` (which
+//! releases are offered).
 
 use std::fs::File;
 use std::io;
@@ -8,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use super::channel::UpdateChannel;
 
 /// Longer than any single step, so only a dead updater lets it lapse.
 pub const HOLD_SECONDS: i64 = 1800;
@@ -233,6 +236,14 @@ impl Store {
     pub fn holds(&self, run_id: &str) -> bool {
         read::<Hold>(&self.dir.join("hold.json"))
             .is_some_and(|hold| hold.run_id == run_id && hold.expires_at > unix_now())
+    }
+
+    pub fn channel(&self) -> UpdateChannel {
+        read(&self.dir.join("channel.json")).unwrap_or_default()
+    }
+
+    pub fn set_channel(&self, channel: UpdateChannel) -> io::Result<()> {
+        write(&self.dir.join("channel.json"), &channel)
     }
 
     pub fn running(&self) -> Option<Running> {

@@ -31,6 +31,8 @@ export interface UpdateRun {
     }[];
 }
 
+export type UpdateChannel = 'stable' | 'beta';
+
 export interface UpdateState {
     current: string;
     latest: string | null;
@@ -41,6 +43,10 @@ export interface UpdateState {
     can_update: boolean;
     blocked_reason: string | null;
     run: UpdateRun | null;
+    channel: UpdateChannel;
+    isPrerelease: boolean;
+    feedOverridden: boolean;
+    can_change_channel: boolean;
 }
 
 /** How the last poll went; the panel is expected to be unreachable while it restarts. */
@@ -54,9 +60,9 @@ export const tagged = (version: string) => (version.startsWith('v') ? version : 
 const POLL_MS = 2000;
 const REOPEN_KEY = 'openoxide.updateSheet';
 
-async function send(path: string, body?: unknown): Promise<Response> {
+async function send(path: string, body?: unknown, method: 'POST' | 'PUT' = 'POST'): Promise<Response> {
     return fetch(path, {
-        method: body === undefined ? 'GET' : 'POST',
+        method: body === undefined ? 'GET' : method,
         headers: {
             Accept: 'application/json',
             ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'X-XSRF-TOKEN': csrfToken() }),
@@ -133,11 +139,11 @@ export function useSystemUpdate(enabled: boolean) {
         window.location.reload();
     };
 
-    const post = async (path: string, body: unknown) => {
+    const post = async (path: string, body: unknown, method?: 'PUT') => {
         setBusy(true);
         setError(null);
         try {
-            const response = await send(path, body);
+            const response = await send(path, body, method);
             if (!response.ok) setError(await failure(response));
         } catch {
             setError('The panel did not answer.');
@@ -155,6 +161,7 @@ export function useSystemUpdate(enabled: boolean) {
         error,
         reload,
         check: () => post('/system/update-checks', {}),
+        chooseChannel: (channel: UpdateChannel) => post('/system/update-channel', { channel }, 'PUT'),
         start: (version: string) => post('/system/updates', { version }),
     };
 }

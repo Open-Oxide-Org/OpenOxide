@@ -4,6 +4,17 @@ Notable changes per release. Dates are tag dates (UTC). Release assets and notes
 
 ## [Unreleased]
 
+## [0.2.0-beta.3] - 2026-12-31
+
+### Added
+
+- A Stable/Beta update channel toggle in the dashboard's update sheet, for panel admins. Beta also offers pre-releases, and switching back never downgrades.
+- Pre-release tags are now published with a signed manifest, so panels on the Beta channel can verify and offer them.
+
+### Changed
+
+- `OPENOXIDE_UPDATE_FEED` is now unset by default. Setting a custom URL replaces the channel chosen in the dashboard.
+
 ## [0.2.0-beta.2] - 2026-12-31
 
 ### Upgrading from v0.1.24

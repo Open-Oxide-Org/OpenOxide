@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Local release: builds, packages dist/openoxide-linux-<arch>.tar.gz (+ .sha256), publishes it to GitHub
 # Releases with `gh`, and pushes dubeyanand/openoxide:<version> + :latest. No CI/CD involved.
+# Pre-release tags (-alpha/-beta/-rc) are marked as GitHub pre-releases, never move Docker :latest, and
+# are signed when the key is set so panels on the Beta channel can offer them.
 # The panel is built for this machine's <arch>; the tarball carries openoxide-host for x86_64 and aarch64.
 #
 # Usage: scripts/release.sh <version-tag> [--no-docker] [--no-gh]     e.g. scripts/release.sh v0.1.0
@@ -33,13 +35,15 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --no-docker) docker_push=0 ;;
         --no-gh) gh_upload=0 ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) [ -z "$version" ] || { echo "only one version tag allowed" >&2; exit 2; }; version="$1" ;;
     esac
     shift
 done
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || { echo "usage: $0 <version-tag, e.g. v0.1.0> [--no-docker] [--no-gh]" >&2; exit 2; }
+prerelease=0
+[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || prerelease=1
 
 case "$(uname -m)" in
     x86_64|amd64) arch="x86_64" ;;
@@ -58,7 +62,7 @@ fi
 
 # Panels verify with the key compiled into them, so a mismatch must stop the release before anything is published.
 # OPENOXIDE_UPDATE_PUBLIC_KEY (base64 body) names the key panels trust today, for the one release that rotates it.
-if [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && (( gh_upload || docker_push )) && [ -z "$signing_key" ]; then
+if (( ! prerelease )) && (( gh_upload || docker_push )) && [ -z "$signing_key" ]; then
     echo "Set OPENOXIDE_RELEASE_SIGNING_KEY to publish a signed stable release." >&2
     exit 1
 fi
@@ -128,7 +132,8 @@ rm -rf "$stage"
 echo "built dist/${name}.tar.gz ($(wc -c < "dist/${name}.tar.gz") bytes)"
 
 manifest=""
-if [ -n "$signing_key" ] && [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+# A dotted fourth part (v1.2.3.4) is not SemVer, so no panel could read its manifest.
+if [ -n "$signing_key" ] && [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
     echo "==> signed release manifest"
     args=(--version "$version" --key "$signing_key" --artifact "${arch}=dist/${name}.tar.gz")
     [ -z "${OPENOXIDE_RELEASE_NOTES:-}" ] || args+=(--notes "$OPENOXIDE_RELEASE_NOTES")
@@ -136,12 +141,14 @@ if [ -n "$signing_key" ] && [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     "$bin" release:manifest "${args[@]}"
     manifest="dist/openoxide-release.jwt"
 else
-    echo "==> no signed manifest (pre-release tag or no OPENOXIDE_RELEASE_SIGNING_KEY): panels will not offer this release"
+    echo "==> no signed manifest (non-SemVer tag or no OPENOXIDE_RELEASE_SIGNING_KEY): panels will not offer this release"
 fi
 
 if [ "$docker_push" -eq 1 ]; then
     echo "==> docker ${image}:${version}"
-    throttle docker build --build-arg "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" --build-arg "OPENOXIDE_VERSION=${version}" -t "${image}:${version}" -t "${image}:latest" .
+    tags=(-t "${image}:${version}")
+    (( prerelease )) || tags+=(-t "${image}:latest")
+    throttle docker build --build-arg "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}" --build-arg "OPENOXIDE_VERSION=${version}" "${tags[@]}" .
     docker push "${image}:${version}"
     if [ -n "$manifest" ]; then
         "$bin" release:manifest "${args[@]}" --image "$(docker image inspect --format '{{index .RepoDigests 0}}' "${image}:${version}")"
@@ -154,12 +161,15 @@ if [ "$gh_upload" -eq 1 ]; then
     [ -z "$manifest" ] || assets+=("$manifest")
     if gh release view "$version" --repo "$repo" >/dev/null 2>&1; then
         gh release upload "$version" "${assets[@]}" --repo "$repo" --clobber
+        (( ! prerelease )) || gh release edit "$version" --repo "$repo" --prerelease
     else
-        gh release create "$version" "${assets[@]}" --repo "$repo" --target "$(git rev-parse HEAD)" --title "OpenOxide ${version}" --generate-notes
+        flags=()
+        (( ! prerelease )) || flags+=(--prerelease)
+        gh release create "$version" "${assets[@]}" --repo "$repo" --target "$(git rev-parse HEAD)" --title "OpenOxide ${version}" --generate-notes "${flags[@]}"
     fi
 fi
 
-if [ "$docker_push" -eq 1 ]; then
+if [ "$docker_push" -eq 1 ] && (( ! prerelease )); then
     docker push "${image}:latest"
 fi
 
