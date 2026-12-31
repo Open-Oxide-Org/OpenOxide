@@ -7,11 +7,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_proto::message::Capability;
+use agent_proto::message::{Capability, StreamKind};
 use agent_proto::rpc::{
     AttachExecRequest, CancelExecRequest, ExecTaskOutput, ExecTaskOutputKind, ExecTaskRequest, FileUploadHeader,
     RunScriptRequest, RunTaskRequest, ShellMessage, ShellOpen, TerminalEnv,
 };
+use agent_proto::transport::LinkPath;
 use agent_proto::{AgentClient, Code, Status, Streaming};
 use async_trait::async_trait;
 use laravel::context::Context;
@@ -21,7 +22,8 @@ use os::docker::{DockerApi, DockerCli, DockerSocket};
 use os::env::locale::DEFAULT_LOCALE;
 use os::env::terminal::ColorVar;
 use os::exec::{
-    AgentCommandRequest, AgentExecutor, AgentTransport, CommandExecutor, ExecError, ExecResult, ExecStreamEvent,
+    AgentCommandRequest, AgentExecutor, AgentTransport, CommandEnd, CommandExecutor, CommandFinished, CommandObserver,
+    ExecError, ExecResult, ExecStreamEvent, capture,
 };
 use os::ssh::{RusshSession, RusshTerminal, execute_russh_cmd_stream};
 use platform::utils::setup::HostTool;
@@ -32,6 +34,7 @@ use crate::models::{AgentCommand, AgentCommandStatus, Server, ServerTransport, S
 use crate::services::agent::commands::CommandKind;
 use crate::services::agent::session::{MAX_OUTPUT_BYTES, split_truncated};
 use crate::services::agent::{self, AgentRegistry, link::shell_join};
+use crate::services::server::host_trace::{self, HostRef, Op, Outcome, Reason, Trace, Transport};
 use crate::services::{log_files, server, ssh, ssh_agent};
 
 const POLL_EVERY: Duration = Duration::from_millis(200);
@@ -41,6 +44,8 @@ const OFFLINE_GRACE: Duration = Duration::from_secs(30);
 /// How long a command stays attachable while its host is away.
 pub const REATTACH_GRACE: Duration = Duration::from_secs(600);
 const REATTACH_EVERY: Duration = Duration::from_millis(300);
+/// The longest a host lets one command run, after which there is nothing left to cancel.
+const CANCEL_WINDOW: Duration = Duration::from_secs(3600);
 /// What a command fails with on a host that predates `RunScript`.
 pub const SCRIPTS_UNSUPPORTED: &str = "This agent cannot run scripts; update it.";
 /// What a task fails with on a host that predates `RunTask`.
@@ -135,6 +140,43 @@ impl ServerExecutor {
         self.route
     }
 
+    pub(crate) fn host_ref(&self) -> HostRef {
+        HostRef {
+            server_id: self.server.id,
+        }
+    }
+
+    pub(crate) async fn link_path(&self) -> Option<(LinkPath, Duration)> {
+        self.agent_client().await?.path()
+    }
+
+    /// Why work for this server is not handed to its host as one task.
+    pub(crate) async fn why_not_task(&self) -> Reason {
+        match self.route {
+            Route::Agent if self.agent_client().await.is_none() => Reason::NoLinkHere,
+            _ => self.ssh_reason(),
+        }
+    }
+
+    /// Why a command goes over SSH. On the agent route, only a host that cannot run it sends one here.
+    fn ssh_reason(&self) -> Reason {
+        match (self.server.transport, self.route) {
+            (ServerTransport::Ssh, _) => Reason::PinnedSsh,
+            (_, Route::Ssh) => Reason::AgentOffline,
+            (_, Route::Agent) => Reason::HostTooOld,
+        }
+    }
+
+    async fn wire_call(&self, transport: Transport, kind: StreamKind) -> Trace {
+        let mut trace = Trace::wire(transport, Op::Call(kind), self.host_ref()).await;
+        match transport {
+            Transport::AgentRpc | Transport::AgentTask => trace.set_path(self.link_path().await),
+            Transport::Mailbox => trace.set_reason(Reason::NoLinkHere),
+            Transport::SshFallback => trace.set_reason(self.ssh_reason()),
+        }
+        trace
+    }
+
     /// Runs one allow-listed program and buffers its output. A non-zero exit is reported in
     /// `Output::code`; `Err` means the transport itself failed.
     pub async fn exec(&self, program: &str, args: &[&str], stdin: &[u8], timeout: Duration) -> Result<Output, String> {
@@ -144,13 +186,22 @@ impl ServerExecutor {
             let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
             while let Some(event) = rx.recv().await {
                 match event {
-                    ExecStreamEvent::Stdout(bytes) => stdout.extend(bytes),
-                    ExecStreamEvent::Stderr(bytes) => stderr.extend(bytes),
+                    ExecStreamEvent::Stdout(bytes) => capture(&mut stdout, &bytes),
+                    ExecStreamEvent::Stderr(bytes) => capture(&mut stderr, &bytes),
                 }
+                .map_err(|error| error.to_string())?;
             }
-            (stdout, stderr)
+            Ok::<_, String>((stdout, stderr))
         };
-        let (code, (stdout, stderr)) = tokio::join!(run, collect);
+        tokio::pin!(run, collect);
+        // An output over the cap drops `run`, which cancels the command on the host.
+        let (code, (stdout, stderr)) = tokio::select! {
+            code = &mut run => (code, collect.await?),
+            output = &mut collect => {
+                let output = output?;
+                (run.await, output)
+            }
+        };
         Ok(Output {
             code: code?,
             stdout,
@@ -188,6 +239,7 @@ impl ServerExecutor {
         timeout_seconds: u32,
         delivery: Delivery,
         output: mpsc::Sender<ExecStreamEvent>,
+        trace: Option<&mut Trace>,
     ) -> ExecResult<i32> {
         match self.agent_client().await {
             Some(client) => {
@@ -201,7 +253,10 @@ impl ServerExecutor {
             }
             // Answering this way says nothing was started, so the caller runs the task itself.
             None if delivery == Delivery::LinkOnly => Err(ExecError::Agent(TASKS_UNSUPPORTED.to_string())),
-            None => exec_over_mailbox(self.server.id, CommandKind::Task { task }, timeout_seconds, output).await,
+            None => {
+                let kind = CommandKind::Task { task };
+                exec_over_mailbox(self.server.id, kind, timeout_seconds, output, trace).await
+            }
         }
     }
 
@@ -210,7 +265,10 @@ impl ServerExecutor {
         if self.route == Route::Agent
             && let Some(client) = self.agent_client().await
         {
-            return upload_over_link(&client, destination, bytes).await;
+            let trace = self.wire_call(Transport::AgentRpc, StreamKind::UploadFile).await;
+            let uploaded = upload_over_link(&client, destination, bytes).await;
+            trace.finish(if uploaded.is_ok() { Outcome::Ok } else { Outcome::Err });
+            return uploaded;
         }
         // No link in this process (queue worker) or SSH route: `tee` streams the bytes either way.
         let output = self
@@ -406,27 +464,64 @@ impl ServerExecutor {
         let (server, key) = self.ssh_credentials().await?;
         let timeout = Duration::from_secs(u64::from(deploy_command_secs()));
         Ok(match ssh::remote_executor_for(&server, &key).await? {
-            CommandExecutor::Remote(remote) => CommandExecutor::Remote(Box::new(remote.with_command_timeout(timeout))),
+            CommandExecutor::Remote(remote) => {
+                let remote = remote.with_command_timeout(timeout);
+                CommandExecutor::Remote(Box::new(remote.with_observer(self.ssh_observer().await)))
+            }
             other => other,
+        })
+    }
+
+    /// Logs and counts the commands of an SSH executor, which do not pass through [`ssh_exec`](Self::ssh_exec).
+    async fn ssh_observer(&self) -> CommandObserver {
+        let (tally, host, reason) = (host_trace::tally().await, self.host_ref(), self.ssh_reason());
+        CommandObserver::new(move |program| -> CommandFinished {
+            let op = Op::Call(StreamKind::ExecTask);
+            let mut trace = Trace::counted(tally.as_deref(), Transport::SshFallback, op, host);
+            trace.set_program(program);
+            trace.set_reason(reason);
+            Box::new(move |end| match end {
+                CommandEnd::Exited(code) => trace.exited(code.unwrap_or(-1)),
+                CommandEnd::Failed => trace.finish(Outcome::Err),
+            })
         })
     }
 
     /// One typed call answered by the host itself, without a shell. `None` when there is no link
     /// in this process or the host predates the call, so the caller takes its own fallback.
-    pub async fn typed<T, F>(&self, call: impl FnOnce(AgentClient) -> F) -> Option<Result<T, Status>>
+    pub async fn typed<T, F>(&self, kind: StreamKind, call: impl FnOnce(AgentClient) -> F) -> Option<Result<T, Status>>
     where
         F: Future<Output = Result<T, Status>>,
     {
         if self.route != Route::Agent {
             return None;
         }
-        match call(self.agent_client().await?).await {
-            Err(status) if status.code() == Code::Unimplemented => None,
-            reply => Some(reply),
+        let client = self.agent_client().await?;
+        // Storing the panel's own logs on a host is bookkeeping, not an operation on it.
+        let trace = match kind {
+            StreamKind::WriteUnitLog => None,
+            kind => Some(self.wire_call(Transport::AgentRpc, kind).await),
+        };
+        let reply = call(client).await;
+        let outcome = match &reply {
+            Ok(_) => Outcome::Ok,
+            Err(status) if status.code() == Code::Unimplemented => Outcome::Unsupported,
+            Err(_) => Outcome::Err,
+        };
+        if let Some(trace) = trace {
+            trace.finish(outcome);
+        }
+        match outcome {
+            Outcome::Unsupported => None,
+            _ => Some(reply),
         }
     }
 
     /// The host link, when this process is the one holding it.
+    pub fn server_id(&self) -> u64 {
+        self.server.id
+    }
+
     pub async fn agent_client(&self) -> Option<AgentClient> {
         let registry = laravel::resolve::<AgentRegistry>().await.ok()?;
         registry.client(self.server.id)
@@ -456,6 +551,21 @@ impl ServerExecutor {
     }
 
     async fn ssh_exec(
+        &self,
+        request: AgentCommandRequest,
+        output: mpsc::Sender<ExecStreamEvent>,
+    ) -> Result<i32, String> {
+        let mut trace = self.wire_call(Transport::SshFallback, StreamKind::ExecTask).await;
+        trace.set_program(&request.program);
+        let ran = self.ssh_exec_untraced(request, output).await;
+        match &ran {
+            Ok(code) => trace.exited(*code),
+            Err(_) => trace.finish(Outcome::Err),
+        }
+        ran
+    }
+
+    async fn ssh_exec_untraced(
         &self,
         request: AgentCommandRequest,
         output: mpsc::Sender<ExecStreamEvent>,
@@ -505,6 +615,8 @@ impl ServerExecutor {
     async fn send_exec(&self, request: AgentCommandRequest, output: mpsc::Sender<ExecStreamEvent>) -> ExecResult<i32> {
         match self.agent_client().await {
             Some(client) => {
+                let mut trace = self.wire_call(Transport::AgentRpc, StreamKind::ExecTask).await;
+                trace.set_program(&request.program);
                 let task = ExecTaskRequest {
                     command: shell_join(&request.program, &request.args),
                     stdin: request.stdin,
@@ -513,16 +625,17 @@ impl ServerExecutor {
                     detach: true,
                     ..Default::default()
                 };
-                run_over_link(self.server.id, client, Start::Exec(task), output).await
+                trace.set_call(&task.command_id);
+                let ran = run_over_link(self.server.id, client, Start::Exec(task), output).await;
+                traced(trace, ran)
             }
             None => {
-                exec_over_mailbox(
-                    self.server.id,
-                    exec_kind(request.program, request.args, request.stdin)?,
-                    request.timeout_seconds,
-                    output,
-                )
-                .await
+                let mut trace = self.wire_call(Transport::Mailbox, StreamKind::ExecTask).await;
+                trace.set_program(&request.program);
+                let kind = exec_kind(request.program, request.args, request.stdin)?;
+                let timeout = request.timeout_seconds;
+                let ran = exec_over_mailbox(self.server.id, kind, timeout, output, Some(&mut trace)).await;
+                traced(trace, ran)
             }
         }
     }
@@ -535,6 +648,8 @@ impl ServerExecutor {
         let script = shell_join(&request.program, &request.args);
         match self.agent_client().await {
             Some(client) => {
+                let mut trace = self.wire_call(Transport::AgentRpc, StreamKind::RunScript).await;
+                trace.set_program(&request.program);
                 let task = RunScriptRequest {
                     script,
                     stdin: request.stdin,
@@ -542,17 +657,33 @@ impl ServerExecutor {
                     command_id: laravel::str::random(32),
                     detach: true,
                 };
-                run_over_link(self.server.id, client, Start::Script(task), output).await
+                trace.set_call(&task.command_id);
+                let ran = run_over_link(self.server.id, client, Start::Script(task), output).await;
+                traced(trace, ran)
             }
             None => {
+                let mut trace = self.wire_call(Transport::Mailbox, StreamKind::RunScript).await;
+                trace.set_program(&request.program);
                 let kind = CommandKind::Script {
                     script,
                     stdin: mailbox_stdin(request.stdin)?,
                 };
-                exec_over_mailbox(self.server.id, kind, request.timeout_seconds, output).await
+                let timeout = request.timeout_seconds;
+                let ran = exec_over_mailbox(self.server.id, kind, timeout, output, Some(&mut trace)).await;
+                traced(trace, ran)
             }
         }
     }
+}
+
+/// Logs how a command ended, and hands its result on.
+fn traced(trace: Trace, ran: ExecResult<i32>) -> ExecResult<i32> {
+    match &ran {
+        Ok(code) => trace.exited(*code),
+        Err(ExecError::Agent(reason)) if reason == SCRIPTS_UNSUPPORTED => trace.finish(Outcome::Unsupported),
+        Err(_) => trace.finish(Outcome::Err),
+    }
+    ran
 }
 
 fn exec_kind(program: String, args: Vec<String>, stdin: Vec<u8>) -> ExecResult<CommandKind> {
@@ -629,8 +760,10 @@ async fn run_over_link(
             context,
             armed: true,
         });
-        let result = follow(server_id, &client, start, &command_id, &output).await;
-        if let Some(guard) = &mut abandoned {
+        let mut ended = false;
+        let result = follow(server_id, &client, start, &command_id, &output, &mut ended).await;
+        // Giving up on a lost link says nothing about the command, so the cancel stays armed.
+        if ended && let Some(guard) = &mut abandoned {
             guard.armed = false;
         }
         result
@@ -648,6 +781,7 @@ async fn follow(
     start: Start,
     command_id: &str,
     output: &mpsc::Sender<ExecStreamEvent>,
+    ended: &mut bool,
 ) -> ExecResult<i32> {
     let unsupported = match start {
         Start::Task(_) => TASKS_UNSUPPORTED,
@@ -667,7 +801,11 @@ async fn follow(
     let mut stream = match opened {
         Ok(stream) => Some(stream),
         Err(status) if is_link_error(&status) => None,
-        Err(status) => return Err(refused(status)),
+        Err(status) => {
+            // Refused, so never started.
+            *ended = true;
+            return Err(refused(status));
+        }
     };
     let mut last_seq = 0;
     loop {
@@ -684,6 +822,7 @@ async fn follow(
             };
             last_seq = frame.seq.max(last_seq);
             if let Some(result) = deliver(frame, output).await {
+                *ended = true;
                 return result;
             }
         }
@@ -713,7 +852,8 @@ async fn reattach(server_id: u64, command_id: &str, after_seq: u64) -> ExecResul
     let registry = laravel::resolve::<AgentRegistry>()
         .await
         .map_err(|error| ExecError::Agent(error.to_string()))?;
-    let deadline = tokio::time::Instant::now() + REATTACH_GRACE;
+    let grace = laravel::config().section::<Timeouts>().agent_reattach();
+    let deadline = tokio::time::Instant::now() + grace;
     while tokio::time::Instant::now() < deadline {
         if let Some(client) = registry.client(server_id) {
             let request = AttachExecRequest {
@@ -752,7 +892,7 @@ impl Drop for CancelRemote {
                 let Ok(registry) = laravel::resolve::<AgentRegistry>().await else {
                     return;
                 };
-                let deadline = tokio::time::Instant::now() + REATTACH_GRACE;
+                let deadline = tokio::time::Instant::now() + CANCEL_WINDOW;
                 while tokio::time::Instant::now() < deadline {
                     if let Some(client) = registry.client(server_id) {
                         let request = CancelExecRequest {
@@ -789,6 +929,7 @@ async fn exec_over_mailbox(
     kind: CommandKind,
     timeout_seconds: u32,
     output: mpsc::Sender<ExecStreamEvent>,
+    trace: Option<&mut Trace>,
 ) -> ExecResult<i32> {
     let payload = serde_json::to_string(&kind).map_err(|e| ExecError::Agent(e.to_string()))?;
     let command = create!(AgentCommand {
@@ -798,6 +939,9 @@ async fn exec_over_mailbox(
     })
     .await
     .map_err(|e| ExecError::Agent(e.to_string()))?;
+    if let Some(trace) = trace {
+        trace.set_call(&command.id.to_string());
+    }
 
     // Dropping this future (a cancelled deployment, or the timeout below) must stop the host work...
     let mut abandoned = Context::current().map(|context| CancelOnDrop {

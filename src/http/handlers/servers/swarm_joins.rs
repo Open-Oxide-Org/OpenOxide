@@ -18,7 +18,7 @@ pub async fn store(
 ) -> laravel::Result<Accepted> {
     let workspace = Workspace::active(&user).await?;
     let scope = workspace.scope();
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
     // Moving to another cluster leaves the current one.
     let moving = server.swarm_role.is_some() || server.swarm_cluster_id.is_some();
     if moving && swarm::is_panel_host(&server) {
@@ -39,7 +39,7 @@ pub async fn store(
         .first()
         .await?
         .ok_or_else(|| invalid("Selected manager server was not found.".to_string()))?;
-    user.authorize(ServerPolicy::update, &manager).await?;
+    user.authorize(ServerPolicy::administer, &manager).await?;
 
     docker(&server)?;
 

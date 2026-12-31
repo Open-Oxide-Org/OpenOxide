@@ -38,6 +38,7 @@ export function SearchSelect({
     variant = 'field',
     active = false,
     triggerIcon,
+    triggerDetail = false,
     searchable = options.length > SEARCH_THRESHOLD,
     'aria-label': ariaLabel,
 }: {
@@ -56,6 +57,8 @@ export function SearchSelect({
     active?: boolean;
     /** Toolbar only: leading icon shown while the selected option has none of its own. */
     triggerIcon?: ReactNode;
+    /** Toolbar only: repeat the selected option's `detail` beside its label, to tell namesakes apart. */
+    triggerDetail?: boolean;
     /** Show the search box. Defaults to on only for lists longer than SEARCH_THRESHOLD options. */
     searchable?: boolean;
     'aria-label'?: string;
@@ -100,7 +103,14 @@ export function SearchSelect({
                                 {selected?.icon ?? triggerIcon}
                             </span>
                         )}
-                        <span className="max-w-48 truncate">{selected?.label ?? placeholder}</span>
+                        <span className={cn('max-w-48 truncate', triggerDetail && 'shrink-0')}>
+                            {selected?.label ?? placeholder}
+                        </span>
+                        {triggerDetail && selected?.detail && (
+                            <span className="max-w-48 truncate text-[11px] font-normal text-muted-foreground">
+                                {selected.detail}
+                            </span>
+                        )}
                         <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
                     </>
                 ) : (

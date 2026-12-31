@@ -30,6 +30,7 @@ import {
     Search,
     Server,
     Settings,
+    ShieldCheck,
     SlidersHorizontal,
     Tags,
     Users,
@@ -128,6 +129,7 @@ const GROUPS: Group[] = [
         icon: Settings,
         defaultOpen: false,
         items: [
+            { label: 'Security', href: '/settings/two-factor', icon: ShieldCheck },
             { label: 'Sessions', href: '/settings/sessions', icon: MonitorSmartphone },
             { label: 'API tokens', href: '/settings/tokens', icon: KeySquare },
             { label: 'MCP', href: '/settings/mcp', icon: Plug },
@@ -141,7 +143,10 @@ const GROUPS: Group[] = [
                   label: 'Developer',
                   icon: Code,
                   defaultOpen: true,
-                  items: [{ label: 'SQLite Studio', href: '/dev/db', icon: Database }],
+                  items: [
+                      { label: 'SQLite Studio', href: '/dev/db', icon: Database, requires: 'panelAdmin' as const },
+                      { label: 'Inspector', href: '/dev/inspector', icon: Activity, requires: 'panelAdmin' as const },
+                  ],
               },
           ]
         : []),

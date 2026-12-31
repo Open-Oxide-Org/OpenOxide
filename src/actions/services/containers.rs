@@ -2,6 +2,9 @@
 
 use std::time::Duration;
 
+use host_tasks::{
+    ComposeAction, ComposeFiles, HostTask, LifecycleReport, LifecycleTarget, ServiceLifecycle, TaskEvent,
+};
 use laravel::cache;
 use laravel::http::StatusCode;
 use laravel::model::update;
@@ -19,11 +22,14 @@ use crate::services::deploy::{
     has_stale_network_container, is_stale_network_error, recreate_on_current_network, restart_stack, stack_services,
 };
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::tasks::{self, HostCallError};
 use crate::services::swarm;
 
 pub(crate) const CONTAINER_TIMEOUT: Duration = Duration::from_secs(60);
 /// `up` waits for `depends_on` health checks; this stays inside the two minute operation lock.
 const RECREATE_TIMEOUT: Duration = Duration::from_secs(100);
+/// What a whole operation handed to the host is given, inside the same lock.
+const TASK_TIMEOUT: Duration = Duration::from_secs(115);
 
 /// What an operation did beyond what was asked, for the person who asked.
 pub(crate) type Notice = Option<&'static str>;
@@ -58,6 +64,9 @@ impl ContainerOperation {
             Self::Stop => "stop",
             Self::Restart => "restart",
         };
+        if let Some(done) = self.in_one_task(executor, service, action).await {
+            return done;
+        }
         if service.on_swarm() && service.kind != ServiceKind::Compose {
             let stack = crate::services::deploy::swarm::stack_name(service.id as i64);
             let done = match self {
@@ -107,6 +116,81 @@ impl ContainerOperation {
             }
         };
         result.map(|_| None).map_err(|error| remote_failed(action, error))
+    }
+
+    /// The operations that take several commands, run by the host in one call. `None` for one that
+    /// is a single command anyway, or a host that cannot take the task, with nothing changed.
+    async fn in_one_task(
+        self,
+        executor: &ServerExecutor,
+        service: &Service,
+        action: &str,
+    ) -> Option<laravel::Result<Notice>> {
+        if !tasks::takes_tasks(executor).await {
+            return None;
+        }
+        let target = match self.task_target(service) {
+            Ok(target) => target?,
+            Err(error) => return Some(Err(error)),
+        };
+        let task: HostTask = ServiceLifecycle { target }.into();
+        let failed = |reason: String| {
+            ApiError::response(
+                StatusCode::BAD_GATEWAY,
+                "remote_failed",
+                format!("docker {action} failed: {reason}"),
+            )
+        };
+        let mut on_event = |_: &TaskEvent| {};
+        let ran = tasks::on_link(executor, &task, laravel::str::random(32), &mut on_event);
+        // Dropping the call cancels it on the host.
+        let report = match tokio::time::timeout(TASK_TIMEOUT, ran).await {
+            Ok(Ok(report)) => report?,
+            Ok(Err(error)) => return Some(Err(failed(error.to_string()))),
+            Err(_) => return Some(Err(failed(HostCallError::TimedOut(TASK_TIMEOUT).to_string()))),
+        };
+        Some(match serde_json::from_value(report) {
+            Ok(LifecycleReport::Done) => Ok(None),
+            Ok(LifecycleReport::Recreated) => Ok(Some(RECREATED)),
+            Ok(LifecycleReport::NotDeployed) => Err(not_deployed()),
+            Err(error) => Err(failed(format!("Unreadable task report: {error}"))),
+        })
+    }
+
+    fn task_target(self, service: &Service) -> laravel::Result<Option<LifecycleTarget>> {
+        if service.on_swarm() && service.kind != ServiceKind::Compose {
+            let stack = crate::services::deploy::swarm::stack_name(service.id as i64);
+            let replicas = match self {
+                Self::Restart => return Ok(Some(LifecycleTarget::RestartStack { stack })),
+                Self::Start => u32::try_from(service.desired_replicas().max(1)).unwrap_or(u32::MAX),
+                Self::Stop => 0,
+            };
+            ensure_replicated(service)?;
+            return Ok(Some(LifecycleTarget::Scale { stack, replicas }));
+        }
+        if service.kind != ServiceKind::Compose {
+            return Ok(None);
+        }
+        let plan = stack(service)?;
+        let action = match self {
+            Self::Stop => return Ok(None),
+            Self::Restart if plan.stack => {
+                return Ok(Some(LifecycleTarget::RestartStack { stack: plan.project }));
+            }
+            // Refused without asking the host.
+            Self::Start if plan.stack => return Ok(None),
+            Self::Start => ComposeAction::Start,
+            Self::Restart => ComposeAction::Restart,
+        };
+        Ok(Some(LifecycleTarget::Compose {
+            files: ComposeFiles {
+                project: plan.project,
+                file: plan.file,
+                env_path: plan.env_path,
+            },
+            action,
+            recreate_secs: u32::try_from(RECREATE_TIMEOUT.as_secs()).unwrap_or(u32::MAX),
+        }))
     }
 
     /// Starts or restarts a compose project, recreating it when Docker cannot because its network is gone.
@@ -159,14 +243,8 @@ impl ContainerOperation {
     }
 }
 
-/// Changes a deployed Swarm service's task count without touching the replica count it has saved.
-pub(crate) async fn scale_swarm(
-    docker: &DockerCli,
-    service: &Service,
-    stack: &str,
-    replicas: u32,
-    action: &str,
-) -> laravel::Result<()> {
+/// Only a replicated service has a task count to set.
+fn ensure_replicated(service: &Service) -> laravel::Result<()> {
     let settings = service
         .swarm()
         .map_err(|error| ApiError::response(StatusCode::CONFLICT, "invalid_swarm_settings", error))?;
@@ -177,17 +255,33 @@ pub(crate) async fn scale_swarm(
             "Global and job services cannot be stopped or started; they run one task per node or per completion.",
         ));
     }
+    Ok(())
+}
+
+fn not_deployed() -> laravel::Error {
+    ApiError::response(
+        StatusCode::CONFLICT,
+        "deploy_to_start",
+        "This service is not deployed on Swarm yet. Deploy it first.",
+    )
+}
+
+/// Changes a deployed Swarm service's task count without touching the replica count it has saved.
+pub(crate) async fn scale_swarm(
+    docker: &DockerCli,
+    service: &Service,
+    stack: &str,
+    replicas: u32,
+    action: &str,
+) -> laravel::Result<()> {
+    ensure_replicated(service)?;
 
     let name = format!("{stack}_app");
     let deployed = stack_services(docker, stack)
         .await
         .map_err(|error| remote_failed(action, error))?;
     if !deployed.contains(&name) {
-        return Err(ApiError::response(
-            StatusCode::CONFLICT,
-            "deploy_to_start",
-            "This service is not deployed on Swarm yet. Deploy it first.",
-        ));
+        return Err(not_deployed());
     }
 
     docker

@@ -1,5 +1,6 @@
 //! A server's services and timers, read from systemd each time. Nothing is stored.
 
+use agent_proto::message::StreamKind;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -105,13 +106,17 @@ async fn connect(server: &Server) -> Result<CommandExecutor, SystemdError> {
 }
 
 /// The host's own answer when it can give one.
-async fn typed<T, F>(server: &Server, call: impl FnOnce(AgentClient) -> F) -> Result<Option<T>, SystemdError>
+async fn typed<T, F>(
+    server: &Server,
+    kind: StreamKind,
+    call: impl FnOnce(AgentClient) -> F,
+) -> Result<Option<T>, SystemdError>
 where
     F: Future<Output = Result<T, Status>>,
 {
     let executor = ServerExecutor::new(server).map_err(SystemdError::Failed)?;
     executor
-        .typed(call)
+        .typed(kind, call)
         .await
         .transpose()
         .map_err(|status| match status.code() {
@@ -123,7 +128,11 @@ where
 
 async fn inventory(server: &Server, kind: UnitKind, detail: UnitDetail) -> Result<UnitInventory, SystemdError> {
     let request = ListUnitsRequest { kind, detail };
-    if let Some(inventory) = typed(server, async |client| client.list_units(request).await).await? {
+    if let Some(inventory) = typed(server, StreamKind::ListUnits, async |client| {
+        client.list_units(request).await
+    })
+    .await?
+    {
         return Ok(inventory);
     }
     let executor = connect(server).await?;
@@ -202,7 +211,10 @@ pub async fn timers(server: &Server, detail: UnitDetail) -> Inspected<Timers> {
 /// The names a unit goes by, or `NotFound`.
 async fn names(server: &Server, name: &UnitName) -> Result<UnitDetails, SystemdError> {
     let request = LookupUnitRequest { name: name.clone() };
-    let found = typed(server, async |client| client.lookup_unit(request).await).await;
+    let found = typed(server, StreamKind::LookupUnit, async |client| {
+        client.lookup_unit(request).await
+    })
+    .await;
     match found {
         Ok(Some(details)) => Ok(details),
         Ok(None) => {
@@ -243,9 +255,11 @@ pub async fn act(server: &Server, name: &UnitName, action: UnitAction, acknowled
             name: name.clone(),
             verb,
         };
-        if typed(server, async |client| client.act_on_unit(request).await)
-            .await?
-            .is_none()
+        if typed(server, StreamKind::ActOnUnit, async |client| {
+            client.act_on_unit(request).await
+        })
+        .await?
+        .is_none()
         {
             let executor = connect(server).await?;
             units::act(&executor, name, verb).await.map_err(failed)?;
@@ -261,7 +275,11 @@ async fn text(server: &Server, name: &UnitName, kind: UnitTextKind) -> Result<Te
             name: name.clone(),
             text: kind,
         };
-        if let Some(reply) = typed(server, async |client| client.read_unit(request).await).await? {
+        if let Some(reply) = typed(server, StreamKind::ReadUnit, async |client| {
+            client.read_unit(request).await
+        })
+        .await?
+        {
             return Ok(Text { text: reply.text });
         }
         let executor = connect(server).await?;

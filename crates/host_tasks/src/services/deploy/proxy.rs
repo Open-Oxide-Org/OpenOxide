@@ -1,5 +1,6 @@
 use crate::prelude::*;
 use crate::services::deploy::common::{ensure_dir, ensure_network, write_file};
+use crate::tasks::deploy::application::{ProxyCheck, ProxyRuntimeCheck};
 use crate::tasks::deploy::common::Secret;
 use crate::tasks::deploy::proxy::{ProxyFiles, ProxyService};
 use os::docker::core::{Mount, Port};
@@ -180,6 +181,63 @@ pub(crate) async fn deploy(proxy: &ProxyService) -> Result<(), String> {
         .await
         .map_err(|error| format!("docker stack deploy failed: {error}"))?;
     wait_for_proxy(&docker, &proxy.service).await
+}
+
+/// Whether `mounts`, one `source destination` line each, give the proxy the files written under
+/// `source`. A proxy with no mounts at all is left alone.
+pub fn mounts_dir(mounts: &str, source: &str, destination: &str) -> bool {
+    mounts.trim().is_empty()
+        || mounts.lines().any(|line| {
+            line.split_once(' ')
+                .is_some_and(|(from, to)| from.ends_with(source) && to == destination)
+        })
+}
+
+/// Why the proxy would not serve a route just written, or `None` when it will.
+pub(crate) async fn attention(cli: &OsCli<'_>, check: &ProxyCheck) -> Option<String> {
+    let docker = cli.docker();
+    let problem = match &check.runtime {
+        ProxyRuntimeCheck::Container {
+            name,
+            mount_source,
+            mount_target,
+        } => {
+            let format = "{{.State.Status}}\n{{range .Mounts}}{{println .Source .Destination}}{{end}}";
+            match docker.containers().inspect_cmd(name).format(format).run().await {
+                Ok(out) => {
+                    let (status, mounts) = out.stdout.split_once('\n').unwrap_or((out.stdout.as_str(), ""));
+                    if status.trim() != "running" {
+                        Some("The proxy is not running")
+                    } else if !mounts_dir(mounts, mount_source, mount_target) {
+                        Some("The proxy reads another directory")
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => Some("The proxy could not be inspected"),
+            }
+        }
+        ProxyRuntimeCheck::Service { name } => {
+            let tasks = docker
+                .services()
+                .ps(name)
+                .filter(TaskFilter::desired_state(TaskDesiredState::Running))
+                .run_json()
+                .await;
+            let running = tasks.is_ok_and(|tasks| tasks.iter().any(|task| task.state() == TaskState::Running));
+            (!running).then_some("The proxy service is not running")
+        }
+    };
+    if let Some(problem) = problem {
+        return Some(problem.to_string());
+    }
+    if check.stale_configs.is_empty() {
+        return None;
+    }
+    let current = cli.file_api().file(check.config_path.as_str()).read().execute().await;
+    current
+        .is_ok_and(|out| out.status.success() && check.stale_configs.contains(&out.stdout))
+        .then(|| "The proxy configuration is out of date".to_string())
 }
 
 /// A port 80 or 443 listener on the machine. `None` when none is found or looking is not allowed.

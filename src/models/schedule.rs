@@ -5,7 +5,7 @@ use laravel::time::Timestamp;
 use os::docker::handles::containers::ShellKind;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Server, Service, User, can_use};
+use crate::models::{Server, ServerPolicy, Service, User, can_use};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
@@ -110,11 +110,26 @@ impl SchedulePolicy {
         can_use(user, schedule.user_id, schedule.workspace_id)
     }
 
-    pub fn update(user: &User, schedule: &Schedule) -> bool {
-        can_use(user, schedule.user_id, schedule.workspace_id)
+    pub async fn update(user: &User, schedule: &Schedule) -> laravel::Result<bool> {
+        may_change(user, schedule).await
     }
 
-    pub fn delete(user: &User, schedule: &Schedule) -> bool {
-        can_use(user, schedule.user_id, schedule.workspace_id)
+    pub async fn delete(user: &User, schedule: &Schedule) -> laravel::Result<bool> {
+        may_change(user, schedule).await
+    }
+}
+
+/// A script schedule runs as root on its server, so changing or running one takes whoever
+/// administers that server.
+async fn may_change(user: &User, schedule: &Schedule) -> laravel::Result<bool> {
+    if !can_use(user, schedule.user_id, schedule.workspace_id) {
+        return Ok(false);
+    }
+    let (ScheduleScope::Panel | ScheduleScope::Server, Some(server_id)) = (schedule.scope, schedule.server_id) else {
+        return Ok(true);
+    };
+    match Server::find(server_id).await? {
+        Some(server) => ServerPolicy::administer(user, &server).await,
+        None => Ok(true),
     }
 }

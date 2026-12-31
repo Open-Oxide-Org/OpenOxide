@@ -4,6 +4,7 @@ use builder::LineSplitter;
 use laravel::model::update;
 use laravel::queue::{Queueable, job};
 use os::exec::ExecStreamEvent;
+use os::exec::MAX_CAPTURED_BYTES;
 use tokio::sync::mpsc;
 
 use crate::actions::server_leases;
@@ -198,8 +199,10 @@ impl SetupOutput {
             ExecStreamEvent::Stderr(bytes) => self.stderr.push(&bytes),
         };
         for line in lines {
-            self.text.push_str(&line);
-            self.text.push('\n');
+            if self.text.len() < MAX_CAPTURED_BYTES {
+                self.text.push_str(&line);
+                self.text.push('\n');
+            }
         }
     }
 

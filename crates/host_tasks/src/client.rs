@@ -37,4 +37,5 @@ domains! {
     firewall => Firewall,
     fail2ban => Fail2ban,
     deploy => Deploy,
+    wireguard => Wireguard,
 }

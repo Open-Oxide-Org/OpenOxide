@@ -2,6 +2,8 @@ pub mod agent;
 pub mod agent_removal;
 pub mod analytics;
 pub mod deploy;
+#[cfg(feature = "devtools")]
+pub mod devtools;
 pub mod dns;
 pub mod domains;
 pub mod fail2ban;
@@ -12,6 +14,7 @@ pub mod live_log;
 pub mod log_files;
 pub mod log_watch;
 pub mod notifications;
+pub mod outbound;
 pub mod panel_backup;
 pub mod proxy;
 pub mod push;

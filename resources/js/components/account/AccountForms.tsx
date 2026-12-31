@@ -24,6 +24,7 @@ export interface AccountUser {
     /** A colour, a preset image, or where the uploaded image is served. */
     avatar_url?: string | null;
     created_at: string;
+    two_factor_enabled?: boolean;
 }
 
 const PRESET_PALETTES: [string, string][] = [

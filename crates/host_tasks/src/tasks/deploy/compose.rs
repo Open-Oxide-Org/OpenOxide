@@ -2,14 +2,12 @@
 
 use crate::services::deploy::checkout::SeenBlobs;
 use crate::services::deploy::common::write_file;
-use crate::services::deploy::compose::{build_images, has_stack, is_stale_network_error, preflight, remove_stack};
+use crate::services::deploy::compose::{build_images, has_stack, preflight, remove_stack};
 use crate::services::deploy::release::{ComposeRelease, ComposeRevert};
 use crate::services::deploy::{release, stack_deploy, up};
 use crate::tasks::deploy::common::Secret;
 use agent_proto_macros::host_service;
 use std::time::Duration;
-
-use os::exec::ExecError;
 
 use crate::prelude::*;
 
@@ -46,29 +44,7 @@ impl Deploy {
 
     #[task(RecreateCompose)]
     async fn recreate_compose(files: ComposeFiles, limit_secs: u32) -> Result<(), String> {
-        let docker = ctx::docker();
-        let limit = Duration::from_secs(limit_secs.into());
-        let recreate = async {
-            let compose = docker.compose();
-            let up = || {
-                compose
-                    .up()
-                    .project(&files.project)
-                    .file(&files.file)
-                    .env_file(&files.env_path)
-                    .detach()
-            };
-            let result = match up().run().await {
-                Err(ExecError::CommandFailed { stderr, .. }) if is_stale_network_error(&stderr) => {
-                    up().force_recreate().run().await
-                }
-                result => result,
-            };
-            result.map(drop).map_err(|e| e.to_string())
-        };
-        tokio::time::timeout(limit, recreate)
-            .await
-            .unwrap_or_else(|_| Err(format!("docker compose up did not finish within {}s", limit_secs)))
+        up::recreate(&ctx::docker(), &files, Duration::from_secs(limit_secs.into())).await
     }
 
     #[task(PrepareCompose)]

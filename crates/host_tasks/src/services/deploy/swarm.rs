@@ -51,6 +51,14 @@ pub(crate) async fn create_missing(docker: &DockerCli, overlays: &[Overlay]) -> 
     Ok(())
 }
 
+/// The image the tasks run: `repo:tag@sha256:...` as the manager resolved it.
+pub fn running_image(inspect: &serde_json::Value) -> Option<String> {
+    inspect
+        .pointer("/Spec/TaskTemplate/ContainerSpec/Image")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
 pub(crate) const SERVICE_ID_LABEL: &str = "openoxide.service_id";
 
 pub(crate) async fn deploy(cli: &OsCli<'_>, stack: &SwarmStack) -> Result<(), String> {

@@ -70,6 +70,12 @@ pub struct Checkout {
     pub patches: Vec<PatchFile>,
 }
 
+/// The commit checked out in `dir`, or `None` when it is not a readable checkout.
+pub async fn head_commit(cli: &OsCli<'_>, dir: &str) -> Option<String> {
+    let head = Clone::clone(&cli.git()).with_repository(dir).rev_parse("HEAD").await;
+    head.ok().filter(|sha| !sha.is_empty())
+}
+
 /// Brings the directory to the branch's tip, or `revision`, with the patches applied.
 pub(crate) async fn run(cli: &OsCli<'_>, spec: &Checkout) -> Result<SeenBlobs, String> {
     emit::step(format!("Fetching branch {} into {}", spec.branch, spec.dir));

@@ -1,6 +1,7 @@
 //! Where patchfiles land in a deployment, and what must be true before and after they do.
 
 use app::jobs::DeployService;
+use app::jobs::deploy_service::remember_blobs;
 use app::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, Deployment, DeploymentStatus, PatchOperation, Project, Server,
     ServerTransport, Service, ServiceKind, ServicePatch, ServiceStatus, User,
@@ -544,5 +545,55 @@ async fn an_image_rollback_keeps_the_record_without_touching_the_checkout(_app: 
     assert_eq!(deployment.patch_count, 1);
     assert!(deployment.patches_snapshot.is_some());
     assert_eq!(f.patched_paths().await?, ["app.conf"]);
+    Ok(())
+}
+
+/// Patch ids come back in a host's report, so another service's must not be written to.
+#[laravel::test]
+async fn a_report_cannot_reach_another_services_patch(_app: Application) -> laravel::Result<()> {
+    let mine = fixture("blob-mine", ServiceKind::App).await?;
+    let theirs = fixture("blob-theirs", ServiceKind::App).await?;
+    let patch = theirs.patch(PatchOperation::Create, "a.txt", "x").await?;
+
+    remember_blobs(mine.service.id, vec![(patch.id, "forged".into())]).await?;
+
+    assert_eq!(ServicePatch::find_or_fail(patch.id).await?.base_blob, None);
+    Ok(())
+}
+
+/// Writing through a committed `.env` link would put the variables wherever it points, as root.
+#[laravel::test]
+async fn a_committed_env_symlink_is_replaced_instead_of_followed(_app: Application) -> laravel::Result<()> {
+    let mut f = fixture("env-link", ServiceKind::Compose).await?;
+    update!(f.service {
+        env_vars_encrypted: Some("NAME=value"),
+    })
+    .await?;
+    let env = format!("{}/.env", f.checkout());
+    let linked = f.file(".env");
+
+    let (deployment, commands) = run(&f, None, |payload| {
+        if payload.contains(r#""-L""#) && payload.contains(&linked) {
+            return Reply::Ok(String::new());
+        }
+        host(payload)
+    })
+    .await?;
+
+    let logs = deployment.logs().await;
+    let removed = position(&commands, &[r#""rm""#, &linked]);
+    let renamed = position(&commands, &[r#""mv""#, &linked]);
+    assert!(removed.is_some() && removed < renamed, "{logs} {commands:#?}");
+    let followed = format!("of={env}\"");
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command.contains(r#""tee""#) && command.contains(&linked)),
+        "{commands:#?}"
+    );
+    assert!(
+        !commands.iter().any(|command| command.contains(&followed)),
+        "{commands:#?}"
+    );
     Ok(())
 }

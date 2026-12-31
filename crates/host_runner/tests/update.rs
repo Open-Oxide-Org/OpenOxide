@@ -4,7 +4,7 @@
 mod common;
 
 use agent_proto::Code;
-use agent_proto::rpc::UpdateHeader;
+use agent_proto::rpc::{CancelExecRequest, RunScriptRequest, UpdateHeader};
 use common::Linked;
 use host_runner::hash::sha256_hex;
 use host_runner::service::{HostConfig, HostService};
@@ -99,7 +99,10 @@ async fn a_checksum_mismatch_is_rejected_and_nothing_changes() {
         .unwrap_err();
 
     assert_eq!(status.code(), Code::DataLoss);
-    assert!(!host.layout.staged().exists(), "the staged file is removed");
+    assert!(
+        !host.layout.staged(&sha256_hex(b"something else")).exists(),
+        "the staged file is removed"
+    );
     assert!(!host.layout.previous().exists());
     assert_eq!(std::fs::read(&host.layout.binary).unwrap(), b"old build");
     assert!(supervisor.launched.lock().unwrap().is_empty());
@@ -121,7 +124,7 @@ async fn short_uploads_and_failed_launches_leave_no_staging_behind() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::DataLoss);
-    assert!(!host.layout.staged().exists());
+    assert!(!host.layout.staged(&sha256).exists());
 
     let status = linked
         .client
@@ -129,7 +132,7 @@ async fn short_uploads_and_failed_launches_leave_no_staging_behind() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::Internal);
-    assert!(!host.layout.staged().exists());
+    assert!(!host.layout.staged(&sha256).exists());
     assert_eq!(std::fs::read(&host.layout.binary).unwrap(), b"old build");
 }
 
@@ -146,7 +149,7 @@ async fn a_verified_upload_is_staged_and_handed_to_the_previous_build() {
         .await
         .unwrap();
 
-    assert_eq!(std::fs::read(host.layout.staged()).unwrap(), NEW);
+    assert_eq!(std::fs::read(host.layout.staged(&sha256)).unwrap(), NEW);
     assert_eq!(std::fs::read(host.layout.previous()).unwrap(), b"old build");
     assert_eq!(std::fs::read(&host.layout.binary).unwrap(), b"old build");
     let launched = supervisor.launched.lock().unwrap();
@@ -158,7 +161,7 @@ async fn a_verified_upload_is_staged_and_handed_to_the_previous_build() {
 
 async fn swap_with(tweak: impl FnOnce(&mut FakeSupervisor, &Layout)) -> (Installation, Arc<FakeSupervisor>, Swap) {
     let host = installation();
-    std::fs::write(host.layout.staged(), NEW).unwrap();
+    std::fs::write(host.layout.staged(&sha256_hex(NEW)), NEW).unwrap();
     std::fs::copy(&host.layout.binary, host.layout.previous()).unwrap();
     let mut supervisor = FakeSupervisor {
         binary: host.layout.binary.clone(),
@@ -215,4 +218,66 @@ async fn a_failed_restart_is_rolled_back() {
 
     assert_eq!(outcome, Swap::RolledBack);
     assert_eq!(std::fs::read(&host.layout.binary).unwrap(), b"old build");
+}
+
+#[tokio::test]
+async fn an_update_is_refused_while_a_command_runs() {
+    let host = installation();
+    let supervisor = Arc::new(FakeSupervisor::default());
+    let config = HostConfig {
+        allow_shell: true,
+        ..HostConfig::default()
+    };
+    let svc = HostService::new(Default::default(), config).with_updater(host.layout.clone(), supervisor.clone());
+    let linked = common::link(Arc::new(svc)).await;
+    let script = |id: &str, script: &str| RunScriptRequest {
+        script: script.into(),
+        timeout_seconds: 60,
+        command_id: id.into(),
+        detach: true,
+        stdin: Vec::new(),
+    };
+    let mut running = linked.client.run_script(script("long", "sleep 30")).await.unwrap();
+    let sha256 = sha256_hex(NEW);
+
+    let status = linked
+        .client
+        .apply_update(header(&sha256, NEW.len() as u64), NEW)
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    assert!(supervisor.launched.lock().unwrap().is_empty());
+
+    linked
+        .client
+        .cancel_exec(CancelExecRequest {
+            command_id: "long".into(),
+        })
+        .await
+        .unwrap();
+    while running.message().await.is_ok_and(|frame| frame.is_some()) {}
+
+    linked
+        .client
+        .apply_update(header(&sha256, NEW.len() as u64), NEW)
+        .await
+        .unwrap();
+
+    // Until the swap restarts the host, a second upload cannot touch the staged build and nothing
+    // new starts.
+    let status = linked
+        .client
+        .apply_update(header(&sha256, NEW.len() as u64), NEW)
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Aborted, "{status:?}");
+    let status = linked
+        .client
+        .run_script(script("late", "true"))
+        .await
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Aborted, "{status:?}");
+    assert_eq!(std::fs::read(host.layout.staged(&sha256)).unwrap(), NEW);
+    assert_eq!(supervisor.launched.lock().unwrap().len(), 1);
 }

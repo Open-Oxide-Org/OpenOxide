@@ -4,6 +4,10 @@
 use std::time::Duration;
 
 use builder::utils::builder::shared::traefik::to_punycode;
+use host_tasks::{
+    ComposeFiles, NetworkAttachment, PublishRoutes, PublishRoutesReport, RoutePlan, RoutePublication, RouteTargets,
+    RouteUpstream, Secret,
+};
 use platform::utils::traefik::dynamic::{DynamicConfig, DynamicRouter, RouterTls};
 use platform::utils::traefik::entrypoint::{Entrypoint, Scheme};
 use platform::utils::traefik::middleware::Middleware;
@@ -13,11 +17,12 @@ use platform::utils::traefik::tls::CertResolver;
 use crate::models::{
     CertificateType, ProxyMode, Server, Service, ServiceDomain, ServiceKind, ServiceRedirect, ServiceSecurity,
 };
-use crate::services::agent::types::{SWARM_NETWORK, TRAEFIK_CONTAINER, TRAEFIK_NETWORK};
+use crate::services::agent::types::{SWARM_NETWORK, TRAEFIK_CONTAINER, TRAEFIK_HOST_DIR, TRAEFIK_NETWORK};
 use crate::services::deploy::{compose_plan, container_name, stack_containers, stack_services};
 use crate::services::proxy;
 use crate::services::server::executor::ServerExecutor;
 use crate::services::server::host::Host;
+use crate::services::server::tasks;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -215,6 +220,12 @@ async fn on_swarm_network(executor: &ServerExecutor, service: &str) -> bool {
         })
 }
 
+fn off_overlay_note(service: &str) -> String {
+    format!(
+        "{service} is not on the {SWARM_NETWORK} network; add it as an external network of that service so Traefik can reach it."
+    )
+}
+
 /// The Swarm DNS name `{stack}_{service}` for a stack service: the one the domain names, or the only one.
 async fn stack_upstream(
     executor: &ServerExecutor,
@@ -233,9 +244,7 @@ async fn stack_upstream(
         return Ok(None);
     };
     if !on_swarm_network(executor, found).await {
-        notes.push(format!(
-            "{found} is not on the {SWARM_NETWORK} network; add it as an external network of that service so Traefik can reach it."
-        ));
+        notes.push(off_overlay_note(found));
     }
     Ok(Some(found.clone()))
 }
@@ -365,6 +374,246 @@ pub async fn remove(service_id: u64, executor: &ServerExecutor) -> Result<(), St
     proxy::remove_dynamic(executor, &config_file(service_id)).await
 }
 
+async fn domains_of(service: &Service) -> Result<Vec<ServiceDomain>, String> {
+    ServiceDomain::query()
+        .filter(ServiceDomain::service_id.eq(service.id))
+        .order_by(ServiceDomain::id.asc())
+        .get()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn access_rules(service: &Service) -> Result<(Vec<ServiceRedirect>, Vec<ServiceSecurity>), String> {
+    // Compose stacks have no redirect or basic auth settings.
+    if service.kind != ServiceKind::App {
+        return Ok(Default::default());
+    }
+    let redirects = ServiceRedirect::query()
+        .filter(ServiceRedirect::service_id.eq(service.id))
+        .order_by(ServiceRedirect::id.asc())
+        .get()
+        .await
+        .map_err(|error| error.to_string())?;
+    let users = ServiceSecurity::query()
+        .filter(ServiceSecurity::service_id.eq(service.id))
+        .order_by(ServiceSecurity::id.asc())
+        .get()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((redirects, users))
+}
+
+fn routing_note<'a>(domains: impl Iterator<Item = &'a ServiceDomain>) -> String {
+    let hosts: Vec<&str> = domains.map(|domain| domain.host.as_str()).collect();
+    format!("Routing {} through the proxy", hosts.join(", "))
+}
+
+/// What [`sync`] would do for a standalone container, decided before the container exists so that
+/// its host can do it as part of the deployment.
+pub struct ContainerRoutes {
+    /// Joined by the container; `None` without domains.
+    pub network: Option<&'static str>,
+    pub file: String,
+    /// `None` removes the file.
+    pub config: Option<String>,
+    /// Said once the file is written.
+    pub routed: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+pub async fn container_routes(service: &Service, server: &Server) -> Result<ContainerRoutes, String> {
+    let domains = domains_of(service).await?;
+    let mut planned = ContainerRoutes {
+        network: None,
+        file: config_file(service.id),
+        config: None,
+        routed: None,
+        warnings: Vec::new(),
+    };
+    if domains.is_empty() {
+        return Ok(planned);
+    }
+    let (redirects, users) = access_rules(service).await?;
+    let access = Access {
+        redirects: &redirects,
+        users: &users,
+    };
+    let name = container_name(service.id);
+    let routes: Vec<_> = domains.iter().map(|domain| (domain, name.clone())).collect();
+    planned.network = Some(proxy_network(server));
+    planned.config = render(service.id, &routes, &access);
+    planned.routed = planned.config.is_some().then(|| routing_note(domains.iter()));
+    planned.warnings = proxy_notes(server, &domains);
+    Ok(planned)
+}
+
+/// A route as its host is told to publish it, with what to say once it has.
+pub(crate) struct PlannedRoutes {
+    pub plan: RoutePlan,
+    /// The standalone container joining the proxy network.
+    container: String,
+    warnings: Vec<String>,
+    routed: Option<String>,
+}
+
+impl PlannedRoutes {
+    /// What the user should know; `None` when the host left the route to the panel.
+    pub fn notes(&self, report: &PublishRoutesReport) -> Option<Vec<String>> {
+        let PublishRoutesReport::Published {
+            networks,
+            attach_error,
+            off_overlay,
+        } = report
+        else {
+            return None;
+        };
+        let mut notes = self.warnings.clone();
+        notes.extend(attach_error.as_deref().map(swarm_unreachable_note));
+        notes.extend(off_overlay.iter().map(|service| off_overlay_note(service)));
+        notes.extend(networks.iter().filter_map(|joined| {
+            let error = joined.error.as_ref()?;
+            Some(format!("{} is not on the proxy network yet: {error}", self.container))
+        }));
+        notes.extend(self.routed.clone());
+        Some(notes)
+    }
+}
+
+/// Everything [`sync`] would do, decided here so that the service's host can do it in one task.
+/// `None` when it takes more than that one machine: a stack's services are read from a manager
+/// that is another server.
+pub(crate) async fn plan_routes(
+    service: &Service,
+    server: &Server,
+    manages: bool,
+) -> Result<Option<PlannedRoutes>, String> {
+    let domains = domains_of(service).await?;
+    let name = container_name(service.id);
+    let mut planned = PlannedRoutes {
+        plan: RoutePlan {
+            publication: RoutePublication {
+                networks: Vec::new(),
+                dir: format!("{TRAEFIK_HOST_DIR}/dynamic"),
+                file: config_file(service.id),
+                config: None,
+                proxy: None,
+            },
+            targets: RouteTargets::Nothing,
+            bridge: None,
+            attach: None,
+        },
+        container: name.clone(),
+        warnings: Vec::new(),
+        routed: None,
+    };
+    if domains.is_empty() {
+        return Ok(Some(planned));
+    }
+
+    let network = proxy_network(server);
+    let attach = (server.proxy_runtime() != ProxyMode::SwarmService).then(|| NetworkAttachment {
+        network: SWARM_NETWORK.to_string(),
+        container: TRAEFIK_CONTAINER.to_string(),
+    });
+    let upstreams = || {
+        domains
+            .iter()
+            .map(|domain| RouteUpstream {
+                placeholder: placeholder(domain),
+                service: domain
+                    .service_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
+            })
+            .collect()
+    };
+    let mut joins = true;
+    let mut known = None;
+    if service.kind != ServiceKind::Compose {
+        known = Some(name.clone());
+        planned.plan.targets = RouteTargets::Container { name };
+        if service.on_swarm() {
+            joins = false;
+            planned.plan.attach = attach;
+        }
+    } else {
+        let stack = compose_plan(service, "")?;
+        if stack.stack {
+            let dns = server.swarm_role.is_some();
+            if dns && !manages {
+                return Ok(None);
+            }
+            planned.plan.attach = attach.filter(|_| dns);
+            planned.plan.targets = RouteTargets::Stack {
+                stack: stack.project,
+                overlay: SWARM_NETWORK.to_string(),
+                dns,
+                upstreams: upstreams(),
+            };
+        } else {
+            planned.plan.targets = RouteTargets::Compose {
+                files: ComposeFiles {
+                    project: stack.project,
+                    file: stack.file,
+                    env_path: stack.env_path,
+                },
+                upstreams: upstreams(),
+            };
+        }
+    }
+
+    let (redirects, users) = access_rules(service).await?;
+    let access = Access {
+        redirects: &redirects,
+        users: &users,
+    };
+    let routes: Vec<_> = domains
+        .iter()
+        .map(|domain| (domain, known.clone().unwrap_or_else(|| placeholder(domain))))
+        .collect();
+    let config = render(service.id, &routes, &access);
+    planned.routed = config.is_some().then(|| routing_note(domains.iter()));
+    planned.warnings = proxy_notes(server, &domains);
+    planned.plan.publication.config = config.map(Secret::new);
+    planned.plan.publication.proxy = Some(proxy::health_check(server));
+    planned.plan.publication.networks = joins.then(|| network.to_string()).into_iter().collect();
+    planned.plan.bridge = Some(TRAEFIK_NETWORK.to_string());
+    Ok(Some(planned))
+}
+
+/// Stands in the route file for a container only the host can name.
+fn placeholder(domain: &ServiceDomain) -> String {
+    format!("upstream-{}.openoxide.invalid", domain.id)
+}
+
+/// The whole of [`sync`] as one task. `None` when the host cannot take it, or the route needs more
+/// than it does: the proxy set up, or a domain explained.
+async fn publish_on_host(
+    service: &Service,
+    server: &Server,
+    ingress: &ServerExecutor,
+    control: &ServerExecutor,
+) -> Result<Option<Vec<String>>, String> {
+    if !tasks::takes_tasks(ingress).await {
+        return Ok(None);
+    }
+    let manages = ingress.host_ref().server_id == control.host_ref().server_id;
+    let Some(planned) = plan_routes(service, server, manages).await? else {
+        return Ok(None);
+    };
+    let task = PublishRoutes {
+        plan: planned.plan.clone(),
+    };
+    let done = tasks::on_link(ingress, &task.into(), laravel::str::random(32), &mut |_| {}).await?;
+    let Some(report) = done else {
+        return Ok(None);
+    };
+    let report = serde_json::from_value(report).map_err(|error| format!("Unreadable task report: {error}"))?;
+    Ok(planned.notes(&report))
+}
+
 /// Brings the proxy in line with the service's domains and returns what the user should know.
 /// `ingress` is the service's own server, whose Traefik serves the domains; `control` runs cluster
 /// commands and is the same host outside a Swarm.
@@ -373,12 +622,7 @@ pub async fn sync(
     ingress: &ServerExecutor,
     control: &ServerExecutor,
 ) -> Result<Vec<String>, String> {
-    let domains = ServiceDomain::query()
-        .filter(ServiceDomain::service_id.eq(service.id))
-        .order_by(ServiceDomain::id.asc())
-        .get()
-        .await
-        .map_err(|error| error.to_string())?;
+    let domains = domains_of(service).await?;
     let file = config_file(service.id);
     if domains.is_empty() {
         proxy::remove_dynamic(ingress, &file).await?;
@@ -388,27 +632,13 @@ pub async fn sync(
     let server = Server::find_or_fail(service.server_id.unwrap_or_default())
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(notes) = publish_on_host(service, &server, ingress, control).await? {
+        return Ok(notes);
+    }
     let mut notes = proxy_notes(&server, &domains);
     proxy::ensure(&server).await?;
     let routes = upstreams(service, &server, ingress, control, &domains, &mut notes).await?;
-    // Compose stacks have no redirect or basic auth settings.
-    let (redirects, users) = match service.kind {
-        ServiceKind::App => (
-            ServiceRedirect::query()
-                .filter(ServiceRedirect::service_id.eq(service.id))
-                .order_by(ServiceRedirect::id.asc())
-                .get()
-                .await
-                .map_err(|error| error.to_string())?,
-            ServiceSecurity::query()
-                .filter(ServiceSecurity::service_id.eq(service.id))
-                .order_by(ServiceSecurity::id.asc())
-                .get()
-                .await
-                .map_err(|error| error.to_string())?,
-        ),
-        _ => Default::default(),
-    };
+    let (redirects, users) = access_rules(service).await?;
     let access = Access {
         redirects: &redirects,
         users: &users,
@@ -416,8 +646,7 @@ pub async fn sync(
     match render(service.id, &routes, &access) {
         Some(config) => {
             proxy::write_dynamic(ingress, &file, &config).await?;
-            let hosts: Vec<&str> = routes.iter().map(|(domain, _)| domain.host.as_str()).collect();
-            notes.push(format!("Routing {} through the proxy", hosts.join(", ")));
+            notes.push(routing_note(routes.iter().map(|(domain, _)| *domain)));
         }
         None => proxy::remove_dynamic(ingress, &file).await?,
     }

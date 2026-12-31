@@ -1,6 +1,8 @@
 //! What a deployment does on a host; `jobs::deploy_service` decides when it runs.
 
+mod application;
 pub mod archive;
+mod compose_application;
 mod compose_restore;
 pub mod detect;
 mod dump;
@@ -39,13 +41,16 @@ pub use plan::{
 };
 pub use registry::{RegistryLogin, RegistryPassword};
 pub use remove::{remove_from_host, retire_from_host};
-pub use rollout_task::write_events;
+pub(crate) use rollout_task::stop_orphaned_task;
+pub use rollout_task::{host_task_key, write_events};
 pub use secrets::{EnvFile, merge_env, named_env_values};
 pub use source::{RepositoryAuth, app_auth, clone_auth, repository_aliases, repository_auth};
 pub use stack::{replica_lines, restart_stack, service_logs, stack_containers, stack_env, stack_logs, stack_services};
 pub use stale_network::is_stale_network_error;
 pub use studio::{container_address, studio_container, studio_swarm_service, studio_target, swarm_task_address};
 
+pub(crate) use application::{ApplicationDeploy, deploy_application};
+pub(crate) use compose_application::deploy_compose;
 pub(crate) use compose_restore::{Access, abandon_compose};
 pub(crate) use execute::{execute, execute_swarm, registry_sign_in, released, signs_in_on_rollout};
 pub(crate) use rollout::{Swap, abandon_rollout, abandon_swarm};

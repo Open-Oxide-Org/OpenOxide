@@ -77,7 +77,7 @@ async fn an_update_travels_over_the_tunnel_and_an_unconfirmed_one_is_held(app: A
     app.job(UpdateAgent { server_id: server.id }).await.assert_failed();
 
     assert_eq!(*supervisor.0.lock().unwrap(), 1, "the swap was scheduled");
-    assert_eq!(std::fs::read(layout.staged())?, b"newer host");
+    assert_eq!(std::fs::read(layout.staged(&release.sha256))?, b"newer host");
     let server = Server::query().find_or_fail(server.id).await?;
     assert_eq!(server.agent_held_version, Some(release.version));
     Ok(())

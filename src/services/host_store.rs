@@ -2,6 +2,7 @@
 //! the server and the file there, so `log_files` reads, writes and deletes it like any other.
 //! Writing needs the agent link in this process; the content never goes through the database.
 
+use agent_proto::message::StreamKind;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -83,7 +84,9 @@ impl HostFile<'_> {
 
     async fn call(&self, server: &Server, request: WriteUnitLogRequest) -> io::Result<()> {
         let link = ServerExecutor::new(server).map_err(io::Error::other)?;
-        let call = link.typed(|client| async move { client.write_unit_log(request).await });
+        let call = link.typed(StreamKind::WriteUnitLog, |client| async move {
+            client.write_unit_log(request).await
+        });
         match tokio::time::timeout(WRITE_TIMEOUT, call).await {
             Ok(Some(Ok(()))) => Ok(()),
             Ok(Some(Err(status))) => Err(io::Error::other(status.message().to_string())),

@@ -15,12 +15,13 @@ use std::time::Duration;
 
 use agent_proto::message::Capability;
 use host_tasks::{Handler, HostTask, TaskEvent, dispatch};
-use os::exec::{CommandExecutor, ExecError, ExecStreamEvent};
+use os::exec::{CommandExecutor, ExecError, ExecStreamEvent, capture};
 use tokio::sync::mpsc;
 
 use crate::config::timeouts::Timeouts;
 use crate::models::Server;
 use crate::services::server::executor::{Delivery, Route, ServerExecutor, TASKS_UNSUPPORTED};
+use crate::services::server::host_trace::{Op, Outcome as Ended, Reason, Trace, Transport};
 
 /// Why a task has no report.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -150,7 +151,7 @@ impl<'a, T: Handler> Call<'a, T> {
                         return Ok(report);
                     }
                     let commands = executor.script_executor().await.map_err(HostCallError::Unreachable)?;
-                    from_here(&commands, task, &mut on_event).await
+                    from_here(Some(&executor), &commands, task, &mut on_event).await
                 }
                 Target::Over { link, commands } => {
                     if let Some(link) = link
@@ -160,7 +161,7 @@ impl<'a, T: Handler> Call<'a, T> {
                     {
                         return Ok(report);
                     }
-                    from_here(commands, task, &mut on_event).await
+                    from_here(link, commands, task, &mut on_event).await
                 }
             }
         };
@@ -220,8 +221,9 @@ async fn deliver(
         Some(limit) => u32::try_from(limit.as_secs()).unwrap_or(u32::MAX).max(1),
         None => laravel::config().section::<Timeouts>().deploy_command_secs(),
     };
+    let mut trace = task_trace(executor, task, &command_id, delivery).await;
     let (output, mut received) = mpsc::channel(64);
-    let sent = executor.run_task(payload, command_id, timeout, delivery, output);
+    let sent = executor.run_task(payload, command_id, timeout, delivery, output, trace.as_mut());
     let read = async {
         let mut reader = EventReader::default();
         while let Some(event) = received.recv().await {
@@ -232,29 +234,67 @@ async fn deliver(
     };
     let (sent, (outcome, other)) = tokio::join!(sent, read);
 
-    if let Some(outcome) = outcome {
-        return outcome.map(Some).map_err(HostCallError::Failed);
-    }
-    let reason = match sent {
-        Ok(code) if other.is_empty() => format!("the task ended with exit code {code} and no result"),
-        Ok(_) => other,
-        Err(ExecError::Agent(reason)) => reason,
-        Err(error) => error.to_string(),
+    let result = match outcome {
+        Some(outcome) => outcome.map(Some).map_err(HostCallError::Failed),
+        None => {
+            let reason = match sent {
+                Ok(code) if other.is_empty() => format!("the task ended with exit code {code} and no result"),
+                Ok(_) => other,
+                Err(ExecError::Agent(reason)) => reason,
+                Err(error) => error.to_string(),
+            };
+            match reason.contains(TASKS_UNSUPPORTED) {
+                true => Ok(None),
+                false => Err(HostCallError::NotRun(reason)),
+            }
+        }
     };
-    if reason.contains(TASKS_UNSUPPORTED) {
-        return Ok(None);
+    if let Some(trace) = trace {
+        trace.finish(match &result {
+            Ok(Some(_)) => Ended::Ok,
+            Ok(None) => Ended::Unsupported,
+            Err(_) => Ended::Err,
+        });
     }
-    Err(HostCallError::NotRun(reason))
+    result
 }
 
-/// Runs `task` in this process, its commands sent through `commands`.
+/// The line for a task about to be handed over; `None` when nothing is going to be sent.
+async fn task_trace(executor: &ServerExecutor, task: &HostTask, command_id: &str, delivery: Delivery) -> Option<Trace> {
+    let transport = match executor.agent_client().await {
+        Some(_) => Transport::AgentTask,
+        None if delivery == Delivery::LinkOrMailbox => Transport::Mailbox,
+        None => return None,
+    };
+    let mut trace = Trace::wire(transport, Op::Task(task.name()), executor.host_ref()).await;
+    if transport == Transport::Mailbox {
+        trace.set_reason(Reason::NoLinkHere);
+    } else {
+        trace.set_call(command_id);
+        trace.set_path(executor.link_path().await);
+    }
+    Some(trace)
+}
+
+/// Runs `task` in this process, its commands sent through `commands`. `link` is the server's, when
+/// the caller has it, and names the server in the log.
 pub async fn from_here(
+    link: Option<&ServerExecutor>,
     commands: &CommandExecutor,
     task: HostTask,
     on_event: &mut (impl FnMut(&TaskEvent) + Send),
 ) -> Result<serde_json::Value, HostCallError> {
+    let op = Op::Task(task.name());
+    let mut trace = Trace::measured(op, link.map(ServerExecutor::host_ref)).await;
+    if let Some(link) = link {
+        trace.set_reason(link.why_not_task().await);
+        trace.set_path(link.link_path().await);
+    }
     let (events, mut received) = mpsc::unbounded_channel();
     let run = async move { dispatch(task, commands, &events).await };
+    // The calls the task makes nest under it, which shows one task apart from many calls.
+    #[cfg(feature = "devtools")]
+    let run = tracing::Instrument::instrument(run, trace.span());
     let read = async {
         let mut outcome = None;
         while let Some(event) = received.recv().await {
@@ -264,12 +304,19 @@ pub async fn from_here(
         outcome
     };
     let ((), outcome) = tokio::join!(run, read);
+    trace.finish(match &outcome {
+        Some(Ok(_)) => Ended::Ok,
+        _ => Ended::Err,
+    });
     outcome
         .unwrap_or_else(|| Err("The task ended without a result.".into()))
         .map_err(HostCallError::Failed)
 }
 
 type Outcome = Result<serde_json::Value, String>;
+
+/// Enough to say why a command failed.
+const MAX_OTHER_BYTES: usize = 64 * 1024;
 
 fn settled(event: &TaskEvent) -> Option<Outcome> {
     match event {
@@ -291,7 +338,11 @@ struct EventReader {
 impl EventReader {
     fn read(&mut self, bytes: &[u8], on_event: &mut impl FnMut(&TaskEvent)) {
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-            self.line.extend_from_slice(part);
+            // A line that never ends is no event; what was held of it is let go.
+            if capture(&mut self.line, part).is_err() {
+                self.line.clear();
+                self.other = "the host sent a line too long to read".to_string();
+            }
             if part.ends_with(b"\n") {
                 self.end_line(on_event);
             }
@@ -305,7 +356,8 @@ impl EventReader {
                 self.outcome = settled(&event).or(self.outcome.take());
                 on_event(&event);
             }
-            Err(_) => self.other.push_str(&String::from_utf8_lossy(&line)),
+            Err(_) if self.other.len() < MAX_OTHER_BYTES => self.other.push_str(&String::from_utf8_lossy(&line)),
+            Err(_) => {}
         }
     }
 

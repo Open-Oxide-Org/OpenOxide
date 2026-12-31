@@ -43,6 +43,32 @@ impl Backups {
         }
     }
 
+    /// [`upload_dump`] with the scratch directory looked up and retention applied, on the host.
+    #[task(DumpDatabase)]
+    async fn dump_and_prune(
+        dump: LogicalDump,
+        store: BackupStore,
+        object_key: String,
+        keep_latest: usize,
+    ) -> Result<DatabaseDumpReport, String> {
+        crate::services::transfer::database(dump, store, object_key, keep_latest).await
+    }
+
+    /// Stops what uses the volume, copies it, starts it again and applies retention, on the host.
+    #[task(TransferVolume)]
+    async fn transfer_volume(
+        source: VolumeSource,
+        direction: TransferDirection,
+        /// What has to be stopped while the files are copied.
+        users: Option<VolumeUsers>,
+        store: BackupStore,
+        object_key: String,
+        /// Retention, after a backup.
+        keep_latest: Option<usize>,
+    ) -> Result<VolumeTransferReport, String> {
+        crate::services::transfer::volume(source, direction, users, store, object_key, keep_latest).await
+    }
+
     /// Makes sure rclone is there and the volume to copy exists, before anything is stopped for it.
     #[task(PrepareVolumeTransfer)]
     async fn prepare_volume(source: VolumeSource) -> Result<(), String> {
@@ -107,6 +133,47 @@ impl fmt::Debug for BackupStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+/// Which running containers use a volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeUsers {
+    Volume(String),
+    /// Docker's volume filter does not match bind sources, so those are found by a label.
+    Label(String, String),
+}
+
+/// Something stopped for a transfer, and how to bring it back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoppedWorkload {
+    Container(String),
+    /// Swarm replaces a stopped task, so its service is scaled to zero instead.
+    Service {
+        name: String,
+        replicas: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeTransferReport {
+    /// Why the transfer failed; anything stopped was started again unless `left_stopped`.
+    pub error: Option<String>,
+    pub left_stopped: bool,
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseDumpReport {
+    /// Retention failed after the dump was stored.
+    pub warning: Option<String>,
 }
 
 /// How one running database is dumped and loaded.

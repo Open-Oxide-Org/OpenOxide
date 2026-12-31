@@ -29,6 +29,33 @@ impl std::fmt::Debug for SessionCache {
 
 const MAX_CONCURRENT_CHANNELS: usize = 8;
 
+/// How an observed command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandEnd {
+    Exited(Option<i32>),
+    /// The command could not be run or followed.
+    Failed,
+}
+
+/// Told how a command ended; dropped uncalled when the command is abandoned.
+pub type CommandFinished = Box<dyn FnOnce(CommandEnd) + Send>;
+
+/// Sees every command an executor runs, by its program alone.
+#[derive(Clone)]
+pub struct CommandObserver(Arc<dyn Fn(&str) -> CommandFinished + Send + Sync>);
+
+impl CommandObserver {
+    pub fn new(started: impl Fn(&str) -> CommandFinished + Send + Sync + 'static) -> Self {
+        Self(Arc::new(started))
+    }
+}
+
+impl std::fmt::Debug for CommandObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandObserver").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RemoteExecutor {
     host: String,
@@ -43,6 +70,7 @@ pub struct RemoteExecutor {
     job_pid_file: Option<String>,
     multiplexing: bool,
     cache: SessionCache,
+    observer: Option<CommandObserver>,
 }
 
 #[derive(Debug)]
@@ -86,6 +114,7 @@ impl RemoteExecutor {
             terminal_timeout: Duration::from_secs(30 * 60),
             job_pid_file: None,
             multiplexing: true,
+            observer: None,
             cache: SessionCache {
                 slot: Arc::default(),
                 channels: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CHANNELS)),
@@ -125,6 +154,11 @@ impl RemoteExecutor {
     }
     pub fn with_multiplexing(mut self, enabled: bool) -> Self {
         self.multiplexing = enabled;
+        self
+    }
+
+    pub fn with_observer(mut self, observer: CommandObserver) -> Self {
+        self.observer = Some(observer);
         self
     }
 
@@ -411,6 +445,26 @@ impl RemoteExecutor {
     }
 
     async fn execute(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: &[u8],
+        stream: Option<mpsc::Sender<ExecStreamEvent>>,
+        cancel: Option<&CancellationToken>,
+    ) -> ExecResult<ExecOutput> {
+        let finished = self.observer.as_ref().map(|observer| (observer.0)(program));
+        let result = self.execute_unobserved(program, args, stdin, stream, cancel).await;
+        if let Some(finished) = finished {
+            finished(match &result {
+                Ok(output) => CommandEnd::Exited(output.status.code()),
+                Err(ExecError::CommandFailed { code, .. }) => CommandEnd::Exited(*code),
+                Err(_) => CommandEnd::Failed,
+            });
+        }
+        result
+    }
+
+    async fn execute_unobserved(
         &self,
         program: &str,
         args: &[String],

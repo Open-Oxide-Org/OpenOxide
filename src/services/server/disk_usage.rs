@@ -1,6 +1,7 @@
 //! A server's mounts and folder sizes, asked of the host each time and never stored. A scan reads
 //! a lot of disk, so a host runs one at a time and it can be cancelled.
 
+use agent_proto::message::StreamKind;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -79,13 +80,14 @@ pub fn cancel(server: u64) {
 /// The host's own answer when it can give one.
 async fn typed<T, F>(
     server: &Server,
+    kind: StreamKind,
     call: impl FnOnce(AgentClient) -> F,
 ) -> Result<Option<Result<T, Status>>, FileError>
 where
     F: Future<Output = Result<T, Status>>,
 {
     let executor = ServerExecutor::new(server).map_err(FileError::Unreachable)?;
-    Ok(executor.typed(call).await)
+    Ok(executor.typed(kind, call).await)
 }
 
 fn refused(status: Status) -> DiskUsageError {
@@ -98,7 +100,11 @@ fn refused(status: Status) -> DiskUsageError {
 
 pub async fn mounts(server: &Server) -> Result<Vec<MountUsage>, DiskUsageError> {
     let read = async {
-        if let Some(reply) = typed(server, async |client| client.list_mounts().await).await? {
+        if let Some(reply) = typed(server, StreamKind::ListMounts, async |client| {
+            client.list_mounts().await
+        })
+        .await?
+        {
             return Ok(reply.map_err(refused)?.mounts);
         }
         let executor = files::connect(server).await?;
@@ -118,7 +124,7 @@ pub async fn scan(server: &Server, path: &RemotePath) -> Result<FolderUsage, Dis
     };
     // Dropping the call is what stops the walk on the host.
     let native = tokio::select! {
-        reply = typed(server, async |client| client.scan_folder(request).await) => reply?,
+        reply = typed(server, StreamKind::ScanFolder, async |client| client.scan_folder(request).await) => reply?,
         () = slot.cancel.cancelled() => return Err(UsageError::Cancelled.into()),
         () = tokio::time::sleep(SCAN_REPLY_LIMIT) => return Err(DiskUsageError::Slow),
     };

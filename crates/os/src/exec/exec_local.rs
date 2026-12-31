@@ -2,7 +2,7 @@ use super::{ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent};
 use std::{ffi::OsStr, process::Stdio};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{Child, Command},
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
@@ -49,9 +49,11 @@ impl LocalExecutor {
         let child = command.spawn().map_err(|source| io_command(program, source))?;
         let mut session = SessionGuard(child.id().and_then(|pid| i32::try_from(pid).ok()));
         tokio::select! {
-            output = child.wait_with_output() => {
+            output = collect(child) => {
+                // An error leaves the guard armed, so a command over the cap dies with its group.
+                let output = output.map_err(|source| io_command(program, source))?;
                 session.0 = None;
-                checked(output.map_err(|source| io_command(program, source))?)
+                checked(output)
             }
             () = cancel.cancelled() => Err(ExecError::StreamCancelled),
         }
@@ -105,12 +107,10 @@ impl LocalExecutor {
         if self.contained {
             return self.run_contained(program, args, &CancellationToken::new()).await;
         }
-        let res = checked(
-            self.command(program, args)
-                .output()
-                .await
-                .map_err(|source| io_command(program, source))?,
-        );
+        let mut c = self.command(program, args);
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = c.spawn().map_err(|source| io_command(program, source))?;
+        let res = checked(collect(child).await.map_err(|source| io_command(program, source))?);
         if let Ok(ref out) = res {
             for line in out.stdout.lines() {
                 tracing::info!("{line}");
@@ -170,12 +170,7 @@ impl LocalExecutor {
             .expect("piped stdin")
             .write_all(stdin.as_ref())
             .await?;
-        let res = checked(
-            child
-                .wait_with_output()
-                .await
-                .map_err(|source| io_command(program, source))?,
-        );
+        let res = checked(collect(child).await.map_err(|source| io_command(program, source))?);
         if let Ok(ref out) = res {
             for line in out.stdout.lines() {
                 tracing::info!("{line}");
@@ -297,6 +292,29 @@ impl Drop for SessionGuard {
     }
 }
 
+/// [`Child::wait_with_output`], holding no more than the cap of either stream.
+async fn collect(mut child: Child) -> Result<std::process::Output, std::io::Error> {
+    async fn read(pipe: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, std::io::Error> {
+        let mut data = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let mut buffer = vec![0; 8192];
+            loop {
+                let read = pipe.read(&mut buffer).await?;
+                if read == 0 {
+                    break;
+                }
+                super::capture(&mut data, &buffer[..read]).map_err(std::io::Error::other)?;
+            }
+        }
+        Ok(data)
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (status, stdout, stderr) = tokio::try_join!(child.wait(), read(stdout), read(stderr))?;
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
 async fn read_pipe_with_trace(
     program: String,
     stream: &'static str,
@@ -316,7 +334,7 @@ async fn read_pipe_with_trace(
                     tracing::info!(program = %program, stream, line = %line, "command output");
                 }
             }
-            data.extend_from_slice(chunk);
+            super::capture(&mut data, chunk).map_err(std::io::Error::other)?;
         }
     }
     Ok(data)

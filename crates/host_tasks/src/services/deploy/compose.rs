@@ -102,6 +102,15 @@ pub async fn stack_services(docker: &DockerCli, stack: &str) -> Result<Vec<Strin
         .collect())
 }
 
+/// Restarts every task in place, as `compose restart` does for containers. Swarm rolls the services
+/// on its own; waiting for each would outlast the request.
+pub async fn restart_stack(docker: &DockerCli, stack: &str) -> Result<(), ExecError> {
+    for name in stack_services(docker, stack).await? {
+        docker.services().update(name).force().detach().run().await?;
+    }
+    Ok(())
+}
+
 /// Whether the Swarm stack of a project that now runs under `docker compose` is still there. A host
 /// outside a Swarm has none.
 pub async fn has_stack(docker: &DockerCli, stack: &str) -> Result<bool, String> {

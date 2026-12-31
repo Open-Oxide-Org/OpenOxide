@@ -7,3 +7,13 @@
 {"event":"rollout","stage":"first"}
 {"event":"done","report":{"a":1}}
 {"event":"error","message":"m"}
+{"event":"compose","stage":{"stage":"previous","previous":{"state":"healthy","snapshot":{"env":"A=b","files":[["/f","c"]],"source":{"from":"yaml","yaml":"y"}}}}}
+{"event":"compose","stage":{"stage":"previous","previous":{"state":"healthy","snapshot":{"env":"","files":[],"source":{"from":"commit","commit":"abc"}}}}}
+{"event":"compose","stage":{"stage":"previous","previous":{"state":"nothing"}}}
+{"event":"compose","stage":{"stage":"previous","previous":{"state":"unknown"}}}
+{"event":"compose","stage":{"stage":"starting"}}
+{"event":"compose","stage":{"stage":"settled"}}
+{"event":"rollout","stage":"swarm_first"}
+{"event":"rollout","stage":{"swarm_updating":{"version":5,"force_update":1}}}
+{"event":"stopping","workload":{"Container":"abc"}}
+{"event":"stopping","workload":{"Service":{"name":"7_web","replicas":3}}}

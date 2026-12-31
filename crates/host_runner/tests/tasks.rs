@@ -20,7 +20,8 @@ fn read_only() -> Vec<u8> {
 fn request(stdin: Vec<u8>, command_id: &str) -> RunTaskRequest {
     RunTaskRequest {
         stdin,
-        timeout_seconds: 60,
+        // `docker system df` alone takes minutes on a host with large volumes.
+        timeout_seconds: 600,
         command_id: command_id.into(),
         detach: true,
     }

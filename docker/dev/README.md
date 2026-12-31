@@ -6,7 +6,7 @@ From the repository root, build and start the development panel. The first start
 docker compose --env-file /dev/null -f compose.dev.yml up -d --build --wait --wait-timeout 900
 ```
 
-Open http://127.0.0.1:18000 and register a local account. The container bind-mounts the repository at `/app`. Vite applies frontend changes with HMR. Nodemon rebuilds Rust and restarts the web server and queue worker when their sources change. Reverb handles the dashboard's WebSocket connections.
+Open http://127.0.0.1:18000 and register a local account. The container bind-mounts the repository at `/app`. Vite applies frontend changes with HMR. Nodemon rebuilds Rust with `--features devtools` and restarts `serve:all` when its sources change. As in production, that one process runs the web server, queue workers, scheduler and Reverb, so queued jobs use the host links the panel holds.
 
 Docker volumes hold `target/`, `node_modules/`, and `storage/` (including SQLite and the generated application key). A separate public volume keeps Vite's `public/hot` file independent of a Vite server running on the host. Compose supplies the container environment and masks the repository's `.env`. On startup, the container aligns the unprivileged panel user's UID and GID with the checkout owner so it can read owner-only source files.
 

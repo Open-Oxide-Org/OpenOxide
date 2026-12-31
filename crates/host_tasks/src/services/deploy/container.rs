@@ -7,6 +7,8 @@ use crate::services::deploy::rollout::{Limits, roll_out};
 use crate::tasks::deploy::container::{ContainerSpec, ImageSource, Readiness};
 use crate::tasks::deploy::registry::RegistrySignIn;
 use crate::{DeployError, retry};
+use os::docker::DockerCli;
+use os::docker::error::is_already_exists;
 use os::file::FileMode;
 use std::time::Duration;
 
@@ -71,6 +73,15 @@ pub(crate) async fn rollout_container(
     }
     emit::step(ready_summary(&container));
     Ok(())
+}
+
+/// Joins a container to `network`, which it may already be on.
+pub(crate) async fn connect_network(docker: &DockerCli, network: &str, container: &str) -> Result<(), String> {
+    match docker.networks().connect(network, container).run().await {
+        Ok(_) => Ok(()),
+        Err(error) if is_already_exists(&error) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub(crate) async fn write_mount_files(cli: &OsCli<'_>, container: &ContainerSpec) -> Result<(), String> {

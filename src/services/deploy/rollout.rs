@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::compose_restore::ComposeUndo;
 use super::rollout_task;
+use super::swarm::rollout::Previous;
 use crate::config::timeouts::Timeouts;
 use crate::services::server::executor::ServerExecutor;
 use host_tasks::{RolloutStage, restore_previous, start_previous, trial_name};
@@ -14,11 +15,14 @@ use host_tasks::{RolloutStage, restore_previous, start_previous, trial_name};
 /// What a rollout in progress has changed on the host, so an abandoned one can be undone.
 #[derive(Default)]
 pub(crate) struct Swap {
+    /// Set for a deployment, whose host tasks a later one may have to stop.
+    service_id: Option<u64>,
     stage: AtomicU8,
     host_task: Mutex<Option<(ServerExecutor, String)>>,
     /// Deploy keys written to hosts, with the executor that wrote each.
     keys: Mutex<Vec<(CommandExecutor, String)>>,
     compose: Mutex<Option<Arc<ComposeUndo>>>,
+    swarm_before: Mutex<Option<Previous>>,
 }
 
 impl Swap {
@@ -32,13 +36,41 @@ impl Swap {
     /// A trial container is running next to the live one, which is untouched.
     const TRIAL: u8 = 5;
 
+    pub(crate) fn for_service(service_id: u64) -> Self {
+        Self {
+            service_id: Some(service_id),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn service_id(&self) -> Option<u64> {
+        self.service_id
+    }
+
     pub(super) fn mark_rollout(&self, stage: RolloutStage) {
         self.set(match stage {
             RolloutStage::Idle => Self::IDLE,
             RolloutStage::Trial => Self::TRIAL,
             RolloutStage::Replacing => Self::REPLACING,
             RolloutStage::First => Self::FIRST,
+            RolloutStage::SwarmFirst => {
+                self.set_swarm_before(Previous::default());
+                Self::SWARM_FIRST
+            }
+            RolloutStage::SwarmUpdating { version, force_update } => {
+                self.set_swarm_before(Previous { version, force_update });
+                Self::SWARM_UPDATING
+            }
         });
+    }
+
+    fn set_swarm_before(&self, before: Previous) {
+        *self.swarm_before.lock().unwrap_or_else(PoisonError::into_inner) = Some(before);
+    }
+
+    /// The Swarm service as it was before a host's release task touched it, if one got that far.
+    pub(crate) fn swarm_before(&self) -> Option<Previous> {
+        *self.swarm_before.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Recorded before a task is handed to a host, which would outlive this deployment.
@@ -54,7 +86,11 @@ impl Swap {
         let Some((link, command_id)) = task else {
             return Ok(());
         };
-        bounded(rollout_task::stop(&link, &command_id, self)).await
+        bounded(rollout_task::stop(&link, &command_id, self)).await?;
+        if let Some(service) = self.service_id {
+            rollout_task::forget_host_task(service, &link).await;
+        }
+        Ok(())
     }
 
     fn set(&self, stage: u8) {
@@ -81,6 +117,11 @@ impl Swap {
     pub(super) fn keep_key(&self, executor: &CommandExecutor, path: &str) {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         keys.push((executor.clone(), path.to_string()));
+    }
+
+    /// For keys the host has already removed itself.
+    pub(super) fn forget_keys(&self) {
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Deletes this deployment's keys from their hosts, and says which could not be.

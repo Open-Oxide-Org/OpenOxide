@@ -3,6 +3,7 @@
 //! policy's roots, and symlinks are followed only while they stay there.
 
 use crate::capabilities::exec::Policy;
+use crate::capabilities::exec::is_protected;
 use agent_proto::Status;
 use agent_proto::rpc::*;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -32,7 +33,7 @@ fn failed(path: &Path, error: io::Error) -> Status {
 }
 
 /// `path` with its deepest existing part resolved; a dangling symlink on the way is refused.
-fn resolve(path: &Path) -> Result<PathBuf, Status> {
+pub(crate) fn resolve(path: &Path) -> Result<PathBuf, Status> {
     for existing in path.ancestors() {
         match fs::symlink_metadata(existing) {
             Ok(_) => {
@@ -211,7 +212,15 @@ fn replace(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) ->
     written
 }
 
-fn apply(root: &Root, op: &HostFileOp) -> Result<HostFileChange, Status> {
+/// The agent's own files are read-only to every caller.
+fn guard(policy: &Policy, target: &Path) -> Result<(), Status> {
+    match is_protected(policy, target, false) {
+        true => Err(denied()),
+        false => Ok(()),
+    }
+}
+
+fn apply(policy: &Policy, root: &Root, op: &HostFileOp) -> Result<HostFileChange, Status> {
     match op {
         HostFileOp::Mkdir { path } => {
             let target = root.follow(path)?;
@@ -231,6 +240,7 @@ fn apply(root: &Root, op: &HostFileOp) -> Result<HostFileChange, Status> {
                 return Err(Status::resource_exhausted("the file is too large to write"));
             }
             let target = root.entry(path)?;
+            guard(policy, &target)?;
             let existing = regular(&target)?;
             let (mut mode, mut owner) = (mode & 0o777, None);
             if let Some(existing) = &existing {
@@ -253,6 +263,7 @@ fn apply(root: &Root, op: &HostFileOp) -> Result<HostFileChange, Status> {
         }
         HostFileOp::Touch { path, mode } => {
             let target = root.entry(path)?;
+            guard(policy, &target)?;
             let mode = mode & 0o777;
             match regular(&target)? {
                 Some(existing) if existing.mode() & 0o7777 == mode => return Ok(HostFileChange::Unchanged),
@@ -263,6 +274,7 @@ fn apply(root: &Root, op: &HostFileOp) -> Result<HostFileChange, Status> {
         }
         HostFileOp::Delete { path } => {
             let target = root.entry(path)?;
+            guard(policy, &target)?;
             match fs::remove_file(&target) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HostFileChange::Unchanged),
@@ -281,7 +293,7 @@ fn apply_files(policy: &Policy, request: &ApplyHostFilesRequest) -> Result<HostF
     let changes = request
         .ops
         .iter()
-        .map(|op| apply(&root, op))
+        .map(|op| apply(policy, &root, op))
         .collect::<Result<_, _>>()?;
     Ok(HostFileChanges { changes })
 }

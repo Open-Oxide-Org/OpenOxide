@@ -4,6 +4,8 @@ Notable changes per release. Dates are tag dates (UTC). Release assets and notes
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-31
+
 ### Upgrading from v0.1.24
 
 - The panel and `openoxide-host` now talk over `iroh` (UDP), not gRPC (TCP). Agents from v0.1.24 and earlier cannot dial the new panel: it reinstalls them over SSH during the update. A server with no SSH key has to be enrolled again with a new join token.
@@ -12,15 +14,44 @@ Notable changes per release. Dates are tag dates (UTC). Release assets and notes
 - After an agent is upgraded, the panel installs any missing host tool and reports the ones it could not install.
 - A deployment on a connected host now runs its source checkout, image build, Compose and Swarm steps and proxy changes as tasks on that host. Older agents and SSH servers are deployed to as before.
 - A host whose agent supports it now keeps the logs of new deployments, server setups, schedule runs, backups and cleanups in `/var/log/openoxide`; the panel reads them from there, and they cannot be read while the host is away. Older agents and SSH servers keep their logs on the panel as before.
-- `install.sh --agent` also installs Docker and the host tools, using `apt-get`, `dnf`, `yum`, `apk`, `zypper` or `pacman`.
+- Hosts join through the standalone `agent-install.sh`, which the panel's join command now uses; `install.sh --agent` still works and runs it. It only connects the host: Docker, the host tools and Traefik are installed by the server's Setup in the panel, which runs over SSH.
+
+- This release adds a database migration for two-factor authentication.
+- Notification URLs that point at loopback or a cloud metadata address are now refused, and their redirects are no longer followed.
+- Host-side security fixes reach a server only once its agent is updated.
+
+### Added
+
+- Two-factor authentication: authenticator app (TOTP) codes with one box per digit, single-use recovery codes, and a password confirmation before changing the settings.
+- A developer inspector at `/dev/inspector` for traces, queues, agents and pub/sub. It exists only in debug builds with the `devtools` feature, so release binaries do not include it.
+
+### Security
+
+- Creating, changing, running and deleting a server or panel script schedule takes someone who manages the server's workspace. Members could do this before.
+
+- Running host commands and changing the Swarm or its join tokens now takes someone who manages the server's workspace.
+- Notification requests are limited to `http` and `https`, pinned to the checked address, and failed response bodies are not returned. Private networks stay reachable unless `OUTBOUND_BLOCK_PRIVATE_NETWORKS=true`.
+- The agent's exec, file and upload paths are resolved through symlinks before they are checked, and its identity files cannot be overwritten.
+- Collected command output is capped at 64 MiB.
+- A repeated webhook delivery from a provider that signs its body no longer deploys or starts a workflow a second time.
+- A Compose deployment logs a warning when it asks for host access, such as privileged mode or the Docker socket. It is not blocked.
 
 ### Changed
 
+- Deployments, removals, route changes and WireGuard setup on a current agent are sent to the host as whole tasks instead of many separate commands.
 - Run history, setup history, service logs and the host journal are no longer re-read on a timer: the panel says when there is more. A service's logs and a server's journal are followed on the host while the page is visible.
+- The panel now runs on Laravel for Rust 0.7. Sign-in attempts are limited to five per minute for each email and client network (an IPv6 `/64` counts as one), and every attempt counts until one succeeds. The forgot-password limit groups IPv6 the same way.
+
+### Fixed
+
+- A panel restart or lost link no longer leaves a deployment task running on the host to interfere with the next deployment.
+- `serve:all` runs the panel's periodic updates whichever of its processes started them.
+- An agent update goes over SSH when the agent's link is relayed or the upload drops it, and is refused while the host is running commands.
+- Late relay replies are no longer reported as failed agent handshakes.
 
 ### Removed
 
-- The `openoxide-toolbox` container and image. `openoxide-host` runs every command directly on the host, and server setup, agent enrollment and the panel install any missing tool there. An existing `openoxide-toolbox` container is no longer used and can be removed with `docker rm -f openoxide-toolbox`.
+- The `openoxide-toolbox` container and image. `openoxide-host` runs every command directly on the host, and server Setup over SSH and the panel after an agent update install any missing tool there. Setup, agent updates and `uninstall.sh` remove an existing `openoxide-toolbox` container; `docker rm -f openoxide-toolbox` does it by hand.
 
 ## [v0.1.24] - 2026-12-26
 

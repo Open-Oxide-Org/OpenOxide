@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
+use laravel::cache;
 use laravel::db;
 use laravel::model::update;
 use laravel::prelude::*;
@@ -11,8 +12,10 @@ use crate::actions::schedules::finish_runs;
 use crate::config::timeouts::Timeouts;
 use crate::jobs::{deploy_service, run_schedule};
 use crate::listeners;
-use crate::models::{Deployment, DeploymentStatus, Schedule, ScheduleRunRecord, ScheduleStatus};
+use crate::models::{Deployment, DeploymentStatus, Schedule, ScheduleRunRecord, ScheduleStatus, Server};
+use crate::services::deploy::{host_task_key, stop_orphaned_task};
 use crate::services::log_files::{self, LogKind};
+use crate::services::server::executor::ServerExecutor;
 
 /// How often a running job marks its row as alive.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
@@ -95,6 +98,10 @@ async fn recover_deployments() -> laravel::Result<()> {
         } else {
             LOST_DEPLOYMENT
         };
+        // Before `fail`, which may queue the next deployment.
+        if deployment.status == DeploymentStatus::Running {
+            stop_left_tasks(deployment.service_id).await;
+        }
         // One that cannot be closed must not keep the others blocked.
         if let Err(error) = deploy_service::fail(deployment.id, &[deployment.status], reason.to_string()).await {
             tracing::warn!(deployment_id = deployment.id, %error, "could not close the stale deployment");
@@ -102,6 +109,31 @@ async fn recover_deployments() -> laravel::Result<()> {
     }
 
     Ok(())
+}
+
+/// Cancels, by command id, the host tasks a lost worker recorded for this service. A host this
+/// process holds no link to keeps its record for the next deployment to act on.
+async fn stop_left_tasks(service_id: u64) {
+    let stopped: laravel::Result<()> = async {
+        for server in Server::query().get().await? {
+            let key = host_task_key(service_id, server.id);
+            if cache::get::<String>(&key).await?.is_none() {
+                continue;
+            }
+            let stopped = match ServerExecutor::new(&server) {
+                Ok(link) => stop_orphaned_task(&link, service_id).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = stopped {
+                tracing::warn!(service_id, server_id = server.id, %error, "could not stop the lost deployment task");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = stopped {
+        tracing::warn!(service_id, %error, "could not look for lost deployment tasks");
+    }
 }
 
 async fn recover_schedule_runs() -> laravel::Result<()> {

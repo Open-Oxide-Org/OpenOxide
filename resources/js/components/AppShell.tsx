@@ -110,7 +110,13 @@ const PAGE_TITLES: [href: string, title: string][] = [
     ['/notification-channels', 'Alerts'],
     ['/tags', 'Tags'],
     ['/audit-logs', 'Audit log'],
-    ['/dev/db', 'SQLite Studio'],
+    ...(import.meta.env.DEV
+        ? ([
+              ['/dev/db', 'SQLite Studio'],
+              ['/dev/inspector', 'Inspector'],
+          ] satisfies [string, string][])
+        : []),
+    ['/settings/two-factor', 'Security'],
     ['/settings/sessions', 'Sessions'],
     ['/settings/tokens', 'API tokens'],
     ['/settings/mcp', 'MCP'],

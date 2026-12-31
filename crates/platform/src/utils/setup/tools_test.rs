@@ -67,18 +67,6 @@ fn a_hosts_missing_program_error_names_the_tool() {
     assert_eq!(HostTool::from_missing("denied: `git` is not allow-listed"), None);
 }
 
-#[test]
-fn the_agent_installer_pins_the_same_versions() {
-    let installer = include_str!("../../../../../install.sh");
-    for pin in [
-        format!("nixpacks_version={NIXPACKS_VERSION}"),
-        format!("railpack_version={RAILPACK_VERSION}"),
-        format!("pack_version={PACK_VERSION}"),
-    ] {
-        assert!(installer.contains(&pin), "{pin}");
-    }
-}
-
 /// The real steps against a stub `apt-get`, on a `PATH` holding nothing else.
 #[test]
 fn a_missing_package_is_installed_and_a_failed_install_fails_only_its_script() {

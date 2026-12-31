@@ -2,6 +2,7 @@
 //! panel log holds only the panel's own notes; the positions given to a page count those first
 //! and the host's file after them.
 
+use agent_proto::message::StreamKind;
 use std::time::Duration;
 
 use agent_proto::Streaming;
@@ -31,7 +32,9 @@ async fn open(link: &ServerExecutor, unit: &str, from: u64) -> Option<Streaming<
         unit: unit.to_string(),
         from,
     };
-    let call = link.typed(|client| async move { client.tail_unit_log(request).await });
+    let call = link.typed(StreamKind::TailUnitLog, |client| async move {
+        client.tail_unit_log(request).await
+    });
     tokio::time::timeout(READ_TIMEOUT, call).await.ok()??.ok()
 }
 

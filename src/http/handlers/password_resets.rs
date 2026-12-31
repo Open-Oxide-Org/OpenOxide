@@ -54,7 +54,7 @@ pub async fn store(passwords: Passwords<User>, form: ValidRequest<ForgotPassword
     }
 
     let limit = Limit::per_minute(5);
-    let key = format!("forgot-password:{}", form.request().ip());
+    let key = format!("forgot-password:{}", form.request().ip_network());
     rate_limit::check(&key, limit).await??;
     rate_limit::hit(&key, limit).await?;
 

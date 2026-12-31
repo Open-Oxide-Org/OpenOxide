@@ -5,6 +5,7 @@ use host_tasks::{
     AppSource, BuildApplication, BuildRecipe, BuildStackImages, Checkout, ComposeFiles, ComposeInput, ComposeRelease,
     ComposeUp, ContainerSpec, ImageSource, PrepareCompose, PrepareDirectories, PullImage, RegistrySignIn,
     RemovePreviousStack, RepositoryKey, RolloutContainer, Secret, SignInRegistry, StackImages, WriteComposeOverride,
+    head_commit,
 };
 use laravel::storage;
 use os::OsCli;
@@ -31,7 +32,7 @@ use crate::services::server::host_files;
 use crate::services::swarm::{ClusterRoute, PlacementTarget};
 
 const KEY_DIR: &str = "/opt/openoxide/keys";
-const MANIFEST_BYTES: u64 = 256 * 1024;
+pub(super) const MANIFEST_BYTES: u64 = 256 * 1024;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) async fn pull_image(
@@ -81,7 +82,7 @@ fn repository_url<'a>(configured: &'a str, auth: Option<&'a RepositoryAuth>) -> 
 
 /// Sends the uploaded archive beside `dir` on the host, which unpacks it there. It is checked again
 /// here and repacked, and that clean copy is sent over the server's own link (agent upload, or SSH).
-async fn upload_drop(
+pub(super) async fn upload_drop(
     link: &ServerExecutor,
     executor: &CommandExecutor,
     dir: &str,
@@ -97,10 +98,13 @@ async fn upload_drop(
         .map_err(|e| format!("Checking the archive failed: {e}"))??;
 
     log.step(format!("Unpacking the uploaded archive into {dir}")).await;
-    let prepare = PrepareDirectories {
-        dirs: vec![dir.to_string()],
-    };
-    rollout_task::step(link, executor, prepare, swap, log).await?;
+    // An upload over the agent's link makes the directory it lands in.
+    if link.route() != Route::Agent || link.agent_client().await.is_none() {
+        let prepare = PrepareDirectories {
+            dirs: vec![dir.to_string()],
+        };
+        rollout_task::step(link, executor, prepare, swap, log).await?;
+    }
 
     let remote = format!("{dir}.upload.{}", ArchiveKind::TarGz.extension());
     if let Err(error) = link.upload(&remote, bytes).await {
@@ -146,7 +150,7 @@ pub(crate) async fn registry_sign_in(
     docker_login(registry, link, executor, swap, log).await
 }
 
-fn sign_in(registry: &RegistryLogin) -> RegistrySignIn {
+pub(super) fn sign_in(registry: &RegistryLogin) -> RegistrySignIn {
     RegistrySignIn {
         host: registry.host.clone(),
         username: registry.username.clone(),
@@ -179,9 +183,6 @@ pub(super) async fn fetch_and_build(
 ) -> Result<(), String> {
     let DeployPlan::App {
         dir,
-        repo_url,
-        branch,
-        submodules,
         drop,
         build,
         builder,
@@ -194,19 +195,7 @@ pub(super) async fn fetch_and_build(
     };
     let source = match drop {
         Some(source) => upload_drop(link, executor, dir, source, swap, log).await?,
-        None => AppSource::Git {
-            checkout: Checkout {
-                dir: dir.clone(),
-                url: Secret::new(repository_url(repo_url, auth)),
-                branch: branch.clone(),
-                submodules: *submodules,
-                auth: repository_key(executor, auth, swap),
-                revision: None,
-                keep_replaced: false,
-                written_before: patch_paths(&patches.written_before),
-                patches: patches.apply.iter().map(PlannedPatch::to_file).collect(),
-            },
-        },
+        None => git_source(plan, executor, auth, swap).ok_or("The service has no source to build.")?,
     };
     let task = BuildApplication {
         source,
@@ -219,12 +208,45 @@ pub(super) async fn fetch_and_build(
     Ok(())
 }
 
+/// The checkout an application that was not uploaded is built from.
+pub(super) fn git_source(
+    plan: &DeployPlan,
+    executor: &CommandExecutor,
+    auth: Option<&RepositoryAuth>,
+    swap: &Swap,
+) -> Option<AppSource> {
+    let DeployPlan::App {
+        dir,
+        repo_url,
+        branch,
+        submodules,
+        patches,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    Some(AppSource::Git {
+        checkout: Checkout {
+            dir: dir.clone(),
+            url: Secret::new(repository_url(repo_url, auth)),
+            branch: branch.clone(),
+            submodules: *submodules,
+            auth: repository_key(executor, auth, swap),
+            revision: None,
+            keep_replaced: false,
+            written_before: patch_paths(&patches.written_before),
+            patches: patches.apply.iter().map(PlannedPatch::to_file).collect(),
+        },
+    })
+}
+
 fn patch_paths<'a>(paths: impl IntoIterator<Item = &'a PatchPath>) -> Vec<String> {
     paths.into_iter().map(|path| path.as_str().to_string()).collect()
 }
 
-/// Puts the compose file, variables and config files of this deployment on the host.
-async fn prepare_compose(compose: &ComposePlan, access: &Access<'_>, log: &mut DeployLog) -> Result<(), String> {
+/// The compose file, variables and config files of this deployment, as its host is given them.
+pub(super) fn compose_release(compose: &ComposePlan, access: &Access<'_>) -> ComposeRelease {
     let auth = access.auth;
     let input = match &compose.source {
         ComposeSource::Raw { yaml } => ComposeInput::Raw {
@@ -249,19 +271,24 @@ async fn prepare_compose(compose: &ComposePlan, access: &Access<'_>, log: &mut D
             },
         },
     };
+    ComposeRelease {
+        dir: compose.dir.clone(),
+        env_path: compose.env_path.clone(),
+        env: Secret::new(&compose.env_file),
+        file: compose.file.clone(),
+        input,
+        configs: compose
+            .files
+            .iter()
+            .map(|(name, content)| (name.clone(), Secret::new(content)))
+            .collect(),
+    }
+}
+
+/// Puts the files of [`compose_release`] on the host.
+async fn prepare_compose(compose: &ComposePlan, access: &Access<'_>, log: &mut DeployLog) -> Result<(), String> {
     let task = PrepareCompose {
-        release: ComposeRelease {
-            dir: compose.dir.clone(),
-            env_path: compose.env_path.clone(),
-            env: Secret::new(&compose.env_file),
-            file: compose.file.clone(),
-            input,
-            configs: compose
-                .files
-                .iter()
-                .map(|(name, content)| (name.clone(), Secret::new(content)))
-                .collect(),
-        },
+        release: compose_release(compose, access),
     };
     let seen = rollout_task::step(access.link, access.executor, task, access.swap, log).await?;
     compose.patches.keep_seen(seen);
@@ -366,7 +393,7 @@ async fn rollout(
     rollout_task::run(link, executor, task, swap, log).await
 }
 
-fn spec(plan: &ContainerPlan) -> ContainerSpec {
+pub(super) fn spec(plan: &ContainerPlan) -> ContainerSpec {
     ContainerSpec {
         name: plan.name.clone(),
         service_id: plan.service_id,
@@ -496,11 +523,6 @@ pub(crate) async fn execute(
     }
 
     Ok(())
-}
-
-pub(super) async fn head_commit(cli: &OsCli<'_>, dir: &str) -> Option<String> {
-    let head = Clone::clone(&cli.git()).with_repository(dir).rev_parse("HEAD").await;
-    head.ok().filter(|sha| !sha.is_empty())
 }
 
 /// The runtime named by the manifest files at the top of `dir`; unreadable files count as absent.

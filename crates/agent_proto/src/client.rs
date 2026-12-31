@@ -7,13 +7,14 @@ use serde::de::DeserializeOwned;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::codec::{self, FrameKind, MAX_MESSAGE_LEN};
 use crate::message::{Capability, Encoding, HostHello, Open, StreamKind};
 use crate::status::{Code, Status};
-use crate::transport::CloseCode;
+use crate::transport::{CloseCode, LinkPath};
 use crate::wire::{self, Body, Reply};
 use crate::{EndpointId, PROTOCOL_VERSION};
 
@@ -41,6 +42,11 @@ impl AgentClient {
 
     pub fn has(&self, capability: Capability) -> bool {
         self.hello.capabilities.contains(&capability)
+    }
+
+    /// The path the link's data takes right now, and its round-trip time.
+    pub fn path(&self) -> Option<(LinkPath, Duration)> {
+        LinkPath::selected(&self.connection)
     }
 
     pub fn id(&self) -> EndpointId {

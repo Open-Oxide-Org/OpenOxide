@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use os::exec::{ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent};
+use os::exec::{ExecError, ExecExitStatus, ExecOutput, ExecResult, ExecStreamEvent, MAX_CAPTURED_BYTES};
 use tokio::sync::mpsc;
 
 use crate::config::timeouts::Timeouts;
@@ -46,6 +46,8 @@ impl LiveLog {
                     };
                     pending.extend_from_slice(&bytes);
                     kept.extend(bytes);
+                    // The tail is kept: it is where a command says why it failed.
+                    kept.drain(..kept.len().saturating_sub(MAX_CAPTURED_BYTES));
                     next = receiver.try_recv().ok();
                 }
                 let text = take_text(&mut pending);

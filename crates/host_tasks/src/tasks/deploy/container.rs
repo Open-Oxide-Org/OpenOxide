@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use os::docker::core::{Cpu, Memory, Mount, Port};
-use os::docker::error::is_already_exists;
 use os::docker::handles::RestartPolicy;
 
 use crate::prelude::*;
@@ -38,11 +37,7 @@ impl Deploy {
     /// Joins a container to `network`, which it may already be on.
     #[task(ConnectNetwork)]
     async fn connect_network(network: String, container: String) -> Result<(), String> {
-        match ctx::docker().networks().connect(&network, &container).run().await {
-            Ok(_) => Ok(()),
-            Err(error) if is_already_exists(&error) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        }
+        crate::services::deploy::container::connect_network(&ctx::docker(), &network, &container).await
     }
 }
 

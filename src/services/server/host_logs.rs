@@ -1,5 +1,6 @@
 //! A server's journal, read on demand. Nothing is stored or cached: logs can hold secrets.
 
+use agent_proto::message::StreamKind;
 use std::time::Duration;
 
 use agent_proto::{AgentClient, Status};
@@ -98,13 +99,17 @@ fn exec_failure(error: ExecError) -> HostLogError {
 }
 
 /// The host's own answer when it can give one.
-async fn typed<T, F>(server: &Server, call: impl FnOnce(AgentClient) -> F) -> Result<Option<T>, HostLogError>
+async fn typed<T, F>(
+    server: &Server,
+    kind: StreamKind,
+    call: impl FnOnce(AgentClient) -> F,
+) -> Result<Option<T>, HostLogError>
 where
     F: Future<Output = Result<T, Status>>,
 {
     let executor = ServerExecutor::new(server).map_err(HostLogError::Unavailable)?;
     executor
-        .typed(call)
+        .typed(kind, call)
         .await
         .transpose()
         .map_err(|status| failure(status.message().to_owned()))
@@ -131,7 +136,10 @@ pub async fn read(server: &Server, query: &HostLogQuery) -> Result<HostLogs, Hos
         .map_err(|error| HostLogError::Invalid(error.to_string()))?;
 
     bounded(async {
-        let answered = typed(server, async |client| client.read_journal(request.clone()).await).await?;
+        let answered = typed(server, StreamKind::ReadJournal, async |client| {
+            client.read_journal(request.clone()).await
+        })
+        .await?;
         let page = match answered.filter(|page| request.before.is_none() || page.paged_back) {
             Some(page) => page,
             None => {
@@ -183,7 +191,11 @@ pub async fn follow(server: &ServerExecutor, query: &HostLogQuery, output: mpsc:
 
 pub async fn units(server: &Server) -> Result<Vec<String>, HostLogError> {
     bounded(async {
-        if let Some(list) = typed(server, async |client| client.list_journal_units().await).await? {
+        if let Some(list) = typed(server, StreamKind::ListJournalUnits, async |client| {
+            client.list_journal_units().await
+        })
+        .await?
+        {
             return Ok(list.units);
         }
         let executor = executor(server).await?;

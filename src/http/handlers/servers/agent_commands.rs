@@ -42,7 +42,7 @@ pub async fn store(
     server: Server,
     Valid(form): Valid<RunAgentCommand>,
 ) -> laravel::Result<(StatusCode, Json<Value>)> {
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
 
     if !agent::is_live(&server) {
         return Err(ApiError::response(

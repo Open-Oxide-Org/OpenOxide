@@ -11,6 +11,7 @@ pub mod client;
 mod runtime;
 mod services;
 mod tasks;
+mod wire;
 
 pub mod prelude;
 
@@ -44,6 +45,14 @@ pub enum TaskEvent {
     Rollout {
         stage: RolloutStage,
     },
+    /// The same for a compose release.
+    Compose {
+        stage: ComposeStage,
+    },
+    /// About to be stopped for a transfer, so it has to be started again if the task never ends.
+    Stopping {
+        workload: StoppedWorkload,
+    },
     Done {
         report: Value,
     },
@@ -68,6 +77,15 @@ macro_rules! host_tasks {
         #[allow(clippy::large_enum_variant)]
         pub enum HostTask {
             $($task($task),)*
+        }
+
+        impl HostTask {
+            /// The request's type name.
+            pub fn name(&self) -> &'static str {
+                match self {
+                    $(Self::$task(_) => stringify!($task),)*
+                }
+            }
         }
 
         $(
@@ -104,6 +122,8 @@ host_tasks! {
     StartPackageUnit,
     // backups
     UploadDatabaseDump,
+    DumpDatabase,
+    TransferVolume,
     LoadDatabaseDump,
     PrepareVolumeTransfer,
     UploadVolume,
@@ -115,11 +135,20 @@ host_tasks! {
     EditFirewall,
     ArmFirewall,
     ConfirmFirewall,
+    ChangeFirewall,
     // fail2ban
     BanAddress,
     UnbanAddress,
     SetFail2banRunning,
     WhitelistAddresses,
+    InspectFail2ban,
+    InspectFail2banJail,
+    GuardedBan,
+    GuardedUnban,
+    // wireguard
+    ApplyWireguard,
+    ConfirmWireguard,
+    RevertWireguard,
     // deploy
     PrepareDirectories,
     SignInRegistry,
@@ -147,4 +176,10 @@ host_tasks! {
     ReplaceProxyContainer,
     StageProxyFiles,
     DeployProxyService,
+    DeployApplication,
+    PublishRoutes,
+    DeployCompose,
+    RemoveService,
+    ReleaseSwarmService,
+    ServiceLifecycle,
 }

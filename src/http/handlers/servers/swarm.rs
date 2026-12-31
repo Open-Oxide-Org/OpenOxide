@@ -58,7 +58,7 @@ pub async fn show(
 
 /// Initializes a Swarm on the server; the progress arrives as `swarm.operation` broadcasts.
 pub async fn store(Authenticated(user): Authenticated<User>, server: Server) -> laravel::Result<Accepted> {
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
     docker(&server)?;
 
     accept(&user, &server, SwarmOperation::Init { server_id: server.id }).await
@@ -69,7 +69,7 @@ pub async fn destroy(
     server: Server,
     Query(query): Query<LeaveSwarmQuery>,
 ) -> laravel::Result<Accepted> {
-    user.authorize(ServerPolicy::update, &server).await?;
+    user.authorize(ServerPolicy::administer, &server).await?;
     if swarm::is_panel_host(&server) {
         return Err(panel_host_refused());
     }

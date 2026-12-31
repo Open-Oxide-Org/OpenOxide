@@ -1,7 +1,7 @@
 //! Takes a deleted service off its host. Data (database files, volumes, files a stack wrote beside
 //! its compose file) stays unless the caller asks for it to go.
 
-use host_tasks::remove_stack_objects;
+use host_tasks::{RemoveService, RemoveServiceReport, ServiceRemoval, Workload, remove_stack_objects};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -12,8 +12,10 @@ use os::exec::ExecError;
 
 use super::plan::{compose_plan, container_name, data_dir};
 use super::stack;
+use super::stop_orphaned_task;
 use crate::models::{Server, Service, ServiceKind, SwarmTarget};
 use crate::services::server::executor::ServerExecutor;
+use crate::services::server::tasks;
 use crate::services::swarm;
 
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -21,20 +23,70 @@ const TASK_EXIT_POLLS: u32 = 15;
 const TASK_EXIT_POLL: Duration = Duration::from_secs(1);
 
 /// Fails only while something may still be running; leftover files are reported as warnings.
+/// A linked host takes its whole part as one task.
 pub async fn remove_from_host(
     service: &Service,
     executor: &ServerExecutor,
     remove_volumes: bool,
 ) -> Result<Vec<String>, String> {
-    remove_workload(service, executor, remove_volumes).await?;
-
+    // It would put a container back once this had removed it.
+    stop_orphaned_task(executor, service.id).await?;
     let mut warnings = Vec::new();
-    let mut hosts = vec![executor.clone()];
+    // Volumes a stack labelled stay behind its removal, on every node that ran it.
+    let cluster_stack = (remove_volumes && service.runs_on_cluster() && service.kind != ServiceKind::Compose)
+        .then(|| super::swarm::stack_name(service.id as i64));
+
+    let control_done = match takes_removal(executor).await {
+        true => {
+            let removal = ServiceRemoval {
+                workload: Some(workload(service, remove_volumes)?),
+                stack_volumes: cluster_stack.clone(),
+                ..node_removal(service, remove_volumes)?
+            };
+            on_node(executor, removal).await?
+        }
+        false => None,
+    };
+    if control_done.is_none() {
+        remove_workload(service, executor, remove_volumes).await?;
+    }
+    let mut hosts = vec![(executor.clone(), control_done)];
+
     match target_worker(service).await {
-        Ok(worker) => hosts.extend(worker),
+        Ok(Some(worker)) => {
+            let done = match takes_removal(&worker).await {
+                true => {
+                    let removal = node_removal(service, remove_volumes).map(|removal| ServiceRemoval {
+                        wait_for_stack: Some(super::swarm::stack_name(service.id as i64)),
+                        stack_volumes: cluster_stack.clone(),
+                        ..removal
+                    });
+                    match removal {
+                        Ok(removal) => on_node(&worker, removal).await,
+                        Err(error) => Err(error),
+                    }
+                }
+                false => Ok(None),
+            };
+            let done = match done {
+                Ok(None) => wait_for_tasks(service, &worker).await.map(|()| None),
+                done => done,
+            };
+            match done {
+                Ok(done) => hosts.push((worker, done)),
+                Err(error) => warnings.push(format!("files on the service's worker were left behind: {error}")),
+            }
+        }
+        Ok(None) => {}
         Err(error) => warnings.push(format!("files on the service's worker were left behind: {error}")),
     }
-    for host in &hosts {
+
+    for (host, done) in &hosts {
+        if let Some(report) = done {
+            warnings.extend(report.warnings.iter().cloned());
+            warnings.extend(report.kept.as_deref().map(kept_note));
+            continue;
+        }
         if service.kind == ServiceKind::App
             && let Err(error) = remove_build_artifacts(&host.docker(TIMEOUT), &container_name(service.id)).await
         {
@@ -57,7 +109,79 @@ pub async fn retire_from_host(service: &Service, server: &Server) -> Result<(), 
         true => swarm::resolve(server).await?.control,
         false => server.clone(),
     };
-    remove_workload(service, &ServerExecutor::new(&control)?, false).await
+    let executor = ServerExecutor::new(&control)?;
+    stop_orphaned_task(&executor, service.id).await?;
+    if takes_removal(&executor).await {
+        let removal = ServiceRemoval {
+            workload: Some(workload(service, false)?),
+            ..ServiceRemoval::default()
+        };
+        if on_node(&executor, removal).await?.is_some() {
+            return Ok(());
+        }
+    }
+    remove_workload(service, &executor, false).await
+}
+
+async fn takes_removal(executor: &ServerExecutor) -> bool {
+    tasks::takes_tasks(executor).await
+}
+
+/// `None` when the host's agent does not know the task, so it has removed nothing.
+async fn on_node(executor: &ServerExecutor, removal: ServiceRemoval) -> Result<Option<RemoveServiceReport>, String> {
+    let task = RemoveService { removal };
+    let done = tasks::on_link(executor, &task.into(), laravel::str::random(32), &mut |_| {}).await?;
+    done.map(|report| serde_json::from_value(report).map_err(|error| format!("Unreadable task report: {error}")))
+        .transpose()
+}
+
+/// What may be running for the service, as [`remove_workload`] removes it.
+fn workload(service: &Service, remove_volumes: bool) -> Result<Workload, String> {
+    if service.on_swarm() && service.kind != ServiceKind::Compose {
+        let stack = super::swarm::stack_name(service.id as i64);
+        let dir = stack_dir(&stack);
+        return Ok(Workload::SwarmStack { stack, dir });
+    }
+    if service.kind == ServiceKind::Compose {
+        return Ok(Workload::Compose {
+            project: compose_plan(service, "")?.project,
+            volumes: remove_volumes,
+        });
+    }
+    Ok(Workload::Containers {
+        names: container_names(service),
+        volumes: remove_volumes,
+    })
+}
+
+/// The images and files of the service on any machine that has them.
+fn node_removal(service: &Service, remove_volumes: bool) -> Result<ServiceRemoval, String> {
+    let paths = service_paths(service, remove_volumes)?;
+    Ok(ServiceRemoval {
+        images: (service.kind == ServiceKind::App).then(|| container_name(service.id)),
+        dirs: paths.dirs,
+        optional_file: paths.adjacent_env,
+        keep_dir: paths.kept,
+        ..ServiceRemoval::default()
+    })
+}
+
+fn container_names(service: &Service) -> Vec<String> {
+    let name = container_name(service.id);
+    let leftovers = ["previous", "retired", "candidate"].map(|suffix| format!("{name}-{suffix}"));
+    leftovers.into_iter().chain([name]).collect()
+}
+
+fn stack_dir(stack: &str) -> String {
+    swarm::stacks::stack_file(stack)
+        .trim_end_matches("/stack.yml")
+        .to_string()
+}
+
+fn kept_note(dir: &str) -> String {
+    format!(
+        "Kept {dir} (a Git checkout is in {dir}/repo): data the stack wrote there stays. Delete it by hand once you no longer need it."
+    )
 }
 
 /// Removes the containers or stack. `remove_volumes` covers only what Docker ties to them.
@@ -69,9 +193,7 @@ async fn remove_workload(service: &Service, executor: &ServerExecutor, remove_vo
     if service.kind == ServiceKind::Compose {
         return remove_compose(&docker, service, remove_volumes).await;
     }
-    let name = container_name(service.id);
-    let leftovers = ["previous", "retired", "candidate"].map(|suffix| format!("{name}-{suffix}"));
-    for container in leftovers.into_iter().chain([name]) {
+    for container in container_names(service) {
         let mut remove = docker.container(&container).remove().force();
         // Anonymous volumes an image declares for itself.
         if remove_volumes {
@@ -87,7 +209,11 @@ async fn remove_workload(service: &Service, executor: &ServerExecutor, remove_vo
 
 /// Volumes and data dirs are local to the node that ran a task, so every node of the cluster is
 /// cleared. Whatever cannot be is named, as nothing else would ever point at it again.
-async fn clear_cluster_nodes(service: &Service, control: &ServerExecutor, done: &[ServerExecutor]) -> Vec<String> {
+async fn clear_cluster_nodes(
+    service: &Service,
+    control: &ServerExecutor,
+    done: &[(ServerExecutor, Option<RemoveServiceReport>)],
+) -> Vec<String> {
     let project = match service.kind {
         ServiceKind::Compose => match compose_plan(service, "") {
             Ok(plan) => plan.project,
@@ -98,7 +224,8 @@ async fn clear_cluster_nodes(service: &Service, control: &ServerExecutor, done: 
     let mut warnings = Vec::new();
     // The stack removal leaves named volumes on the manager and the pinned worker too.
     if service.kind != ServiceKind::Compose {
-        for host in done {
+        // A host that took the removal as a task has done this.
+        for (host, _) in done.iter().filter(|(_, task)| task.is_none()) {
             if let Err(error) = remove_stack_volumes(&host.docker(TIMEOUT), &project).await {
                 warnings.push(format!("volumes of {project} were left behind: {error}"));
             }
@@ -115,7 +242,7 @@ async fn clear_cluster_nodes(service: &Service, control: &ServerExecutor, done: 
 async fn clear_other_nodes(
     service: &Service,
     control: &ServerExecutor,
-    done: &[ServerExecutor],
+    done: &[(ServerExecutor, Option<RemoveServiceReport>)],
     project: &str,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -150,6 +277,22 @@ async fn clear_other_nodes(
         }
         let cleared = async {
             let executor = ServerExecutor::new(peer)?;
+            if takes_removal(&executor).await {
+                let data = match service.kind {
+                    ServiceKind::Database => node_removal(service, true)?,
+                    _ => ServiceRemoval::default(),
+                };
+                let removal = ServiceRemoval {
+                    stack_volumes: Some(project.to_string()),
+                    ..data
+                };
+                if let Some(report) = on_node(&executor, removal).await? {
+                    return match report.warnings.is_empty() {
+                        true => Ok(()),
+                        false => Err(report.warnings.join("; ")),
+                    };
+                }
+            }
             remove_stack_volumes(&executor.docker(TIMEOUT), project).await?;
             if service.kind == ServiceKind::Database {
                 remove_files(service, &executor, true).await?;
@@ -187,7 +330,7 @@ async fn remove_stack_volumes(docker: &DockerCli, project: &str) -> Result<(), S
 }
 
 /// The worker a Swarm service is pinned to, which holds its builds and data while its stack is
-/// removed from a manager. Waits for its last task to go, as those still use the files.
+/// removed from a manager.
 async fn target_worker(service: &Service) -> Result<Option<ServerExecutor>, String> {
     let Some(server_id) = service
         .server_id
@@ -201,7 +344,11 @@ async fn target_worker(service: &Service) -> Result<Option<ServerExecutor>, Stri
     if !server.swarm_worker() || service.swarm_target_on(&server) != SwarmTarget::Pinned {
         return Ok(None);
     }
-    let executor = ServerExecutor::new(&server)?;
+    ServerExecutor::new(&server).map(Some)
+}
+
+/// A removed stack's tasks still use the files until they are gone.
+async fn wait_for_tasks(service: &Service, executor: &ServerExecutor) -> Result<(), String> {
     let docker = executor.docker(TIMEOUT);
     let stack = super::swarm::stack_name(service.id as i64);
     for _ in 0..TASK_EXIT_POLLS {
@@ -213,7 +360,7 @@ async fn target_worker(service: &Service) -> Result<Option<ServerExecutor>, Stri
         }
         tokio::time::sleep(TASK_EXIT_POLL).await;
     }
-    Ok(Some(executor))
+    Ok(())
 }
 
 /// `stack rm` and the Docker configs and secrets the deploys created, waiting for the tasks and
@@ -225,7 +372,7 @@ async fn remove_swarm_stack(docker: &DockerCli, service: &Service, executor: &Se
     let host = executor.command_executor().await?;
     OsCli::new(&host)
         .dir_api()
-        .dir(crate::services::swarm::stacks::stack_file(&stack).trim_end_matches("/stack.yml"))
+        .dir(stack_dir(&stack))
         .delete()
         .run()
         .await
@@ -303,12 +450,15 @@ async fn remove_build_artifacts(docker: &DockerCli, repository: &str) -> Result<
     Ok(())
 }
 
-/// Returns a note about what was deliberately left on the host.
-async fn remove_files(
-    service: &Service,
-    executor: &ServerExecutor,
-    remove_volumes: bool,
-) -> Result<Option<String>, String> {
+struct ServicePaths {
+    dirs: Vec<String>,
+    /// A file that may not exist.
+    adjacent_env: Option<String>,
+    /// Removed only when nothing is left in it.
+    kept: Option<String>,
+}
+
+fn service_paths(service: &Service, remove_volumes: bool) -> Result<ServicePaths, String> {
     let id = service.id;
     let mut paths = vec![format!("/opt/openoxide/mounts/{id}")];
     let mut adjacent_env = None;
@@ -347,9 +497,27 @@ async fn remove_files(
         }
     }
 
+    Ok(ServicePaths {
+        dirs: paths,
+        adjacent_env,
+        kept,
+    })
+}
+
+/// Returns a note about what was deliberately left on the host.
+async fn remove_files(
+    service: &Service,
+    executor: &ServerExecutor,
+    remove_volumes: bool,
+) -> Result<Option<String>, String> {
+    let ServicePaths {
+        dirs,
+        adjacent_env,
+        kept,
+    } = service_paths(service, remove_volumes)?;
     let host = executor.command_executor().await?;
     let cli = OsCli::new(&host);
-    for path in &paths {
+    for path in &dirs {
         cli.dir_api()
             .dir(path.as_str())
             .delete()
@@ -369,8 +537,6 @@ async fn remove_files(
     let _ = cli.dir_api().dir(dir.as_str()).remove_if_empty().run().await;
     match cli.dir_api().dir(dir.as_str()).exists().run().await {
         Err(ExecError::CommandFailed { code: Some(1), .. }) => Ok(None),
-        _ => Ok(Some(format!(
-            "Kept {dir} (a Git checkout is in {dir}/repo): data the stack wrote there stays. Delete it by hand once you no longer need it."
-        ))),
+        _ => Ok(Some(kept_note(&dir))),
     }
 }

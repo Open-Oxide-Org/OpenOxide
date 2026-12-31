@@ -1,5 +1,8 @@
 #![recursion_limit = "256"]
 
+#[cfg(all(feature = "devtools", not(debug_assertions)))]
+compile_error!("the `devtools` feature is for debug builds only");
+
 pub mod actions;
 mod app;
 pub mod config;
@@ -21,4 +24,4 @@ pub mod utils {
     pub use os::*;
 }
 
-pub use app::{configure, create};
+pub use app::{configure, create, runs_panel_ticks};

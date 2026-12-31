@@ -34,6 +34,10 @@ pub enum RolloutStage {
     Replacing,
     /// There was none before.
     First,
+    /// A Swarm stack is being created for the first time.
+    SwarmFirst,
+    /// A Swarm service is being updated from this version.
+    SwarmUpdating { version: u64, force_update: u64 },
 }
 
 #[derive(Clone, Copy)]

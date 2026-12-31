@@ -1,5 +1,5 @@
 use agent_proto::transport::{HostDialer, Network, RelayChoice};
-use host_runner::capabilities::exec::Policy;
+use host_runner::capabilities::exec::{Policy, protected_files};
 use host_runner::link::{self, PanelLink};
 use host_runner::metrics_recorder;
 use host_runner::metrics_store::MetricsStore;
@@ -8,6 +8,7 @@ use host_runner::update::{self, Layout, Systemd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::signal::unix::{SignalKind, signal};
+use tracing::level_filters::LevelFilter;
 
 /// Prints this host's `EndpointId`, creating its key on first use.
 const IDENTITY_COMMAND: &str = "identity";
@@ -34,8 +35,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+    // One level for everything, so that no filter syntax has to be linked in.
+    let level = env("OPENOXIDE_LOG", "info").parse().unwrap_or(LevelFilter::INFO);
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(level)
+        .init();
     let mut policy = Policy::default();
+    policy.protected.extend(protected_files(&data_dir()));
     // Extra writable/readable roots for commands, e.g. `/etc/traefik:/srv/apps`.
     for root in env("OPENOXIDE_FS_ROOTS", "").split(':').filter(|r| !r.is_empty()) {
         policy.fs_roots.push(root.into());

@@ -12,6 +12,7 @@ pub mod host_files;
 pub mod host_log;
 pub mod host_logs;
 pub mod host_tools;
+pub mod host_trace;
 pub mod host_usage;
 pub mod inspection;
 pub mod local;

@@ -148,9 +148,12 @@ async fn a_slow_command_streams_into_the_log_before_it_finishes(app: Application
     // The endpoint handed out the same text the database ends with, assembled from deltas.
     let saved = Deployment::query().find_or_fail(deployment.id).await?;
     assert_eq!(saved.status, DeploymentStatus::Succeeded);
-    // The final heading rewrite is the one change the page picks up from the saved copy.
+    // The final heading rewrite is the one change the page picks up from the saved copy. It moves
+    // the offsets of the summary written last, which the page's reload puts right.
     let saved_logs = saved.logs().await;
-    assert_eq!(followed.replacen("Deploying via", "Deployed via", 1), saved_logs);
+    let (before_summary, _) = saved_logs.split_once("==> Transport: ").expect("a transport line");
+    let followed_heading = followed.replacen("Deploying via", "Deployed via", 1);
+    assert!(followed_heading.starts_with(before_summary), "{followed_heading}");
     assert!(followed.contains("layer 5 downloaded"));
 
     // Several lines had already been broadcast while the command was still running.

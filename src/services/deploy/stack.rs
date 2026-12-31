@@ -1,5 +1,6 @@
 //! Compose services of type `STACK`, which run as Swarm services rather than containers.
 
+pub use host_tasks::restart_stack;
 use os::docker::DockerCli;
 use os::docker::query::filter::ContainerFilter;
 use os::exec::{CommandExecutor, ExecError};
@@ -139,15 +140,6 @@ pub(super) async fn deploy(
             .await;
     }
     deployed
-}
-
-/// Restarts every task in place, as `compose restart` does for containers. Swarm rolls the services
-/// on its own; waiting for each would outlast the request.
-pub async fn restart_stack(docker: &DockerCli, stack: &str) -> Result<(), ExecError> {
-    for name in stack_services(docker, stack).await? {
-        docker.services().update(name).force().detach().run().await?;
-    }
-    Ok(())
 }
 
 pub async fn stack_logs(docker: &DockerCli, stack: &str, lines: usize) -> Result<String, ExecError> {

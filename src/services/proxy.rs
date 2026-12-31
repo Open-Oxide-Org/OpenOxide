@@ -1,10 +1,11 @@
+use agent_proto::message::StreamKind;
 use std::path::Path;
 use std::time::Duration;
 
 use agent_proto::rpc::{HostFileChange, HostFileOp, HostFileRead};
 use host_tasks::{
-    DeployProxyService, EnsureOverlays, HostTask, Overlay, ProxyFiles, ProxyService, ReplaceProxyContainer, Secret,
-    StageProxyFiles, WriteProxyRoute, wait_for_proxy, web_port_listening,
+    DeployProxyService, EnsureOverlays, HostTask, Overlay, ProxyCheck, ProxyFiles, ProxyRuntimeCheck, ProxyService,
+    ReplaceProxyContainer, Secret, StageProxyFiles, WriteProxyRoute, mounts_dir, wait_for_proxy, web_port_listening,
 };
 use laravel::model::update;
 use os::OsCli;
@@ -727,12 +728,7 @@ async fn mounts_panel_dir(server: &Server) -> Result<bool, String> {
         .await
         .map_err(|error| error.to_string())?
         .stdout;
-    Ok(mounts.trim().is_empty()
-        || mounts.lines().any(|line| {
-            line.split_once(' ').is_some_and(|(source, destination)| {
-                source.ends_with(TRAEFIK_HOST_DIR) && destination == TRAEFIK_CONTAINER_DIR
-            })
-        }))
+    Ok(mounts_dir(&mounts, TRAEFIK_HOST_DIR, TRAEFIK_CONTAINER_DIR))
 }
 
 /// Only an untouched generated file counts, so hand edits are never replaced.
@@ -758,15 +754,50 @@ async fn has_outdated_config(server: &Server) -> Result<bool, String> {
         }
         read_host_file(&executor, &path).await?
     };
+    let stale = stale_configs(server);
+    Ok(stale.contains(&content))
+}
+
+/// The generated `traefik.yml` variants that [`ensure`] would replace. Empty with a custom one.
+fn stale_configs(server: &Server) -> Vec<String> {
+    if server
+        .proxy_config_yml
+        .as_deref()
+        .is_some_and(|yml| !yml.trim().is_empty())
+    {
+        return Vec::new();
+    }
     let (email, https) = (server.proxy_acme_email.as_deref(), server.proxy_https_enabled);
     let swarm = server.traefik_swarm_provider();
-    Ok(
-        content != render_traefik_config(email, https, server.proxy_http_redirect, swarm)
-            && [true, false].into_iter().any(|redirect| {
-                content == render_traefik_config(email, https, redirect, swarm)
-                    || (!swarm && content == render_legacy_traefik_config(email, https, redirect))
-            }),
-    )
+    let current = render_traefik_config(email, https, server.proxy_http_redirect, swarm);
+    let mut stale = Vec::new();
+    for redirect in [true, false] {
+        stale.push(render_traefik_config(email, https, redirect, swarm));
+        if !swarm {
+            stale.push(render_legacy_traefik_config(email, https, redirect));
+        }
+    }
+    stale.retain(|config| *config != current);
+    stale
+}
+
+/// What the host checks in place of [`ensure`] while it deploys; a proxy that fails it is ensured.
+pub(crate) fn health_check(server: &Server) -> ProxyCheck {
+    let runtime = match server.proxy_runtime() {
+        ProxyMode::SwarmService => ProxyRuntimeCheck::Service {
+            name: TRAEFIK_SERVICE.to_string(),
+        },
+        ProxyMode::Container => ProxyRuntimeCheck::Container {
+            name: TRAEFIK_CONTAINER.to_string(),
+            mount_source: TRAEFIK_HOST_DIR.to_string(),
+            mount_target: TRAEFIK_CONTAINER_DIR.to_string(),
+        },
+    };
+    ProxyCheck {
+        runtime,
+        config_path: format!("{TRAEFIK_HOST_DIR}/traefik.yml"),
+        stale_configs: stale_configs(server),
+    }
 }
 
 pub(crate) async fn ensure_network(docker: &DockerCli) -> Result<(), String> {
@@ -895,7 +926,7 @@ async fn replace_container(executor: &ServerExecutor, swarm: bool) -> Result<(),
         return Ok(());
     }
     let commands = executor.builders(Duration::from_secs(90));
-    tasks::from_here(&commands, task, &mut |_| {})
+    tasks::from_here(Some(executor), &commands, task, &mut |_| {})
         .await
         .map(drop)
         .map_err(String::from)
@@ -1057,7 +1088,9 @@ async fn edge_labelled(docker: &DockerCli, status: &swarm::SwarmStatus) -> bool 
 /// found or the host does not allow looking.
 async fn ports_in_use(executor: &ServerExecutor) -> Option<u16> {
     // The agent host does not run `ss` as a command, so it reads its own sockets.
-    let sockets = executor.typed(async |client| client.list_listening_sockets().await);
+    let sockets = executor.typed(StreamKind::ListListeningSockets, async |client| {
+        client.list_listening_sockets().await
+    });
     if let Some(Ok(list)) = tokio::time::timeout(HOST_TIMEOUT, sockets).await.ok()? {
         return web_port_taken(&list.sockets);
     }

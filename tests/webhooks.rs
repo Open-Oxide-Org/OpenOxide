@@ -1,5 +1,5 @@
 use app::jobs::DeployService;
-use app::models::{Deployment, GitProvider, Project, Server, Service, ServiceKind, User};
+use app::models::{Deployment, DeploymentStatus, GitProvider, Project, Server, Service, ServiceKind, User};
 use hmac::{Hmac, Mac};
 use laravel::model::{create, update};
 use laravel::testing::TestResponse;
@@ -172,5 +172,40 @@ async fn pull_request_events_are_acknowledged_without_deploying(app: Application
         .assert_status(202);
 
     queue.assert_nothing_pushed();
+    Ok(())
+}
+
+/// The delivery id is not signed, so a captured body must not deploy again under a new one.
+#[laravel::test]
+async fn a_replayed_body_with_a_fresh_delivery_id_deploys_nothing(app: Application) -> laravel::Result<()> {
+    let service = tracked_service(true).await?;
+    let queue = laravel::queue::fake();
+    let body = push("main");
+    let signature = sign(SECRET, &body);
+
+    for delivery in ["delivery-1", "delivery-2", "delivery-3"] {
+        app.post("/webhooks/github")
+            .header("content-type", "application/json")
+            .header("x-github-event", "push")
+            .header("x-github-delivery", delivery)
+            .header("x-hub-signature-256", &signature)
+            .body(body.clone())
+            .await
+            .assert_status(202);
+        // Finished deployments do not make the service look busy to the next delivery.
+        update!(Deployment::query().filter(Deployment::service_id.eq(service.id)) {
+            status: DeploymentStatus::Succeeded,
+        })
+        .await?;
+    }
+
+    queue.assert_pushed_times::<DeployService>(1);
+    assert_eq!(
+        Deployment::query()
+            .filter(Deployment::service_id.eq(service.id))
+            .count()
+            .await?,
+        1
+    );
     Ok(())
 }

@@ -44,7 +44,29 @@ default-run = "openoxide-laravel"
 [lib]
 name = "app"
 
+[features]
+# The dev inspector at /dev/inspector. Debug builds only: a release build fails to compile with it.
+devtools = [
+    "laravel-rust/opentelemetry",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-proto",
+    "dep:tracing-opentelemetry",
+    "dep:tracing-subscriber",
+    "dep:prost",
+]
+
 [dependencies]
+# Versions follow `laravel-rust`'s own, so the span types match.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+opentelemetry-proto = { version = "0.33", default-features = false, features = [
+    "trace",
+    "gen-tonic-messages",
+], optional = true }
+tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
+prost = { version = "0.14", optional = true }
 shlex = "2"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
@@ -57,9 +79,9 @@ semver = "1"
 subtle = "2"
 # Registry passwords: redacted in `Debug` and wiped on drop.
 secrecy = "0.10.3"
-laravel-rust = { version = "0.4", features = ["database-sqlite", "s3", "reverb"] }
+laravel-rust = { version = "0.7", features = ["database-sqlite", "s3", "reverb"] }
 # Runs the framework's own long-running commands inside one process (`serve:all`).
-laravel_console = { package = "laravel-rust-console", version = "0.4" }
+laravel_console = { package = "laravel-rust-console", version = "0.7" }
 os = { package = "oxos", path = "crates/os" }
 builder = { path = "crates/builder" }
 platform = { path = "crates/platform" }

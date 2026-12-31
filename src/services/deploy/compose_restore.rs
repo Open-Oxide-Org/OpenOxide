@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use host_tasks::{ComposeDown, ComposeRevert, ComposeState, RestoreInput, RevertCompose, Secret, compose_state};
+use host_tasks::{
+    ComposeDown, ComposePrevious, ComposeRevert, ComposeStage, ComposeState, RestoreInput, RevertCompose, Secret,
+    SnapshotSource, compose_state,
+};
 use os::OsCli;
 use os::docker::DockerCli;
 use os::exec::CommandExecutor;
@@ -45,6 +48,46 @@ pub(super) struct ComposeUndo {
     pub started: bool,
 }
 
+/// Records how far a one-task release got, so that one cut off is undone like any other.
+pub(super) fn track(swap: &Swap, stage: ComposeStage) {
+    let undo = match stage {
+        ComposeStage::Previous { previous } => Some(ComposeUndo {
+            previous: Arc::new(previous.into()),
+            started: false,
+        }),
+        ComposeStage::Starting => swap.compose().map(|undo| ComposeUndo {
+            previous: undo.previous.clone(),
+            started: true,
+        }),
+        ComposeStage::Settled => None,
+    };
+    swap.set_compose(undo);
+}
+
+impl From<ComposePrevious> for Previous {
+    fn from(previous: ComposePrevious) -> Self {
+        let snapshot = match previous {
+            ComposePrevious::Healthy { snapshot } => snapshot,
+            ComposePrevious::Nothing => return Self::Nothing,
+            ComposePrevious::Unknown => return Self::Unknown,
+        };
+        Self::Healthy(Snapshot {
+            env: snapshot.env.expose().to_string(),
+            // Among the files already.
+            adjacent_env: None,
+            files: snapshot
+                .files
+                .into_iter()
+                .map(|(path, content)| (path, content.expose().to_string()))
+                .collect(),
+            source: match snapshot.source {
+                SnapshotSource::Yaml { yaml } => Source::Yaml(yaml.expose().to_string()),
+                SnapshotSource::Commit { commit } => Source::Commit(commit),
+            },
+        })
+    }
+}
+
 /// What putting a checkout back needs.
 pub(crate) struct Access<'a> {
     /// Where a compose task is handed over.
@@ -82,7 +125,7 @@ pub(super) async fn snapshot(
         ComposeSource::Raw { .. } => read_remote_file(server, cli, &compose.dir, &compose.file)
             .await?
             .map(Source::Yaml),
-        ComposeSource::Git { checkout, .. } => super::execute::head_commit(cli, checkout).await.map(Source::Commit),
+        ComposeSource::Git { checkout, .. } => host_tasks::head_commit(cli, checkout).await.map(Source::Commit),
     };
     let Some(source) = source else {
         return Ok(Previous::Unknown);

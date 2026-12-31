@@ -17,6 +17,8 @@ use agent_proto::rpc::{
 };
 use agent_proto::transport::{HostSession, LinkPath, Network, PanelListener, RelayChoice, TransportError};
 use agent_proto::{AgentClient, Code, EndpointId, Status, Streaming};
+use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
+use iroh::endpoint::IncomingAddr;
 use laravel::context::Context;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -112,7 +114,15 @@ pub async fn serve(listener: PanelListener) {
     }
 }
 
+/// A late reply from a relay's address discovery reaches the accept side as a new connection,
+/// which can never authenticate.
+pub fn is_relay_probe(from: &IncomingAddr) -> bool {
+    matches!(from, IncomingAddr::Ip(address) if address.port() == DEFAULT_RELAY_QUIC_PORT)
+}
+
 async fn accept(incoming: iroh::endpoint::Incoming, permit: OwnedSemaphorePermit) {
+    // A failed handshake proves no identity, so the address is all there is to find the dialer by.
+    let from = incoming.remote_addr();
     match PanelListener::handshake(incoming, server_for).await {
         Ok((session, server)) => {
             drop(permit);
@@ -121,7 +131,8 @@ async fn accept(incoming: iroh::endpoint::Incoming, permit: OwnedSemaphorePermit
         Err(TransportError::Unauthorized(id)) => {
             tracing::warn!(endpoint = %id, "Refused a host that no server is paired with");
         }
-        Err(error) => tracing::warn!(%error, "Agent handshake failed"),
+        Err(error) if is_relay_probe(&from) => tracing::debug!(%error, ?from, "Ignored a relay probe reply"),
+        Err(error) => tracing::warn!(%error, ?from, "Agent handshake failed"),
     }
 }
 

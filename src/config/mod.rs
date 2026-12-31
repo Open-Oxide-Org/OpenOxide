@@ -4,6 +4,7 @@ pub mod broadcasting;
 mod cors;
 mod database;
 pub mod logs;
+pub mod outbound;
 pub mod retention;
 pub mod servers;
 pub mod services;

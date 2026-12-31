@@ -1,5 +1,6 @@
 //! The host's allow-listed capabilities, one method per call a panel makes.
 
+use crate::activity::Activity;
 use crate::capabilities::container_info::InfoCache;
 use crate::capabilities::exec::{self, ExecRequest, Policy};
 use crate::capabilities::{docker, stats_stream};
@@ -8,15 +9,17 @@ use crate::detached::{Job, Jobs};
 use crate::hash::sha256_file;
 use crate::metrics;
 use crate::metrics_store::MetricsStore;
+use crate::op_log::OpLog;
 use crate::pty::{Pty, PtyEvent};
 use crate::update::{Layout, Supervisor};
 use crate::{host_files, host_reads, unit_log};
 use agent_proto::api::HostApi;
-use agent_proto::message::{Capability, HostHello};
+use agent_proto::message::{Capability, HostHello, StreamKind};
 use agent_proto::rpc::*;
+use agent_proto::trace::{Outcome, Transport};
 use agent_proto::wire::{Inbound, Out};
 use agent_proto::{MAX_UPDATE_BYTES, PROTOCOL_VERSION, Status};
-use host_tasks::HostTask;
+use host_tasks::{HostTask, TaskEvent};
 use os::docker::handles::containers::{ContainerSocketExecStream, ExecEvent, ExecInput};
 use os::exec::{CommandExecutor, LocalExecutor};
 use os::process::table::{ProcFs, ProcSample, SignalError};
@@ -94,6 +97,7 @@ pub struct HostService {
     processes: ProcessSampler,
     metrics: Arc<OnceLock<Arc<MetricsStore>>>,
     jobs: Arc<Jobs>,
+    activity: Arc<Activity>,
     updater: Option<Updater>,
 }
 
@@ -116,7 +120,7 @@ async fn sample_processes() -> Result<ProcSample, Status> {
 struct Updater {
     layout: Layout,
     supervisor: Arc<dyn Supervisor>,
-    /// Held from the first byte until the swap is scheduled.
+    /// Held while an upload is taken; [`Activity`] covers the swap that follows.
     busy: tokio::sync::Mutex<()>,
 }
 
@@ -143,6 +147,7 @@ impl HostService {
             processes: ProcessSampler::default(),
             metrics: Arc::default(),
             jobs: Arc::default(),
+            activity: Arc::default(),
             updater: None,
         }
     }
@@ -172,6 +177,7 @@ impl HostService {
         detach: bool,
         work: impl FnOnce(&mut dyn exec::Sink) -> Result<i32, exec::ExecError> + Send + 'static,
     ) -> Result<Out<ExecTaskOutput>, Status> {
+        let running = self.activity.start()?;
         if !command_id.is_empty() && !self.seen_commands.first_delivery(&command_id) {
             return Err(Status::already_exists("command was already executed"));
         }
@@ -201,6 +207,8 @@ impl HostService {
                 if matches!(result, Err(exec::ExecError::NotStarted(_))) {
                     seen.forget(&started);
                 }
+                // Before the closing frame, so that whoever saw it may update at once.
+                drop(running);
                 match sink_job {
                     Some(job) => job.finish(closing_frame(result)),
                     None => drop(done.send(result)),
@@ -487,7 +495,26 @@ fn parse_states(stdout: &[u8]) -> ContainerStatesResponse {
 fn safe_destination(roots: &[PathBuf], dest: &str) -> Option<PathBuf> {
     let p = Path::new(dest);
     let clean = p.is_absolute() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
-    (clean && roots.iter().any(|r| p.starts_with(r))).then(|| p.to_path_buf())
+    if !clean || !roots.iter().any(|r| p.starts_with(r)) {
+        return None;
+    }
+    // Before any folder is made: a symlink on the way must not lead out of the roots. The last
+    // name is not followed, as the rename replaces it.
+    let parent = host_files::resolve(p.parent()?).ok()?;
+    let inside = roots
+        .iter()
+        .filter_map(|root| host_files::resolve(root).ok())
+        .any(|root| parent.starts_with(root));
+    inside.then(|| p.to_path_buf())
+}
+
+fn is_protected_destination(policy: &Policy, dest: &Path) -> bool {
+    let real = dest
+        .parent()
+        .and_then(|parent| host_files::resolve(parent).ok())
+        .zip(dest.file_name())
+        .map(|(parent, name)| parent.join(name));
+    real.is_none_or(|real| exec::is_protected(policy, &real, false))
 }
 
 /// `<crate version>+<first 12 hex of this binary's SHA-256>`: the panel matches the hash against the
@@ -960,8 +987,9 @@ impl HostApi for HostService {
             stream: true,
             cwd: None,
         };
+        let log = OpLog::new(Transport::AgentRpc, StreamKind::ExecTask, &r.command_id).program(&req.program);
         self.run_command(r.command_id, r.detach, move |sink| {
-            exec::run_streaming(&policy, &req, timeout, sink)
+            log.run(|| exec::run_streaming(&policy, &req, timeout, sink))
         })
     }
 
@@ -969,12 +997,17 @@ impl HostApi for HostService {
         if !self.config.allow_shell {
             return Err(Status::permission_denied("shell capability is disabled on this host"));
         }
-        let task: HostTask =
-            serde_json::from_slice(&r.stdin).map_err(|_| Status::unimplemented("this host does not know that task"))?;
+        // Unimplemented starts nothing and has the panel run the task itself.
+        let task =
+            HostTask::from_wire(&r.stdin).ok_or_else(|| Status::unimplemented("this host does not know that task"))?;
         let timeout = command_timeout(r.timeout_seconds);
         let runtime = tokio::runtime::Handle::current();
+        let mut log = OpLog::task(task.name(), &r.command_id);
         self.run_command(r.command_id, r.detach, move |sink| {
-            runtime.block_on(drive_task(task, timeout, sink))
+            let result = runtime.block_on(drive_task(task, timeout, sink, &mut log));
+            log.ended(&result);
+            log.write();
+            result
         })
     }
 
@@ -994,9 +1027,10 @@ impl HostApi for HostService {
             return Err(Status::invalid_argument("empty script"));
         }
         let timeout = command_timeout(r.timeout_seconds);
+        let log = OpLog::new(Transport::AgentRpc, StreamKind::RunScript, &r.command_id);
         self.run_command(r.command_id, r.detach, move |sink| {
             let stdin = (!r.stdin.is_empty()).then_some(r.stdin.as_slice());
-            exec::run_script(&r.script, stdin, timeout, sink)
+            log.run(|| exec::run_script(&r.script, stdin, timeout, sink))
         })
     }
 
@@ -1016,6 +1050,8 @@ impl HostApi for HostService {
             .busy
             .try_lock()
             .map_err(|_| Status::aborted("an update is already running"))?;
+        // Refused before the bytes are read, and again before the swap is scheduled.
+        self.activity.check_idle()?;
         if header.total_size == 0 || header.total_size > MAX_UPDATE_BYTES {
             return Err(Status::resource_exhausted("update size is out of range"));
         }
@@ -1023,14 +1059,18 @@ impl HostApi for HostService {
             return Err(Status::invalid_argument("sha256 is required"));
         }
         let expected = header.sha256.to_ascii_lowercase();
-        let staged = updater.layout.staged();
+        let staged = updater.layout.staged(&expected);
         let mut unfinished = Unfinished(Some(staged.clone()));
         receive_file(data, &staged, header.total_size, &expected, 0o755).await?;
+        self.activity.reserve_swap()?;
         updater
             .layout
             .schedule(updater.supervisor.as_ref(), &expected)
             .await
-            .map_err(Status::internal)?;
+            .map_err(|error| {
+                self.activity.release_swap();
+                Status::internal(error)
+            })?;
         unfinished.0 = None;
         Ok(UpdateResult { sha256: expected })
     }
@@ -1061,6 +1101,7 @@ impl HostApi for HostService {
             return Err(Status::resource_exhausted("file exceeds max_upload_bytes"));
         }
         let dest = safe_destination(&self.config.upload_roots, &header.destination)
+            .filter(|dest| !is_protected_destination(&self.policy(), dest))
             .ok_or_else(|| Status::permission_denied("destination is outside the upload roots"))?;
         let parent = dest
             .parent()
@@ -1132,7 +1173,12 @@ const TASK_CANCEL_CHECK_EVERY: Duration = Duration::from_millis(100);
 
 /// Runs a task to its end, one JSON line per event. Cancelling or running out of time drops the
 /// task, which kills the command it is running.
-async fn drive_task(task: HostTask, timeout: Duration, sink: &mut dyn exec::Sink) -> Result<i32, exec::ExecError> {
+async fn drive_task(
+    task: HostTask,
+    timeout: Duration,
+    sink: &mut dyn exec::Sink,
+    log: &mut OpLog,
+) -> Result<i32, exec::ExecError> {
     let deadline = Instant::now() + timeout;
     sink.set_deadline(deadline);
     // Contained: nothing a task runs reaches the journal.
@@ -1147,6 +1193,12 @@ async fn drive_task(task: HostTask, timeout: Duration, sink: &mut dyn exec::Sink
             biased;
             event = emitted.recv() => {
                 let Some(event) = event else { return Ok(0) };
+                // A failed task still exits 0, so only its events say how it went.
+                match event {
+                    TaskEvent::Done { .. } => log.settled(Outcome::Ok),
+                    TaskEvent::Error { .. } => log.settled(Outcome::Err),
+                    _ => {}
+                }
                 let mut line = serde_json::to_vec(&event).map_err(|e| exec::ExecError::Spawn(e.to_string()))?;
                 line.push(b'\n');
                 if !sink.chunk(exec::Pipe::Stdout, &line) {

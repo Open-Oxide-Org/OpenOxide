@@ -45,3 +45,26 @@ fn the_task_names_are_the_recorded_ones() {
 
     assert_eq!(known, recorded.iter().map(String::as_str).collect());
 }
+
+#[test]
+fn every_recorded_task_is_taken_off_the_wire() {
+    for line in TASKS.lines() {
+        assert!(HostTask::from_wire(line.as_bytes()).is_some(), "{line}");
+    }
+}
+
+#[test]
+fn a_task_asking_for_something_unknown_is_not_taken() {
+    let known = r#"{"task":"guarded_unban","jail":"sshd","target":"10.0.0.0/8"}"#;
+    assert!(HostTask::from_wire(known.as_bytes()).is_some());
+
+    for newer in [
+        r#"{"task":"guarded_unban","jail":"sshd","target":"10.0.0.0/8","dry_run":true}"#,
+        r#"{"task":"service_lifecycle","target":{"kind":"scale","stack":"s","replicas":0,"drain":false}}"#,
+    ] {
+        assert!(HostTask::from_wire(newer.as_bytes()).is_none(), "{newer}");
+    }
+
+    let unset = r#"{"task":"guarded_unban","jail":"sshd","target":"10.0.0.0/8","dry_run":null}"#;
+    assert!(HostTask::from_wire(unset.as_bytes()).is_some());
+}

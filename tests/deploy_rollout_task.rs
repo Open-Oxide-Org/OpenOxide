@@ -5,16 +5,20 @@ mod support;
 
 use std::time::Duration;
 
+use agent_proto::rpc::RunScriptRequest;
 use app::jobs::DeployService;
 use app::models::{
     AgentCommand, AgentCommandStatus, AgentStatus, Deployment, DeploymentStatus, Project, Server, ServerTransport,
     Service, ServiceKind, User,
 };
+use app::services::deploy::host_task_key;
 use app::services::log_files::{self, LogKind};
 use app::services::server::executor::ServerExecutor;
+use app::services::server::host_trace::{self, Transport};
 use app::services::server::tasks;
 use host_runner::service::HostConfig;
 use host_tasks::{HostTask, RegistrySignIn, Secret, SignInRegistry};
+use laravel::cache;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use support::{panel_listener, spawn_host, wait_until_live};
@@ -138,7 +142,12 @@ async fn an_agent_without_the_task_is_sent_the_steps_and_secrets_stay_masked(_ap
     let (service, deployment) = through_the_mailbox().await?;
     let name = format!("openoxide-svc-{}", service.id);
 
-    run_answering(deployment.id, |payload| Some(answer(payload, &name))).await?;
+    let before = host_trace::counts().await;
+    let commands = run_answering(deployment.id, |payload| Some(answer(payload, &name))).await?;
+    let made = host_trace::counts().await.since(before);
+    assert_eq!(made.get(Transport::AgentTask), 0);
+    assert_eq!(made.get(Transport::Mailbox), commands.len() as u64);
+    assert!(commands.len() > 1, "each step is its own call");
 
     let deployment = Deployment::find_or_fail(deployment.id).await?;
     let logs = deployment.logs().await;
@@ -146,6 +155,9 @@ async fn an_agent_without_the_task_is_sent_the_steps_and_secrets_stay_masked(_ap
     assert!(logs.contains("==> Ready:"), "{logs}");
     assert!(logs.contains("connected with ********"), "{logs}");
     assert!(!logs.contains("key-s3cret"), "{logs}");
+    let summary = format!("==> Transport: {} mailbox calls", commands.len());
+    assert!(logs.contains(&summary), "{logs}");
+    assert!(logs.contains("this process holds no agent link"), "{logs}");
     Ok(())
 }
 
@@ -219,11 +231,15 @@ async fn a_linked_host_runs_the_rollout_as_one_task(_app: Application) -> larave
     })
     .await?;
 
+    let before = host_trace::counts().await;
     DeployService {
         deployment_id: rollback.id,
     }
     .handle()
     .await?;
+    let made = host_trace::counts().await.since(before);
+    assert_eq!(made.get(Transport::AgentTask), 1);
+    assert_eq!(made.get(Transport::Mailbox), 0);
 
     let rollback = Deployment::find_or_fail(rollback.id).await?;
     let logs = rollback.logs().await;
@@ -233,6 +249,7 @@ async fn a_linked_host_runs_the_rollout_as_one_task(_app: Application) -> larave
         "{logs}"
     );
     assert!(logs.contains("no longer on this server"), "{logs}");
+    assert!(logs.contains("==> Transport: 1 host task"), "{logs}");
     assert!(
         AgentCommand::query().get().await?.is_empty(),
         "nothing is stored for the host"
@@ -260,5 +277,110 @@ async fn a_task_with_secrets_is_not_left_in_the_mailbox_when_the_link_is_gone(
 
     assert_eq!(ran, Ok(None), "the caller runs it itself");
     assert!(AgentCommand::query().get().await?.is_empty());
+    Ok(())
+}
+
+/// A worker that died mid-rollout leaves its task running, and that task removes containers by name.
+#[laravel::test]
+async fn a_new_deployment_stops_the_task_a_dead_worker_left_running(_app: Application) -> laravel::Result<()> {
+    let server = server().await?;
+    let address = panel_listener().await;
+    let config = HostConfig {
+        allow_shell: true,
+        ..HostConfig::default()
+    };
+    let _power = spawn_host(address, server.id, "edge-1", config).await;
+    let server = wait_until_live(server.id).await;
+    let service = service_on(&server).await?;
+    let mut source = queued(&service).await?;
+    update!(source {
+        status: DeploymentStatus::Succeeded,
+        image_ref: Some("openoxide-test.invalid/absent:0"),
+    })
+    .await?;
+    let rollback = create!(Deployment {
+        service_id: service.id,
+        status: DeploymentStatus::Queued,
+        rollback_of_id: Some(source.id),
+    })
+    .await?;
+
+    let link = ServerExecutor::new(&server).map_err(laravel::Error::msg)?;
+    let client = link.agent_client().await.expect("the host is linked");
+    let mut orphan = client
+        .run_script(RunScriptRequest {
+            script: "sleep 120".into(),
+            timeout_seconds: 120,
+            command_id: "orphan".into(),
+            detach: true,
+            stdin: Vec::new(),
+        })
+        .await
+        .expect("the host runs the script");
+    let key = host_task_key(service.id, server.id);
+    cache::put(&key, "orphan", Duration::from_secs(60)).await?;
+
+    DeployService {
+        deployment_id: rollback.id,
+    }
+    .handle()
+    .await?;
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while orphan.message().await.is_ok_and(|frame| frame.is_some()) {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the orphaned task is still running");
+    let logs = Deployment::find_or_fail(rollback.id).await?.logs().await;
+    assert!(
+        logs.contains("Stopped the task an interrupted deployment left"),
+        "{logs}"
+    );
+    assert_eq!(cache::get::<String>(&key).await?, None);
+    Ok(())
+}
+
+#[laravel::test]
+async fn recovery_cancels_the_task_of_a_deployment_that_lost_its_worker(_app: Application) -> laravel::Result<()> {
+    let server = server().await?;
+    let address = panel_listener().await;
+    let config = HostConfig {
+        allow_shell: true,
+        ..HostConfig::default()
+    };
+    let _power = spawn_host(address, server.id, "edge-1", config).await;
+    let server = wait_until_live(server.id).await;
+    let service = service_on(&server).await?;
+    let lost = queued(&service).await?;
+    update!(Deployment::query().filter(Deployment::id.eq(lost.id)) {
+        status: DeploymentStatus::Running,
+        started_at: Some(laravel::now() - 3600.seconds()),
+        updated_at: laravel::now() - 3600.seconds(),
+    })
+    .await?;
+
+    let link = ServerExecutor::new(&server).map_err(laravel::Error::msg)?;
+    let client = link.agent_client().await.expect("the host is linked");
+    let mut orphan = client
+        .run_script(RunScriptRequest {
+            script: "sleep 120".into(),
+            timeout_seconds: 120,
+            command_id: "lost".into(),
+            detach: true,
+            stdin: Vec::new(),
+        })
+        .await
+        .expect("the host runs the script");
+    let key = host_task_key(service.id, server.id);
+    cache::put(&key, "lost", Duration::from_secs(60)).await?;
+
+    app::actions::recovery::recover_stale().await?;
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while orphan.message().await.is_ok_and(|frame| frame.is_some()) {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the orphaned task is still running");
+    assert_eq!(cache::get::<String>(&key).await?, None);
     Ok(())
 }

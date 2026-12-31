@@ -21,5 +21,12 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var("RUST_MIN_STACK", THREAD_STACK_BYTES) };
     }
 
+    // Spans reach the dev inspector in half a second instead of the SDK's five.
+    #[cfg(feature = "devtools")]
+    if std::env::var_os("OTEL_BSP_SCHEDULE_DELAY").is_none() {
+        // SAFETY: as above, no other thread has started yet.
+        unsafe { std::env::set_var("OTEL_BSP_SCHEDULE_DELAY", "500") };
+    }
+
     app::configure().run()
 }

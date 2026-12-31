@@ -2,6 +2,7 @@
 
 use crate::services::deploy::common::ready_limit;
 use crate::services::deploy::compose::{compose_state, is_stale_network_error};
+use crate::services::deploy::host_access::host_access;
 use crate::tasks::deploy::common::{HEALTHCHECK_FORMAT, STARTUP_LOG_LINES};
 use crate::tasks::deploy::compose::{ComposeFiles, ComposeState};
 use std::collections::BTreeSet;
@@ -26,6 +27,7 @@ pub(crate) async fn up(
     pull: bool,
     ready_cap: Duration,
 ) -> Result<(), String> {
+    warn_of_host_access(docker, files).await;
     let compose = docker.compose();
     if custom.is_empty() {
         emit::step("Running docker compose up");
@@ -86,6 +88,55 @@ pub(crate) async fn up(
     up?;
     emit::step("Compose stack started");
     Ok(())
+}
+
+/// Says in the deployment log what the project can do to the server itself. It only informs, as
+/// plenty of legitimate projects need it, so a project that cannot be read is left to `up`.
+async fn warn_of_host_access(docker: &DockerCli, files: &ComposeFiles) {
+    let config = docker
+        .compose()
+        .config()
+        .project(&files.project)
+        .file(&files.file)
+        .env_file(&files.env_path)
+        // The service's variables stay out of the output.
+        .no_interpolate()
+        .no_env_resolution()
+        .run_json()
+        .await;
+    let Ok(config) = config else { return };
+    let directory = files.file.rsplit_once('/').map_or("/", |(directory, _)| directory);
+    for finding in host_access(&config, directory) {
+        emit::step(format!(
+            "Warning: {finding}. Anyone who can change this file can control the server."
+        ));
+    }
+}
+
+/// `docker compose up -d`, forcing the recreation where Compose would reuse the stale containers.
+/// Gives up after `limit`.
+pub(crate) async fn recreate(docker: &DockerCli, files: &ComposeFiles, limit: Duration) -> Result<(), String> {
+    let recreate = async {
+        let compose = docker.compose();
+        let up = || {
+            compose
+                .up()
+                .project(&files.project)
+                .file(&files.file)
+                .env_file(&files.env_path)
+                .detach()
+        };
+        let result = match up().run().await {
+            Err(ExecError::CommandFailed { stderr, .. }) if is_stale_network_error(&stderr) => {
+                up().force_recreate().run().await
+            }
+            result => result,
+        };
+        result.map(drop).map_err(|e| e.to_string())
+    };
+    tokio::time::timeout(limit, recreate)
+        .await
+        .unwrap_or_else(|_| Err(format!("docker compose up did not finish within {}s", limit.as_secs())))
 }
 
 async fn wait_until_up(docker: &DockerCli, files: &ComposeFiles, ready_cap: Duration) -> Result<(), String> {

@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use hmac::{Hmac, Mac};
+use laravel::cache;
 use laravel::http::{Json, StatusCode};
 use laravel::prelude::*;
 use serde::Deserialize;
@@ -11,6 +14,8 @@ use crate::http::dto::errors::ApiError;
 use crate::models::{GitProvider, Project, Service, ServiceKind, User};
 use crate::services::deploy::repository_aliases;
 use crate::services::git;
+
+const REPLAY_MEMORY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// A delivery, reduced to what deciding on a deployment needs.
 struct Delivery {
@@ -293,18 +298,32 @@ async fn deploy(delivery: Delivery, proof: Proof, body: &[u8]) -> laravel::Resul
         return Err(unauthorized());
     }
 
+    // A delivery's id header is outside the signature, so a captured body could be sent again under
+    // a new one. GitLab signs nothing: whoever can replay its body holds the secret and needs no
+    // replay, and a genuine repeat of a push can carry the same bytes.
+    let signed_digest = matches!(proof, Proof::Signature(_)).then(|| hex::encode(Sha256::digest(body)));
+    let request_id = match &signed_digest {
+        Some(digest) => Some(format!("{}:sha256:{digest}", delivery.kind)),
+        None => delivery.id.as_ref().map(|id| format!("{}:{id}", delivery.kind)),
+    };
     let (mut queued, mut pending, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for (service, user_id, commit) in matched {
         let owner = User::query().find_or_fail(user_id).await?;
-        let _ = GitPushed {
-            service_id: service.id,
-            branch: service.branch.clone(),
-            commit: commit.clone(),
+        // Workflows start once per signed body, however often it arrives.
+        let first = match &signed_digest {
+            Some(digest) => cache::add(&format!("webhooks.{}.{digest}", service.id), true, REPLAY_MEMORY).await?,
+            None => true,
+        };
+        if first {
+            let _ = GitPushed {
+                service_id: service.id,
+                branch: service.branch.clone(),
+                commit: commit.clone(),
+            }
+            .dispatch()
+            .await;
         }
-        .dispatch()
-        .await;
         // A redelivery returns the deployment it already created.
-        let request_id = delivery.id.as_ref().map(|id| format!("{}:{id}", delivery.kind));
         match actions::deployments::push(&owner, &service, request_id.as_deref(), commit.as_deref()).await {
             Ok(Some(deployment)) => queued.push(deployment.id),
             Ok(None) => pending.push(service.id),

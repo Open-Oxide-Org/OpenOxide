@@ -14,6 +14,8 @@ pub mod deployments;
 pub mod destinations;
 #[cfg(debug_assertions)]
 pub mod dev_db;
+#[cfg(feature = "devtools")]
+pub mod dev_inspector;
 pub mod dns_providers;
 pub mod dns_record_batches;
 pub mod dns_record_syncs;
@@ -47,6 +49,7 @@ pub mod pairing_tokens;
 pub mod panel_backup_runs;
 pub mod panel_backups;
 pub mod panel_swarm;
+pub mod password_confirmations;
 pub mod password_resets;
 pub mod projects;
 pub mod proxy_modes;
@@ -64,6 +67,10 @@ pub mod system_update_checks;
 pub mod system_updates;
 pub mod tags;
 pub mod templates;
+pub mod two_factor;
+pub mod two_factor_challenges;
+pub mod two_factor_confirmations;
+pub mod two_factor_recovery_codes;
 pub mod vault_providers;
 pub mod vault_reference_providers;
 pub mod vault_secret_keys;

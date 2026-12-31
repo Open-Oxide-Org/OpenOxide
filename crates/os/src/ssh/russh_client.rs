@@ -319,8 +319,8 @@ pub async fn execute_russh_cmd_stream(
     // mirrored Vec is only error-path context.  Without a cap a long-lived
     // stream (`docker logs -f` over SSH) accumulates the whole output and
     // grows until OOM.  Non-streaming callers get the Vec as the only result
-    // and must keep it untruncated.  The cap keeps the tail: probe markers and
-    // error messages are printed last.
+    // and get an error rather than a truncated one.  The mirror keeps the tail:
+    // probe markers and error messages are printed last.
     const MIRROR_CAP: usize = 256 * 1024;
 
     while let Some(msg) = channel.wait().await {
@@ -330,7 +330,7 @@ pub async fn execute_russh_cmd_stream(
                     let _ = tx.send(crate::exec::ExecStreamEvent::Stdout(data.to_vec())).await;
                     append_tail(&mut stdout, &data, MIRROR_CAP);
                 } else {
-                    stdout.extend_from_slice(&data);
+                    crate::exec::capture(&mut stdout, &data)?;
                 }
             }
             ChannelMsg::ExtendedData { data, .. } => {
@@ -338,7 +338,7 @@ pub async fn execute_russh_cmd_stream(
                     let _ = tx.send(crate::exec::ExecStreamEvent::Stderr(data.to_vec())).await;
                     append_tail(&mut stderr, &data, MIRROR_CAP);
                 } else {
-                    stderr.extend_from_slice(&data);
+                    crate::exec::capture(&mut stderr, &data)?;
                 }
             }
             ChannelMsg::ExitStatus { exit_status } => {

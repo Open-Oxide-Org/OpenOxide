@@ -1,3 +1,4 @@
+use laravel::auth::TwoFactorAuthenticatable;
 use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
 use laravel::inertia::{self, Props, props};
 use laravel::prelude::*;
@@ -82,6 +83,7 @@ struct SharedUser {
     email: String,
     avatar_url: Option<String>,
     created_at: Timestamp,
+    two_factor_enabled: bool,
 }
 
 impl From<&User> for SharedUser {
@@ -92,6 +94,7 @@ impl From<&User> for SharedUser {
             email: user.email.clone(),
             avatar_url: user.avatar_url(),
             created_at: user.created_at,
+            two_factor_enabled: user.has_two_factor(),
         }
     }
 }

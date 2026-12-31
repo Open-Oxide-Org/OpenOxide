@@ -7,6 +7,7 @@ use crate::services::deploy::checkout::{
 };
 use crate::services::deploy::common::{ensure_dir, write_env_file, write_file};
 use crate::tasks::deploy::common::Secret;
+use os::file::FileMode;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]
@@ -69,7 +70,23 @@ async fn write_adjacent_env(cli: &OsCli<'_>, release: &ComposeRelease) -> Result
             Err(error) => return Err(format!("Could not inspect {path}: {error}")),
         }
     }
-    write_file(cli, &path, release.env.expose()).await
+    // A repository may commit `.env` as a symlink, which a plain write would follow as root.
+    let file = || cli.file_api().file(path.as_str());
+    match file().is_symlink().run().await {
+        Ok(out) if out.status.success() => {
+            let removed = file().delete().run().await;
+            removed.map_err(|error| format!("Could not remove the symlink {path}: {error}"))?;
+        }
+        Ok(_) | Err(ExecError::CommandFailed { .. }) => {}
+        Err(error) => return Err(format!("Could not inspect {path}: {error}")),
+    }
+    file()
+        .write_stdin()
+        .mode(FileMode::OwnerReadWriteGroupReadWorldRead)
+        .atomic()
+        .execute(release.env.expose())
+        .await
+        .map_err(|error| format!("write {path} failed: {error}"))
 }
 
 fn warn_overwritten_env(release: &ComposeRelease, checkout: &Checkout) {

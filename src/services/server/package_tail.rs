@@ -2,6 +2,7 @@
 //! page's [`LogTail`] leave off. The tail is the host's own, pushed as the file grows; a worker
 //! that holds no link, an SSH server or an older agent leaves the job's reads to do it alone.
 
+use agent_proto::message::StreamKind;
 use agent_proto::rpc::{TailUnitLogRequest, UnitLogChunk};
 use agent_proto::{Status, Streaming};
 use laravel::db;
@@ -48,7 +49,9 @@ impl LogTail {
         let pending = Pending::new(request.from);
         let stream = ServerExecutor::new(server)
             .ok()?
-            .typed(|client| async move { client.tail_unit_log(request).await })
+            .typed(StreamKind::TailUnitLog, |client| async move {
+                client.tail_unit_log(request).await
+            })
             .await?
             .ok()?;
         Some(Self {
