@@ -16,4 +16,13 @@ Other ways to help right now:
 
 ## Current sponsors
 
-None yet.
+### Infrastructure
+
+<a href="https://voxihost.pl/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsors/voxihost-logo-white.svg">
+    <img src="docs/assets/sponsors/voxihost-logo-dark.svg" alt="VoxiHost" width="180">
+  </picture>
+</a>
+
+[VoxiHost](https://voxihost.pl/) sponsors OpenOxide with VPS infrastructure for testing.

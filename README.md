@@ -256,6 +256,17 @@ Need help? Read the [docs](https://docs.openoxide.in), ask on [Discord](https://
 
 If OpenOxide is useful to you, star the repo or [buy us a coffee](https://buymeacoffee.com/openoxide).
 
+## Infrastructure sponsor
+
+<a href="https://voxihost.pl/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsors/voxihost-logo-white.svg">
+    <img src="docs/assets/sponsors/voxihost-logo-dark.svg" alt="VoxiHost" width="180">
+  </picture>
+</a>
+
+[VoxiHost](https://voxihost.pl/) sponsors OpenOxide with VPS infrastructure for testing.
+
 ## License
 
 [Apache License 2.0](LICENSE.md)
