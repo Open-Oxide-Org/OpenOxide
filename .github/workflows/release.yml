@@ -85,13 +85,13 @@ jobs:
               run: npm ci && npm run build
 
             - name: Download x86_64 host agent
-              uses: actions/download-artifact@v4
+              uses: actions/download-artifact@v8
               with:
                   name: openoxide-host-x86_64
                   path: storage/app/agent/x86_64
 
             - name: Download aarch64 host agent
-              uses: actions/download-artifact@v4
+              uses: actions/download-artifact@v8
               with:
                   name: openoxide-host-aarch64
                   path: storage/app/agent/aarch64
